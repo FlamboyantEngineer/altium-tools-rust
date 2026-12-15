@@ -36,6 +36,11 @@ impl Props {
         Self { map }
     }
 
+    /// Sets `key` (upper case) to `value`.
+    pub fn set(&mut self, key: &str, value: &str) {
+        self.map.insert(key.to_ascii_uppercase(), value.to_owned());
+    }
+
     /// The raw text of `key`.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.map.get(key).map(String::as_str)

@@ -9,8 +9,10 @@
 pub mod binary;
 pub mod pcb;
 pub mod props;
+pub mod sch;
 
 pub use pcb::{read_pcbdoc, read_pcblib};
+pub use sch::{read_schdoc, read_schlib};
 
 use std::fmt;
 
@@ -27,6 +29,10 @@ pub fn read_any(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         read_pcbdoc(file_name, bytes)
     } else if lower.ends_with(".pcblib") {
         read_pcblib(file_name, bytes)
+    } else if lower.ends_with(".schdoc") {
+        read_schdoc(file_name, bytes)
+    } else if lower.ends_with(".schlib") {
+        read_schlib(file_name, bytes)
     } else {
         Err(Error::Unsupported)
     }

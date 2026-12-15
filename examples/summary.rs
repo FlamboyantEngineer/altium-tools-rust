@@ -104,6 +104,49 @@ fn main() {
             f.zones.len()
         );
     }
+    if let Some(s) = &design.schematic {
+        for sheet in &s.sheets {
+            let pins: usize = sheet.symbols.iter().map(|s| s.pins.len()).sum();
+            println!(
+                "sheet {}: {} symbols, {} pins, {} wires, {} buses, {} labels, {} junctions, {} sheet symbols, {} graphics, {} texts, {} images",
+                sheet.name,
+                sheet.symbols.len(),
+                pins,
+                sheet.wires.len(),
+                sheet.buses.len(),
+                sheet.labels.len(),
+                sheet.junctions.len(),
+                sheet.sheet_symbols.len(),
+                sheet.graphics.len(),
+                sheet.texts.len(),
+                sheet.images.len()
+            );
+            if dump {
+                for sym in &sheet.symbols {
+                    println!(
+                        "symbol {} {:?} lib {} footprint {:?} pins {}",
+                        sym.designator,
+                        sym.value,
+                        sym.lib_id,
+                        sym.footprint,
+                        sym.pins.len()
+                    );
+                }
+                for l in &sheet.labels {
+                    println!("label {:?} {:?} {:?}", l.kind, l.shape, l.text.text);
+                }
+            }
+        }
+    }
+    for sym in &design.symbols {
+        println!(
+            "symbol {}: {} pins, {} graphics, {} fields",
+            sym.lib_id,
+            sym.pins.len(),
+            sym.graphics.len(),
+            sym.fields.len()
+        );
+    }
     for d in &design.diagnostics {
         println!("{:?} {}: {}", d.severity, d.code, d.message);
     }
