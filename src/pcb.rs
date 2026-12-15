@@ -699,6 +699,7 @@ impl<'d> PcbReader<'d> {
             });
         } else {
             self.board.graphics.push(Graphic {
+                clear: false,
                 layer,
                 shape,
                 stroke: Stroke {
@@ -1066,6 +1067,7 @@ impl<'d> PcbReader<'d> {
         .map(|p| p.rotated(center, rotation))
         .collect();
         self.board.graphics.push(Graphic {
+            clear: false,
             layer,
             shape: Shape::Polygon(Polygon::simple(Contour::from_points(&corners))),
             stroke: Stroke::default(),
@@ -1143,6 +1145,7 @@ impl<'d> PcbReader<'d> {
             });
         } else {
             self.board.graphics.push(Graphic {
+                clear: false,
                 layer,
                 shape: Shape::Polygon(poly),
                 stroke: Stroke::default(),
