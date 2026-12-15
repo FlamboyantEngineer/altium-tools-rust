@@ -8,10 +8,12 @@
 
 pub mod binary;
 pub mod pcb;
+pub mod project;
 pub mod props;
 pub mod sch;
 
 pub use pcb::{read_pcbdoc, read_pcblib};
+pub use project::{parse_prjpcb, read_project};
 pub use sch::{read_schdoc, read_schlib};
 
 use std::fmt;
@@ -47,6 +49,8 @@ pub enum Error {
     MissingStream(&'static str),
     /// The file type is not supported.
     Unsupported,
+    /// A file could not be read.
+    Io(std::io::Error),
 }
 
 impl fmt::Display for Error {
@@ -55,6 +59,7 @@ impl fmt::Display for Error {
             Self::NotCompound(e) => write!(f, "not an Altium compound file: {e}"),
             Self::MissingStream(s) => write!(f, "missing stream {s}"),
             Self::Unsupported => f.write_str("unsupported file type"),
+            Self::Io(e) => write!(f, "cannot read file: {e}"),
         }
     }
 }
@@ -62,7 +67,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotCompound(e) => Some(e),
+            Self::NotCompound(e) | Self::Io(e) => Some(e),
             Self::MissingStream(_) | Self::Unsupported => None,
         }
     }

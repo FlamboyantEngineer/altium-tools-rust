@@ -94,9 +94,12 @@ pub fn read_schdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let mut sheet = reader.read_sheet();
     sheet.name = stem;
     sheet.file_name = file_name.to_owned();
-    design.schematic = Some(Schematic {
+    let mut schematic = Schematic {
         sheets: vec![sheet],
-    });
+        instances: Vec::new(),
+    };
+    schematic.build_instances();
+    design.schematic = Some(schematic);
     Ok(design)
 }
 
@@ -512,6 +515,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         size,
                         stroke: stroke(p),
                         fill: fill(p),
+                        uid: p.get("UNIQUEID").map(str::to_owned),
                         ..SheetSymbol::default()
                     });
                 }
@@ -611,7 +615,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             lib_id: p.str("LIBREFERENCE").to_owned(),
             position: pt(p, "LOCATION"),
             rotation: (p.int("ORIENTATION").unwrap_or(0) * 90) as f64,
-            mirror_y: p.bool("ISMIRRORED"),
+            mirror_x: p.bool("ISMIRRORED"),
             unit: u32::try_from(
                 self.part_override
                     .unwrap_or_else(|| p.int("CURRENTPARTID").unwrap_or(1)),
