@@ -1199,7 +1199,7 @@ fn graphic(kind: i64, p: &Props) -> Option<SchGraphic> {
             // One record can hold several joined curves: 1 + 3n points.
             if pts.len() > 4 {
                 let mut flat = vec![pts[0]];
-                for seg in pts[1..].chunks_exact(3) {
+                for seg in pts[1..].as_chunks::<3>().0 {
                     let start = *flat.last().unwrap_or(&pts[0]);
                     flat.extend(
                         ecad_model::outline::flatten_bezier(&[start, seg[0], seg[1], seg[2]], 16)
