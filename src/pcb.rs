@@ -25,6 +25,8 @@ use crate::Error;
 use crate::binary::{Cursor, utf16_z};
 use crate::props::{Props, parse_length, records};
 
+mod appearance;
+
 /// Converts Altium internal units (1/10 000 mil) to nanometres.
 pub fn units(v: i64) -> Coord {
     crate::props::snap_nm(v as f64 * 2.54)
@@ -72,7 +74,17 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(Error::NotCompound)?;
     let board_props = stream(&mut cf, "/Board6/Data").ok_or(Error::MissingStream("Board6"))?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
-    let board_props = records(&board_props).into_iter().next().unwrap_or_default();
+    let mut details = records(&board_props).into_iter();
+    let mut board_props = details.next().unwrap_or_default();
+    // A document may store its 3D display settings in a separate Board6 record.
+    if board_props.str("3DCONFIGURATION").is_empty() {
+        for record in details {
+            if let Some(value) = record.get("3DCONFIGURATION").filter(|s| !s.is_empty()) {
+                board_props.set("3DCONFIGURATION", value);
+                break;
+            }
+        }
+    }
     design.source.version = board_props.get("VERSION").map(str::to_owned);
     let mut r = PcbReader::new(&board_props, &mut design.diagnostics);
     r.read_outline(&board_props);
@@ -225,6 +237,8 @@ struct PolygonInfo {
 struct PcbReader<'d> {
     board: Board,
     origin: Point,
+    default_mask: Option<Coord>,
+    default_paste: Option<Coord>,
     legacy_copper: HashMap<u8, Layer>,
     mech: HashMap<u8, Layer>,
     wide_strings: HashMap<u32, String>,
@@ -248,6 +262,20 @@ impl<'d> PcbReader<'d> {
                 ..Board::default()
             },
             origin,
+            default_mask: [
+                "SOLDERMASKEXPANSION",
+                "SOLDERMASKEXPANSION_DEFAULT",
+                "MASKEXPANSION",
+            ]
+            .iter()
+            .find_map(|key| p.length(key)),
+            default_paste: [
+                "PASTEMASKEXPANSION",
+                "PASTEMASKEXPANSION_DEFAULT",
+                "PASTEEXPANSION",
+            ]
+            .iter()
+            .find_map(|key| p.length(key)),
             legacy_copper: HashMap::new(),
             mech: HashMap::new(),
             wide_strings: HashMap::new(),
@@ -258,6 +286,7 @@ impl<'d> PcbReader<'d> {
             diagnostics,
         };
         r.read_stack(p);
+        appearance::apply(&mut r.board, p);
         r
     }
 
@@ -266,6 +295,7 @@ impl<'d> PcbReader<'d> {
         // Preserve the layer group separately from the editable display name.
         let mut copper: Vec<(u8, String, bool)> = Vec::new();
         let mut stack: Vec<(StackMaterial, Option<u8>, String, Coord)> = Vec::new();
+        let mut coating_colors = HashMap::new();
         for i in 0.. {
             let pre = format!("V9_STACK_LAYER{i}_");
             let Some(id) = p.int(&format!("{pre}LAYERID")) else {
@@ -295,33 +325,17 @@ impl<'d> PcbReader<'d> {
                 }
                 3 => {
                     let t = p.length(&format!("{pre}DIELHEIGHT")).unwrap_or(0);
-                    match index {
-                        0xA => stack.push((
-                            StackMaterial::SolderMask,
-                            Some(legacy::TOP_SOLDER),
-                            name,
-                            t,
-                        )),
-                        0xB => stack.push((
-                            StackMaterial::SolderMask,
-                            Some(legacy::BOTTOM_SOLDER),
-                            name,
-                            t,
-                        )),
-                        6 => stack.push((
-                            StackMaterial::Silkscreen,
-                            Some(legacy::TOP_OVERLAY),
-                            name,
-                            t,
-                        )),
-                        7 => stack.push((
-                            StackMaterial::Silkscreen,
-                            Some(legacy::BOTTOM_OVERLAY),
-                            name,
-                            t,
-                        )),
-                        _ => {}
+                    let (material, layer) = match index {
+                        0xA => (StackMaterial::SolderMask, legacy::TOP_SOLDER),
+                        0xB => (StackMaterial::SolderMask, legacy::BOTTOM_SOLDER),
+                        6 => (StackMaterial::Silkscreen, legacy::TOP_OVERLAY),
+                        7 => (StackMaterial::Silkscreen, legacy::BOTTOM_OVERLAY),
+                        _ => continue,
+                    };
+                    if let Some(color) = appearance::material_color(p, &pre) {
+                        coating_colors.insert(layer, color);
                     }
+                    stack.push((material, Some(layer), name, t));
                 }
                 4 => {
                     let t = p.length(&format!("{pre}DIELHEIGHT")).unwrap_or(0);
@@ -367,7 +381,7 @@ impl<'d> PcbReader<'d> {
                 material,
                 thickness: t,
                 name,
-                color: None,
+                color: legacy.and_then(|id| coating_colors.get(&id).copied()),
             });
         }
         if total > 0 {
@@ -741,7 +755,7 @@ impl<'d> PcbReader<'d> {
         let number = Cursor::new(blocks[0]).pascal_string();
         let mut c = Cursor::new(blocks[4]);
         let layer_b = c.u8();
-        let (_flags1, _flags2) = (c.u8(), c.u8());
+        let (flags1, _flags2) = (c.u8(), c.u8());
         let net = self.net(c.u16());
         c.skip(2);
         let component = self.component(c.u16(), fixed);
@@ -756,10 +770,22 @@ impl<'d> PcbReader<'d> {
         c.skip(1);
         let mode = c.u8();
         c.skip(23);
-        let paste_manual = units(i64::from(c.i32()));
-        let mask_manual = units(i64::from(c.i32()));
+        let paste_value = units(i64::from(c.i32()));
+        let mask_value = units(i64::from(c.i32()));
         c.skip(7);
         let (paste_mode, mask_mode) = (c.u8(), c.u8());
+        // Modes 1 and 2 contain the evaluated rule and manual value respectively.
+        // Zero is a legitimate override. Older short records have no modes.
+        let paste_margin = match paste_mode {
+            1 | 2 => Some(paste_value),
+            _ => self.default_paste,
+        };
+        let mask_margin = match mask_mode {
+            1 | 2 => Some(mask_value),
+            // The default expansion on a complete pad record is four mil.
+            0 if blocks[4].len() >= 105 => self.default_mask.or(Some(units(40_000))),
+            _ => self.default_mask,
+        };
 
         // Per-layer sizes, alternate shapes and corner radii (`SizeAndShape` block).
         let mut inner_sizes = Vec::new();
@@ -891,11 +917,25 @@ impl<'d> PcbReader<'d> {
         });
         let mut mask = [false; 2];
         let mut paste = [false; 2];
-        if through {
-            mask = [true, true];
-        } else {
-            mask[side as usize] = true;
-            paste[side as usize] = true;
+        for (i, layer) in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER]
+            .into_iter()
+            .enumerate()
+        {
+            if !copper.contains(layer) {
+                continue;
+            }
+            let size = layer_overrides
+                .iter()
+                .find(|(l, _)| *l == layer)
+                .map_or(base.size, |(_, f)| f.size);
+            let opening = |margin: Option<Coord>| {
+                size.width
+                    .min(size.height)
+                    .saturating_add(margin.unwrap_or(0).saturating_mul(2))
+                    > 0
+            };
+            mask[i] = flags1 & (0x20 << i) == 0 && opening(mask_margin);
+            paste[i] = !through && opening(paste_margin);
         }
         self.board.pads.push(Pad {
             component,
@@ -909,8 +949,8 @@ impl<'d> PcbReader<'d> {
             copper,
             mask,
             paste,
-            mask_margin: (mask_mode == 2).then_some(mask_manual),
-            paste_margin: (paste_mode == 2).then_some(paste_manual),
+            mask_margin,
+            paste_margin,
             drill,
             net,
         });

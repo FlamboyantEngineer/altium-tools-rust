@@ -101,3 +101,28 @@ fn pcblib_footprints() {
     assert_eq!(strings.texts.len(), 13);
     assert!(strings.texts.iter().all(|t| !t.text.text.is_empty()));
 }
+
+#[test]
+fn pcbdoc_colors_follow_the_saved_board_configuration() {
+    use ecad_model::geometry::Color;
+    let b = board();
+    for (side, foil) in [
+        (Side::Top, Layer::TOP_COPPER),
+        (Side::Bottom, Layer::BOTTOM_COPPER),
+    ] {
+        for (layer, expected) in [
+            (Layer::Silkscreen(side), Color::rgb(250, 250, 250)),
+            (Layer::SolderMask(side), Color::rgb(36, 120, 50)),
+            (foil, Color::rgb(193, 169, 36)),
+        ] {
+            let entries: Vec<_> = b
+                .stackup
+                .iter()
+                .filter(|row| row.layer == Some(layer))
+                .collect();
+            assert_eq!(entries.len(), 1, "{layer:?}");
+            assert_eq!(entries[0].color, Some(expected), "{layer:?}");
+        }
+    }
+    assert_eq!(b.finish, None);
+}
