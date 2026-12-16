@@ -23,6 +23,7 @@ use ecad_model::{Design, Diagnostic, SourceFormat};
 
 use crate::Error;
 use crate::binary::{Cursor, utf16_z};
+use crate::compound::Compound;
 use crate::props::{Props, parse_length, records};
 
 /// Converts Altium internal units (1/10 000 mil) to nanometres.
@@ -68,52 +69,51 @@ mod legacy {
 ///
 /// Fails when the bytes are not a compound file or have no `Board6` stream.
 pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    let mut cf =
-        cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(Error::NotCompound)?;
-    let board_props = stream(&mut cf, "/Board6/Data").ok_or(Error::MissingStream("Board6"))?;
+    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    let board_props = cf
+        .stream("/Board6/Data")
+        .ok_or(Error::MissingStream("Board6"))?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
     let board_props = records(&board_props).into_iter().next().unwrap_or_default();
     design.source.version = board_props.get("VERSION").map(str::to_owned);
     let mut r = PcbReader::new(&board_props, &mut design.diagnostics);
     r.read_outline(&board_props);
 
-    let read = |cf: &mut cfb::CompoundFile<std::io::Cursor<&[u8]>>, name: &str| {
-        stream(cf, &format!("/{name}/Data")).unwrap_or_default()
-    };
-    r.wide_strings = wide_strings(&read(&mut cf, "WideStrings6"));
-    for (i, p) in records(&read(&mut cf, "Models")).into_iter().enumerate() {
-        let data = stream(&mut cf, &format!("/Models/{i}")).and_then(|z| inflate(&z));
+    let read = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
+    r.wide_strings = wide_strings(&read("WideStrings6"));
+    for (i, p) in records(&read("Models")).into_iter().enumerate() {
+        let data = cf.stream(&format!("/Models/{i}")).and_then(|z| inflate(&z));
         r.models.insert(p.str("ID").to_owned(), (p, data));
     }
-    for p in records(&read(&mut cf, "Nets6")) {
+    for p in records(&read("Nets6")) {
         r.board.nets.push(ecad_model::board::Net {
             name: p.str("NAME").to_owned(),
             class: None,
         });
     }
-    for p in records(&read(&mut cf, "Components6")) {
+    for p in records(&read("Components6")) {
         r.add_component(&p);
     }
-    for p in records(&read(&mut cf, "Polygons6")) {
+    for p in records(&read("Polygons6")) {
         r.add_polygon(&p);
     }
     let regions = {
-        let shape_based = read(&mut cf, "ShapeBasedRegions6");
+        let shape_based = read("ShapeBasedRegions6");
         if shape_based.is_empty() {
-            (read(&mut cf, "Regions6"), false)
+            (read("Regions6"), false)
         } else {
             (shape_based, true)
         }
     };
     for name in ["Arcs6", "Pads6", "Vias6", "Tracks6", "Texts6", "Fills6"] {
-        let data = read(&mut cf, name);
+        let data = read(name);
         r.read_primitives(&data, None, false);
     }
     r.read_primitives(&regions.0, None, regions.1);
     let bodies = {
-        let shape_based = read(&mut cf, "ShapeBasedComponentBodies6");
+        let shape_based = read("ShapeBasedComponentBodies6");
         if shape_based.is_empty() {
-            read(&mut cf, "ComponentBodies6")
+            read("ComponentBodies6")
         } else {
             shape_based
         }
@@ -131,30 +131,34 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
 ///
 /// Fails when the bytes are not a compound file.
 pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    let mut cf =
-        cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(Error::NotCompound)?;
+    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
-    let library_props = stream(&mut cf, "/Library/Data")
+    let library_props = cf
+        .stream("/Library/Data")
         .map(|d| records(&d).into_iter().next().unwrap_or_default())
         .unwrap_or_default();
     let mut models = HashMap::new();
-    let model_list = stream(&mut cf, "/Library/Models/Data").unwrap_or_default();
+    let model_list = cf.stream("/Library/Models/Data").unwrap_or_default();
     for (i, p) in records(&model_list).into_iter().enumerate() {
-        let data = stream(&mut cf, &format!("/Library/Models/{i}")).and_then(|z| inflate(&z));
+        let data = cf
+            .stream(&format!("/Library/Models/{i}"))
+            .and_then(|z| inflate(&z));
         models.insert(p.str("ID").to_owned(), (p, data));
     }
     let storages: Vec<String> = cf
-        .read_root_storage()
-        .filter(cfb::Entry::is_storage)
-        .map(|e| e.name().to_owned())
+        .root_storages()
+        .into_iter()
         .filter(|n| !matches!(n.as_str(), "Library" | "FileVersionInfo"))
         .collect();
     for name in storages {
-        let Some(data) = stream(&mut cf, &format!("/{name}/Data")) else {
+        let Some(data) = cf.stream(&format!("/{name}/Data")) else {
             continue;
         };
-        let wide = stream(&mut cf, &format!("/{name}/WideStrings")).unwrap_or_default();
-        let params = stream(&mut cf, &format!("/{name}/Parameters"))
+        let wide = cf
+            .stream(&format!("/{name}/WideStrings"))
+            .unwrap_or_default();
+        let params = cf
+            .stream(&format!("/{name}/Parameters"))
             .map(|d| records(&d).into_iter().next().unwrap_or_default())
             .unwrap_or_default();
         let mut r = PcbReader::new(&library_props, &mut design.diagnostics);
@@ -184,13 +188,6 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         design.footprints.push(r.board);
     }
     Ok(design)
-}
-
-fn stream(cf: &mut cfb::CompoundFile<std::io::Cursor<&[u8]>>, path: &str) -> Option<Vec<u8>> {
-    let mut s = cf.open_stream(path).ok()?;
-    let mut out = Vec::new();
-    s.read_to_end(&mut out).ok()?;
-    Some(out)
 }
 
 /// Inflates a zlib stream, as used for embedded 3D models and images.
