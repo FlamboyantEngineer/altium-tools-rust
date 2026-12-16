@@ -88,26 +88,41 @@ fn pipe_fields(v: &str) -> BTreeMap<String, String> {
 /// diagnostics.
 pub fn read_project(path: &Path) -> Result<Design, Error> {
     let bytes = std::fs::read(path).map_err(Error::Io)?;
-    let text = crate::props::windows_1252(&bytes);
-    let project = parse_prjpcb(&text);
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut design = Design::new(SourceFormat::Altium, &name);
+    Ok(read_project_with(&name, &bytes, |rel| {
+        let rel: PathBuf = rel.split('/').collect();
+        std::fs::read(dir.join(rel)).map_err(|e| e.to_string())
+    }))
+}
+
+/// Reads an Altium project from any file source, such as files held in memory on the web.
+///
+/// `name` is the project file name and `bytes` its contents. `load` receives each document's
+/// path relative to the project folder, with `/` separators, and returns its bytes or a reason
+/// it cannot. Documents that fail are reported as diagnostics.
+pub fn read_project_with(
+    name: &str,
+    bytes: &[u8],
+    mut load: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Design {
+    let text = crate::props::windows_1252(bytes);
+    let project = parse_prjpcb(&text);
+    let mut design = Design::new(SourceFormat::Altium, name);
     design.variants = project.variants;
     let mut sheets = Vec::new();
     for doc in &project.documents {
-        let rel: PathBuf = doc.split(['\\', '/']).collect();
-        let full = dir.join(&rel);
         let lower = doc.to_ascii_lowercase();
         let is_sch = lower.ends_with(".schdoc");
         let is_pcb = lower.ends_with(".pcbdoc");
         if !is_sch && !is_pcb {
             continue;
         }
-        let data = match std::fs::read(&full) {
+        let rel = doc.replace('\\', "/");
+        let data = match load(&rel) {
             Ok(d) => d,
             Err(e) => {
                 design.diagnostics.push(Diagnostic::warning(
@@ -164,7 +179,7 @@ pub fn read_project(path: &Path) -> Result<Design, Error> {
         schematic.build_instances();
         design.schematic = Some(schematic);
     }
-    Ok(design)
+    design
 }
 
 fn base_name(f: &str) -> String {
