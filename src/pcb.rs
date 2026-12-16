@@ -14,7 +14,7 @@ use ecad_model::board::{
 };
 use ecad_model::geometry::{
     Contour, Coord, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke, Text,
-    TextStyle, VAlign, normalize_degrees,
+    TextMetrics, TextStyle, VAlign, normalize_degrees,
 };
 use ecad_model::layer::{
     DEFAULT_BOARD_THICKNESS, Layer, LayerInfo, LayerSpan, Side, StackEntry, StackMaterial,
@@ -936,8 +936,18 @@ impl<'d> PcbReader<'d> {
         let bold = c.u8() != 0;
         let italic = c.u8() != 0;
         let font_name = utf16_z(c.bytes(64));
-        c.seek(115);
+        c.seek(110);
+        let inverted = c.u8() != 0;
+        let inverted_border = units(i64::from(c.i32()));
         let wide_index = c.u32();
+        // Since AD 19 each text also stores its autosized box; the glyphs are stretched to
+        // fill it, less the pen and any inverted border on both sides.
+        let box_width = if b.len() >= 128 {
+            c.seek(124);
+            units(i64::from(c.i32()))
+        } else {
+            0
+        };
         let Some(layer) = self.layer(layer_b) else {
             return;
         };
@@ -970,6 +980,22 @@ impl<'d> PcbReader<'d> {
         {
             self.board.components[ci].designator.clone_from(&content);
         }
+        // A TrueType text's height is its whole cell (ascent plus descent); the model keeps
+        // the cap height. Altium sets the em at about 0.895 of the cell.
+        let height = if font_kind == 1 {
+            let f = font_name.to_ascii_lowercase();
+            let cap = if f.contains("times")
+                || f.contains("roman")
+                || f.contains("serif") && !f.contains("sans")
+            {
+                0.662
+            } else {
+                0.716
+            };
+            (height as f64 * 0.895 * cap).round() as Coord
+        } else {
+            height
+        };
         let style = TextStyle {
             height,
             width: 0,
@@ -981,6 +1007,12 @@ impl<'d> PcbReader<'d> {
             v_align: VAlign::Bottom,
             mirrored,
             color: None,
+            metrics: TextMetrics::Altium,
+            fit_width: if font_kind == 0 && box_width > 0 {
+                (box_width - 2 * (stroke_width + if inverted { inverted_border } else { 0 })).max(0)
+            } else {
+                0
+            },
         };
         let visible = match (role, component) {
             (TextRole::Designator, Some(ci)) => self
@@ -1005,7 +1037,7 @@ impl<'d> PcbReader<'d> {
             },
             role,
             component,
-            knockout: false,
+            knockout: inverted,
         });
         if let Some(ci) = component
             && role != TextRole::Plain
