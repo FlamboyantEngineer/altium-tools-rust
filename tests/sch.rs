@@ -86,3 +86,21 @@ fn schlib_symbols() {
     // Binary pin: body end at (-10, 0), length 10, pointing right.
     assert_eq!(first.body_end().x, mil(-100.0));
 }
+
+#[test]
+fn project_reads_the_same_from_memory() {
+    let dir = std::path::Path::new("tests/samples");
+    let bytes = std::fs::read(dir.join("simple-proj.PrjPcb")).unwrap();
+    let mut asked = Vec::new();
+    let from_memory = altium_tools::read_project_with("simple-proj.PrjPcb", &bytes, |rel| {
+        asked.push(rel.to_owned());
+        std::fs::read(dir.join(rel)).map_err(|e| e.to_string())
+    });
+    let from_disk = altium_tools::read_project(&dir.join("simple-proj.PrjPcb")).unwrap();
+    assert!(asked.iter().all(|p| !p.contains('\\')));
+    assert_eq!(from_memory.board.is_some(), from_disk.board.is_some());
+    assert_eq!(
+        from_memory.schematic.as_ref().map(|s| s.sheets.len()),
+        from_disk.schematic.as_ref().map(|s| s.sheets.len())
+    );
+}

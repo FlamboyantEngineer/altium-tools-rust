@@ -13,7 +13,7 @@ pub mod props;
 pub mod sch;
 
 pub use pcb::{read_pcbdoc, read_pcblib};
-pub use project::{parse_prjpcb, read_project};
+pub use project::{parse_prjpcb, read_project, read_project_with};
 pub use sch::{read_schdoc, read_schlib};
 
 use std::fmt;
