@@ -193,6 +193,49 @@ mod tests {
     }
 
     #[test]
+    fn spellings_of_booleans_lengths_and_keys() {
+        let p = Props::parse(
+            b"|a=T|B= true |c=1|D=t|E=F|F=false|G=0|H=yes|len1=12.5MIL|len2= 0.3 mm |len3=1In|len4= 10 |len5=2.54Mm|len6=x mil|len7=mm|Key=\x80\xe9|",
+        );
+        for (key, want) in [
+            ("A", true),
+            ("B", true),
+            ("C", true),
+            ("D", true),
+            ("E", false),
+            ("F", false),
+            ("G", false),
+            ("H", false),
+            ("MISSING", false),
+        ] {
+            assert_eq!(p.bool(key), want, "{key}");
+        }
+        assert_eq!(p.length("LEN1"), Some(317_500));
+        assert_eq!(p.length("LEN2"), Some(300_000));
+        assert_eq!(p.length("LEN3"), Some(25_400_000));
+        assert_eq!(p.length("LEN4"), Some(254_000));
+        assert_eq!(p.length("LEN5"), Some(2_540_000));
+        assert_eq!(p.length("LEN6"), None);
+        assert_eq!(p.length("LEN7"), None);
+        assert_eq!(p.str("KEY"), "\u{20ac}\u{e9}");
+        assert!(p.get("key").is_none());
+        let mut keys: Vec<&str> = p.iter().map(|(k, _)| k).collect();
+        keys.sort_unstable();
+        assert_eq!(keys.len(), 16);
+        assert_eq!(keys[0], "A");
+    }
+
+    #[test]
+    fn utf8_twin_wins_in_any_case_and_order() {
+        let p = Props::parse("|%utf8%Text=°C|Text=\u{b0}C|NAME=a|%UTF8%name=é".as_bytes());
+        assert_eq!(p.str("TEXT"), "°C");
+        assert_eq!(p.str("NAME"), "é");
+        let mut q = Props::default();
+        q.set("owner", "3");
+        assert_eq!(q.int("OWNER"), Some(3));
+    }
+
+    #[test]
     fn utf8_twin_wins() {
         let p = Props::parse("|%UTF8%Text=°C|Text=\u{b0}C".as_bytes());
         assert_eq!(p.str("TEXT"), "°C");
