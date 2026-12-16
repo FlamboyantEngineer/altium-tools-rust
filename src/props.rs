@@ -22,16 +22,16 @@ impl Props {
             let Some(eq) = field.iter().position(|&b| b == b'=') else {
                 continue;
             };
-            let key = latin1(&field[..eq]).to_ascii_uppercase();
             let raw = &field[eq + 1..];
-            if let Some(k) = key.strip_prefix("%UTF8%") {
-                utf8.push((k.to_owned(), String::from_utf8_lossy(raw).into_owned()));
+            let key = &field[..eq];
+            if key.len() >= 6 && key[..6].eq_ignore_ascii_case(b"%UTF8%") {
+                utf8.push((upper_latin1(&key[6..]), raw));
             } else {
-                map.insert(key, windows_1252(raw));
+                map.insert(upper_latin1(key), windows_1252(raw));
             }
         }
         for (k, v) in utf8 {
-            map.insert(k, v);
+            map.insert(k, String::from_utf8_lossy(v).into_owned());
         }
         Self { map }
     }
@@ -58,8 +58,10 @@ impl Props {
 
     /// A boolean: `T`, `TRUE` (any case) or `1` are true.
     pub fn bool(&self, key: &str) -> bool {
-        self.get(key)
-            .is_some_and(|v| matches!(v.trim().to_ascii_uppercase().as_str(), "T" | "TRUE" | "1"))
+        self.get(key).is_some_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("T") || v.eq_ignore_ascii_case("TRUE")
+        })
     }
 
     /// An integer, accepting Delphi float spellings.
@@ -112,21 +114,16 @@ pub fn snap_nm(nm: f64) -> Coord {
 fn parse_length_nm(v: &str) -> Option<f64> {
     const NM_PER_MIL: f64 = 25_400.0;
     let v = v.trim();
-    let lower = v.to_ascii_lowercase();
-    if let Some(n) = lower.strip_suffix("mil") {
-        return n.trim().parse::<f64>().ok().map(|x| x * NM_PER_MIL);
+    for (unit, nm) in [
+        ("mil", NM_PER_MIL),
+        ("mm", 1e6),
+        ("in", NM_PER_MIL * 1000.0),
+    ] {
+        if let Some(n) = strip_suffix_ignore_case(v, unit) {
+            return n.trim().parse::<f64>().ok().map(|x| x * nm);
+        }
     }
-    if let Some(n) = lower.strip_suffix("mm") {
-        return n.trim().parse::<f64>().ok().map(|x| x * 1e6);
-    }
-    if let Some(n) = lower.strip_suffix("in") {
-        return n
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .map(|x| x * NM_PER_MIL * 1000.0);
-    }
-    lower.parse::<f64>().ok().map(|x| x * NM_PER_MIL)
+    v.parse::<f64>().ok().map(|x| x * NM_PER_MIL)
 }
 
 /// Converts a Delphi `TColor` to RGB.
@@ -139,8 +136,14 @@ pub fn bgr(v: i64) -> Color {
     )
 }
 
-fn latin1(b: &[u8]) -> String {
-    b.iter().map(|&c| c as char).collect()
+fn strip_suffix_ignore_case<'v>(v: &'v str, suffix: &str) -> Option<&'v str> {
+    let cut = v.len().checked_sub(suffix.len())?;
+    (v.is_char_boundary(cut) && v[cut..].eq_ignore_ascii_case(suffix)).then(|| &v[..cut])
+}
+
+/// A key read as Latin-1 and upper-cased (ASCII letters only), in one allocation.
+fn upper_latin1(b: &[u8]) -> String {
+    b.iter().map(|&c| c.to_ascii_uppercase() as char).collect()
 }
 
 /// Decodes Windows-1252, Altium's default text encoding.
