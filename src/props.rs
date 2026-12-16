@@ -1,0 +1,200 @@
+//! Altium's `|KEY=VALUE|KEY=VALUE` property records and the values found in them.
+
+use std::collections::HashMap;
+
+use ecad_model::geometry::{Color, Coord};
+
+/// One property record. Keys are stored upper-case; Altium spells them inconsistently.
+#[derive(Debug, Clone, Default)]
+pub struct Props {
+    map: HashMap<String, String>,
+}
+
+impl Props {
+    /// Parses a record such as `|RECORD=1|X=10|`. Values marked with a `%UTF8%` key prefix
+    /// replace their Windows-1252 twin.
+    pub fn parse(bytes: &[u8]) -> Self {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        let bytes = &bytes[..end];
+        let mut map = HashMap::new();
+        let mut utf8 = Vec::new();
+        for field in bytes.split(|&b| b == b'|') {
+            let Some(eq) = field.iter().position(|&b| b == b'=') else {
+                continue;
+            };
+            let key = latin1(&field[..eq]).to_ascii_uppercase();
+            let raw = &field[eq + 1..];
+            if let Some(k) = key.strip_prefix("%UTF8%") {
+                utf8.push((k.to_owned(), String::from_utf8_lossy(raw).into_owned()));
+            } else {
+                map.insert(key, windows_1252(raw));
+            }
+        }
+        for (k, v) in utf8 {
+            map.insert(k, v);
+        }
+        Self { map }
+    }
+
+    /// Sets `key` (upper case) to `value`.
+    pub fn set(&mut self, key: &str, value: &str) {
+        self.map.insert(key.to_ascii_uppercase(), value.to_owned());
+    }
+
+    /// The raw text of `key`.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.map.get(key).map(String::as_str)
+    }
+
+    /// The text of `key`, or an empty string.
+    pub fn str(&self, key: &str) -> &str {
+        self.get(key).unwrap_or("")
+    }
+
+    /// Whether `key` is set.
+    pub fn has(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    /// A boolean: `T`, `TRUE` (any case) or `1` are true.
+    pub fn bool(&self, key: &str) -> bool {
+        self.get(key)
+            .is_some_and(|v| matches!(v.trim().to_ascii_uppercase().as_str(), "T" | "TRUE" | "1"))
+    }
+
+    /// An integer, accepting Delphi float spellings.
+    pub fn int(&self, key: &str) -> Option<i64> {
+        let v = self.get(key)?.trim();
+        v.parse()
+            .ok()
+            .or_else(|| v.parse::<f64>().ok().map(|f| f.round() as i64))
+    }
+
+    /// A float, accepting Delphi's ` 3.15000000000000E+0002` spelling.
+    pub fn float(&self, key: &str) -> Option<f64> {
+        self.get(key)?.trim().parse().ok()
+    }
+
+    /// A length such as `12.5mil`, `0.3mm` or a bare number of mils.
+    pub fn length(&self, key: &str) -> Option<Coord> {
+        parse_length(self.get(key)?)
+    }
+
+    /// A Delphi `TColor` (`0x00BBGGRR`).
+    pub fn color(&self, key: &str) -> Option<Color> {
+        self.int(key).map(bgr)
+    }
+
+    /// Iterates over every key and value.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.map.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+}
+
+/// Parses `12.5mil`, `0.3mm`, `1in` or a bare number of mils.
+pub fn parse_length(v: &str) -> Option<Coord> {
+    parse_length_nm(v).map(snap_nm)
+}
+
+/// Rounds nanometres to a whole coordinate.
+///
+/// Altium stores lengths on a 1/10 000 mil grid (2.54 nm), so metric values come back a few
+/// nanometres off. A value within one grid step of a whole micrometre snaps to it.
+pub fn snap_nm(nm: f64) -> Coord {
+    let micro = (nm / 1000.0).round() * 1000.0;
+    if (nm - micro).abs() < 2.54 {
+        micro as Coord
+    } else {
+        nm.round() as Coord
+    }
+}
+
+fn parse_length_nm(v: &str) -> Option<f64> {
+    const NM_PER_MIL: f64 = 25_400.0;
+    let v = v.trim();
+    let lower = v.to_ascii_lowercase();
+    if let Some(n) = lower.strip_suffix("mil") {
+        return n.trim().parse::<f64>().ok().map(|x| x * NM_PER_MIL);
+    }
+    if let Some(n) = lower.strip_suffix("mm") {
+        return n.trim().parse::<f64>().ok().map(|x| x * 1e6);
+    }
+    if let Some(n) = lower.strip_suffix("in") {
+        return n
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|x| x * NM_PER_MIL * 1000.0);
+    }
+    lower.parse::<f64>().ok().map(|x| x * NM_PER_MIL)
+}
+
+/// Converts a Delphi `TColor` to RGB.
+pub fn bgr(v: i64) -> Color {
+    let v = v as u32;
+    Color::rgb(
+        (v & 0xFF) as u8,
+        ((v >> 8) & 0xFF) as u8,
+        ((v >> 16) & 0xFF) as u8,
+    )
+}
+
+fn latin1(b: &[u8]) -> String {
+    b.iter().map(|&c| c as char).collect()
+}
+
+/// Decodes Windows-1252, Altium's default text encoding.
+pub fn windows_1252(b: &[u8]) -> String {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    b.iter()
+        .map(|&c| {
+            if (0x80..0xA0).contains(&c) {
+                HIGH[(c - 0x80) as usize]
+            } else {
+                c as char
+            }
+        })
+        .collect()
+}
+
+/// Splits a stream of `u32` length-prefixed property records.
+pub fn records(data: &[u8]) -> Vec<Props> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 4 <= data.len() {
+        let len = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize
+            & 0x00FF_FFFF;
+        i += 4;
+        let end = (i + len).min(data.len());
+        out.push(Props::parse(&data[i..end]));
+        i = end;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_records_and_values() {
+        let p = Props::parse(
+            b"|RECORD=1|X=1574.8031mil|Rot= 3.15000000000000E+0002|On=T|Color=128\0junk",
+        );
+        assert_eq!(p.int("RECORD"), Some(1));
+        assert_eq!(p.length("X"), Some(40_000_000));
+        assert_eq!(p.float("ROT"), Some(315.0));
+        assert!(p.bool("ON"));
+        assert_eq!(p.color("COLOR"), Some(Color::rgb(128, 0, 0)));
+    }
+
+    #[test]
+    fn utf8_twin_wins() {
+        let p = Props::parse("|%UTF8%Text=°C|Text=\u{b0}C".as_bytes());
+        assert_eq!(p.str("TEXT"), "°C");
+    }
+}

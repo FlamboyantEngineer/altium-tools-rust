@@ -1,0 +1,88 @@
+//! Checks the schematic readers against the sample files.
+
+use ecad_model::geometry::mil;
+use ecad_model::schematic::{LabelKind, LabelShape};
+
+fn sheet() -> ecad_model::schematic::Sheet {
+    let bytes = std::fs::read("tests/samples/simple.SchDoc").unwrap();
+    let d = altium_tools::read_schdoc("simple.SchDoc", &bytes).unwrap();
+    d.schematic.unwrap().sheets.remove(0)
+}
+
+#[test]
+fn schdoc_counts() {
+    let s = sheet();
+    assert_eq!(s.name, "simple");
+    assert_eq!(s.symbols.len(), 3);
+    assert_eq!(s.symbols.iter().map(|s| s.pins.len()).sum::<usize>(), 9);
+    assert_eq!(s.wires.len(), 9);
+    assert_eq!(s.buses.len(), 1);
+    assert_eq!(s.sheet_symbols.len(), 1);
+    assert_eq!(s.images.len(), 1);
+}
+
+#[test]
+fn schdoc_symbols() {
+    let s = sheet();
+    let gate = s
+        .symbols
+        .iter()
+        .find(|s| s.lib_id.starts_with("Gate"))
+        .unwrap();
+    assert_eq!(gate.designator, "U?");
+    // Pin A sits at (510, 460) pointing left with length 10: it connects at (500, 460).
+    let a = gate.pins.iter().find(|p| p.name == "A").unwrap();
+    assert_eq!(a.number, "1");
+    assert_eq!((a.position.x, a.position.y), (mil(5000.0), mil(4600.0)));
+    assert_eq!(a.body_end().x, mil(5100.0));
+    let r = s
+        .symbols
+        .iter()
+        .find(|s| s.lib_id.starts_with("Resistor"))
+        .unwrap();
+    assert_eq!(r.footprint.as_deref(), Some("R0603L"));
+}
+
+#[test]
+fn schdoc_ports_and_power() {
+    let s = sheet();
+    let label = |name: &str| s.labels.iter().find(|l| l.text.text == name).unwrap();
+    let gnd = label("GND");
+    assert_eq!(
+        (gnd.kind, gnd.shape),
+        (LabelKind::Power, LabelShape::Ground)
+    );
+    let out = label("OUT");
+    assert_eq!(
+        (out.kind, out.shape),
+        (LabelKind::Global, LabelShape::Output)
+    );
+    assert_eq!(out.length, Some(mil(600.0)));
+    // IN1 is wired at its right end, so it extends left from there.
+    let in1 = s
+        .labels
+        .iter()
+        .find(|l| l.text.text == "IN1" && l.kind == LabelKind::Global)
+        .unwrap();
+    assert_eq!(in1.text.position.x, mil(3900.0));
+    assert!((in1.text.rotation - 180.0).abs() < 1e-9);
+    let entries: Vec<&str> = s.sheet_symbols[0]
+        .pins
+        .iter()
+        .map(|p| p.text.text.as_str())
+        .collect();
+    assert_eq!(entries, ["IN1", "OUT1", "INOUT1"]);
+    assert_eq!(s.sheet_symbols[0].file_name, "Foobar.SchDoc");
+}
+
+#[test]
+fn schlib_symbols() {
+    let bytes = std::fs::read("tests/samples/simple.SchLib").unwrap();
+    let d = altium_tools::read_schlib("simple.SchLib", &bytes).unwrap();
+    assert_eq!(d.symbols.len(), 10);
+    let pos = d.symbols.iter().find(|s| s.lib_id == "Position").unwrap();
+    assert_eq!(pos.pins.len(), 27);
+    let first = pos.pins.iter().find(|p| p.number == "1").unwrap();
+    // Binary pin: body end at (-10, 0), length 10, pointing right.
+    assert_eq!(first.body_end().x, mil(-100.0));
+}

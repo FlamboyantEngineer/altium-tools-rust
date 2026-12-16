@@ -1,0 +1,105 @@
+//! Little-endian readers for Altium's binary primitive streams.
+
+/// A cursor over a byte slice. Reads past the end return zero rather than failing, so a short
+/// record from an older Altium version degrades to defaults.
+#[derive(Debug, Clone)]
+pub struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    /// Starts at the beginning of `data`.
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    /// Current offset.
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Moves to an absolute offset.
+    pub fn seek(&mut self, pos: usize) {
+        self.pos = pos;
+    }
+
+    /// Bytes left.
+    pub fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    /// Skips `n` bytes.
+    pub fn skip(&mut self, n: usize) {
+        self.pos += n;
+    }
+
+    /// Reads `n` bytes, or fewer at the end.
+    pub fn bytes(&mut self, n: usize) -> &'a [u8] {
+        let start = self.pos.min(self.data.len());
+        let end = (self.pos + n).min(self.data.len());
+        self.pos += n;
+        &self.data[start..end]
+    }
+
+    fn array<const N: usize>(&mut self) -> [u8; N] {
+        let mut out = [0u8; N];
+        let b = self.bytes(N);
+        out[..b.len()].copy_from_slice(b);
+        out
+    }
+
+    /// Reads a byte.
+    pub fn u8(&mut self) -> u8 {
+        self.array::<1>()[0]
+    }
+
+    /// Reads a `u16`.
+    pub fn u16(&mut self) -> u16 {
+        u16::from_le_bytes(self.array())
+    }
+
+    /// Reads a `u32`.
+    pub fn u32(&mut self) -> u32 {
+        u32::from_le_bytes(self.array())
+    }
+
+    /// Reads an `i32`.
+    pub fn i32(&mut self) -> i32 {
+        i32::from_le_bytes(self.array())
+    }
+
+    /// Reads an `f64`.
+    pub fn f64(&mut self) -> f64 {
+        f64::from_le_bytes(self.array())
+    }
+
+    /// Reads a `u32` length followed by that many bytes.
+    pub fn block(&mut self) -> &'a [u8] {
+        let len = self.u32() as usize;
+        self.bytes(len)
+    }
+
+    /// Reads a one-byte length followed by Windows-1252 text.
+    pub fn pascal_string(&mut self) -> String {
+        let len = self.u8() as usize;
+        crate::props::windows_1252(self.bytes(len))
+    }
+
+    /// Whether the cursor is at or past the end.
+    pub fn at_end(&self) -> bool {
+        self.pos >= self.data.len()
+    }
+}
+
+/// Decodes a UTF-16LE buffer up to the first NUL.
+pub fn utf16_z(b: &[u8]) -> String {
+    let units: Vec<u16> = b
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}

@@ -1,0 +1,1254 @@
+//! Altium schematic documents (`.SchDoc`) and symbol libraries (`.SchLib`).
+//!
+//! A schematic is a flat list of property records in the `FileHeader` stream. The first record is
+//! a file header; every later record has an index (its position after the header) and may name
+//! its owner with `OWNERINDEX`. Symbol primitives in a `SchDoc` are already in sheet coordinates.
+//! Lengths are in units of 10 mil with an optional `_FRAC` part in 1/100 000 of a unit, Y-up.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+
+use ecad_model::geometry::{
+    Color, Contour, Coord, Dash, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text,
+    TextStyle, VAlign, mil, normalize_degrees,
+};
+use ecad_model::schematic::{
+    Field, Junction, LabelKind, LabelShape, NetLabel, Pin, PinDecoration, PinElectrical,
+    SchGraphic, SchImage, SchSymbol, Schematic, Sheet, SheetSymbol, Wire,
+};
+use ecad_model::{Design, Diagnostic, SourceFormat};
+
+use crate::Error;
+use crate::binary::Cursor;
+use crate::pcb::inflate;
+use crate::props::{Props, snap_nm};
+
+/// Nanometres in one schematic unit (10 mil).
+const NM_PER_UNIT: f64 = 254_000.0;
+
+/// Record types used by schematic files.
+mod rec {
+    pub const COMPONENT: i64 = 1;
+    pub const PIN: i64 = 2;
+    pub const LABEL: i64 = 4;
+    pub const BEZIER: i64 = 5;
+    pub const POLYLINE: i64 = 6;
+    pub const POLYGON: i64 = 7;
+    pub const ELLIPSE: i64 = 8;
+    pub const ROUND_RECT: i64 = 10;
+    pub const ELLIPTICAL_ARC: i64 = 11;
+    pub const ARC: i64 = 12;
+    pub const LINE: i64 = 13;
+    pub const RECTANGLE: i64 = 14;
+    pub const SHEET_SYMBOL: i64 = 15;
+    pub const SHEET_ENTRY: i64 = 16;
+    pub const POWER_PORT: i64 = 17;
+    pub const PORT: i64 = 18;
+    pub const NO_ERC: i64 = 22;
+    pub const NET_LABEL: i64 = 25;
+    pub const BUS: i64 = 26;
+    pub const WIRE: i64 = 27;
+    pub const TEXT_FRAME: i64 = 28;
+    pub const JUNCTION: i64 = 29;
+    pub const IMAGE: i64 = 30;
+    pub const SHEET: i64 = 31;
+    pub const SHEET_NAME: i64 = 32;
+    pub const SHEET_FILE_NAME: i64 = 33;
+    pub const DESIGNATOR: i64 = 34;
+    pub const BUS_ENTRY: i64 = 37;
+    pub const PARAMETER: i64 = 41;
+    pub const IMPLEMENTATION: i64 = 45;
+    pub const NOTE: i64 = 209;
+}
+
+/// Reads a `.SchDoc` schematic sheet.
+///
+/// # Errors
+///
+/// Fails when the bytes are not a compound file or have no `FileHeader` stream.
+pub fn read_schdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
+    let mut cf =
+        cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(Error::NotCompound)?;
+    let header = stream(&mut cf, "/FileHeader").ok_or(Error::MissingStream("FileHeader"))?;
+    let mut records = sch_records(&header);
+    if !records.is_empty() {
+        records.remove(0);
+    }
+    if let Some(extra) = stream(&mut cf, "/Additional") {
+        let mut more = sch_records(&extra);
+        if !more.is_empty() {
+            more.remove(0);
+        }
+        records.extend(more);
+    }
+    let images = stream(&mut cf, "/Storage")
+        .map(|s| storage(&s))
+        .unwrap_or_default();
+    let mut design = Design::new(SourceFormat::Altium, file_name);
+    let stem = std::path::Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name)
+        .to_owned();
+    let mut reader = SheetReader::new(&records, images, &mut design.diagnostics);
+    let mut sheet = reader.read_sheet();
+    sheet.name = stem;
+    sheet.file_name = file_name.to_owned();
+    let mut schematic = Schematic {
+        sheets: vec![sheet],
+        instances: Vec::new(),
+    };
+    schematic.build_instances();
+    design.schematic = Some(schematic);
+    Ok(design)
+}
+
+/// Reads a `.SchLib` symbol library. Each symbol is placed at the origin, showing part 1.
+///
+/// # Errors
+///
+/// Fails when the bytes are not a compound file.
+pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
+    let mut cf =
+        cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(Error::NotCompound)?;
+    let mut design = Design::new(SourceFormat::Altium, file_name);
+    // The library header carries the font table, like a sheet record.
+    let header = stream(&mut cf, "/FileHeader")
+        .map(|d| sch_records(&d).into_iter().next().unwrap_or_default())
+        .unwrap_or_default();
+    let storages: Vec<String> = cf
+        .read_root_storage()
+        .filter(cfb::Entry::is_storage)
+        .map(|e| e.name().to_owned())
+        .collect();
+    for name in storages {
+        let Some(data) = stream(&mut cf, &format!("/{name}/Data")) else {
+            continue;
+        };
+        let records = sch_records(&data);
+        if records.first().and_then(|r| r.int("RECORD")) != Some(rec::COMPONENT) {
+            continue;
+        }
+        // In a library every record after the component belongs to it.
+        let records: Vec<Props> = records
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut r)| {
+                if i > 0 && !r.has("OWNERINDEX") {
+                    r.set("OWNERINDEX", "0");
+                }
+                r
+            })
+            .collect();
+        let mut reader = SheetReader::new(&records, HashMap::new(), &mut design.diagnostics);
+        reader.part_override = Some(1);
+        reader.read_fonts(&header);
+        let mut sheet = reader.read_sheet();
+        if let Some(mut sym) = sheet.symbols.pop() {
+            if sym.lib_id.is_empty() {
+                sym.lib_id.clone_from(&name);
+            }
+            sym.graphics.append(&mut sheet.graphics);
+            design.symbols.push(sym);
+        }
+    }
+    Ok(design)
+}
+
+fn stream(cf: &mut cfb::CompoundFile<std::io::Cursor<&[u8]>>, path: &str) -> Option<Vec<u8>> {
+    let mut s = cf.open_stream(path).ok()?;
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+/// Splits schematic records. The `u32` prefix holds the length in its low 24 bits and the
+/// record kind in its high byte: 0 for text properties, 1 for a binary pin.
+fn sch_records(data: &[u8]) -> Vec<Props> {
+    let mut out = Vec::new();
+    let mut c = Cursor::new(data);
+    while c.remaining() >= 4 {
+        let head = c.u32();
+        let len = (head & 0x00FF_FFFF) as usize;
+        let kind = head >> 24;
+        let body = c.bytes(len.min(c.remaining()));
+        if kind == 1 {
+            out.push(binary_pin(body));
+        } else {
+            out.push(Props::parse(body));
+        }
+    }
+    out
+}
+
+/// Decodes a binary pin record (used by symbol libraries) into the text property form.
+fn binary_pin(b: &[u8]) -> Props {
+    let mut c = Cursor::new(b);
+    let mut p = Props::default();
+    let record = c.i32();
+    if record != rec::PIN as i32 {
+        return p;
+    }
+    p.set("RECORD", "2");
+    c.skip(1);
+    p.set("OWNERPARTID", &i32::from(c.u16() as i16).to_string());
+    p.set("OWNERPARTDISPLAYMODE", &c.u8().to_string());
+    p.set("SYMBOL_INNEREDGE", &c.u8().to_string());
+    p.set("SYMBOL_OUTEREDGE", &c.u8().to_string());
+    p.set("SYMBOL_INSIDE", &c.u8().to_string());
+    p.set("SYMBOL_OUTSIDE", &c.u8().to_string());
+    let desc_len = c.u8() as usize;
+    let desc = c.bytes(desc_len);
+    p.set("DESCRIPTION", &crate::props::windows_1252(desc));
+    c.skip(1);
+    p.set("ELECTRICAL", &c.u8().to_string());
+    p.set("PINCONGLOMERATE", &c.u8().to_string());
+    p.set("PINLENGTH", &c.u16().to_string());
+    p.set("LOCATION.X", &i32::from(c.u16() as i16).to_string());
+    p.set("LOCATION.Y", &i32::from(c.u16() as i16).to_string());
+    p.set("COLOR", &c.u32().to_string());
+    let name = pascal(&mut c);
+    p.set("NAME", &name);
+    let designator = pascal(&mut c);
+    p.set("DESIGNATOR", &designator);
+    p
+}
+
+fn pascal(c: &mut Cursor<'_>) -> String {
+    let n = c.u8() as usize;
+    crate::props::windows_1252(c.bytes(n.min(c.remaining())))
+}
+
+/// Embedded files from the `Storage` stream, by file name.
+fn storage(data: &[u8]) -> HashMap<String, Vec<u8>> {
+    let mut out = HashMap::new();
+    let mut c = Cursor::new(data);
+    // The first record is a text header.
+    if c.remaining() < 4 {
+        return out;
+    }
+    let head = c.u32();
+    c.skip((head & 0x00FF_FFFF) as usize);
+    while c.remaining() >= 4 {
+        let head = c.u32();
+        let len = (head & 0x00FF_FFFF) as usize;
+        let body = c.bytes(len.min(c.remaining()));
+        let mut r = Cursor::new(body);
+        if r.remaining() < 2 || r.u8() != 0xD0 {
+            continue;
+        }
+        let name = pascal(&mut r);
+        let size = r.u32() as usize;
+        let z = r.bytes(size.min(r.remaining()));
+        if let Some(bytes) = inflate(z) {
+            out.insert(name.to_ascii_lowercase(), bytes);
+        }
+    }
+    out
+}
+
+/// Converts a length in schematic units with its fraction.
+fn units(whole: i64, frac: i64) -> Coord {
+    snap_nm((whole as f64 + frac as f64 / 100_000.0) * NM_PER_UNIT)
+}
+
+fn len(p: &Props, key: &str) -> Coord {
+    units(
+        p.int(key).unwrap_or(0),
+        p.int(&format!("{key}_FRAC")).unwrap_or(0),
+    )
+}
+
+fn pt(p: &Props, prefix: &str) -> Point {
+    Point::new(
+        len(p, &format!("{prefix}.X")),
+        len(p, &format!("{prefix}.Y")),
+    )
+}
+
+fn points(p: &Props) -> Vec<Point> {
+    let n = p.int("LOCATIONCOUNT").unwrap_or(0).max(0);
+    (1..=n)
+        .map(|i| Point::new(len(p, &format!("X{i}")), len(p, &format!("Y{i}"))))
+        .collect()
+}
+
+/// Altium's four line widths: smallest, small, medium and large.
+fn line_width(p: &Props) -> Coord {
+    match p.int("LINEWIDTH").unwrap_or(0) {
+        0 => mil(2.0),
+        1 => mil(10.0),
+        2 => mil(30.0),
+        _ => mil(50.0),
+    }
+}
+
+fn dash(p: &Props) -> Dash {
+    match p
+        .int("LINESTYLEEXT")
+        .or_else(|| p.int("LINESTYLE"))
+        .unwrap_or(0)
+    {
+        1 => Dash::Dash,
+        2 => Dash::Dot,
+        3 => Dash::DashDot,
+        _ => Dash::Solid,
+    }
+}
+
+fn stroke(p: &Props) -> Stroke {
+    Stroke {
+        width: line_width(p),
+        color: p.color("COLOR"),
+        dash: dash(p),
+    }
+}
+
+fn fill(p: &Props) -> Fill {
+    if p.bool("ISSOLID") {
+        p.color("AREACOLOR").map_or(Fill::Background, Fill::Color)
+    } else {
+        Fill::None
+    }
+}
+
+/// Paper sizes for `SHEETSTYLE`, in schematic units (10 mil).
+const SHEET_SIZES: [(i64, i64); 18] = [
+    (1150, 760),
+    (1550, 1110),
+    (2230, 1570),
+    (3150, 2230),
+    (4460, 3150),
+    (950, 750),
+    (1500, 950),
+    (2000, 1500),
+    (3200, 2000),
+    (4200, 3200),
+    (1100, 850),
+    (1400, 850),
+    (1700, 1100),
+    (990, 790),
+    (1540, 990),
+    (2060, 1560),
+    (3260, 2060),
+    (4280, 3280),
+];
+
+#[derive(Clone)]
+struct Font {
+    size: Coord,
+    name: Option<String>,
+    bold: bool,
+    italic: bool,
+}
+
+struct SheetReader<'a, 'd> {
+    records: &'a [Props],
+    images: HashMap<String, Vec<u8>>,
+    fonts: Vec<Font>,
+    system_font: usize,
+    /// Show this part of every component, instead of its saved current part.
+    part_override: Option<i64>,
+    diagnostics: &'d mut Vec<Diagnostic>,
+}
+
+impl<'a, 'd> SheetReader<'a, 'd> {
+    fn new(
+        records: &'a [Props],
+        images: HashMap<String, Vec<u8>>,
+        diagnostics: &'d mut Vec<Diagnostic>,
+    ) -> Self {
+        Self {
+            records,
+            images,
+            fonts: Vec::new(),
+            system_font: 1,
+            part_override: None,
+            diagnostics,
+        }
+    }
+
+    fn kind(&self, i: usize) -> i64 {
+        self.records[i].int("RECORD").unwrap_or(-1)
+    }
+
+    fn owner(&self, i: usize) -> Option<usize> {
+        let o = self.records[i].int("OWNERINDEX")?;
+        usize::try_from(o)
+            .ok()
+            .filter(|&o| o < self.records.len() && o != i)
+    }
+
+    /// The component that owns record `i`, directly or through an implementation list.
+    fn owning_component(&self, i: usize) -> Option<usize> {
+        let mut cur = i;
+        for _ in 0..4 {
+            let o = self.owner(cur)?;
+            if self.kind(o) == rec::COMPONENT {
+                return Some(o);
+            }
+            cur = o;
+        }
+        None
+    }
+
+    fn font(&self, p: &Props) -> Font {
+        let id = p
+            .int("FONTID")
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(self.system_font);
+        self.fonts.get(id.wrapping_sub(1)).cloned().unwrap_or(Font {
+            size: mil(60.0),
+            name: None,
+            bold: false,
+            italic: false,
+        })
+    }
+
+    fn text(&self, p: &Props, content: String, position: Point) -> Text {
+        let font = self.font(p);
+        let (h_align, v_align) = justification(p.int("JUSTIFICATION").unwrap_or(0));
+        Text {
+            text: content,
+            position,
+            rotation: (p.int("ORIENTATION").unwrap_or(0) * 90) as f64,
+            style: TextStyle {
+                height: font.size,
+                width: font.size,
+                thickness: 0,
+                font: font.name,
+                bold: font.bold,
+                italic: font.italic,
+                h_align,
+                v_align,
+                mirrored: p.bool("ISMIRRORED"),
+                color: p.color("COLOR"),
+            },
+            visible: !p.bool("ISHIDDEN"),
+        }
+    }
+
+    fn read_fonts(&mut self, p: &Props) {
+        let n = p.int("FONTIDCOUNT").unwrap_or(0);
+        self.fonts = (1..=n)
+            .map(|i| Font {
+                // Altium draws a 10 pt font about 60 mil tall on the sheet.
+                size: mil(p.float(&format!("SIZE{i}")).unwrap_or(10.0) * 6.0),
+                name: p.get(&format!("FONTNAME{i}")).map(str::to_owned),
+                bold: p.bool(&format!("BOLD{i}")),
+                italic: p.bool(&format!("ITALIC{i}")),
+            })
+            .collect();
+        self.system_font = p
+            .int("SYSTEMFONT")
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(1);
+    }
+
+    fn read_sheet(&mut self) -> Sheet {
+        let mut sheet = Sheet::default();
+        if let Some(p) = self
+            .records
+            .iter()
+            .find(|r| r.int("RECORD") == Some(rec::SHEET))
+        {
+            self.read_fonts(p);
+            let (mut w, mut h) = if p.bool("USECUSTOMSHEET") {
+                (
+                    p.int("CUSTOMX").unwrap_or(1150),
+                    p.int("CUSTOMY").unwrap_or(760),
+                )
+            } else {
+                let style = p
+                    .int("SHEETSTYLE")
+                    .and_then(|s| usize::try_from(s).ok())
+                    .unwrap_or(0);
+                SHEET_SIZES.get(style).copied().unwrap_or(SHEET_SIZES[0])
+            };
+            if p.int("WORKSPACEORIENTATION") == Some(1) {
+                std::mem::swap(&mut w, &mut h);
+            }
+            sheet.paper = Some(Size::new(units(w, 0), units(h, 0)));
+            sheet.background = p.color("AREACOLOR");
+        }
+        // Components first, so their children can be attached by index.
+        let mut component_slot: HashMap<usize, usize> = HashMap::new();
+        for i in 0..self.records.len() {
+            if self.kind(i) == rec::COMPONENT {
+                component_slot.insert(i, sheet.symbols.len());
+                sheet.symbols.push(self.component(&self.records[i]));
+            }
+        }
+        let mut sheet_slot: HashMap<usize, usize> = HashMap::new();
+        let mut ports = Vec::new();
+        for i in 0..self.records.len() {
+            let p = &self.records[i];
+            let kind = self.kind(i);
+            if let Some(ci) = self.owning_component(i) {
+                let Some(&slot) = component_slot.get(&ci) else {
+                    continue;
+                };
+                let comp = &self.records[ci];
+                if !self.visible_in_part(p, comp) {
+                    continue;
+                }
+                self.add_symbol_child(&mut sheet.symbols[slot], kind, p);
+                continue;
+            }
+            if let Some(o) = self.owner(i)
+                && self.kind(o) == rec::SHEET_SYMBOL
+            {
+                if let Some(&slot) = sheet_slot.get(&o)
+                    && let Some(t) =
+                        self.add_sheet_symbol_child(&mut sheet.sheet_symbols[slot], kind, p)
+                {
+                    sheet.texts.push(t);
+                }
+                continue;
+            }
+            match kind {
+                rec::SHEET_SYMBOL => {
+                    sheet_slot.insert(i, sheet.sheet_symbols.len());
+                    let size = Size::new(len(p, "XSIZE"), len(p, "YSIZE"));
+                    sheet.sheet_symbols.push(SheetSymbol {
+                        position: pt(p, "LOCATION"),
+                        size,
+                        stroke: stroke(p),
+                        fill: fill(p),
+                        uid: p.get("UNIQUEID").map(str::to_owned),
+                        ..SheetSymbol::default()
+                    });
+                }
+                rec::WIRE => sheet.wires.push(Wire {
+                    points: points(p),
+                    stroke: stroke(p),
+                }),
+                rec::BUS => sheet.buses.push(Wire {
+                    points: points(p),
+                    stroke: stroke(p),
+                }),
+                rec::BUS_ENTRY => sheet.bus_entries.push(Wire {
+                    points: vec![pt(p, "LOCATION"), pt(p, "CORNER")],
+                    stroke: stroke(p),
+                }),
+                rec::JUNCTION => sheet.junctions.push(Junction {
+                    position: pt(p, "LOCATION"),
+                    diameter: mil(40.0),
+                    color: p.color("COLOR"),
+                }),
+                rec::NO_ERC => sheet.no_connects.push(pt(p, "LOCATION")),
+                rec::NET_LABEL => {
+                    let text = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
+                    sheet.labels.push(NetLabel {
+                        kind: LabelKind::Local,
+                        shape: LabelShape::None,
+                        text,
+                        graphics: Vec::new(),
+                        length: None,
+                    });
+                }
+                rec::POWER_PORT => self.power_port(&mut sheet, p),
+                rec::PORT => ports.push(i),
+                rec::LABEL => {
+                    let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
+                    if t.visible {
+                        sheet.texts.push(t);
+                    }
+                }
+                rec::TEXT_FRAME | rec::NOTE => self.text_frame(&mut sheet, p),
+                rec::IMAGE => self.image(&mut sheet, p),
+                rec::PARAMETER => {
+                    if self.owner(i).is_none() {
+                        sheet
+                            .title_block
+                            .insert(p.str("NAME").to_owned(), p.str("TEXT").to_owned());
+                        if !p.bool("ISHIDDEN") && p.has("LOCATION.X") {
+                            let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
+                            sheet.texts.push(t);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(g) = graphic(kind, p) {
+                        sheet.graphics.push(g);
+                    }
+                }
+            }
+        }
+        // Ports last: they connect at whichever end a wire or bus touches.
+        for i in ports {
+            self.port(&mut sheet, &self.records[i]);
+        }
+        for sym in &mut sheet.symbols {
+            resolve_fields(sym);
+        }
+        sheet
+    }
+
+    fn visible_in_part(&self, p: &Props, comp: &Props) -> bool {
+        let part = p.int("OWNERPARTID").unwrap_or(-1);
+        let current = self
+            .part_override
+            .unwrap_or_else(|| comp.int("CURRENTPARTID").unwrap_or(1));
+        let mode = p.int("OWNERPARTDISPLAYMODE").unwrap_or(0);
+        (part == -1 || part == current) && mode == comp.int("DISPLAYMODE").unwrap_or(0)
+    }
+
+    fn component(&self, p: &Props) -> SchSymbol {
+        let mut properties = BTreeMap::new();
+        for key in [
+            "COMPONENTDESCRIPTION",
+            "DESIGNITEMID",
+            "SOURCELIBRARYNAME",
+            "LIBRARYPATH",
+        ] {
+            if let Some(v) = p.get(key).filter(|v| !v.is_empty() && *v != "*") {
+                properties.insert(key.to_owned(), v.to_owned());
+            }
+        }
+        // Altium does not store DNP and BOM flags as separate keys in every version; read
+        // the common spellings.
+        let exclude_from_bom = p
+            .int("COMPONENTKIND")
+            .is_some_and(|k| matches!(k, 1 | 2 | 4 | 5));
+        SchSymbol {
+            lib_id: p.str("LIBREFERENCE").to_owned(),
+            position: pt(p, "LOCATION"),
+            rotation: (p.int("ORIENTATION").unwrap_or(0) * 90) as f64,
+            mirror_x: p.bool("ISMIRRORED"),
+            unit: u32::try_from(
+                self.part_override
+                    .unwrap_or_else(|| p.int("CURRENTPARTID").unwrap_or(1)),
+            )
+            .unwrap_or(1),
+            properties,
+            exclude_from_bom,
+            exclude_from_board: p.int("COMPONENTKIND") == Some(2),
+            do_not_populate: p.bool("DISABLED") || p.bool("NOTFITTED"),
+            uid: p.get("UNIQUEID").map(str::to_owned),
+            ..SchSymbol::default()
+        }
+    }
+
+    fn add_symbol_child(&self, sym: &mut SchSymbol, kind: i64, p: &Props) {
+        match kind {
+            rec::PIN => sym.pins.push(self.pin(p)),
+            rec::DESIGNATOR => {
+                let text = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
+                sym.designator.clone_from(&text.text);
+                sym.fields.push(Field {
+                    name: "Designator".to_owned(),
+                    text,
+                });
+            }
+            rec::PARAMETER => {
+                let name = p.str("NAME").to_owned();
+                let text = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
+                sym.properties.insert(name.clone(), text.text.clone());
+                sym.fields.push(Field { name, text });
+            }
+            rec::IMPLEMENTATION => {
+                if p.str("MODELTYPE").eq_ignore_ascii_case("PCBLIB")
+                    && (p.bool("ISCURRENT") || sym.footprint.is_none())
+                {
+                    sym.footprint = Some(p.str("MODELNAME").to_owned());
+                }
+            }
+            rec::LABEL => {
+                let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
+                if t.visible {
+                    sym.fields.push(Field {
+                        name: String::new(),
+                        text: t,
+                    });
+                }
+            }
+            _ => {
+                if let Some(g) = graphic(kind, p) {
+                    sym.graphics.push(g);
+                }
+            }
+        }
+    }
+
+    fn pin(&self, p: &Props) -> Pin {
+        let conglomerate = p.int("PINCONGLOMERATE").unwrap_or(0);
+        let outward = ((conglomerate & 3) * 90) as f64;
+        let length = len(p, "PINLENGTH");
+        let body = pt(p, "LOCATION");
+        let (sin, cos) = outward.to_radians().sin_cos();
+        let position = Point::from_f64(
+            body.x as f64 + length as f64 * cos,
+            body.y as f64 + length as f64 * sin,
+        );
+        let inner = p.int("SYMBOL_INNEREDGE").unwrap_or(0);
+        let outer = p.int("SYMBOL_OUTEREDGE").unwrap_or(0);
+        let decoration = match (outer == 1, inner == 3) {
+            (true, true) => PinDecoration::InvertedClock,
+            (true, false) => PinDecoration::Inverted,
+            (false, true) => PinDecoration::Clock,
+            (false, false) => PinDecoration::Line,
+        };
+        let electrical = match p.int("ELECTRICAL").unwrap_or(4) {
+            0 => PinElectrical::Input,
+            1 => PinElectrical::Bidirectional,
+            2 => PinElectrical::Output,
+            3 => PinElectrical::OpenCollector,
+            5 => PinElectrical::TriState,
+            6 => PinElectrical::OpenEmitter,
+            7 => PinElectrical::PowerIn,
+            _ => PinElectrical::Passive,
+        };
+        let size = self
+            .fonts
+            .get(self.system_font.wrapping_sub(1))
+            .map_or(mil(48.0), |f| f.size);
+        Pin {
+            number: p.str("DESIGNATOR").to_owned(),
+            name: p.str("NAME").to_owned(),
+            position,
+            direction: normalize_degrees(outward + 180.0),
+            length,
+            electrical,
+            decoration,
+            hidden: conglomerate & 0x04 != 0,
+            show_name: conglomerate & 0x08 != 0,
+            show_number: conglomerate & 0x10 != 0,
+            name_offset: mil(50.0),
+            name_size: size,
+            number_size: size,
+            color: None,
+        }
+    }
+
+    /// Adds a sheet entry, name or file name. Returns the name and file name as sheet text.
+    fn add_sheet_symbol_child(&self, s: &mut SheetSymbol, kind: i64, p: &Props) -> Option<Text> {
+        match kind {
+            rec::SHEET_NAME | rec::SHEET_FILE_NAME => {
+                let value = p.str("TEXT").to_owned();
+                if kind == rec::SHEET_NAME {
+                    s.name.clone_from(&value);
+                } else {
+                    s.file_name.clone_from(&value);
+                }
+                let t = self.text(p, value, pt(p, "LOCATION"));
+                return t.visible.then_some(t);
+            }
+            rec::SHEET_ENTRY => {
+                // Distance from the top (or left) edge is in units of 100 mil.
+                let d = units(
+                    p.int("DISTANCEFROMTOP").unwrap_or(0) * 10
+                        + p.int("DISTANCEFROMTOP_FRAC1").unwrap_or(0),
+                    0,
+                );
+                let (x0, y0) = (s.position.x, s.position.y);
+                let (w, h) = (s.size.width, s.size.height);
+                let (position, rotation) = match p.int("SIDE").unwrap_or(0) {
+                    1 => (Point::new(x0 + w, y0 - d), 180.0),
+                    2 => (Point::new(x0 + d, y0), 270.0),
+                    3 => (Point::new(x0 + d, y0 - h), 90.0),
+                    _ => (Point::new(x0, y0 - d), 0.0),
+                };
+                let mut text = self.text(p, p.str("NAME").to_owned(), position);
+                text.rotation = rotation;
+                text.visible = true;
+                s.pins.push(NetLabel {
+                    kind: LabelKind::SheetPin,
+                    shape: io_shape(p.int("IOTYPE").unwrap_or(0)),
+                    text,
+                    graphics: Vec::new(),
+                    length: None,
+                });
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn power_port(&self, sheet: &mut Sheet, p: &Props) {
+        let at = pt(p, "LOCATION");
+        let dir = (p.int("ORIENTATION").unwrap_or(0) * 90) as f64;
+        let style = if p.bool("ISCROSSSHEETCONNECTOR") {
+            -1
+        } else {
+            p.int("STYLE").unwrap_or(0)
+        };
+        let s = Stroke {
+            width: mil(10.0),
+            color: p.color("COLOR"),
+            dash: Dash::Solid,
+        };
+        let local = |x: f64, y: f64| Point::new(at.x + mil(x), at.y + mil(y)).rotated(at, dir);
+        let mut shapes: Vec<(Shape, bool)> = Vec::new();
+        let line = |a: (f64, f64), b: (f64, f64)| Shape::Line {
+            start: local(a.0, a.1),
+            end: local(b.0, b.1),
+        };
+        let shape = match style {
+            -1 => {
+                // Cross-sheet connector: two chevrons.
+                for x in [0.0, 30.0] {
+                    shapes.push((
+                        Shape::Polyline {
+                            points: vec![
+                                local(x + 20.0, -20.0),
+                                local(x, 0.0),
+                                local(x + 20.0, 20.0),
+                            ],
+                        },
+                        false,
+                    ));
+                }
+                LabelShape::None
+            }
+            0 => {
+                shapes.push((line((0.0, 0.0), (30.0, 0.0)), false));
+                shapes.push((
+                    Shape::Circle {
+                        center: local(40.0, 0.0),
+                        radius: mil(10.0),
+                    },
+                    false,
+                ));
+                LabelShape::PowerCircle
+            }
+            1 | 7 => {
+                shapes.push((line((0.0, 0.0), (30.0, 0.0)), false));
+                let tri = Contour::from_points(&[
+                    local(30.0, 10.0),
+                    local(50.0, 0.0),
+                    local(30.0, -10.0),
+                ]);
+                shapes.push((Shape::Polygon(Polygon::simple(tri)), true));
+                LabelShape::PowerArrow
+            }
+            3 => {
+                shapes.push((line((0.0, 0.0), (30.0, 0.0)), false));
+                shapes.push((
+                    Shape::Bezier {
+                        points: [
+                            local(30.0, -20.0),
+                            local(50.0, -20.0),
+                            local(30.0, 20.0),
+                            local(50.0, 20.0),
+                        ],
+                    },
+                    false,
+                ));
+                LabelShape::PowerWave
+            }
+            4 | 8 => {
+                shapes.push((line((0.0, 0.0), (40.0, 0.0)), false));
+                shapes.push((line((40.0, -50.0), (40.0, 50.0)), false));
+                shapes.push((line((60.0, -30.0), (60.0, 30.0)), false));
+                shapes.push((line((80.0, -10.0), (80.0, 10.0)), false));
+                LabelShape::Ground
+            }
+            5 => {
+                shapes.push((line((0.0, 0.0), (40.0, 0.0)), false));
+                let tri = Contour::from_points(&[
+                    local(40.0, -50.0),
+                    local(80.0, 0.0),
+                    local(40.0, 50.0),
+                ]);
+                shapes.push((Shape::Polygon(Polygon::simple(tri)), false));
+                LabelShape::SignalGround
+            }
+            6 | 9 => {
+                shapes.push((line((0.0, 0.0), (40.0, 0.0)), false));
+                shapes.push((line((40.0, -50.0), (40.0, 50.0)), false));
+                for y in [-50.0, 0.0, 50.0] {
+                    shapes.push((line((40.0, y), (60.0, y - 20.0)), false));
+                }
+                LabelShape::Earth
+            }
+            _ => {
+                shapes.push((line((0.0, 0.0), (40.0, 0.0)), false));
+                shapes.push((line((40.0, -50.0), (40.0, 50.0)), false));
+                LabelShape::PowerBar
+            }
+        };
+        let reach = match shape {
+            LabelShape::Ground | LabelShape::SignalGround => 90.0,
+            LabelShape::Earth | LabelShape::None => 70.0,
+            LabelShape::PowerArrow | LabelShape::PowerWave => 60.0,
+            _ => 50.0,
+        };
+        let graphics = shapes
+            .into_iter()
+            .map(|(shape, solid)| SchGraphic {
+                shape,
+                stroke: s,
+                fill: if solid {
+                    s.color.map_or(Fill::Outline, Fill::Color)
+                } else {
+                    Fill::None
+                },
+            })
+            .collect();
+        let name = p.str("TEXT").to_owned();
+        let mut label_text = self.text(p, name.clone(), at);
+        label_text.visible = false;
+        sheet.labels.push(NetLabel {
+            kind: if style == -1 {
+                LabelKind::Global
+            } else {
+                LabelKind::Power
+            },
+            shape,
+            text: label_text,
+            graphics,
+            length: None,
+        });
+        if p.bool("SHOWNETNAME") {
+            let mut t = self.text(p, name, local(reach, 0.0));
+            t.rotation = 0.0;
+            (t.style.h_align, t.style.v_align) = match normalize_degrees(dir) as i64 {
+                90 => (HAlign::Center, VAlign::Bottom),
+                180 => (HAlign::Right, VAlign::Middle),
+                270 => (HAlign::Center, VAlign::Top),
+                _ => (HAlign::Left, VAlign::Middle),
+            };
+            sheet.texts.push(t);
+        }
+    }
+
+    fn port(&self, sheet: &mut Sheet, p: &Props) {
+        let style = p.int("STYLE").unwrap_or(0);
+        let vertical = (4..=7).contains(&style);
+        let width = len(p, "WIDTH");
+        let low = pt(p, "LOCATION");
+        let high = if vertical {
+            Point::new(low.x, low.y + width)
+        } else {
+            Point::new(low.x + width, low.y)
+        };
+        let touches = |at: Point| {
+            sheet.wires.iter().chain(&sheet.buses).any(|w| {
+                [w.points.first(), w.points.last()]
+                    .into_iter()
+                    .flatten()
+                    .any(|e| e.distance(at) < 1_000.0)
+            })
+        };
+        let at_high = !touches(low) && touches(high);
+        let mut text = self.text(
+            p,
+            p.str("NAME").to_owned(),
+            if at_high { high } else { low },
+        );
+        text.rotation = match (vertical, at_high) {
+            (false, false) => 0.0,
+            (false, true) => 180.0,
+            (true, false) => 90.0,
+            (true, true) => 270.0,
+        };
+        text.visible = true;
+        text.style.color = p.color("TEXTCOLOR").or(text.style.color);
+        // Explicit styles fix which end has an arrow: the low end (left or bottom) or the high
+        // end. Without one, Altium draws the arrow from the port's electrical direction.
+        let shape = if matches!(style, 0 | 4) {
+            io_shape(p.int("IOTYPE").unwrap_or(0))
+        } else {
+            let (lo, hi) = (
+                matches!(style, 1 | 3 | 6 | 7),
+                matches!(style, 2 | 3 | 5 | 7),
+            );
+            if at_high {
+                arrow_shape(hi, lo)
+            } else {
+                arrow_shape(lo, hi)
+            }
+        };
+        sheet.labels.push(NetLabel {
+            kind: LabelKind::Global,
+            shape,
+            text,
+            graphics: Vec::new(),
+            length: Some(width),
+        });
+    }
+
+    fn text_frame(&self, sheet: &mut Sheet, p: &Props) {
+        let a = pt(p, "LOCATION");
+        let b = pt(p, "CORNER");
+        let min = Point::new(a.x.min(b.x), a.y.min(b.y));
+        let max = Point::new(a.x.max(b.x), a.y.max(b.y));
+        if p.bool("SHOWBORDER") || p.bool("ISSOLID") {
+            let mut s = stroke(p);
+            if !p.bool("SHOWBORDER") {
+                s.width = 0;
+                s.color = Some(Color::rgba(0, 0, 0, 0));
+            }
+            sheet.graphics.push(SchGraphic {
+                shape: Shape::Rect {
+                    min,
+                    max,
+                    corner_radius: 0,
+                },
+                stroke: s,
+                fill: fill(p),
+            });
+        }
+        let content = p.str("TEXT").replace("~1", "\n").replace("~~", "~");
+        let margin = len(p, "TEXTMARGIN").max(mil(20.0));
+        let (h_align, x) = match p.int("ALIGNMENT").unwrap_or(1) {
+            0 => (HAlign::Center, i64::midpoint(min.x, max.x)),
+            2 => (HAlign::Right, max.x - margin),
+            _ => (HAlign::Left, min.x + margin),
+        };
+        let mut t = self.text(p, content, Point::new(x, max.y - margin));
+        t.rotation = 0.0;
+        t.style.h_align = h_align;
+        t.style.v_align = VAlign::Top;
+        t.style.color = p.color("TEXTCOLOR").or(t.style.color);
+        sheet.texts.push(t);
+    }
+
+    fn image(&mut self, sheet: &mut Sheet, p: &Props) {
+        let a = pt(p, "LOCATION");
+        let b = pt(p, "CORNER");
+        let file = p.str("FILENAME");
+        let key = file.to_ascii_lowercase();
+        let data = self.images.get(&key).cloned().or_else(|| {
+            // Storage keeps the full path; match on the file name alone too.
+            let base = key.rsplit(['\\', '/']).next().unwrap_or(&key);
+            self.images
+                .iter()
+                .find(|(k, _)| k.rsplit(['\\', '/']).next() == Some(base))
+                .map(|(_, v)| v.clone())
+        });
+        let Some(data) = data else {
+            self.diagnostics.push(Diagnostic::info(
+                "altium.image_missing",
+                format!("image {file} is linked, not embedded"),
+            ));
+            return;
+        };
+        sheet.images.push(SchImage {
+            min: Point::new(a.x.min(b.x), a.y.min(b.y)),
+            max: Point::new(a.x.max(b.x), a.y.max(b.y)),
+            mime: sniff_mime(&data).to_owned(),
+            data,
+        });
+    }
+}
+
+/// Fills the designator and value from fields, resolving `=Name` parameter references.
+fn resolve_fields(sym: &mut SchSymbol) {
+    let lookup: HashMap<String, String> = sym
+        .fields
+        .iter()
+        .filter(|f| !f.name.is_empty())
+        .map(|f| (f.name.to_ascii_uppercase(), f.text.text.clone()))
+        .collect();
+    for f in &mut sym.fields {
+        if let Some(name) = f.text.text.strip_prefix('=')
+            && let Some(v) = lookup.get(&name.trim().to_ascii_uppercase())
+        {
+            f.text.text.clone_from(v);
+        }
+    }
+    let field = |name: &str| {
+        sym.fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(name))
+            .map(|f| f.text.text.clone())
+    };
+    sym.value = field("Comment")
+        .or_else(|| field("Value"))
+        .unwrap_or_default();
+    if sym.designator.is_empty() {
+        sym.designator = field("Designator").unwrap_or_default();
+    }
+    for v in sym.properties.values_mut() {
+        if let Some(name) = v.strip_prefix('=')
+            && let Some(r) = lookup.get(&name.trim().to_ascii_uppercase())
+        {
+            v.clone_from(r);
+        }
+    }
+}
+
+fn arrow_shape(start: bool, end: bool) -> LabelShape {
+    match (start, end) {
+        (true, false) => LabelShape::Input,
+        (false, true) => LabelShape::Output,
+        (true, true) => LabelShape::Bidirectional,
+        (false, false) => LabelShape::Passive,
+    }
+}
+
+fn io_shape(io: i64) -> LabelShape {
+    match io {
+        1 => LabelShape::Output,
+        2 => LabelShape::Input,
+        3 => LabelShape::Bidirectional,
+        _ => LabelShape::Passive,
+    }
+}
+
+/// Maps Altium's 0–8 justification (bottom, middle, top rows; left to right) to alignments.
+fn justification(j: i64) -> (HAlign, VAlign) {
+    let h = match j % 3 {
+        1 => HAlign::Center,
+        2 => HAlign::Right,
+        _ => HAlign::Left,
+    };
+    let v = match j / 3 {
+        1 => VAlign::Middle,
+        2 => VAlign::Top,
+        _ => VAlign::Bottom,
+    };
+    (h, v)
+}
+
+fn sniff_mime(data: &[u8]) -> &'static str {
+    match data {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xFF, 0xD8, ..] => "image/jpeg",
+        [b'G', b'I', b'F', ..] => "image/gif",
+        [b'B', b'M', ..] => "image/bmp",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Converts a drawing record to a graphic, in the record's own coordinates.
+fn graphic(kind: i64, p: &Props) -> Option<SchGraphic> {
+    let at = pt(p, "LOCATION");
+    let shape = match kind {
+        rec::LINE => Shape::Line {
+            start: at,
+            end: pt(p, "CORNER"),
+        },
+        rec::POLYLINE => Shape::Polyline { points: points(p) },
+        rec::POLYGON => Shape::Polygon(Polygon::simple(Contour::from_points(&points(p)))),
+        rec::RECTANGLE | rec::ROUND_RECT => {
+            let b = pt(p, "CORNER");
+            let corner_radius = if kind == rec::ROUND_RECT {
+                len(p, "CORNERXRADIUS").min(len(p, "CORNERYRADIUS"))
+            } else {
+                0
+            };
+            Shape::Rect {
+                min: Point::new(at.x.min(b.x), at.y.min(b.y)),
+                max: Point::new(at.x.max(b.x), at.y.max(b.y)),
+                corner_radius,
+            }
+        }
+        rec::ELLIPSE => {
+            let rx = len(p, "RADIUS");
+            let ry = if p.has("SECONDARYRADIUS") {
+                len(p, "SECONDARYRADIUS")
+            } else {
+                rx
+            };
+            if rx == ry {
+                Shape::Circle {
+                    center: at,
+                    radius: rx,
+                }
+            } else {
+                Shape::Ellipse {
+                    center: at,
+                    radius_x: rx,
+                    radius_y: ry,
+                    rotation: 0.0,
+                }
+            }
+        }
+        rec::ARC | rec::ELLIPTICAL_ARC => {
+            let rx = len(p, "RADIUS");
+            let ry = if kind == rec::ELLIPTICAL_ARC {
+                len(p, "SECONDARYRADIUS")
+            } else {
+                rx
+            };
+            let start = p.float("STARTANGLE").unwrap_or(0.0);
+            let end = p.float("ENDANGLE").unwrap_or(360.0);
+            let mut sweep = normalize_degrees(end - start);
+            if sweep == 0.0 {
+                sweep = 360.0;
+            }
+            if rx == ry || ry == 0 {
+                Shape::Arc {
+                    center: at,
+                    radius: rx,
+                    start_angle: start,
+                    sweep,
+                }
+            } else {
+                let steps = 48;
+                let points = (0..=steps)
+                    .map(|i| {
+                        let a = (start + sweep * f64::from(i) / f64::from(steps)).to_radians();
+                        Point::from_f64(
+                            at.x as f64 + rx as f64 * a.cos(),
+                            at.y as f64 + ry as f64 * a.sin(),
+                        )
+                    })
+                    .collect();
+                Shape::Polyline { points }
+            }
+        }
+        rec::BEZIER => {
+            let pts = points(p);
+            if pts.len() < 4 {
+                return None;
+            }
+            // One record can hold several joined curves: 1 + 3n points.
+            if pts.len() > 4 {
+                let mut flat = vec![pts[0]];
+                for seg in pts[1..].as_chunks::<3>().0 {
+                    let start = *flat.last().unwrap_or(&pts[0]);
+                    flat.extend(
+                        ecad_model::outline::flatten_bezier(&[start, seg[0], seg[1], seg[2]], 16)
+                            .into_iter()
+                            .skip(1),
+                    );
+                }
+                Shape::Polyline { points: flat }
+            } else {
+                Shape::Bezier {
+                    points: [pts[0], pts[1], pts[2], pts[3]],
+                }
+            }
+        }
+        _ => return None,
+    };
+    let filled = matches!(
+        kind,
+        rec::POLYGON | rec::RECTANGLE | rec::ROUND_RECT | rec::ELLIPSE
+    );
+    let mut s = stroke(p);
+    if matches!(
+        kind,
+        rec::POLYGON | rec::RECTANGLE | rec::ROUND_RECT | rec::ELLIPSE
+    ) && !p.has("LINEWIDTH")
+    {
+        s.width = mil(2.0);
+    }
+    Some(SchGraphic {
+        shape,
+        stroke: s,
+        fill: if filled { fill(p) } else { Fill::None },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fraction_units() {
+        assert_eq!(units(10, 0), mil(100.0));
+        assert_eq!(units(0, 50_000), mil(5.0));
+    }
+
+    #[test]
+    fn justification_grid() {
+        assert_eq!(justification(0), (HAlign::Left, VAlign::Bottom));
+        assert_eq!(justification(4), (HAlign::Center, VAlign::Middle));
+        assert_eq!(justification(8), (HAlign::Right, VAlign::Top));
+    }
+}

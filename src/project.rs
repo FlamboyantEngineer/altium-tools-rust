@@ -1,0 +1,202 @@
+//! Altium projects (`.PrjPcb`): an INI file listing documents and assembly variants.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use ecad_model::schematic::Schematic;
+use ecad_model::{Design, Diagnostic, SourceFormat, Variant};
+
+use crate::Error;
+
+/// A parsed `.PrjPcb`: its documents and variants.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectFile {
+    /// Document paths as written (relative to the project, backslashes kept).
+    pub documents: Vec<String>,
+    /// Assembly variants.
+    pub variants: Vec<Variant>,
+}
+
+/// Parses the text of a `.PrjPcb` file.
+pub fn parse_prjpcb(text: &str) -> ProjectFile {
+    let mut sections: Vec<(String, BTreeMap<String, String>)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            sections.push((name.to_owned(), BTreeMap::new()));
+        } else if let (Some((k, v)), Some(last)) = (line.split_once('='), sections.last_mut()) {
+            last.1.insert(k.trim().to_ascii_uppercase(), v.to_owned());
+        }
+    }
+    let mut out = ProjectFile::default();
+    for (name, keys) in &sections {
+        let upper = name.to_ascii_uppercase();
+        if upper.starts_with("DOCUMENT") && upper[8..].chars().all(|c| c.is_ascii_digit()) {
+            if let Some(p) = keys.get("DOCUMENTPATH").filter(|p| !p.is_empty()) {
+                out.documents.push(p.clone());
+            }
+        } else if upper.starts_with("PROJECTVARIANT") {
+            let mut v = Variant {
+                name: keys
+                    .get("DESCRIPTION")
+                    .cloned()
+                    .unwrap_or_else(|| name.clone()),
+                ..Variant::default()
+            };
+            for (k, val) in keys {
+                let fields = pipe_fields(val);
+                let des = fields.get("DESIGNATOR").cloned().unwrap_or_default();
+                if des.is_empty() {
+                    continue;
+                }
+                if k.starts_with("VARIATION") && !k.ends_with("COUNT") {
+                    // Kind 1 leaves the part off the board; other kinds swap the part.
+                    if fields.get("KIND").map(String::as_str) == Some("1") {
+                        v.not_fitted.insert(des);
+                    }
+                } else if k.starts_with("PARAMVARIATION")
+                    && !k.ends_with("COUNT")
+                    && let (Some(param), Some(value)) =
+                        (fields.get("PARAMETERNAME"), fields.get("VARIANTVALUE"))
+                {
+                    v.overrides
+                        .entry(des)
+                        .or_default()
+                        .insert(param.clone(), value.clone());
+                }
+            }
+            out.variants.push(v);
+        }
+    }
+    out
+}
+
+/// Splits `Key=Value|Key=Value` into upper-cased keys and values.
+fn pipe_fields(v: &str) -> BTreeMap<String, String> {
+    v.split('|')
+        .filter_map(|f| f.split_once('='))
+        .map(|(k, v)| (k.trim().to_ascii_uppercase(), v.trim().to_owned()))
+        .collect()
+}
+
+/// Reads an Altium project: every schematic document into one schematic, the first PCB
+/// document as the board, and the project's variants.
+///
+/// # Errors
+///
+/// Fails when the project file cannot be read. Documents that fail are reported as
+/// diagnostics.
+pub fn read_project(path: &Path) -> Result<Design, Error> {
+    let bytes = std::fs::read(path).map_err(Error::Io)?;
+    let text = crate::props::windows_1252(&bytes);
+    let project = parse_prjpcb(&text);
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut design = Design::new(SourceFormat::Altium, &name);
+    design.variants = project.variants;
+    let mut sheets = Vec::new();
+    for doc in &project.documents {
+        let rel: PathBuf = doc.split(['\\', '/']).collect();
+        let full = dir.join(&rel);
+        let lower = doc.to_ascii_lowercase();
+        let is_sch = lower.ends_with(".schdoc");
+        let is_pcb = lower.ends_with(".pcbdoc");
+        if !is_sch && !is_pcb {
+            continue;
+        }
+        let data = match std::fs::read(&full) {
+            Ok(d) => d,
+            Err(e) => {
+                design.diagnostics.push(Diagnostic::warning(
+                    "altium.project.missing-document",
+                    format!("{doc}: {e}"),
+                ));
+                continue;
+            }
+        };
+        let result = if is_sch {
+            crate::read_schdoc(doc, &data)
+        } else {
+            crate::read_pcbdoc(doc, &data)
+        };
+        match result {
+            Ok(mut d) => {
+                design.diagnostics.append(&mut d.diagnostics);
+                if let Some(s) = d.schematic {
+                    sheets.extend(s.sheets);
+                } else if let Some(b) = d.board {
+                    if design.board.is_none() {
+                        design.board = Some(b);
+                    } else {
+                        design.diagnostics.push(Diagnostic::info(
+                            "altium.project.extra-board",
+                            format!("{doc} is a second PCB document; only the first is read"),
+                        ));
+                    }
+                }
+            }
+            Err(e) => design.diagnostics.push(Diagnostic::error(
+                "altium.project.document",
+                format!("{doc}: {e}"),
+            )),
+        }
+    }
+    if !sheets.is_empty() {
+        // The top sheet is one that no sheet symbol places.
+        let placed: Vec<String> = sheets
+            .iter()
+            .flat_map(|s| s.sheet_symbols.iter().map(|x| base_name(&x.file_name)))
+            .collect();
+        if let Some(top) = sheets
+            .iter()
+            .position(|s| !placed.contains(&base_name(&s.file_name)))
+        {
+            let t = sheets.remove(top);
+            sheets.insert(0, t);
+        }
+        let mut schematic = Schematic {
+            sheets,
+            instances: Vec::new(),
+        };
+        schematic.build_instances();
+        design.schematic = Some(schematic);
+    }
+    Ok(design)
+}
+
+fn base_name(f: &str) -> String {
+    f.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(f)
+        .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_documents_and_variants() {
+        let p = parse_prjpcb(
+            "[Design]\r\nVersion=1.0\r\n[Document1]\r\nDocumentPath=Top.SchDoc\r\n[Document2]\r\nDocumentPath=Board.PcbDoc\r\n\
+             [ProjectVariant1]\r\nDescription=Lite\r\nVariationCount=1\r\nVariation1=Designator=R7|UniqueId=\\X|Kind=1|AlternatePart=\r\n\
+             ParamVariationCount=1\r\nParamVariation1=Designator=C1|ParameterName=Comment|VariantValue=22u\r\n",
+        );
+        assert_eq!(p.documents, ["Top.SchDoc", "Board.PcbDoc"]);
+        assert_eq!(p.variants[0].name, "Lite");
+        assert!(p.variants[0].not_fitted.contains("R7"));
+        assert_eq!(p.variants[0].overrides["C1"]["Comment"], "22u");
+    }
+
+    #[test]
+    fn reads_the_sample_project_file() {
+        let text = std::fs::read_to_string("tests/samples/simple-proj.PrjPcb").unwrap();
+        let p = parse_prjpcb(&text);
+        assert_eq!(p.documents.len(), 7);
+        assert_eq!(p.variants.len(), 1);
+        assert!(p.variants[0].not_fitted.contains("CN3"));
+    }
+}
