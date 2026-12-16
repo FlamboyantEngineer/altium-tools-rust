@@ -103,7 +103,9 @@ impl<'a> Compound<'a> {
         c.fat = fat;
         let dir = c.chain(u32_at(data, 0x30), None)?;
         c.entries = dir
-            .chunks_exact(DIR_ENTRY_LEN)
+            .as_chunks::<DIR_ENTRY_LEN>()
+            .0
+            .iter()
             .map(|e| {
                 let name_len = (u16_at(e, 64) as usize).min(64);
                 let units: Vec<u16> = e[..name_len]
