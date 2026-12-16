@@ -13,6 +13,10 @@ repository = "https://github.com/FlamboyantEngineer/altium-tools-rust"
 ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0" }
 miniz_oxide = "0.9"
 
+[dev-dependencies]
+# Only needed to write synthetic compound documents for the reader tests.
+cfb = "0.17"
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
