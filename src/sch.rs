@@ -10,10 +10,10 @@ use std::io::Read;
 
 use ecad_model::geometry::{
     Color, Contour, Coord, Dash, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text,
-    TextStyle, VAlign, mil, normalize_degrees,
+    TextMetrics, TextStyle, VAlign, mil, normalize_degrees,
 };
 use ecad_model::schematic::{
-    Field, Junction, LabelKind, LabelShape, NetLabel, Pin, PinDecoration, PinElectrical,
+    Field, Junction, LabelKind, LabelShape, NetLabel, PageFrame, Pin, PinDecoration, PinElectrical,
     SchGraphic, SchImage, SchSymbol, Schematic, Sheet, SheetSymbol, Wire,
 };
 use ecad_model::{Design, Diagnostic, SourceFormat};
@@ -334,6 +334,16 @@ const SHEET_SIZES: [(i64, i64); 18] = [
     (4280, 3280),
 ];
 
+/// Cap height over em of the usual schematic fonts: Times-like serif or Arial-like sans.
+fn cap_ratio(font: &str) -> f64 {
+    let f = font.to_ascii_lowercase();
+    if f.contains("times") || f.contains("roman") || (f.contains("serif") && !f.contains("sans")) {
+        0.662
+    } else {
+        0.716
+    }
+}
+
 #[derive(Clone)]
 struct Font {
     size: Coord,
@@ -398,7 +408,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             .and_then(|v| usize::try_from(v).ok())
             .unwrap_or(self.system_font);
         self.fonts.get(id.wrapping_sub(1)).cloned().unwrap_or(Font {
-            size: mil(60.0),
+            size: mil(59.6),
             name: None,
             bold: false,
             italic: false,
@@ -423,6 +433,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 v_align,
                 mirrored: p.bool("ISMIRRORED"),
                 color: p.color("COLOR"),
+                metrics: TextMetrics::Altium,
+                fit_width: 0,
             },
             visible: !p.bool("ISHIDDEN"),
         }
@@ -432,8 +444,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let n = p.int("FONTIDCOUNT").unwrap_or(0);
         self.fonts = (1..=n)
             .map(|i| Font {
-                // Altium draws a 10 pt font about 60 mil tall on the sheet.
-                size: mil(p.float(&format!("SIZE{i}")).unwrap_or(10.0) * 6.0),
+                // Altium draws an N point font with an em of N × 9 mil on the sheet; the
+                // model keeps the cap height, about two thirds of that.
+                size: mil(p.float(&format!("SIZE{i}")).unwrap_or(10.0)
+                    * 9.0
+                    * cap_ratio(p.get(&format!("FONTNAME{i}")).unwrap_or(""))),
                 name: p.get(&format!("FONTNAME{i}")).map(str::to_owned),
                 bold: p.bool(&format!("BOLD{i}")),
                 italic: p.bool(&format!("ITALIC{i}")),
@@ -470,6 +485,26 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             }
             sheet.paper = Some(Size::new(units(w, 0), units(h, 0)));
             sheet.background = p.color("AREACOLOR");
+            let custom = p.bool("USECUSTOMSHEET");
+            let zones = |key: &str, size: i64| {
+                p.int(key)
+                    .filter(|_| custom)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    // Altium's standard sheets divide every 300 to 400 mil of paper into a zone.
+                    .unwrap_or_else(|| u32::try_from((size / 350).max(4)).unwrap_or(4))
+            };
+            sheet.frame = Some(PageFrame {
+                border: !p.has("BORDERON") || p.bool("BORDERON"),
+                title_block: p.bool("TITLEBLOCKON"),
+                zones_x: zones("CUSTOMXZONES", w),
+                zones_y: zones("CUSTOMYZONES", h),
+                margin: units(
+                    p.int("CUSTOMMARGINWIDTH").filter(|_| custom).unwrap_or(20),
+                    0,
+                ),
+                color: p.color("COLOR"),
+            });
         }
         // Components first, so their children can be attached by index.
         let mut component_slot: HashMap<usize, usize> = HashMap::new();
@@ -498,11 +533,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             if let Some(o) = self.owner(i)
                 && self.kind(o) == rec::SHEET_SYMBOL
             {
-                if let Some(&slot) = sheet_slot.get(&o)
-                    && let Some(t) =
-                        self.add_sheet_symbol_child(&mut sheet.sheet_symbols[slot], kind, p)
-                {
-                    sheet.texts.push(t);
+                if let Some(&slot) = sheet_slot.get(&o) {
+                    self.add_sheet_symbol_child(&mut sheet.sheet_symbols[slot], kind, p);
                 }
                 continue;
             }
@@ -621,6 +653,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     .unwrap_or_else(|| p.int("CURRENTPARTID").unwrap_or(1)),
             )
             .unwrap_or(1),
+            // PARTCOUNT counts one more than the parts a component has.
+            unit_count: p
+                .int("PARTCOUNT")
+                .and_then(|n| u32::try_from(n - 1).ok())
+                .unwrap_or(0),
             properties,
             exclude_from_bom,
             exclude_from_board: p.int("COMPONENTKIND") == Some(2),
@@ -721,8 +758,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         }
     }
 
-    /// Adds a sheet entry, name or file name. Returns the name and file name as sheet text.
-    fn add_sheet_symbol_child(&self, s: &mut SheetSymbol, kind: i64, p: &Props) -> Option<Text> {
+    /// Adds a sheet entry, name or file name to a sheet symbol.
+    fn add_sheet_symbol_child(&self, s: &mut SheetSymbol, kind: i64, p: &Props) {
         match kind {
             rec::SHEET_NAME | rec::SHEET_FILE_NAME => {
                 let value = p.str("TEXT").to_owned();
@@ -732,7 +769,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     s.file_name.clone_from(&value);
                 }
                 let t = self.text(p, value, pt(p, "LOCATION"));
-                return t.visible.then_some(t);
+                if kind == rec::SHEET_NAME {
+                    s.name_text = Some(t);
+                } else {
+                    s.file_text = Some(t);
+                }
             }
             rec::SHEET_ENTRY => {
                 // Distance from the top (or left) edge is in units of 100 mil.
@@ -762,7 +803,6 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             }
             _ => {}
         }
-        None
     }
 
     fn power_port(&self, sheet: &mut Sheet, p: &Props) {
