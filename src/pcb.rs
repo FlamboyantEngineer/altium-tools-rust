@@ -1391,3 +1391,30 @@ fn shape_vertices(c: &mut Cursor<'_>, pt: impl Fn(i32, i32) -> Point) -> Contour
 fn length_or(p: &Props, key: &str, default: Coord) -> Coord {
     p.get(key).and_then(parse_length).unwrap_or(default)
 }
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::inflate;
+
+    /// `zlib.compress(b"Altium embedded model " * 20, 9)`.
+    const Z: [u8; 35] = [
+        120, 218, 115, 204, 41, 201, 44, 205, 85, 72, 205, 77, 74, 77, 73, 73, 77, 81, 200, 205,
+        79, 73, 205, 81, 112, 28, 21, 29, 228, 162, 0, 127, 10, 160, 141,
+    ];
+
+    #[test]
+    fn inflates_zlib_and_reports_broken_streams() {
+        let want = b"Altium embedded model ".repeat(20);
+        assert_eq!(inflate(&Z).as_deref(), Some(&want[..]));
+        // Bytes after the end of the stream are ignored.
+        let mut trailing = Z.to_vec();
+        trailing.extend_from_slice(b"junk");
+        assert_eq!(inflate(&trailing).as_deref(), Some(&want[..]));
+        let mut bad_sum = Z;
+        bad_sum[34] ^= 1;
+        assert_eq!(inflate(&bad_sum), None, "bad checksum");
+        assert_eq!(inflate(&Z[..20]), None, "truncated");
+        assert_eq!(inflate(b"not zlib at all"), None);
+        assert_eq!(inflate(&[]), None, "empty input");
+    }
+}
