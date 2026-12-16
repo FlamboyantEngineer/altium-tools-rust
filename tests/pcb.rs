@@ -101,3 +101,56 @@ fn pcblib_footprints() {
     assert_eq!(strings.texts.len(), 13);
     assert!(strings.texts.iter().all(|t| !t.text.text.is_empty()));
 }
+
+// Guards for refactors: the whole model read from each sample must not change. The hash is of
+// the model's `Debug` text; when a deliberate change alters the output, check the difference and
+// paste the new value from the failure message.
+
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+#[test]
+fn sample_models_are_unchanged() {
+    let expected: [(&str, u64); 4] = [
+        ("simple.PcbDoc", 0xa96a_7384_afbc_b824),
+        ("Simple.PcbLib", 0xfc17_cf66_bd5d_2c2d),
+        ("simple.SchDoc", 0x1701_bb04_18de_1dd8),
+        ("simple.SchLib", 0x6657_1b39_00d3_8723),
+    ];
+    let mut wrong = Vec::new();
+    for (name, hash) in expected {
+        let bytes = std::fs::read(format!("tests/samples/{name}")).unwrap();
+        let design = altium_tools::read_any(name, &bytes).expect("readable");
+        let got = fnv(&format!("{design:?}"));
+        if got != hash {
+            wrong.push(format!("{name}: {got:#018x}"));
+        }
+    }
+    assert!(wrong.is_empty(), "models changed: {wrong:?}");
+}
+
+#[test]
+fn project_model_is_unchanged() {
+    let prj = std::fs::read("tests/samples/simple-proj.PrjPcb").unwrap();
+    let design = altium_tools::read_project_with("simple-proj.PrjPcb", &prj, |rel| {
+        let sample = match rel {
+            "First Doc.SchDoc" => "simple.SchDoc",
+            "First PCB.PcbDoc" => "simple.PcbDoc",
+            other => return Err(format!("{other} is not a sample")),
+        };
+        std::fs::read(format!("tests/samples/{sample}")).map_err(|e| e.to_string())
+    });
+    let got = fnv(&format!("{design:?}"));
+    assert_eq!(got, 0x28e3_b649_db30_0ef3, "model changed: {got:#018x}");
+}
+
+#[test]
+fn a_file_that_is_not_compound_is_refused() {
+    let err = altium_tools::read_any("x.PcbDoc", b"not a compound file").unwrap_err();
+    assert!(matches!(err, altium_tools::Error::NotCompound(_)), "{err}");
+    let err = altium_tools::read_any("x.SchDoc", &[0u8; 600]).unwrap_err();
+    assert!(matches!(err, altium_tools::Error::NotCompound(_)), "{err}");
+}
