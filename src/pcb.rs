@@ -263,7 +263,8 @@ impl<'d> PcbReader<'d> {
 
     /// Builds the copper order, stack-up and mechanical layer roles from `Board6`.
     fn read_stack(&mut self, p: &Props) {
-        let mut copper: Vec<(u8, String, Coord)> = Vec::new();
+        // Preserve the layer group separately from the editable display name.
+        let mut copper: Vec<(u8, String, bool)> = Vec::new();
         let mut stack: Vec<(StackMaterial, Option<u8>, String, Coord)> = Vec::new();
         for i in 0.. {
             let pre = format!("V9_STACK_LAYER{i}_");
@@ -283,13 +284,13 @@ impl<'d> PcbReader<'d> {
                         n => (n as u8).saturating_add(legacy::TOP - 1),
                     };
                     let t = p.length(&format!("{pre}COPTHICK")).unwrap_or(0);
-                    copper.push((legacy, name.clone(), t));
+                    copper.push((legacy, name.clone(), false));
                     stack.push((StackMaterial::Copper, Some(legacy), name, t));
                 }
                 1 => {
                     let legacy = (index as u8).saturating_add(legacy::PLANE1 - 1);
                     let t = p.length(&format!("{pre}COPTHICK")).unwrap_or(0);
-                    copper.push((legacy, name.clone(), t));
+                    copper.push((legacy, name.clone(), true));
                     stack.push((StackMaterial::Copper, Some(legacy), name, t));
                 }
                 3 => {
@@ -332,7 +333,7 @@ impl<'d> PcbReader<'d> {
         if copper.len() >= 2 {
             let n = copper.len();
             self.board.copper_layer_count = n.min(254) as u8;
-            for (i, (legacy, name, _)) in copper.iter().enumerate() {
+            for (i, (legacy, name, plane)) in copper.iter().enumerate() {
                 let layer = if i == 0 {
                     Layer::TOP_COPPER
                 } else if i == n - 1 {
@@ -341,6 +342,9 @@ impl<'d> PcbReader<'d> {
                     Layer::Copper(i as u8)
                 };
                 self.legacy_copper.insert(*legacy, layer);
+                if *plane && layer.side().is_none() {
+                    self.board.negative_planes.push(layer);
+                }
                 self.board.layers.push(LayerInfo {
                     layer,
                     name: name.clone(),
