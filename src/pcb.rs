@@ -110,15 +110,12 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         r.read_primitives(&data, None, false);
     }
     r.read_primitives(&regions.0, None, regions.1);
-    let bodies = {
-        let shape_based = read(&mut cf, "ShapeBasedComponentBodies6");
-        if shape_based.is_empty() {
-            read(&mut cf, "ComponentBodies6")
-        } else {
-            shape_based
-        }
-    };
-    r.read_primitives(&bodies, None, true);
+    let bodies = read(&mut cf, "ShapeBasedComponentBodies6");
+    if bodies.is_empty() {
+        r.read_primitives(&read(&mut cf, "ComponentBodies6"), None, false);
+    } else {
+        r.read_primitives(&bodies, None, true);
+    }
     r.finish_texts();
     design.board = Some(r.board);
     Ok(design)
@@ -768,7 +765,7 @@ impl<'d> PcbReader<'d> {
         let mut hole_shape = 0u8;
         let mut slot_length = 0;
         let mut slot_rotation = 0.0;
-        let mut hole_offset = Point::ZERO;
+        let mut offsets = [Point::ZERO; 32];
         if blocks[5].len() >= 596 {
             let mut s = Cursor::new(blocks[5]);
             let xs: Vec<i32> = (0..29).map(|_| s.i32()).collect();
@@ -783,15 +780,18 @@ impl<'d> PcbReader<'d> {
             hole_shape = s.u8();
             slot_length = units(i64::from(s.i32()));
             slot_rotation = s.f64();
-            let ox: Vec<i32> = (0..32).map(|_| s.i32()).collect();
-            let oy: Vec<i32> = (0..32).map(|_| s.i32()).collect();
-            hole_offset = Point::new(units(i64::from(ox[0])), units(i64::from(oy[0])));
+            for offset in &mut offsets {
+                offset.x = units(i64::from(s.i32()));
+            }
+            for offset in &mut offsets {
+                offset.y = units(i64::from(s.i32()));
+            }
             s.skip(1);
             alt_shapes.copy_from_slice(&s.bytes(32)[..32]);
             radius_pct.copy_from_slice(&s.bytes(32)[..32]);
         }
         let shape_for = |code: u8, alt: u8, pct: u8, size: Size| -> PadShape {
-            if alt == 9 {
+            if code == 1 && alt == 9 {
                 let r = (f64::from(pct) / 100.0 * size.width.min(size.height) as f64 / 2.0).round()
                     as Coord;
                 return if pct >= 100 {
@@ -833,50 +833,46 @@ impl<'d> PcbReader<'d> {
             Layer::Copper(u8::MAX) if !through => Side::Bottom,
             _ => Side::Top,
         };
-        let shape = shape_for(top_shape, alt_shapes[0], radius_pct[0], top);
-        let mut layer_overrides = Vec::new();
-        if through && mode >= 1 {
-            let bottom_shape = shape_for(bottom_shape, alt_shapes[31], radius_pct[31], bottom);
-            if bottom != top || bottom_shape != shape {
-                layer_overrides.push((
-                    Layer::BOTTOM_COPPER,
-                    PadCopper {
-                        shape: bottom_shape,
-                        size: bottom,
-                        offset: Point::ZERO,
-                    },
-                ));
-            }
-            for (i, inner) in self
-                .board
-                .copper_layers()
-                .into_iter()
-                .filter(|l| !matches!(l, Layer::Copper(0 | u8::MAX)))
-                .enumerate()
-            {
-                let (size, code) = if mode == 2 {
-                    (
-                        inner_sizes.get(i).copied().unwrap_or(mid),
-                        inner_shapes.get(i).copied().unwrap_or(mid_shape),
-                    )
-                } else {
-                    (mid, mid_shape)
-                };
-                let s = shape_for(
+        // Simple pads repeat the top face. Other stacks keep an offset for
+        // each face in the unrotated pad frame, relative to the same hole.
+        let face = |index: usize| {
+            let (size, code) = match index {
+                0 => (top, top_shape),
+                31 => (bottom, bottom_shape),
+                i if mode == 2
+                    && inner_sizes
+                        .get(i - 1)
+                        .is_some_and(|s| s.width > 0 && s.height > 0) =>
+                {
+                    (inner_sizes[i - 1], inner_shapes[i - 1])
+                }
+                _ => (mid, mid_shape),
+            };
+            PadCopper {
+                shape: shape_for(
                     code,
-                    alt_shapes.get(i + 1).copied().unwrap_or(0),
-                    radius_pct.get(i + 1).copied().unwrap_or(0),
+                    alt_shapes.get(index).copied().unwrap_or(0),
+                    radius_pct.get(index).copied().unwrap_or(0),
                     size,
-                );
-                if size != top || s != shape {
-                    layer_overrides.push((
-                        inner,
-                        PadCopper {
-                            shape: s,
-                            size,
-                            offset: Point::ZERO,
-                        },
-                    ));
+                ),
+                size,
+                offset: offsets.get(index).copied().unwrap_or(offsets[0]),
+            }
+        };
+        let base = face(if !through && mode != 0 && side == Side::Bottom {
+            31
+        } else {
+            0
+        });
+        let hole_offset = base.offset;
+        let mut layer_overrides = Vec::new();
+        if through && mode != 0 {
+            for (i, layer) in self.board.copper_layers().into_iter().enumerate().skip(1) {
+                let mut copper = face(if layer == Layer::BOTTOM_COPPER { 31 } else { i });
+                if copper != base {
+                    // PadCopper offsets are relative to the model's pad origin.
+                    copper.offset = copper.offset - hole_offset;
+                    layer_overrides.push((layer, copper));
                 }
             }
         }
@@ -903,8 +899,8 @@ impl<'d> PcbReader<'d> {
             kind,
             position: position + offset,
             rotation,
-            shape,
-            size: top,
+            shape: base.shape,
+            size: base.size,
             layer_overrides,
             copper,
             mask,
@@ -1209,8 +1205,14 @@ impl<'d> PcbReader<'d> {
                 Some((mp, data)) => (mp.str("NAME").to_owned(), data.clone()),
                 None => (props.str("MODEL.NAME").to_owned(), None),
             };
-            let at = self.mil_pt(&props, "MODEL.2D.X", "MODEL.2D.Y");
-            let local = (at - comp.position).rotated(Point::ZERO, -comp.rotation);
+            // MODEL.2D coordinates are absolute. Omitted axes inherit the
+            // owner's placement instead of moving every model to file zero.
+            let owner = comp.position + self.origin;
+            let at = Point::new(
+                props.length("MODEL.2D.X").unwrap_or(owner.x),
+                props.length("MODEL.2D.Y").unwrap_or(owner.y),
+            );
+            let local = (at - owner).rotated(Point::ZERO, -comp.rotation);
             let local = if comp.side == Side::Bottom {
                 Point::new(-local.x, local.y)
             } else {
@@ -1236,7 +1238,7 @@ impl<'d> PcbReader<'d> {
                     props.float("MODEL.3D.ROTX").unwrap_or(0.0),
                     props.float("MODEL.3D.ROTY").unwrap_or(0.0),
                     props.float("MODEL.3D.ROTZ").unwrap_or(0.0)
-                        + props.float("MODEL.2D.ROTATION").unwrap_or(0.0)
+                        + props.float("MODEL.2D.ROTATION").unwrap_or(comp.rotation)
                         - comp.rotation,
                 ],
                 scale: [1.0; 3],
