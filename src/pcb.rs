@@ -6,7 +6,6 @@
 //! binary records. Lengths are stored in units of 1/10 000 mil.
 
 use std::collections::HashMap;
-use std::io::Read as _;
 
 use ecad_model::board::{
     Board, BoardText, Component, ComponentId, Drill, Graphic, Model3d, ModelFormat, ModelSource,
@@ -23,6 +22,7 @@ use ecad_model::{Design, Diagnostic, SourceFormat};
 
 use crate::Error;
 use crate::binary::{Cursor, utf16_z};
+use crate::compound::Compound;
 use crate::props::{Props, parse_length, records};
 
 /// Converts Altium internal units (1/10 000 mil) to nanometres.
@@ -68,52 +68,51 @@ mod legacy {
 ///
 /// Fails when the bytes are not a compound file or have no `Board6` stream.
 pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    let mut cf =
-        cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(Error::NotCompound)?;
-    let board_props = stream(&mut cf, "/Board6/Data").ok_or(Error::MissingStream("Board6"))?;
+    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    let board_props = cf
+        .stream("/Board6/Data")
+        .ok_or(Error::MissingStream("Board6"))?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
     let board_props = records(&board_props).into_iter().next().unwrap_or_default();
     design.source.version = board_props.get("VERSION").map(str::to_owned);
     let mut r = PcbReader::new(&board_props, &mut design.diagnostics);
     r.read_outline(&board_props);
 
-    let read = |cf: &mut cfb::CompoundFile<std::io::Cursor<&[u8]>>, name: &str| {
-        stream(cf, &format!("/{name}/Data")).unwrap_or_default()
-    };
-    r.wide_strings = wide_strings(&read(&mut cf, "WideStrings6"));
-    for (i, p) in records(&read(&mut cf, "Models")).into_iter().enumerate() {
-        let data = stream(&mut cf, &format!("/Models/{i}")).and_then(|z| inflate(&z));
+    let read = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
+    r.wide_strings = wide_strings(&read("WideStrings6"));
+    for (i, p) in records(&read("Models")).into_iter().enumerate() {
+        let data = cf.stream(&format!("/Models/{i}")).and_then(|z| inflate(&z));
         r.models.insert(p.str("ID").to_owned(), (p, data));
     }
-    for p in records(&read(&mut cf, "Nets6")) {
+    for p in records(&read("Nets6")) {
         r.board.nets.push(ecad_model::board::Net {
             name: p.str("NAME").to_owned(),
             class: None,
         });
     }
-    for p in records(&read(&mut cf, "Components6")) {
+    for p in records(&read("Components6")) {
         r.add_component(&p);
     }
-    for p in records(&read(&mut cf, "Polygons6")) {
+    for p in records(&read("Polygons6")) {
         r.add_polygon(&p);
     }
     let regions = {
-        let shape_based = read(&mut cf, "ShapeBasedRegions6");
+        let shape_based = read("ShapeBasedRegions6");
         if shape_based.is_empty() {
-            (read(&mut cf, "Regions6"), false)
+            (read("Regions6"), false)
         } else {
             (shape_based, true)
         }
     };
     for name in ["Arcs6", "Pads6", "Vias6", "Tracks6", "Texts6", "Fills6"] {
-        let data = read(&mut cf, name);
+        let data = read(name);
         r.read_primitives(&data, None, false);
     }
     r.read_primitives(&regions.0, None, regions.1);
     let bodies = {
-        let shape_based = read(&mut cf, "ShapeBasedComponentBodies6");
+        let shape_based = read("ShapeBasedComponentBodies6");
         if shape_based.is_empty() {
-            read(&mut cf, "ComponentBodies6")
+            read("ComponentBodies6")
         } else {
             shape_based
         }
@@ -131,30 +130,34 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
 ///
 /// Fails when the bytes are not a compound file.
 pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    let mut cf =
-        cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(Error::NotCompound)?;
+    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
-    let library_props = stream(&mut cf, "/Library/Data")
+    let library_props = cf
+        .stream("/Library/Data")
         .map(|d| records(&d).into_iter().next().unwrap_or_default())
         .unwrap_or_default();
     let mut models = HashMap::new();
-    let model_list = stream(&mut cf, "/Library/Models/Data").unwrap_or_default();
+    let model_list = cf.stream("/Library/Models/Data").unwrap_or_default();
     for (i, p) in records(&model_list).into_iter().enumerate() {
-        let data = stream(&mut cf, &format!("/Library/Models/{i}")).and_then(|z| inflate(&z));
+        let data = cf
+            .stream(&format!("/Library/Models/{i}"))
+            .and_then(|z| inflate(&z));
         models.insert(p.str("ID").to_owned(), (p, data));
     }
     let storages: Vec<String> = cf
-        .read_root_storage()
-        .filter(cfb::Entry::is_storage)
-        .map(|e| e.name().to_owned())
+        .root_storages()
+        .into_iter()
         .filter(|n| !matches!(n.as_str(), "Library" | "FileVersionInfo"))
         .collect();
     for name in storages {
-        let Some(data) = stream(&mut cf, &format!("/{name}/Data")) else {
+        let Some(data) = cf.stream(&format!("/{name}/Data")) else {
             continue;
         };
-        let wide = stream(&mut cf, &format!("/{name}/WideStrings")).unwrap_or_default();
-        let params = stream(&mut cf, &format!("/{name}/Parameters"))
+        let wide = cf
+            .stream(&format!("/{name}/WideStrings"))
+            .unwrap_or_default();
+        let params = cf
+            .stream(&format!("/{name}/Parameters"))
             .map(|d| records(&d).into_iter().next().unwrap_or_default())
             .unwrap_or_default();
         let mut r = PcbReader::new(&library_props, &mut design.diagnostics);
@@ -186,20 +189,9 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     Ok(design)
 }
 
-fn stream(cf: &mut cfb::CompoundFile<std::io::Cursor<&[u8]>>, path: &str) -> Option<Vec<u8>> {
-    let mut s = cf.open_stream(path).ok()?;
-    let mut out = Vec::new();
-    s.read_to_end(&mut out).ok()?;
-    Some(out)
-}
-
 /// Inflates a zlib stream, as used for embedded 3D models and images.
 pub fn inflate(data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    flate2::read::ZlibDecoder::new(data)
-        .read_to_end(&mut out)
-        .ok()?;
-    Some(out)
+    miniz_oxide::inflate::decompress_to_vec_zlib(data).ok()
 }
 
 /// Reads `WideStrings6`: `|ENCODEDTEXT<n>=<utf-16 code units, comma separated>|`.
@@ -471,7 +463,7 @@ impl<'d> PcbReader<'d> {
     }
 
     fn read_outline(&mut self, p: &Props) {
-        let c = vertex_contour(p, |p, x, y| self.mil_pt(p, x, y), |v| v);
+        let c = vertex_contour(p, &|p, x, y| self.mil_pt(p, x, y));
         if !c.is_empty() {
             self.board.outlines.push(c);
         }
@@ -520,7 +512,7 @@ impl<'d> PcbReader<'d> {
             .int("NET")
             .and_then(|n| usize::try_from(n).ok())
             .filter(|&n| n < self.board.nets.len());
-        let outline = vertex_contour(p, |p, x, y| self.mil_pt(p, x, y), |v| v);
+        let outline = vertex_contour(p, &|p, x, y| self.mil_pt(p, x, y));
         let name: String = p
             .str("NAME")
             .split(',')
@@ -1132,7 +1124,7 @@ impl<'d> PcbReader<'d> {
         let (layer_b, flags2, net, polygon, component, holes, props, mut c) = self.region_head(b);
         let component = self.component(component, fixed);
         let outline = if shape_based {
-            shape_vertices(&mut c, |x, y| self.pt(x, y))
+            shape_vertices(&mut c, &|x, y| self.pt(x, y))
         } else {
             float_vertices(&mut c, &|x, y| self.pt(x, y))
         };
@@ -1195,7 +1187,7 @@ impl<'d> PcbReader<'d> {
             return;
         };
         let outline = if shape_based {
-            shape_vertices(&mut c, |x, y| self.pt(x, y))
+            shape_vertices(&mut c, &|x, y| self.pt(x, y))
         } else {
             float_vertices(&mut c, &|x, y| self.pt(x, y))
         };
@@ -1273,11 +1265,7 @@ impl<'d> PcbReader<'d> {
 
 /// Reads `KIND<n>`, `VX<n>`, `VY<n>`, `CX<n>`, `CY<n>`, `R<n>`, `SA<n>`, `EA<n>` vertex lists
 /// used by board outlines and polygon pours.
-fn vertex_contour(
-    p: &Props,
-    pt: impl Fn(&Props, &str, &str) -> Point,
-    _id: impl Fn(Point) -> Point,
-) -> Contour {
+fn vertex_contour(p: &Props, pt: &dyn Fn(&Props, &str, &str) -> Point) -> Contour {
     let mut verts = Vec::new();
     for i in 0.. {
         if !p.has(&format!("VX{i}")) {
@@ -1373,7 +1361,7 @@ fn float_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Contour
     Contour::from_points(&pts)
 }
 
-fn shape_vertices(c: &mut Cursor<'_>, pt: impl Fn(i32, i32) -> Point) -> Contour {
+fn shape_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Contour {
     let n = c.u32() as usize;
     let mut verts = Vec::with_capacity(n);
     for _ in 0..=n.min(1_000_000) {
@@ -1393,4 +1381,31 @@ fn shape_vertices(c: &mut Cursor<'_>, pt: impl Fn(i32, i32) -> Point) -> Contour
 #[allow(dead_code)]
 fn length_or(p: &Props, key: &str, default: Coord) -> Coord {
     p.get(key).and_then(parse_length).unwrap_or(default)
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::inflate;
+
+    /// `zlib.compress(b"Altium embedded model " * 20, 9)`.
+    const Z: [u8; 35] = [
+        120, 218, 115, 204, 41, 201, 44, 205, 85, 72, 205, 77, 74, 77, 73, 73, 77, 81, 200, 205,
+        79, 73, 205, 81, 112, 28, 21, 29, 228, 162, 0, 127, 10, 160, 141,
+    ];
+
+    #[test]
+    fn inflates_zlib_and_reports_broken_streams() {
+        let want = b"Altium embedded model ".repeat(20);
+        assert_eq!(inflate(&Z).as_deref(), Some(&want[..]));
+        // Bytes after the end of the stream are ignored.
+        let mut trailing = Z.to_vec();
+        trailing.extend_from_slice(b"junk");
+        assert_eq!(inflate(&trailing).as_deref(), Some(&want[..]));
+        let mut bad_sum = Z;
+        bad_sum[34] ^= 1;
+        assert_eq!(inflate(&bad_sum), None, "bad checksum");
+        assert_eq!(inflate(&Z[..20]), None, "truncated");
+        assert_eq!(inflate(b"not zlib at all"), None);
+        assert_eq!(inflate(&[]), None, "empty input");
+    }
 }

@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod binary;
+mod compound;
 pub mod pcb;
 pub mod project;
 pub mod props;

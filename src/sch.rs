@@ -6,7 +6,6 @@
 //! Lengths are in units of 10 mil with an optional `_FRAC` part in 1/100 000 of a unit, Y-up.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
 
 use ecad_model::geometry::{
     Color, Contour, Coord, Dash, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text,
@@ -20,6 +19,7 @@ use ecad_model::{Design, Diagnostic, SourceFormat};
 
 use crate::Error;
 use crate::binary::Cursor;
+use crate::compound::Compound;
 use crate::pcb::inflate;
 use crate::props::{Props, snap_nm};
 
@@ -67,21 +67,23 @@ mod rec {
 ///
 /// Fails when the bytes are not a compound file or have no `FileHeader` stream.
 pub fn read_schdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    let mut cf =
-        cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(Error::NotCompound)?;
-    let header = stream(&mut cf, "/FileHeader").ok_or(Error::MissingStream("FileHeader"))?;
+    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    let header = cf
+        .stream("/FileHeader")
+        .ok_or(Error::MissingStream("FileHeader"))?;
     let mut records = sch_records(&header);
     if !records.is_empty() {
         records.remove(0);
     }
-    if let Some(extra) = stream(&mut cf, "/Additional") {
+    if let Some(extra) = cf.stream("/Additional") {
         let mut more = sch_records(&extra);
         if !more.is_empty() {
             more.remove(0);
         }
         records.extend(more);
     }
-    let images = stream(&mut cf, "/Storage")
+    let images = cf
+        .stream("/Storage")
         .map(|s| storage(&s))
         .unwrap_or_default();
     let mut design = Design::new(SourceFormat::Altium, file_name);
@@ -109,20 +111,16 @@ pub fn read_schdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
 ///
 /// Fails when the bytes are not a compound file.
 pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    let mut cf =
-        cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(Error::NotCompound)?;
+    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
     // The library header carries the font table, like a sheet record.
-    let header = stream(&mut cf, "/FileHeader")
+    let header = cf
+        .stream("/FileHeader")
         .map(|d| sch_records(&d).into_iter().next().unwrap_or_default())
         .unwrap_or_default();
-    let storages: Vec<String> = cf
-        .read_root_storage()
-        .filter(cfb::Entry::is_storage)
-        .map(|e| e.name().to_owned())
-        .collect();
+    let storages = cf.root_storages();
     for name in storages {
-        let Some(data) = stream(&mut cf, &format!("/{name}/Data")) else {
+        let Some(data) = cf.stream(&format!("/{name}/Data")) else {
             continue;
         };
         let records = sch_records(&data);
@@ -153,13 +151,6 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         }
     }
     Ok(design)
-}
-
-fn stream(cf: &mut cfb::CompoundFile<std::io::Cursor<&[u8]>>, path: &str) -> Option<Vec<u8>> {
-    let mut s = cf.open_stream(path).ok()?;
-    let mut out = Vec::new();
-    s.read_to_end(&mut out).ok()?;
-    Some(out)
 }
 
 /// Splits schematic records. The `u32` prefix holds the length in its low 24 bits and the
