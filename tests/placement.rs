@@ -14,9 +14,13 @@ fn block(out: &mut Vec<u8>, payload: &[u8]) {
 }
 
 fn read_board(streams: &[(&str, &[u8])]) -> ecad_model::board::Board {
+    read_stack(streams, b"|ORIGINX=10mil|ORIGINY=20mil|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=2|V9_STACK_LAYER2_LAYERID=3|V9_STACK_LAYER3_LAYERID=65535|")
+}
+
+fn read_stack(streams: &[(&str, &[u8])], stack_props: &[u8]) -> ecad_model::board::Board {
     let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
     let mut props = Vec::new();
-    block(&mut props, b"|ORIGINX=10mil|ORIGINY=20mil|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=2|V9_STACK_LAYER2_LAYERID=3|V9_STACK_LAYER3_LAYERID=65535|");
+    block(&mut props, stack_props);
     for &(name, bytes) in streams.iter().chain([("Board6", props.as_slice())].iter()) {
         cf.create_storage(name).unwrap();
         cf.create_stream(format!("{name}/Data"))
@@ -191,4 +195,26 @@ fn step_body_without_explicit_placement_follows_its_component() {
         assert_eq!(model.offset.y, 0);
         assert!(model.rotation[2].abs() < 1e-9);
     }
+}
+
+#[test]
+fn internal_plane_uses_its_saved_layer_group_even_when_renamed() {
+    // Layer 1 is a signal layer named PLANE1. Layer 2 is a negative plane
+    // with a custom name. Both retain their physical positions in the stack.
+    let props = concat!(
+        "|V9_STACK_LAYER0_LAYERID=16777217|V9_STACK_LAYER0_NAME=Front",
+        "|V9_STACK_LAYER1_LAYERID=16777218|V9_STACK_LAYER1_NAME=PLANE1",
+        "|V9_STACK_LAYER2_LAYERID=16842753|V9_STACK_LAYER2_NAME=Return",
+        "|V9_STACK_LAYER3_LAYERID=16842751|V9_STACK_LAYER3_NAME=Back|"
+    );
+    let b = read_stack(&[("Pads6", &stack(74, 2))], props.as_bytes());
+    assert_eq!(b.negative_planes, [Layer::Copper(2)]);
+    assert_eq!(b.stackup[2].layer, Some(Layer::Copper(2)));
+    assert_eq!(b.layers[1].name, "PLANE1");
+    assert_eq!(b.layers[2].name, "Return");
+    assert_eq!(
+        b.pads[0].copper_on(Layer::Copper(1)).unwrap().size,
+        Size::new(30 * MIL, 30 * MIL)
+    );
+    assert_eq!(read_board(&[]).negative_planes, Vec::<Layer>::new());
 }
