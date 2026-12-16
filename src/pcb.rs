@@ -463,7 +463,7 @@ impl<'d> PcbReader<'d> {
     }
 
     fn read_outline(&mut self, p: &Props) {
-        let c = vertex_contour(p, |p, x, y| self.mil_pt(p, x, y), |v| v);
+        let c = vertex_contour(p, &|p, x, y| self.mil_pt(p, x, y));
         if !c.is_empty() {
             self.board.outlines.push(c);
         }
@@ -512,7 +512,7 @@ impl<'d> PcbReader<'d> {
             .int("NET")
             .and_then(|n| usize::try_from(n).ok())
             .filter(|&n| n < self.board.nets.len());
-        let outline = vertex_contour(p, |p, x, y| self.mil_pt(p, x, y), |v| v);
+        let outline = vertex_contour(p, &|p, x, y| self.mil_pt(p, x, y));
         let name: String = p
             .str("NAME")
             .split(',')
@@ -1124,7 +1124,7 @@ impl<'d> PcbReader<'d> {
         let (layer_b, flags2, net, polygon, component, holes, props, mut c) = self.region_head(b);
         let component = self.component(component, fixed);
         let outline = if shape_based {
-            shape_vertices(&mut c, |x, y| self.pt(x, y))
+            shape_vertices(&mut c, &|x, y| self.pt(x, y))
         } else {
             float_vertices(&mut c, &|x, y| self.pt(x, y))
         };
@@ -1187,7 +1187,7 @@ impl<'d> PcbReader<'d> {
             return;
         };
         let outline = if shape_based {
-            shape_vertices(&mut c, |x, y| self.pt(x, y))
+            shape_vertices(&mut c, &|x, y| self.pt(x, y))
         } else {
             float_vertices(&mut c, &|x, y| self.pt(x, y))
         };
@@ -1265,11 +1265,7 @@ impl<'d> PcbReader<'d> {
 
 /// Reads `KIND<n>`, `VX<n>`, `VY<n>`, `CX<n>`, `CY<n>`, `R<n>`, `SA<n>`, `EA<n>` vertex lists
 /// used by board outlines and polygon pours.
-fn vertex_contour(
-    p: &Props,
-    pt: impl Fn(&Props, &str, &str) -> Point,
-    _id: impl Fn(Point) -> Point,
-) -> Contour {
+fn vertex_contour(p: &Props, pt: &dyn Fn(&Props, &str, &str) -> Point) -> Contour {
     let mut verts = Vec::new();
     for i in 0.. {
         if !p.has(&format!("VX{i}")) {
@@ -1365,7 +1361,7 @@ fn float_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Contour
     Contour::from_points(&pts)
 }
 
-fn shape_vertices(c: &mut Cursor<'_>, pt: impl Fn(i32, i32) -> Point) -> Contour {
+fn shape_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Contour {
     let n = c.u32() as usize;
     let mut verts = Vec::with_capacity(n);
     for _ in 0..=n.min(1_000_000) {
