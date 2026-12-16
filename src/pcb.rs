@@ -6,7 +6,6 @@
 //! binary records. Lengths are stored in units of 1/10 000 mil.
 
 use std::collections::HashMap;
-use std::io::Read as _;
 
 use ecad_model::board::{
     Board, BoardText, Component, ComponentId, Drill, Graphic, Model3d, ModelFormat, ModelSource,
@@ -192,11 +191,7 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
 
 /// Inflates a zlib stream, as used for embedded 3D models and images.
 pub fn inflate(data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    flate2::read::ZlibDecoder::new(data)
-        .read_to_end(&mut out)
-        .ok()?;
-    Some(out)
+    miniz_oxide::inflate::decompress_to_vec_zlib(data).ok()
 }
 
 /// Reads `WideStrings6`: `|ENCODEDTEXT<n>=<utf-16 code units, comma separated>|`.
