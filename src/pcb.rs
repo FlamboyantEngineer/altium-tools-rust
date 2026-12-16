@@ -25,6 +25,8 @@ use crate::binary::{Cursor, utf16_z};
 use crate::compound::Compound;
 use crate::props::{Props, parse_length, records};
 
+mod appearance;
+
 /// Converts Altium internal units (1/10 000 mil) to nanometres.
 pub fn units(v: i64) -> Coord {
     crate::props::snap_nm(v as f64 * 2.54)
@@ -73,7 +75,17 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         .stream("/Board6/Data")
         .ok_or(Error::MissingStream("Board6"))?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
-    let board_props = records(&board_props).into_iter().next().unwrap_or_default();
+    let mut details = records(&board_props).into_iter();
+    let mut board_props = details.next().unwrap_or_default();
+    // A document may store its 3D display settings in a separate Board6 record.
+    if board_props.str("3DCONFIGURATION").is_empty() {
+        for record in details {
+            if let Some(value) = record.get("3DCONFIGURATION").filter(|s| !s.is_empty()) {
+                board_props.set("3DCONFIGURATION", value);
+                break;
+            }
+        }
+    }
     design.source.version = board_props.get("VERSION").map(str::to_owned);
     let mut r = PcbReader::new(&board_props, &mut design.diagnostics);
     r.read_outline(&board_props);
@@ -109,15 +121,12 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         r.read_primitives(&data, None, false);
     }
     r.read_primitives(&regions.0, None, regions.1);
-    let bodies = {
-        let shape_based = read("ShapeBasedComponentBodies6");
-        if shape_based.is_empty() {
-            read("ComponentBodies6")
-        } else {
-            shape_based
-        }
-    };
-    r.read_primitives(&bodies, None, true);
+    let bodies = read("ShapeBasedComponentBodies6");
+    if bodies.is_empty() {
+        r.read_primitives(&read("ComponentBodies6"), None, false);
+    } else {
+        r.read_primitives(&bodies, None, true);
+    }
     r.finish_texts();
     design.board = Some(r.board);
     Ok(design)
@@ -220,6 +229,8 @@ struct PolygonInfo {
 struct PcbReader<'d> {
     board: Board,
     origin: Point,
+    default_mask: Option<Coord>,
+    default_paste: Option<Coord>,
     legacy_copper: HashMap<u8, Layer>,
     mech: HashMap<u8, Layer>,
     wide_strings: HashMap<u32, String>,
@@ -243,6 +254,20 @@ impl<'d> PcbReader<'d> {
                 ..Board::default()
             },
             origin,
+            default_mask: [
+                "SOLDERMASKEXPANSION",
+                "SOLDERMASKEXPANSION_DEFAULT",
+                "MASKEXPANSION",
+            ]
+            .iter()
+            .find_map(|key| p.length(key)),
+            default_paste: [
+                "PASTEMASKEXPANSION",
+                "PASTEMASKEXPANSION_DEFAULT",
+                "PASTEEXPANSION",
+            ]
+            .iter()
+            .find_map(|key| p.length(key)),
             legacy_copper: HashMap::new(),
             mech: HashMap::new(),
             wide_strings: HashMap::new(),
@@ -253,13 +278,16 @@ impl<'d> PcbReader<'d> {
             diagnostics,
         };
         r.read_stack(p);
+        appearance::apply(&mut r.board, p);
         r
     }
 
     /// Builds the copper order, stack-up and mechanical layer roles from `Board6`.
     fn read_stack(&mut self, p: &Props) {
-        let mut copper: Vec<(u8, String, Coord)> = Vec::new();
+        // Preserve the layer group separately from the editable display name.
+        let mut copper: Vec<(u8, String, bool)> = Vec::new();
         let mut stack: Vec<(StackMaterial, Option<u8>, String, Coord)> = Vec::new();
+        let mut coating_colors = HashMap::new();
         for i in 0.. {
             let pre = format!("V9_STACK_LAYER{i}_");
             let Some(id) = p.int(&format!("{pre}LAYERID")) else {
@@ -278,44 +306,28 @@ impl<'d> PcbReader<'d> {
                         n => (n as u8).saturating_add(legacy::TOP - 1),
                     };
                     let t = p.length(&format!("{pre}COPTHICK")).unwrap_or(0);
-                    copper.push((legacy, name.clone(), t));
+                    copper.push((legacy, name.clone(), false));
                     stack.push((StackMaterial::Copper, Some(legacy), name, t));
                 }
                 1 => {
                     let legacy = (index as u8).saturating_add(legacy::PLANE1 - 1);
                     let t = p.length(&format!("{pre}COPTHICK")).unwrap_or(0);
-                    copper.push((legacy, name.clone(), t));
+                    copper.push((legacy, name.clone(), true));
                     stack.push((StackMaterial::Copper, Some(legacy), name, t));
                 }
                 3 => {
                     let t = p.length(&format!("{pre}DIELHEIGHT")).unwrap_or(0);
-                    match index {
-                        0xA => stack.push((
-                            StackMaterial::SolderMask,
-                            Some(legacy::TOP_SOLDER),
-                            name,
-                            t,
-                        )),
-                        0xB => stack.push((
-                            StackMaterial::SolderMask,
-                            Some(legacy::BOTTOM_SOLDER),
-                            name,
-                            t,
-                        )),
-                        6 => stack.push((
-                            StackMaterial::Silkscreen,
-                            Some(legacy::TOP_OVERLAY),
-                            name,
-                            t,
-                        )),
-                        7 => stack.push((
-                            StackMaterial::Silkscreen,
-                            Some(legacy::BOTTOM_OVERLAY),
-                            name,
-                            t,
-                        )),
-                        _ => {}
+                    let (material, layer) = match index {
+                        0xA => (StackMaterial::SolderMask, legacy::TOP_SOLDER),
+                        0xB => (StackMaterial::SolderMask, legacy::BOTTOM_SOLDER),
+                        6 => (StackMaterial::Silkscreen, legacy::TOP_OVERLAY),
+                        7 => (StackMaterial::Silkscreen, legacy::BOTTOM_OVERLAY),
+                        _ => continue,
+                    };
+                    if let Some(color) = appearance::material_color(p, &pre) {
+                        coating_colors.insert(layer, color);
                     }
+                    stack.push((material, Some(layer), name, t));
                 }
                 4 => {
                     let t = p.length(&format!("{pre}DIELHEIGHT")).unwrap_or(0);
@@ -327,7 +339,7 @@ impl<'d> PcbReader<'d> {
         if copper.len() >= 2 {
             let n = copper.len();
             self.board.copper_layer_count = n.min(254) as u8;
-            for (i, (legacy, name, _)) in copper.iter().enumerate() {
+            for (i, (legacy, name, plane)) in copper.iter().enumerate() {
                 let layer = if i == 0 {
                     Layer::TOP_COPPER
                 } else if i == n - 1 {
@@ -336,6 +348,9 @@ impl<'d> PcbReader<'d> {
                     Layer::Copper(i as u8)
                 };
                 self.legacy_copper.insert(*legacy, layer);
+                if *plane && layer.side().is_none() {
+                    self.board.negative_planes.push(layer);
+                }
                 self.board.layers.push(LayerInfo {
                     layer,
                     name: name.clone(),
@@ -358,7 +373,7 @@ impl<'d> PcbReader<'d> {
                 material,
                 thickness: t,
                 name,
-                color: None,
+                color: legacy.and_then(|id| coating_colors.get(&id).copied()),
             });
         }
         if total > 0 {
@@ -732,7 +747,7 @@ impl<'d> PcbReader<'d> {
         let number = Cursor::new(blocks[0]).pascal_string();
         let mut c = Cursor::new(blocks[4]);
         let layer_b = c.u8();
-        let (_flags1, _flags2) = (c.u8(), c.u8());
+        let (flags1, _flags2) = (c.u8(), c.u8());
         let net = self.net(c.u16());
         c.skip(2);
         let component = self.component(c.u16(), fixed);
@@ -747,10 +762,22 @@ impl<'d> PcbReader<'d> {
         c.skip(1);
         let mode = c.u8();
         c.skip(23);
-        let paste_manual = units(i64::from(c.i32()));
-        let mask_manual = units(i64::from(c.i32()));
+        let paste_value = units(i64::from(c.i32()));
+        let mask_value = units(i64::from(c.i32()));
         c.skip(7);
         let (paste_mode, mask_mode) = (c.u8(), c.u8());
+        // Modes 1 and 2 contain the evaluated rule and manual value respectively.
+        // Zero is a legitimate override. Older short records have no modes.
+        let paste_margin = match paste_mode {
+            1 | 2 => Some(paste_value),
+            _ => self.default_paste,
+        };
+        let mask_margin = match mask_mode {
+            1 | 2 => Some(mask_value),
+            // The default expansion on a complete pad record is four mil.
+            0 if blocks[4].len() >= 105 => self.default_mask.or(Some(units(40_000))),
+            _ => self.default_mask,
+        };
 
         // Per-layer sizes, alternate shapes and corner radii (`SizeAndShape` block).
         let mut inner_sizes = Vec::new();
@@ -760,7 +787,7 @@ impl<'d> PcbReader<'d> {
         let mut hole_shape = 0u8;
         let mut slot_length = 0;
         let mut slot_rotation = 0.0;
-        let mut hole_offset = Point::ZERO;
+        let mut offsets = [Point::ZERO; 32];
         if blocks[5].len() >= 596 {
             let mut s = Cursor::new(blocks[5]);
             let xs: Vec<i32> = (0..29).map(|_| s.i32()).collect();
@@ -775,15 +802,18 @@ impl<'d> PcbReader<'d> {
             hole_shape = s.u8();
             slot_length = units(i64::from(s.i32()));
             slot_rotation = s.f64();
-            let ox: Vec<i32> = (0..32).map(|_| s.i32()).collect();
-            let oy: Vec<i32> = (0..32).map(|_| s.i32()).collect();
-            hole_offset = Point::new(units(i64::from(ox[0])), units(i64::from(oy[0])));
+            for offset in &mut offsets {
+                offset.x = units(i64::from(s.i32()));
+            }
+            for offset in &mut offsets {
+                offset.y = units(i64::from(s.i32()));
+            }
             s.skip(1);
             alt_shapes.copy_from_slice(&s.bytes(32)[..32]);
             radius_pct.copy_from_slice(&s.bytes(32)[..32]);
         }
         let shape_for = |code: u8, alt: u8, pct: u8, size: Size| -> PadShape {
-            if alt == 9 {
+            if code == 1 && alt == 9 {
                 let r = (f64::from(pct) / 100.0 * size.width.min(size.height) as f64 / 2.0).round()
                     as Coord;
                 return if pct >= 100 {
@@ -825,50 +855,46 @@ impl<'d> PcbReader<'d> {
             Layer::Copper(u8::MAX) if !through => Side::Bottom,
             _ => Side::Top,
         };
-        let shape = shape_for(top_shape, alt_shapes[0], radius_pct[0], top);
-        let mut layer_overrides = Vec::new();
-        if through && mode >= 1 {
-            let bottom_shape = shape_for(bottom_shape, alt_shapes[31], radius_pct[31], bottom);
-            if bottom != top || bottom_shape != shape {
-                layer_overrides.push((
-                    Layer::BOTTOM_COPPER,
-                    PadCopper {
-                        shape: bottom_shape,
-                        size: bottom,
-                        offset: Point::ZERO,
-                    },
-                ));
-            }
-            for (i, inner) in self
-                .board
-                .copper_layers()
-                .into_iter()
-                .filter(|l| !matches!(l, Layer::Copper(0 | u8::MAX)))
-                .enumerate()
-            {
-                let (size, code) = if mode == 2 {
-                    (
-                        inner_sizes.get(i).copied().unwrap_or(mid),
-                        inner_shapes.get(i).copied().unwrap_or(mid_shape),
-                    )
-                } else {
-                    (mid, mid_shape)
-                };
-                let s = shape_for(
+        // Simple pads repeat the top face. Other stacks keep an offset for
+        // each face in the unrotated pad frame, relative to the same hole.
+        let face = |index: usize| {
+            let (size, code) = match index {
+                0 => (top, top_shape),
+                31 => (bottom, bottom_shape),
+                i if mode == 2
+                    && inner_sizes
+                        .get(i - 1)
+                        .is_some_and(|s| s.width > 0 && s.height > 0) =>
+                {
+                    (inner_sizes[i - 1], inner_shapes[i - 1])
+                }
+                _ => (mid, mid_shape),
+            };
+            PadCopper {
+                shape: shape_for(
                     code,
-                    alt_shapes.get(i + 1).copied().unwrap_or(0),
-                    radius_pct.get(i + 1).copied().unwrap_or(0),
+                    alt_shapes.get(index).copied().unwrap_or(0),
+                    radius_pct.get(index).copied().unwrap_or(0),
                     size,
-                );
-                if size != top || s != shape {
-                    layer_overrides.push((
-                        inner,
-                        PadCopper {
-                            shape: s,
-                            size,
-                            offset: Point::ZERO,
-                        },
-                    ));
+                ),
+                size,
+                offset: offsets.get(index).copied().unwrap_or(offsets[0]),
+            }
+        };
+        let base = face(if !through && mode != 0 && side == Side::Bottom {
+            31
+        } else {
+            0
+        });
+        let hole_offset = base.offset;
+        let mut layer_overrides = Vec::new();
+        if through && mode != 0 {
+            for (i, layer) in self.board.copper_layers().into_iter().enumerate().skip(1) {
+                let mut copper = face(if layer == Layer::BOTTOM_COPPER { 31 } else { i });
+                if copper != base {
+                    // PadCopper offsets are relative to the model's pad origin.
+                    copper.offset = copper.offset - hole_offset;
+                    layer_overrides.push((layer, copper));
                 }
             }
         }
@@ -883,11 +909,25 @@ impl<'d> PcbReader<'d> {
         });
         let mut mask = [false; 2];
         let mut paste = [false; 2];
-        if through {
-            mask = [true, true];
-        } else {
-            mask[side as usize] = true;
-            paste[side as usize] = true;
+        for (i, layer) in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER]
+            .into_iter()
+            .enumerate()
+        {
+            if !copper.contains(layer) {
+                continue;
+            }
+            let size = layer_overrides
+                .iter()
+                .find(|(l, _)| *l == layer)
+                .map_or(base.size, |(_, f)| f.size);
+            let opening = |margin: Option<Coord>| {
+                size.width
+                    .min(size.height)
+                    .saturating_add(margin.unwrap_or(0).saturating_mul(2))
+                    > 0
+            };
+            mask[i] = flags1 & (0x20 << i) == 0 && opening(mask_margin);
+            paste[i] = !through && opening(paste_margin);
         }
         self.board.pads.push(Pad {
             component,
@@ -895,14 +935,14 @@ impl<'d> PcbReader<'d> {
             kind,
             position: position + offset,
             rotation,
-            shape,
-            size: top,
+            shape: base.shape,
+            size: base.size,
             layer_overrides,
             copper,
             mask,
             paste,
-            mask_margin: (mask_mode == 2).then_some(mask_manual),
-            paste_margin: (paste_mode == 2).then_some(paste_manual),
+            mask_margin,
+            paste_margin,
             drill,
             net,
         });
@@ -1201,8 +1241,14 @@ impl<'d> PcbReader<'d> {
                 Some((mp, data)) => (mp.str("NAME").to_owned(), data.clone()),
                 None => (props.str("MODEL.NAME").to_owned(), None),
             };
-            let at = self.mil_pt(&props, "MODEL.2D.X", "MODEL.2D.Y");
-            let local = (at - comp.position).rotated(Point::ZERO, -comp.rotation);
+            // MODEL.2D coordinates are absolute. Omitted axes inherit the
+            // owner's placement instead of moving every model to file zero.
+            let owner = comp.position + self.origin;
+            let at = Point::new(
+                props.length("MODEL.2D.X").unwrap_or(owner.x),
+                props.length("MODEL.2D.Y").unwrap_or(owner.y),
+            );
+            let local = (at - owner).rotated(Point::ZERO, -comp.rotation);
             let local = if comp.side == Side::Bottom {
                 Point::new(-local.x, local.y)
             } else {
@@ -1228,7 +1274,7 @@ impl<'d> PcbReader<'d> {
                     props.float("MODEL.3D.ROTX").unwrap_or(0.0),
                     props.float("MODEL.3D.ROTY").unwrap_or(0.0),
                     props.float("MODEL.3D.ROTZ").unwrap_or(0.0)
-                        + props.float("MODEL.2D.ROTATION").unwrap_or(0.0)
+                        + props.float("MODEL.2D.ROTATION").unwrap_or(comp.rotation)
                         - comp.rotation,
                 ],
                 scale: [1.0; 3],
