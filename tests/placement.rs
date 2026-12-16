@@ -218,3 +218,98 @@ fn internal_plane_uses_its_saved_layer_group_even_when_renamed() {
     );
     assert_eq!(read_board(&[]).negative_planes, Vec::<Layer>::new());
 }
+
+#[test]
+fn stack_colors_keep_black_and_distinguish_front_and_back() {
+    use ecad_model::geometry::Color;
+    use ecad_model::layer::{Side, StackMaterial};
+    let b=read_stack(&[], b"|V9_STACK_LAYER0_LAYERID=196618|V9_STACK_LAYER0_DIELHEIGHT=1mil|V9_STACK_LAYER0_MATERIALCOLOR=#FFFFFF|V9_STACK_LAYER1_LAYERID=1|V9_STACK_LAYER1_SURFACEFINISH=ENIG|V9_STACK_LAYER2_LAYERID=65535|V9_STACK_LAYER2_SURFACE_FINISH=ENIG|V9_STACK_LAYER3_LAYERID=196619|V9_STACK_LAYER3_MATERIALCOLOR=#102030|3DCONFIGURATION=CFG3D.TOPSOLDERMASKCOLOR=0`cfg3d.topsilkscreencolor=255`CFG3D.BOTSILKSCREENCOLOR=16711680|");
+    assert_eq!(b.finish.as_deref(), Some("ENIG"));
+    assert_eq!(b.stackup.len(), 6);
+    let rows = &b.stackup;
+    assert_eq!(rows[0].material, StackMaterial::Silkscreen);
+    assert_eq!(rows[0].color, Some(Color::rgb(255, 0, 0)));
+    assert_eq!(rows[1].layer, Some(Layer::SolderMask(Side::Top)));
+    assert_eq!(rows[1].color, Some(Color::rgb(0, 0, 0)));
+    assert_eq!(rows[1].thickness, MIL);
+    assert_eq!(rows[4].layer, Some(Layer::SolderMask(Side::Bottom)));
+    assert_eq!(rows[4].color, Some(Color::rgb(16, 32, 48)));
+    assert_eq!(rows[5].layer, Some(Layer::Silkscreen(Side::Bottom)));
+    assert_eq!(rows[5].color, Some(Color::rgb(0, 0, 255)));
+    assert_eq!(b.mask_color, Some(Color::rgb(0, 0, 0)));
+    assert_eq!(b.silkscreen_color, Some(Color::rgb(255, 0, 0)));
+}
+
+#[test]
+fn partial_appearance_does_not_imply_a_finish_or_duplicate_a_stack_layer() {
+    use ecad_model::geometry::Color;
+    use ecad_model::layer::Side;
+    let b=read_stack(&[], b"|V9_STACK_LAYER0_LAYERID=196619|V9_STACK_LAYER1_LAYERID=1|V9_STACK_LAYER1_SURFACEFINISH=OSP|V9_STACK_LAYER2_LAYERID=65535|V9_STACK_LAYER2_SURFACE_FINISH=ENIG|3DCONFIGURATION=CFG3D.BOTSOLDERMASKCOLOR=197121`CFG3D.TOPSOLDERMASKCOLOR=invalid|");
+    assert_eq!(b.finish, None);
+    assert_eq!(b.stackup.len(), 3);
+    assert_eq!(b.stackup[0].layer, Some(Layer::SolderMask(Side::Bottom)));
+    assert_eq!(b.stackup[0].color, Some(Color::rgb(1, 2, 3)));
+}
+
+#[test]
+fn pad_mask_and_paste_values_respect_modes_and_tenting_per_face() {
+    fn pad(layer: u8, flags: u8, mode: u8, mask: i32, paste: i32) -> Vec<u8> {
+        let mut p = stack(layer, 0);
+        // Type, four short blocks, one length prefix, then the main record.
+        let main = &mut p[23..][..110];
+        assert_eq!(main[0], layer);
+        main[1] = flags;
+        main[86..90].copy_from_slice(&(paste * 10_000).to_le_bytes());
+        main[90..94].copy_from_slice(&(mask * 10_000).to_le_bytes());
+        main[101..105].copy_from_slice(&[mode, mode, 1, 1]);
+        p
+    }
+    let pads = [
+        pad(74, 0x20, 1, 2, 0),
+        pad(74, 0x40, 2, -1, 0),
+        pad(1, 0, 2, 0, -2),
+        pad(32, 0, 0, 12, 12),
+        pad(1, 0, 2, -11, -10),
+    ]
+    .concat();
+    let b = read_stack(
+        &[("Pads6", &pads)],
+        b"|SOLDERMASKEXPANSION=3mil|PASTEMASKEXPANSION=-1mil|",
+    );
+    assert_eq!(b.pads.len(), 5);
+    assert_eq!(b.pads[0].mask, [false, true]);
+    assert_eq!(b.pads[0].mask_margin, Some(2 * MIL));
+    assert_eq!(b.pads[1].mask, [true, false]);
+    assert_eq!(b.pads[1].mask_margin, Some(-MIL));
+    assert_eq!(b.pads[2].mask_margin, Some(0));
+    assert_eq!(b.pads[2].paste_margin, Some(-2 * MIL));
+    assert_eq!(b.pads[3].mask, [false, true]);
+    assert_eq!(b.pads[3].mask_margin, Some(3 * MIL));
+    assert_eq!(b.pads[3].paste_margin, Some(-MIL));
+    assert_eq!(b.pads[4].mask, [false, false]);
+    assert_eq!(b.pads[4].paste, [false, false]);
+    assert_eq!(
+        read_board(&[("Pads6", &pad(1, 0, 0, 0, 0))]).pads[0].mask_margin,
+        Some(4 * MIL)
+    );
+}
+
+#[test]
+fn via_tenting_flags_are_independent_of_pad_settings() {
+    let mut bytes = Vec::new();
+    for flags in [0, 0x20, 0x40, 0x60] {
+        let mut via = [0; 31];
+        via[0] = 74;
+        via[1] = flags;
+        via[29] = 1;
+        via[30] = 32;
+        bytes.push(3);
+        block(&mut bytes, &via);
+    }
+    let b = read_stack(&[("Vias6", &bytes)], b"|SOLDERMASKEXPANSION=6mil|");
+    let sides: Vec<_> = b.vias.iter().map(|v| v.tented).collect();
+    assert_eq!(
+        sides,
+        [[false, false], [true, false], [false, true], [true, true]]
+    );
+}
