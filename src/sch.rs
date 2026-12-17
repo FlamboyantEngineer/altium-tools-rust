@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use ecad_model::geometry::{
-    Color, Contour, Coord, Dash, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text,
-    TextMetrics, TextStyle, VAlign, mil, normalize_degrees,
+    Color, Contour, Coord, Dash, Fill, FontFamily, HAlign, Point, Polygon, Shape, Size, Stroke,
+    Text, TextMetrics, TextStyle, VAlign, mil, normalize_degrees,
 };
 use ecad_model::schematic::{
     Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, PageFrame, Pin, PinDecoration,
@@ -609,63 +609,9 @@ const SHEET_SIZES: [(i64, i64); 18] = [
     (4280, 3280),
 ];
 
-/// The outline typeface family a font name stands for. Keep in step with
-/// `ecad_draw::TextFont::family`, which draws the text: the reader stores cap heights scaled by
-/// the drawer's cap ratio, so both must classify a name alike.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Family {
-    Stroke,
-    Sans,
-    Serif,
-    Mono,
-}
-
-impl Family {
-    fn of(name: &str) -> Self {
-        let n = name.to_ascii_lowercase();
-        if ["kicad font", "newstroke"].iter().any(|k| n == *k) {
-            Self::Stroke
-        } else if ["mono", "courier", "consol", "fixed", "lucida console"]
-            .iter()
-            .any(|k| n.contains(k))
-        {
-            Self::Mono
-        } else if [
-            "times", "serif", "roman", "georgia", "garamond", "cambria", "book",
-        ]
-        .iter()
-        .any(|k| n.contains(k))
-            && !n.contains("sans")
-        {
-            Self::Serif
-        } else {
-            Self::Sans
-        }
-    }
-
-    /// Cap height over em (`ecad_draw::TextFont::cap_ratio`).
-    fn cap_ratio(self) -> f64 {
-        match self {
-            Self::Stroke => 1.0,
-            Self::Sans => 0.716,
-            Self::Serif => 0.662,
-            Self::Mono => 0.66,
-        }
-    }
-
-    /// Average advance per character over em, as the drawer estimates it.
-    fn advance_ratio(self) -> f64 {
-        match self {
-            Self::Stroke | Self::Mono => 0.6,
-            Self::Sans => 0.55,
-            Self::Serif => 0.5,
-        }
-    }
-}
-
-/// Cap height over em of a schematic font.
+/// Cap height over em of a schematic font: the model's one table, which the drawer uses too.
 fn cap_ratio(font: &str) -> f64 {
-    Family::of(font).cap_ratio()
+    FontFamily::from_name(font).cap_ratio()
 }
 
 #[derive(Clone)]
@@ -1510,7 +1456,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             // The model text has no box width: break the lines here, with the drawer's
             // estimate of the font's average advance.
             let font = self.font(p);
-            let family = Family::of(font.name.as_deref().unwrap_or(""));
+            let family = FontFamily::from_name(font.name.as_deref().unwrap_or(""));
             let advance = font.size as f64 / family.cap_ratio() * family.advance_ratio();
             let room = (max.x - min.x - 2 * margin) as f64;
             if advance > 0.0 && room > 0.0 {
@@ -1902,14 +1848,14 @@ mod tests {
     #[test]
     fn font_families_match_the_drawer() {
         for (name, family) in [
-            ("Times New Roman", Family::Serif),
-            ("Courier New", Family::Mono),
-            ("Arial", Family::Sans),
-            ("Microsoft Sans Serif", Family::Sans),
-            ("Georgia", Family::Serif),
-            ("KiCad Font", Family::Stroke),
+            ("Times New Roman", FontFamily::Serif),
+            ("Courier New", FontFamily::Mono),
+            ("Arial", FontFamily::Sans),
+            ("Microsoft Sans Serif", FontFamily::Sans),
+            ("Georgia", FontFamily::Serif),
+            ("KiCad Font", FontFamily::Stroke),
         ] {
-            assert_eq!(Family::of(name), family, "{name}");
+            assert_eq!(FontFamily::from_name(name), family, "{name}");
         }
         assert!((cap_ratio("Courier New") - 0.66).abs() < 1e-12);
         assert!((cap_ratio("Times New Roman") - 0.662).abs() < 1e-12);
