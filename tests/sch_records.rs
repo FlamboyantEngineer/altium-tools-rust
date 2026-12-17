@@ -295,7 +295,7 @@ fn components_of_a_sheet_placed_three_times_get_channel_designators() {
 }
 
 #[test]
-fn project_parameters_answer_sheet_special_strings_and_alternates_are_reported() {
+fn project_parameters_answer_sheet_special_strings_and_variants_keep_alternates() {
     let sheet = schdoc(
         &[
             PAPER,
@@ -312,13 +312,17 @@ fn project_parameters_answer_sheet_special_strings_and_alternates_are_reported()
     assert_eq!(tb["PRJ_DrawnBy"], "Ada");
     assert_eq!(tb["ProjectTitle"], "Own");
     assert!(!tb.contains_key("projecttitle"));
-    let alt: Vec<_> = d
-        .diagnostics
-        .iter()
-        .filter(|g| g.code == "altium.project.variant-alternate-part")
-        .collect();
-    assert_eq!(alt.len(), 1);
-    assert!(alt[0].message.contains("U1 (Lite)"), "{}", alt[0].message);
+    // AS7 / R1: the alternate part is stored in the variant, not reported.
+    let lite = &d.variants[0];
+    assert_eq!(lite.name, "Lite");
+    assert_eq!(lite.description.as_deref(), Some("Lite"));
+    let alternate = lite.parts["U1"].alternate.as_ref().unwrap();
+    assert_eq!(alternate.lib_id, "U1-ALT");
+    assert!(
+        d.diagnostics.iter().all(|g| !g.code.contains("alternate")),
+        "{:?}",
+        d.diagnostics
+    );
 }
 
 #[test]

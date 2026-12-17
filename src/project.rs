@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ecad_model::schematic::{LabelKind, Schematic};
-use ecad_model::{Design, Diagnostic, SourceFormat, Variant};
+use ecad_model::{AlternatePart, Design, Diagnostic, SourceFormat, Variant};
 
 use crate::Error;
 
@@ -24,9 +24,6 @@ pub struct ProjectFile {
     pub channel_room_separator: Option<String>,
     /// Project parameters (`[ParameterN]` `Name` and `Value`), by name as written.
     pub parameters: BTreeMap<String, String>,
-    /// Variant entries that fit an alternate part, as (variant name, designator). The model's
-    /// [`Variant`] cannot express them; the project reader reports them.
-    pub alternate_parts: Vec<(String, String)>,
 }
 
 /// Altium's net identifier scope (`[Design] HierarchyMode`).
@@ -112,13 +109,14 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                 );
             }
         } else if upper.starts_with("PROJECTVARIANT") {
-            let mut v = Variant {
-                name: keys
-                    .get("DESCRIPTION")
-                    .cloned()
-                    .unwrap_or_else(|| name.clone()),
-                ..Variant::default()
-            };
+            // Altium names a variant by its description; the section name stands in when the
+            // description is empty.
+            let description = keys
+                .get("DESCRIPTION")
+                .map(|d| d.trim().to_owned())
+                .filter(|d| !d.is_empty());
+            let mut v = Variant::new(description.clone().unwrap_or_else(|| name.clone()));
+            v.description = description;
             // Parameter variations name their part in a separate `ParamDesignatorN` key in
             // the files Altium writes; an inline `Designator=` is accepted too.
             let mut params: BTreeMap<&str, (BTreeMap<String, String>, Option<String>)> =
@@ -129,11 +127,11 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                     if variation.designator.is_empty() {
                         continue;
                     }
+                    let part = v.part_mut(&variation.designator);
                     if variation.kind == 1 {
-                        v.part_mut(&variation.designator).dnp = Some(true);
-                    } else if variation.alternate {
-                        out.alternate_parts
-                            .push((v.name.clone(), variation.designator));
+                        part.dnp = Some(true);
+                    } else if let Some(alternate) = variation.alternate {
+                        part.alternate = Some(alternate);
                     }
                 } else if let Some(n) = numbered(k, "PARAMVARIATION") {
                     params.entry(n).or_default().0 = pipe_fields(val);
@@ -253,34 +251,67 @@ fn numbered<'k>(key: &'k str, prefix: &str) -> Option<&'k str> {
 /// One `VariationN` entry of a project variant.
 struct Variation {
     designator: String,
-    /// 1 = not fitted; 0 (and 2 in some files) = fitted, possibly as an alternate part.
+    /// Altium's `TVariationKind`: 0 fitted as drawn (parameters may vary), 1 not fitted,
+    /// 2 fitted as an alternate part.
     kind: i64,
-    /// Whether the entry swaps in an alternate part (any value from `AlternatePart` on).
-    alternate: bool,
+    /// The alternate part, when the entry names one (any non-empty value from `AlternatePart`
+    /// on) and is not "not fitted".
+    alternate: Option<AlternatePart>,
 }
 
-/// Parses `Designator=C2|UniqueId=..|Kind=0|AlternatePart=X|Comment=..`: every field from
-/// `AlternatePart` on describes the alternate part, not the placed one.
+/// Parses `Designator=C2|UniqueId=..|Kind=2|AlternatePart=X|AlternateComment=..`: every field
+/// from `AlternatePart` on describes the alternate part, not the placed one.
+///
+/// `AlternatePart` holds the alternate's library reference. The later fields name the
+/// alternate's properties, with or without an `Alternate` prefix (`AlternateComment`,
+/// `Footprint`): `LibReference` replaces the library reference, `Library`/`LibraryName`/
+/// `SourceLibraryName` give its library, `Footprint` its footprint, and every other field
+/// (such as `Comment`, `Description`) becomes a field of the alternate under its name without
+/// the prefix. Altium's API calls kind 2 the alternate-part kind; KiCad's importer also
+/// applies an alternate written on a kind-0 entry, and so does this reader.
 fn parse_variation(v: &str) -> Variation {
     let mut out = Variation {
         designator: String::new(),
         kind: 0,
-        alternate: false,
+        alternate: None,
     };
-    let mut in_alternate = false;
+    let mut alternate: Option<AlternatePart> = None;
     for (k, val) in v.split('|').filter_map(|f| f.split_once('=')) {
         let (k, val) = (k.trim(), val.trim());
         if k.eq_ignore_ascii_case("ALTERNATEPART") {
-            in_alternate = true;
-            out.alternate |= !val.is_empty();
-        } else if in_alternate {
-            out.alternate |= !val.is_empty();
+            alternate.get_or_insert_default().lib_id = val.to_owned();
+        } else if let Some(alt) = alternate.as_mut() {
+            if val.is_empty() {
+                continue;
+            }
+            let name = if k.len() > 9 && k[..9].eq_ignore_ascii_case("ALTERNATE") {
+                &k[9..]
+            } else {
+                k
+            };
+            match name.to_ascii_uppercase().as_str() {
+                "LIBREFERENCE" | "LIBREF" => alt.lib_id = val.to_owned(),
+                "LIBRARY" | "LIBRARYNAME" | "SOURCELIBRARYNAME" => {
+                    alt.library = Some(val.to_owned());
+                }
+                "FOOTPRINT" => alt.footprint = Some(val.to_owned()),
+                _ => {
+                    alt.fields.insert(name.to_owned(), val.to_owned());
+                }
+            }
         } else if k.eq_ignore_ascii_case("DESIGNATOR") {
             out.designator = val.to_owned();
         } else if k.eq_ignore_ascii_case("KIND") {
             out.kind = val.parse().unwrap_or(0);
         }
     }
+    out.alternate = alternate.filter(|a| {
+        out.kind != 1
+            && (!a.lib_id.is_empty()
+                || a.library.is_some()
+                || a.footprint.is_some()
+                || !a.fields.is_empty())
+    });
     out
 }
 
@@ -352,32 +383,6 @@ pub fn read_project_with(
     let project = parse_prjpcb_bytes(bytes);
     let mut design = Design::new(SourceFormat::Altium, name);
     design.variants = project.variants.clone();
-    if !project.alternate_parts.is_empty() {
-        let list: Vec<String> = project
-            .alternate_parts
-            .iter()
-            .take(10)
-            .map(|(variant, des)| format!("{des} ({variant})"))
-            .collect();
-        design.diagnostics.push(Diagnostic::warning(
-            "altium.project.variant-alternate-part",
-            format!(
-                "{} variant entr{} fit an alternate part, which is not read: {}{}",
-                project.alternate_parts.len(),
-                if project.alternate_parts.len() == 1 {
-                    "y"
-                } else {
-                    "ies"
-                },
-                list.join(", "),
-                if project.alternate_parts.len() > 10 {
-                    ", …"
-                } else {
-                    ""
-                }
-            ),
-        ));
-    }
     let mut sheets = Vec::new();
     let mut ports: Vec<Vec<usize>> = Vec::new();
     for doc in &project.documents {
@@ -676,7 +681,8 @@ mod tests {
         let p = parse_prjpcb(
             "[ProjectVariant1]\nDescription=Pilot\nVariationCount=3\n\
              Variation1=Designator=C1|Kind=1\n\
-             Variation2=Designator=C2|Kind=2|AlternatePart=X|AlternateComment=22uF\n\
+             Variation2=Designator=C2|Kind=2|AlternatePart=X|AlternateComment=22uF\
+             |AlternateFootprint=CAP0805|AlternateLibrary=Caps.SchLib|Description=Bulk\n\
              Variation3=Designator=R1|UniqueId=\\A\\|Kind=1|AlternatePart=\n\
              ParamVariationCount=2\n\
              ParamVariation1=ParameterName=Manufacturer Part Number|VariantValue=PN-ALT\n\
@@ -690,7 +696,22 @@ mod tests {
         assert_eq!(v.parts["C2"].fields["Manufacturer Part Number"], "PN-ALT");
         assert_eq!(v.parts["R5"].fields["Comment"], "1k");
         assert_eq!(v.parts.values().filter(|p| !p.fields.is_empty()).count(), 2);
-        assert_eq!(p.alternate_parts, [("Pilot".to_owned(), "C2".to_owned())]);
+        assert_eq!(v.description.as_deref(), Some("Pilot"));
+        assert_eq!(
+            v.parts["C2"].alternate,
+            Some(ecad_model::AlternatePart {
+                lib_id: "X".to_owned(),
+                library: Some("Caps.SchLib".to_owned()),
+                footprint: Some("CAP0805".to_owned()),
+                fields: [("Comment", "22uF"), ("Description", "Bulk")]
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .into(),
+            })
+        );
+        // A not-fitted entry with an empty alternate swaps in nothing.
+        assert_eq!(v.parts["R1"].alternate, None);
+        assert_eq!(v.parts["C1"].dnp, Some(true));
+        assert_eq!(v.parts["C2"].dnp, None);
         assert_eq!(p.parameters.len(), 1);
         assert_eq!(p.parameters["PRJ_DrawnBy"], "Ada");
     }
