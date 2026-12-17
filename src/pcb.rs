@@ -1343,7 +1343,7 @@ impl<'d> PcbReader<'d> {
             let source = match data {
                 Some(data) => ModelSource::Embedded {
                     name: name.clone(),
-                    data,
+                    data: data.into(),
                 },
                 None => ModelSource::Path { path: name.clone() },
             };

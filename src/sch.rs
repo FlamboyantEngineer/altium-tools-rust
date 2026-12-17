@@ -12,8 +12,8 @@ use ecad_model::geometry::{
     TextMetrics, TextStyle, VAlign, mil, normalize_degrees,
 };
 use ecad_model::schematic::{
-    Field, Junction, LabelKind, LabelShape, NetLabel, PageFrame, Pin, PinDecoration, PinElectrical,
-    SchGraphic, SchImage, SchSymbol, Schematic, Sheet, SheetSymbol, Wire,
+    Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, PageFrame, Pin, PinDecoration,
+    PinElectrical, SchGraphic, SchImage, SchSymbol, Schematic, Sheet, SheetSymbol, Wire,
 };
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
@@ -766,13 +766,15 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 sym.fields.push(Field {
                     name: "Designator".to_owned(),
                     text,
+                    role: FieldRole::Reference,
                 });
             }
             rec::PARAMETER => {
                 let name = p.str("NAME").to_owned();
                 let text = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
                 sym.properties.insert(name.clone(), text.text.clone());
-                sym.fields.push(Field { name, text });
+                let role = FieldRole::from_name(&name);
+                sym.fields.push(Field { name, text, role });
             }
             rec::IMPLEMENTATION => {
                 if p.str("MODELTYPE").eq_ignore_ascii_case("PCBLIB")
@@ -787,6 +789,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     sym.fields.push(Field {
                         name: String::new(),
                         text: t,
+                        role: FieldRole::Other,
                     });
                 }
             }
