@@ -207,9 +207,26 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         let Some(data) = cf.stream(&format!("/{name}/Data")) else {
             continue;
         };
-        let records = sch_records(&data);
+        let mut records = sch_records(&data);
         if records.first().and_then(|r| r.int("RECORD")) != Some(rec::COMPONENT) {
             continue;
+        }
+        // Binary pins hold whole 10 mil units; their fractions live in a side stream, by the
+        // pin's ordinal among the symbol's pins.
+        if let Some(fracs) = cf
+            .stream(&format!("/{name}/PinFrac"))
+            .map(|d| pin_fracs(&d))
+        {
+            let pins = records
+                .iter_mut()
+                .filter(|r| r.int("RECORD") == Some(rec::PIN));
+            for (k, pin) in pins.enumerate() {
+                if let Some(&[x, y, length]) = fracs.get(&k) {
+                    pin.set("LOCATION.X_FRAC", &x.to_string());
+                    pin.set("LOCATION.Y_FRAC", &y.to_string());
+                    pin.set("PINLENGTH_FRAC", &length.to_string());
+                }
+            }
         }
         // In a library every record after the component belongs to it.
         let records: Vec<Props> = records
@@ -292,6 +309,32 @@ fn binary_pin(b: &[u8]) -> Props {
 fn pascal(c: &mut Cursor<'_>) -> String {
     let n = c.u8() as usize;
     crate::props::windows_1252(c.bytes(n.min(c.remaining())))
+}
+
+/// A symbol's `PinFrac` stream: records of `0xD0`, the pin ordinal as a short text, and a
+/// `u32`-sized zlib block of three `i32` fractions (x, y, length) in 1/100 000 unit.
+fn pin_fracs(data: &[u8]) -> HashMap<usize, [i32; 3]> {
+    let mut out = HashMap::new();
+    let mut c = Cursor::new(data);
+    while c.remaining() >= 4 {
+        let len = (c.u32() & 0x00FF_FFFF) as usize;
+        let mut r = Cursor::new(c.bytes(len));
+        if r.u8() != 0xD0 {
+            continue;
+        }
+        let Ok(index) = r.pascal_string().trim().parse::<usize>() else {
+            continue;
+        };
+        let z = r.block();
+        let Ok(bytes) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, 64) else {
+            continue;
+        };
+        let mut v = Cursor::new(&bytes);
+        if v.remaining() >= 12 {
+            out.insert(index, [v.i32(), v.i32(), v.i32()]);
+        }
+    }
+    out
 }
 
 /// Embedded files from the `Storage` stream, by file name.
