@@ -504,3 +504,22 @@ fn unsupported_records_are_counted_and_component_frames_kept() {
         ]
     );
 }
+
+#[test]
+fn only_active_generic_no_erc_marks_are_no_connects() {
+    let d = design(&[
+        PAPER,
+        "|RECORD=22|LOCATION.X=10|LOCATION.Y=10|SYMBOL=Thin Cross|ISACTIVE=T|SUPPRESSALL=T",
+        "|RECORD=22|LOCATION.X=20|LOCATION.Y=10",
+        "|RECORD=22|LOCATION.X=30|LOCATION.Y=10|SYMBOL=Checkbox|ISACTIVE=T|SUPPRESSALL=F",
+        "|RECORD=22|LOCATION.X=40|LOCATION.Y=10|ISACTIVE=F",
+    ]);
+    let s = &d.schematic.as_ref().unwrap().sheets[0];
+    assert_eq!(s.no_connects, [at(10.0, 10.0), at(20.0, 10.0)]);
+    assert_eq!(d.diagnostics.len(), 1);
+    assert!(
+        d.diagnostics[0]
+            .message
+            .starts_with("2 record(s) of kind 22")
+    );
+}

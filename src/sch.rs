@@ -885,7 +885,16 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     diameter: mil(40.0),
                     color: p.color("COLOR"),
                 }),
-                rec::NO_ERC => sheet.no_connects.push(pt(p, "LOCATION")),
+                // Only an active generic No-ERC (suppress all) marks an intended open pin; a
+                // specific one suppresses chosen checks only. Both keys default to true.
+                rec::NO_ERC => {
+                    let on = |key: &str| !p.has(key) || p.bool(key);
+                    if on("ISACTIVE") && on("SUPPRESSALL") {
+                        sheet.no_connects.push(pt(p, "LOCATION"));
+                    } else {
+                        *self.dropped.entry(kind).or_default() += 1;
+                    }
+                }
                 rec::NET_LABEL => {
                     let text = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
                     sheet.labels.push(NetLabel {
