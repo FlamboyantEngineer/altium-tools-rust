@@ -100,14 +100,14 @@ fn each_face_turns_around_the_same_hole() {
         hole + Point::new(2 * MIL, 8 * MIL)
     );
     assert_eq!(pad.shape, PadShape::Rect);
+    // Mid-Layer 1 is the record's middle face; the first inner row is Mid-Layer 2 (AP12).
     assert_eq!(
         pad.copper_on(Layer::Copper(1)).unwrap().size,
-        Size::new(30 * MIL, 30 * MIL)
+        Size::new(32 * MIL, 22 * MIL)
     );
-    // An unpopulated full-stack row inherits the middle face.
     assert_eq!(
         pad.copper_on(Layer::Copper(2)).unwrap().size,
-        Size::new(32 * MIL, 22 * MIL)
+        Size::new(30 * MIL, 30 * MIL)
     );
     assert_eq!(
         pad.copper_on(Layer::BOTTOM_COPPER).unwrap().shape,
@@ -212,9 +212,14 @@ fn internal_plane_uses_its_saved_layer_group_even_when_renamed() {
     assert_eq!(b.stackup[2].layer, Some(Layer::Copper(2)));
     assert_eq!(b.layers[1].name, "PLANE1");
     assert_eq!(b.layers[2].name, "Return");
+    // Mid-Layer 1 uses the record's middle face (AP12); the plane has no row of its own.
     assert_eq!(
         b.pads[0].copper_on(Layer::Copper(1)).unwrap().size,
-        Size::new(30 * MIL, 30 * MIL)
+        Size::new(32 * MIL, 22 * MIL)
+    );
+    assert_eq!(
+        b.pads[0].copper_on(Layer::Copper(2)).unwrap().size,
+        Size::new(32 * MIL, 22 * MIL)
     );
     assert_eq!(read_board(&[]).negative_planes, Vec::<Layer>::new());
 }
@@ -619,4 +624,44 @@ fn pads_on_non_copper_layers_become_filled_artwork() {
     let bb = board.graphics[0].shape.bbox();
     assert_eq!((bb.width(), bb.height()), (20 * MIL, 40 * MIL));
     assert_eq!(bb.center(), board.pads[0].position);
+}
+
+#[test]
+fn full_stack_rows_follow_altium_mid_layer_numbers_not_stack_positions() {
+    // AP12: Top, Mid 1, Plane 1, Mid 2, Mid 3, Bottom. Inner rows are Mid-Layers 2..30 and the
+    // 32-entry arrays are indexed by Altium layer number; planes have no entry.
+    let mut pad = stack(74, 2);
+    {
+        // Pad record type, four short blocks (6 + 4 + 4 + 4 bytes), main block of 4 + 110.
+        let extra = &mut pad[1 + 6 + 4 + 4 + 4 + 4 + 110 + 4..];
+        for (row, (x, y)) in [(0_usize, (30_i32, 30_i32)), (1, (26, 24))] {
+            extra[row * 4..row * 4 + 4].copy_from_slice(&(x * 10_000).to_le_bytes());
+            extra[116 + row * 4..120 + row * 4].copy_from_slice(&(y * 10_000).to_le_bytes());
+        }
+        // Mid 3 copper sits 5 mil along the pad's X axis from the hole.
+        extra[275 + 3 * 4..279 + 3 * 4].copy_from_slice(&50_000_i32.to_le_bytes());
+    }
+    let props = concat!(
+        "|V9_STACK_LAYER0_LAYERID=16777217|V9_STACK_LAYER1_LAYERID=16777218",
+        "|V9_STACK_LAYER2_LAYERID=16842753|V9_STACK_LAYER3_LAYERID=16777219",
+        "|V9_STACK_LAYER4_LAYERID=16777220|V9_STACK_LAYER5_LAYERID=16842751|",
+    );
+    let b = read_stack(&[("Pads6", &pad)], props.as_bytes());
+    assert_eq!(b.negative_planes, [Layer::Copper(2)]);
+    let p = &b.pads[0];
+    let size = |layer| p.copper_on(layer).unwrap().size;
+    assert_eq!(size(Layer::Copper(1)), Size::new(32 * MIL, 22 * MIL));
+    assert_eq!(size(Layer::Copper(2)), Size::new(32 * MIL, 22 * MIL));
+    assert_eq!(size(Layer::Copper(3)), Size::new(30 * MIL, 30 * MIL));
+    assert_eq!(size(Layer::Copper(4)), Size::new(26 * MIL, 24 * MIL));
+    // This stack has no origin, so the hole stays at its file position.
+    let hole = Point::new(110 * MIL, 220 * MIL);
+    let center = |layer| {
+        let offset = p.copper_on(layer).unwrap().offset;
+        p.position + offset.rotated(Point::ZERO, p.rotation)
+    };
+    // Pad turned by 90°: the 5 mil X offset of Mid 3 points along board Y.
+    assert_eq!(center(Layer::Copper(4)), hole + Point::new(0, 5 * MIL));
+    assert_eq!(center(Layer::Copper(3)), hole);
+    assert_eq!(center(Layer::Copper(2)), hole);
 }

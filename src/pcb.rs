@@ -1158,40 +1158,53 @@ impl<'d> PcbReader<'d> {
         };
         // Simple pads repeat the top face. Other stacks keep an offset for
         // each face in the unrotated pad frame, relative to the same hole.
-        let face = |index: usize| {
+        // `index` is Altium's pad-stack layer: 0 top, N for Mid-Layer N, 31 bottom. The record
+        // holds Mid-Layer 1 itself; the 29 inner sizes are Mid-Layers 2 to 30. Internal planes
+        // (`None`) have no entry and use the middle face.
+        let face = |index: Option<usize>| {
             let (size, code) = match index {
-                0 => (top, top_shape),
-                31 => (bottom, bottom_shape),
-                i if mode == 2
-                    && inner_sizes
-                        .get(i - 1)
-                        .is_some_and(|s| s.width > 0 && s.height > 0) =>
+                Some(0) => (top, top_shape),
+                Some(31) => (bottom, bottom_shape),
+                Some(m @ 2..=30)
+                    if mode == 2
+                        && inner_sizes
+                            .get(m - 2)
+                            .is_some_and(|s| s.width > 0 && s.height > 0) =>
                 {
-                    (inner_sizes[i - 1], inner_shapes[i - 1])
+                    (inner_sizes[m - 2], inner_shapes[m - 2])
                 }
                 _ => (mid, mid_shape),
             };
+            let at = |values: &[u8; 32]| index.and_then(|i| values.get(i)).copied().unwrap_or(0);
             PadCopper {
-                shape: shape_for(
-                    code,
-                    alt_shapes.get(index).copied().unwrap_or(0),
-                    radius_pct.get(index).copied().unwrap_or(0),
-                    size,
-                ),
+                shape: shape_for(code, at(&alt_shapes), at(&radius_pct), size),
                 size,
-                offset: offsets.get(index).copied().unwrap_or(offsets[0]),
+                offset: index.map_or(Point::ZERO, |i| {
+                    offsets.get(i).copied().unwrap_or(offsets[0])
+                }),
             }
         };
-        let base = face(if !through && mode != 0 && side == Side::Bottom {
+        let base = face(Some(if !through && mode != 0 && side == Side::Bottom {
             31
         } else {
             0
-        });
+        }));
         let hole_offset = base.offset;
         let mut layer_overrides = Vec::new();
         if through && mode != 0 {
-            for (i, layer) in self.board.copper_layers().into_iter().enumerate().skip(1) {
-                let mut copper = face(if layer == Layer::BOTTOM_COPPER { 31 } else { i });
+            for layer in self.board.copper_layers().into_iter().skip(1) {
+                let index = if layer == Layer::BOTTOM_COPPER {
+                    Some(31)
+                } else if mode == 1 {
+                    Some(1)
+                } else {
+                    // Mid-Layer N is legacy byte N + 1.
+                    self.legacy_copper
+                        .iter()
+                        .find(|&(&b, &l)| l == layer && (2..=31).contains(&b))
+                        .map(|(&b, _)| usize::from(b - 1))
+                };
+                let mut copper = face(index);
                 if copper != base {
                     // PadCopper offsets are relative to the model's pad origin.
                     copper.offset = copper.offset - hole_offset;
