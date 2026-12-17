@@ -51,6 +51,16 @@ impl Props {
         self.get(key).unwrap_or("")
     }
 
+    /// Number of keys.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Whether the record has no keys.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     /// Whether `key` is set.
     pub fn has(&self, key: &str) -> bool {
         self.map.contains_key(key)

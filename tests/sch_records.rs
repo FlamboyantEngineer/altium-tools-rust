@@ -378,3 +378,74 @@ fn component_kind_comes_from_the_newest_key() {
         [(true, false), (true, true), (false, false), (false, false)]
     );
 }
+
+#[test]
+fn hostile_counts_and_numbers_are_bounded() {
+    let started = std::time::Instant::now();
+    let s = sheet(&[
+        "|RECORD=31|FONTIDCOUNT=100000000|SIZE1=10",
+        "|RECORD=6|LOCATIONCOUNT=4000000|X1=10|Y1=10|X2=20|Y2=20",
+        "|RECORD=27|LOCATIONCOUNT=-5|X1=10|Y1=10",
+        "|RECORD=4|TEXT=spin|LOCATION.X=10|LOCATION.Y=10|ORIENTATION=400000000000000000",
+        "|RECORD=17|TEXT=VCC|LOCATION.X=9223372036854775807|LOCATION.Y=-9223372036854775808|ORIENTATION=-7",
+        "|RECORD=1|LIBREFERENCE=X|PARTCOUNT=-9223372036854775808|ORIENTATION=-9223372036854775808",
+        "|RECORD=14|LOCATION.X=1e300|LOCATION.Y=-1e300|CORNER.X=nan|CORNER.Y=inf",
+    ]);
+    assert!(started.elapsed().as_secs() < 5);
+    let ecad_model::geometry::Shape::Polyline { points } = &s.graphics[0].shape else {
+        panic!("{:?}", s.graphics[0].shape);
+    };
+    assert!(points.len() <= 8, "{}", points.len());
+    assert!(s.wires[0].points.is_empty());
+    assert_eq!(s.texts[0].rotation, 0.0);
+    assert_eq!(s.symbols[0].rotation, 0.0);
+    assert_eq!(s.symbols[0].unit_count, 0);
+}
+
+#[test]
+fn an_embedded_image_bomb_is_refused_with_a_diagnostic() {
+    // 80 MiB of zeros compress to a few kilobytes.
+    let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; 80 << 20], 9);
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    {
+        let mut stream = file.create_stream("FileHeader").unwrap();
+        for record in [
+            "|HEADER=Protel for Windows - Schematic Capture Binary File Version 5.0",
+            PAPER,
+            "|RECORD=30|LOCATION.X=10|LOCATION.Y=10|CORNER.X=50|CORNER.Y=50|EMBEDIMAGE=T|FILENAME=c:\\big.bmp",
+        ] {
+            stream
+                .write_all(&u32::try_from(record.len() + 1).unwrap().to_le_bytes())
+                .unwrap();
+            stream.write_all(record.as_bytes()).unwrap();
+            stream.write_all(&[0]).unwrap();
+        }
+    }
+    {
+        let mut stream = file.create_stream("Storage").unwrap();
+        let header = b"|HEADER=Icon storage\0";
+        stream
+            .write_all(&u32::try_from(header.len()).unwrap().to_le_bytes())
+            .unwrap();
+        stream.write_all(header).unwrap();
+        let name = b"c:\\big.bmp";
+        let mut body = vec![0xD0, u8::try_from(name.len()).unwrap()];
+        body.extend_from_slice(name);
+        body.extend_from_slice(&u32::try_from(bomb.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(&bomb);
+        stream
+            .write_all(&u32::try_from(body.len()).unwrap().to_le_bytes())
+            .unwrap();
+        stream.write_all(&body).unwrap();
+    }
+    let bytes = file.into_inner().into_inner();
+    let d = altium_tools::read_schdoc("bomb.SchDoc", &bytes).unwrap();
+    assert!(d.schematic.unwrap().sheets[0].images.is_empty());
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|g| g.code == "altium.sch.image-unreadable"),
+        "{:?}",
+        d.diagnostics
+    );
+}

@@ -20,7 +20,6 @@ use ecad_model::{Design, Diagnostic, SourceFormat};
 use crate::Error;
 use crate::binary::Cursor;
 use crate::compound::Compound;
-use crate::pcb::inflate;
 use crate::props::{Props, snap_nm};
 
 mod artwork;
@@ -91,6 +90,7 @@ pub(super) fn read_project_schdoc(
     documents: &[String],
 ) -> Result<(Design, SheetFacts), Error> {
     let data = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let mut unreadable_images = 0;
     let (records, images) = if data
         .get(..8)
         .is_some_and(|s| s.eq_ignore_ascii_case(b"|HEADER="))
@@ -131,13 +131,25 @@ pub(super) fn read_project_schdoc(
             }
             records.extend(more);
         }
-        let images = cf
+        let (images, failed) = cf
             .stream("/Storage")
             .map(|s| storage(&s))
             .unwrap_or_default();
+        if failed > 0 {
+            unreadable_images = failed;
+        }
         (records, images)
     };
     let mut design = Design::new(SourceFormat::Altium, file_name);
+    if unreadable_images > 0 {
+        design.diagnostics.push(Diagnostic::warning(
+            "altium.sch.image-unreadable",
+            format!(
+                "{unreadable_images} embedded image(s) are damaged or larger than {} MiB",
+                MAX_IMAGE >> 20
+            ),
+        ));
+    }
     let stem = std::path::Path::new(file_name.rsplit(['/', '\\']).next().unwrap_or(file_name))
         .file_stem()
         .and_then(|s| s.to_str())
@@ -337,13 +349,20 @@ fn pin_fracs(data: &[u8]) -> HashMap<usize, [i32; 3]> {
     out
 }
 
-/// Embedded files from the `Storage` stream, by file name.
-fn storage(data: &[u8]) -> HashMap<String, Vec<u8>> {
+/// Largest embedded image the reader inflates, and the most it inflates for one document.
+const MAX_IMAGE: usize = 64 << 20;
+const MAX_IMAGES: usize = 256 << 20;
+
+/// Embedded files from the `Storage` stream, by file name, and the number of entries that
+/// could not be inflated within the size limits.
+fn storage(data: &[u8]) -> (HashMap<String, Vec<u8>>, usize) {
     let mut out = HashMap::new();
+    let mut failed = 0;
+    let mut budget = MAX_IMAGES;
     let mut c = Cursor::new(data);
     // The first record is a text header.
     if c.remaining() < 4 {
-        return out;
+        return (out, failed);
     }
     let head = c.u32();
     c.skip((head & 0x00FF_FFFF) as usize);
@@ -358,16 +377,28 @@ fn storage(data: &[u8]) -> HashMap<String, Vec<u8>> {
         let name = pascal(&mut r);
         let size = r.u32() as usize;
         let z = r.bytes(size.min(r.remaining()));
-        if let Some(bytes) = inflate(z) {
-            out.insert(name.to_ascii_lowercase(), bytes);
+        match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, MAX_IMAGE.min(budget)) {
+            Ok(bytes) => {
+                budget -= bytes.len();
+                out.insert(name.to_ascii_lowercase(), bytes);
+            }
+            Err(_) => failed += 1,
         }
     }
-    out
+    (out, failed)
 }
 
-/// Converts a length in schematic units with its fraction.
+/// Converts a length in schematic units with its fraction. Altium keeps coordinates in 32 bits;
+/// larger values from a damaged file are clamped there, so sums of a few coordinates cannot
+/// overflow.
 fn units(whole: i64, frac: i64) -> Coord {
-    snap_nm((whole as f64 + frac as f64 / 100_000.0) * NM_PER_UNIT)
+    const LIMIT: f64 = i32::MAX as f64 * NM_PER_UNIT;
+    snap_nm(((whole as f64 + frac as f64 / 100_000.0) * NM_PER_UNIT).clamp(-LIMIT, LIMIT))
+}
+
+/// `ORIENTATION` in degrees: quarter turns counter-clockwise.
+fn orientation(p: &Props) -> f64 {
+    (p.int("ORIENTATION").unwrap_or(0).rem_euclid(4) * 90) as f64
 }
 
 fn len(p: &Props, key: &str) -> Coord {
@@ -385,7 +416,11 @@ fn pt(p: &Props, prefix: &str) -> Point {
 }
 
 fn points(p: &Props) -> Vec<Point> {
-    let n = p.int("LOCATIONCOUNT").unwrap_or(0).max(0);
+    // Every vertex but one at the origin needs a key, so the record's size bounds the count.
+    let n = p
+        .int("LOCATIONCOUNT")
+        .unwrap_or(0)
+        .clamp(0, i64::try_from(p.len()).unwrap_or(i64::MAX));
     (1..=n)
         .map(|i| Point::new(len(p, &format!("X{i}")), len(p, &format!("Y{i}"))))
         .collect()
@@ -587,7 +622,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         Text {
             text: content,
             position,
-            rotation: (p.int("ORIENTATION").unwrap_or(0) * 90) as f64,
+            rotation: orientation(p),
             style: TextStyle {
                 height: font.size,
                 width: font.size,
@@ -607,7 +642,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
     }
 
     fn read_fonts(&mut self, p: &Props) {
-        let n = p.int("FONTIDCOUNT").unwrap_or(0);
+        let n = p
+            .int("FONTIDCOUNT")
+            .unwrap_or(0)
+            .clamp(0, i64::try_from(p.len()).unwrap_or(i64::MAX));
         self.fonts = (1..=n)
             .map(|i| Font {
                 // Altium draws an N point font with an em of N × 9 mil on the sheet; the
@@ -849,7 +887,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         SchSymbol {
             lib_id: p.str("LIBREFERENCE").to_owned(),
             position: pt(p, "LOCATION"),
-            rotation: (p.int("ORIENTATION").unwrap_or(0) * 90) as f64,
+            rotation: orientation(p),
             mirror_x: p.bool("ISMIRRORED"),
             unit: u32::try_from(
                 self.part_override
@@ -859,7 +897,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             // PARTCOUNT counts one more than the parts a component has.
             unit_count: p
                 .int("PARTCOUNT")
-                .and_then(|n| u32::try_from(n - 1).ok())
+                .and_then(|n| u32::try_from(n.checked_sub(1)?).ok())
                 .unwrap_or(0),
             properties,
             exclude_from_bom,
@@ -1004,7 +1042,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
 
     fn power_port(&self, sheet: &mut Sheet, p: &Props) {
         let at = pt(p, "LOCATION");
-        let dir = (p.int("ORIENTATION").unwrap_or(0) * 90) as f64;
+        let dir = orientation(p);
         let style = if p.bool("ISCROSSSHEETCONNECTOR") {
             -1
         } else {
