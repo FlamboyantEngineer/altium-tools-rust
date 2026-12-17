@@ -5,7 +5,7 @@ use std::io::{Cursor, Write as _};
 use ecad_model::Design;
 use ecad_model::board::Board;
 use ecad_model::geometry::{Point, Shape};
-use ecad_model::layer::Layer;
+use ecad_model::layer::{Layer, Side};
 
 const MIL: i64 = 25_400;
 
@@ -344,7 +344,7 @@ fn keep_out_areas_become_keep_out_zones_on_their_own_layer() {
     let zones: Vec<_> = board
         .zones
         .iter()
-        .map(|z| (z.layer, z.keepout, z.fill.len()))
+        .map(|z| (z.layer, z.keepout.is_some(), z.fill.len()))
         .collect();
     assert_eq!(
         zones,
@@ -566,7 +566,11 @@ fn via_tenting_follows_manual_expansions_from_the_hole_edge() {
     ]
     .concat();
     let board = read_board(&[("Vias6", &vias)]);
-    let tented: Vec<_> = board.vias.iter().map(|v| v.tented).collect();
+    let tented: Vec<_> = board
+        .vias
+        .iter()
+        .map(|v| [v.tented(Side::Top), v.tented(Side::Bottom)])
+        .collect();
     assert_eq!(
         tented,
         [
@@ -776,7 +780,6 @@ fn empty_wide_strings_carry_no_bytes() {
 
 #[test]
 fn extended_primitive_information_opens_mask_and_paste_over_copper() {
-    use ecad_model::layer::Side;
     // AP13: index 1 of the region stream and index 0 of the track stream carry expansions.
     let mut info = Vec::new();
     for record in [

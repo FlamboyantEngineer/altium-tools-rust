@@ -1010,6 +1010,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         text,
                         graphics: Vec::new(),
                         length: None,
+                        parameters: BTreeMap::new(),
                     });
                 }
                 rec::POWER_PORT => self.power_port(&mut sheet, p),
@@ -1271,6 +1272,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     graphics: vec![artwork::entry_flag(&text, p, shape)],
                     text,
                     length: Some(mil(150.0)),
+                    parameters: BTreeMap::new(),
                 });
             }
             _ => {}
@@ -1412,6 +1414,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             text: label_text,
             graphics,
             length: Some(mil(reach)),
+            parameters: BTreeMap::new(),
         });
     }
 
@@ -1475,6 +1478,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 .collect(),
             text,
             length: Some(width),
+            parameters: BTreeMap::new(),
         });
     }
 

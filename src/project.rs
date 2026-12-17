@@ -130,7 +130,7 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                         continue;
                     }
                     if variation.kind == 1 {
-                        v.not_fitted.insert(variation.designator);
+                        v.part_mut(&variation.designator).dnp = Some(true);
                     } else if variation.alternate {
                         out.alternate_parts
                             .push((v.name.clone(), variation.designator));
@@ -151,10 +151,7 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                 if let (Some(param), Some(value)) =
                     (fields.get("PARAMETERNAME"), fields.get("VARIANTVALUE"))
                 {
-                    v.overrides
-                        .entry(des)
-                        .or_default()
-                        .insert(param.clone(), value.clone());
+                    v.part_mut(&des).fields.insert(param.clone(), value.clone());
                 }
             }
             out.variants.push(v);
@@ -689,13 +686,10 @@ mod tests {
         );
         let v = &p.variants[0];
         assert_eq!(v.name, "Pilot");
-        assert_eq!(
-            v.not_fitted.iter().map(String::as_str).collect::<Vec<_>>(),
-            ["C1", "R1"]
-        );
-        assert_eq!(v.overrides["C2"]["Manufacturer Part Number"], "PN-ALT");
-        assert_eq!(v.overrides["R5"]["Comment"], "1k");
-        assert_eq!(v.overrides.len(), 2);
+        assert_eq!(v.not_fitted().collect::<Vec<_>>(), ["C1", "R1"]);
+        assert_eq!(v.parts["C2"].fields["Manufacturer Part Number"], "PN-ALT");
+        assert_eq!(v.parts["R5"].fields["Comment"], "1k");
+        assert_eq!(v.parts.values().filter(|p| !p.fields.is_empty()).count(), 2);
         assert_eq!(p.alternate_parts, [("Pilot".to_owned(), "C2".to_owned())]);
         assert_eq!(p.parameters.len(), 1);
         assert_eq!(p.parameters["PRJ_DrawnBy"], "Ada");
@@ -710,8 +704,8 @@ mod tests {
         );
         assert_eq!(p.documents, ["Top.SchDoc", "Board.PcbDoc"]);
         assert_eq!(p.variants[0].name, "Lite");
-        assert!(p.variants[0].not_fitted.contains("R7"));
-        assert_eq!(p.variants[0].overrides["C1"]["Comment"], "22u");
+        assert!(p.variants[0].not_fitted().any(|d| d == "R7"));
+        assert_eq!(p.variants[0].parts["C1"].fields["Comment"], "22u");
     }
 
     #[test]
@@ -720,6 +714,6 @@ mod tests {
         let p = parse_prjpcb(&text);
         assert_eq!(p.documents.len(), 7);
         assert_eq!(p.variants.len(), 1);
-        assert!(p.variants[0].not_fitted.contains("CN3"));
+        assert!(p.variants[0].not_fitted().any(|d| d == "CN3"));
     }
 }

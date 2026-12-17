@@ -4,7 +4,7 @@ use std::io::{Cursor, Write as _};
 
 use ecad_model::board::{ModelSource, PadShape};
 use ecad_model::geometry::{Point, Size};
-use ecad_model::layer::Layer;
+use ecad_model::layer::{Layer, Side};
 
 const MIL: i64 = 25_400;
 
@@ -248,7 +248,6 @@ fn stack_colors_keep_black_and_distinguish_front_and_back() {
 #[test]
 fn partial_appearance_does_not_imply_a_finish_or_duplicate_a_stack_layer() {
     use ecad_model::geometry::Color;
-    use ecad_model::layer::Side;
     let b=read_stack(&[], b"|V9_STACK_LAYER0_LAYERID=196619|V9_STACK_LAYER1_LAYERID=1|V9_STACK_LAYER1_SURFACEFINISH=OSP|V9_STACK_LAYER2_LAYERID=65535|V9_STACK_LAYER2_SURFACE_FINISH=ENIG|3DCONFIGURATION=CFG3D.BOTSOLDERMASKCOLOR=197121`CFG3D.TOPSOLDERMASKCOLOR=invalid|");
     assert_eq!(b.finish, None);
     assert_eq!(b.stackup.len(), 3);
@@ -312,7 +311,11 @@ fn via_tenting_flags_are_independent_of_pad_settings() {
         block(&mut bytes, &via);
     }
     let b = read_stack(&[("Vias6", &bytes)], b"|SOLDERMASKEXPANSION=6mil|");
-    let sides: Vec<_> = b.vias.iter().map(|v| v.tented).collect();
+    let sides: Vec<_> = b
+        .vias
+        .iter()
+        .map(|v| [v.tented(Side::Top), v.tented(Side::Bottom)])
+        .collect();
     assert_eq!(
         sides,
         [[false, false], [true, false], [false, true], [true, true]]
@@ -607,11 +610,13 @@ fn a_body_projected_on_the_other_side_hangs_through_the_board() {
 #[test]
 fn pads_on_non_copper_layers_become_filled_artwork() {
     // AP6: Altium allows pads on any layer; off copper they are plain filled shapes.
-    use ecad_model::layer::Side;
     let pads = [stack(33, 0), stack(35, 0), stack(10, 0), stack(1, 0)].concat();
     let board = read_board(&[("Pads6", &pads)]);
     assert_eq!(board.pads.len(), 1, "only the top-copper pad stays a pad");
-    assert_eq!(board.pads[0].copper.from, Layer::TOP_COPPER);
+    assert_eq!(
+        board.pads[0].copper.map(|c| c.from),
+        Some(Layer::TOP_COPPER)
+    );
     let layers: Vec<_> = board.graphics.iter().map(|g| (g.layer, g.filled)).collect();
     assert_eq!(
         layers,

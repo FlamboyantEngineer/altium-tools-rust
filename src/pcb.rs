@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ecad_model::board::{
-    Board, BoardText, Component, ComponentId, Drill, Graphic, Model3d, ModelFormat, ModelSource,
-    NetId, NetInterner, Pad, PadCopper, PadKind, PadShape, TextRole, Track, Via, Zone,
+    Board, BoardText, Component, ComponentId, Drill, Graphic, KeepOut, Model3d, ModelFormat,
+    ModelSource, NetId, NetInterner, Pad, PadCopper, PadKind, PadShape, TextRole, Track, Via,
+    ViaMask, Zone,
 };
 use ecad_model::geometry::{
     Contour, Coord, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke, Text,
@@ -907,9 +908,10 @@ impl<'d> PcbReader<'d> {
                 outline,
                 fill: Vec::new(),
                 priority,
-                keepout: false,
+                keepout: None,
                 component: None,
                 name: (!name.is_empty()).then_some(name),
+                holes: Vec::new(),
             });
         }
         self.polygons.push(PolygonInfo {
@@ -1183,6 +1185,7 @@ impl<'d> PcbReader<'d> {
             } else {
                 self.board.graphics.push(Graphic {
                     clear: false,
+                    keepout: None,
                     layer,
                     shape: shape.clone(),
                     stroke: Stroke {
@@ -1210,13 +1213,21 @@ impl<'d> PcbReader<'d> {
             _ => LayerSpan::THROUGH,
         };
         let tented = via_tenting(b, flags1, drill, diameter);
+        let mask = tented.map(|t| {
+            if t {
+                ViaMask::Covered
+            } else {
+                ViaMask::Open { diameter }
+            }
+        });
         self.board.vias.push(Via {
             position,
             diameter,
             drill,
             span,
             net,
-            tented,
+            mask,
+            layer_diameters: Vec::new(),
         });
     }
 
@@ -1432,10 +1443,11 @@ impl<'d> PcbReader<'d> {
             shape: base.shape,
             size: base.size,
             layer_overrides,
-            copper,
+            copper: Some(copper),
             mask,
             paste,
             mask_margin,
+            paste_margin_ratio: None,
             paste_margin,
             drill,
             net,
@@ -1454,6 +1466,7 @@ impl<'d> PcbReader<'d> {
         for polygon in pad.placed_polygons(&face, 0) {
             self.board.graphics.push(Graphic {
                 clear: false,
+                keepout: None,
                 layer: copper.from,
                 shape: Shape::Polygon(polygon),
                 stroke: Stroke::default(),
@@ -1691,6 +1704,7 @@ impl<'d> PcbReader<'d> {
         for layer in self.layers_of(&placement) {
             self.board.graphics.push(Graphic {
                 clear: false,
+                keepout: None,
                 layer,
                 shape: Shape::Polygon(polygon.clone()),
                 stroke: Stroke::default(),
@@ -1736,6 +1750,7 @@ impl<'d> PcbReader<'d> {
                 }
                 self.board.graphics.push(Graphic {
                     clear: false,
+                    keepout: None,
                     layer: target,
                     shape: shape.clone(),
                     stroke: Stroke {
@@ -1759,9 +1774,10 @@ impl<'d> PcbReader<'d> {
                 outline: outline.clone(),
                 fill: Vec::new(),
                 priority: 0,
-                keepout: true,
+                keepout: Some(KeepOut::ALL),
                 component: head.component,
                 name: None,
+                holes: Vec::new(),
             });
         }
     }
@@ -1839,13 +1855,15 @@ impl<'d> PcbReader<'d> {
                     outline: poly.outline.clone(),
                     fill: vec![poly.clone()],
                     priority: 0,
-                    keepout: false,
+                    keepout: None,
                     component: head.component,
                     name: None,
+                    holes: Vec::new(),
                 });
             } else {
                 self.board.graphics.push(Graphic {
                     clear: false,
+                    keepout: None,
                     layer,
                     shape: Shape::Polygon(poly.clone()),
                     stroke: Stroke::default(),
