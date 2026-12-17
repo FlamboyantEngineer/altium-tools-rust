@@ -7,7 +7,7 @@ use i_overlay::float::single::SingleFloatOverlay;
 
 use super::{
     Board, Contour, Coord, Cursor, PcbReader, Point, Polygon, Props, StackEntry, StackMaterial,
-    float_vertices, shape_vertices,
+    float_vertices,
 };
 
 pub(super) struct Row {
@@ -170,11 +170,8 @@ impl PcbReader<'_> {
                 let snap = |v: i32| (f64::from(v) / 100.0).round() as Coord * 254;
                 Point::new(snap(x), snap(y)) - self.origin
             };
-            let outline = if props.bool("ISSHAPEBASED") {
-                shape_vertices(&mut c, &point)
-            } else {
-                float_vertices(&mut c, &point)
-            };
+            // `BoardRegions` always uses plain coordinate pairs, whatever `ISSHAPEBASED` says.
+            let outline = float_vertices(&mut c, &point);
             if outline.segments.len() < 3 || outline.signed_area().abs() < 1.0 {
                 continue;
             }

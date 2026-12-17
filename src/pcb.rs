@@ -195,7 +195,8 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         let mut c = Cursor::new(&data);
         let header = c.block();
         let skip = header.len() + 4;
-        r.read_primitives(&data[skip.min(data.len())..], Some(0), true);
+        // Library footprints store region and body vertices as plain coordinate pairs.
+        r.read_primitives(&data[skip.min(data.len())..], Some(0), false);
         r.finish_texts();
         design.footprints.push(r.board);
     }
@@ -1238,9 +1239,9 @@ impl<'d> PcbReader<'d> {
         let net = self.net(c.u16());
         let polygon = c.u16();
         let component = c.u16();
-        c.skip(4);
+        c.skip(5);
         let holes = c.u16();
-        c.skip(3);
+        c.skip(2);
         let props = Props::parse(c.block());
         (layer_b, flags2, net, polygon, component, holes, props, c)
     }
@@ -1255,6 +1256,7 @@ impl<'d> PcbReader<'d> {
         };
         let holes: Vec<Contour> = (0..holes)
             .map(|_| float_vertices(&mut c, &|x, y| self.pt(x, y)))
+            .filter(|h| h.segments.len() >= 3)
             .collect();
         let poly = Polygon { outline, holes };
         let kind = props.int("KIND").unwrap_or(0);
