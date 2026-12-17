@@ -116,7 +116,7 @@ fn fnv(text: &str) -> u64 {
 fn sample_models_are_unchanged() {
     let expected: [(&str, u64); 4] = [
         ("simple.PcbDoc", 0x1649_ba64_7dce_e20e),
-        ("Simple.PcbLib", 0xee4a_32b9_1bd0_fd6d),
+        ("Simple.PcbLib", 0x7fe4_684f_e96e_8aad),
         ("simple.SchDoc", 0x4204_5da1_cae6_f2b5),
         ("simple.SchLib", 0x8f69_b539_b2ad_5ba1),
     ];

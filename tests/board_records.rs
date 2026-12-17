@@ -578,3 +578,198 @@ fn via_tenting_follows_manual_expansions_from_the_hole_edge() {
         ]
     );
 }
+
+/// Options of a synthetic 252-byte text record.
+#[derive(Default)]
+struct TextRec {
+    truetype: bool,
+    inverted: bool,
+    inverted_rect: bool,
+    frame: bool,
+    rect: (i32, i32),
+    justification: u8,
+    valid: bool,
+    wide_index: u32,
+}
+
+fn text(t: &TextRec, pascal: &str) -> Vec<u8> {
+    let mut b = vec![0; 252];
+    b[0] = 33;
+    b[7..9].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    b[21..25].copy_from_slice(&600_000_i32.to_le_bytes());
+    b[36..40].copy_from_slice(&100_000_i32.to_le_bytes());
+    b[43] = u8::from(t.truetype);
+    b[110] = u8::from(t.inverted);
+    b[111..115].copy_from_slice(&20_000_i32.to_le_bytes());
+    b[115..119].copy_from_slice(&t.wide_index.to_le_bytes());
+    b[123] = u8::from(t.inverted_rect);
+    b[124..128].copy_from_slice(&(t.rect.0 * 10_000).to_le_bytes());
+    b[128..132].copy_from_slice(&(t.rect.1 * 10_000).to_le_bytes());
+    b[132] = t.justification;
+    b[230] = u8::from(t.frame);
+    b[240] = u8::from(t.valid);
+    let mut out = vec![5];
+    block(&mut out, &b);
+    let mut s = vec![u8::try_from(pascal.len()).unwrap()];
+    s.extend(pascal.as_bytes());
+    block(&mut out, &s);
+    out
+}
+
+#[test]
+fn wide_strings_are_read_from_the_binary_table() {
+    // AP9: `WideStrings6` holds index, byte length and UTF-16LE text.
+    let mut table = Vec::new();
+    for (index, s) in [(0_u32, "Ωμ 测试"), (1, "second")] {
+        let mut units: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        units.extend([0, 0]);
+        table.extend(index.to_le_bytes());
+        table.extend(u32::try_from(units.len()).unwrap().to_le_bytes());
+        table.extend(units);
+    }
+    let texts = [
+        text(&TextRec::default(), "??"),
+        text(
+            &TextRec {
+                wide_index: 1,
+                ..TextRec::default()
+            },
+            "x",
+        ),
+        text(
+            &TextRec {
+                wide_index: 7,
+                ..TextRec::default()
+            },
+            "pascal",
+        ),
+    ]
+    .concat();
+    let board = read_board(&[("WideStrings6", &table), ("Texts6", &texts)]);
+    let got: Vec<_> = board.texts.iter().map(|t| t.text.text.as_str()).collect();
+    assert_eq!(got, ["Ωμ 测试", "second", "pascal"]);
+}
+
+#[test]
+fn text_rectangle_justification_is_column_major_from_the_top() {
+    // AP10: 1 left-top, 2 left-centre, 3 left-bottom, … 7 right-top, 9 right-bottom.
+    use ecad_model::geometry::{HAlign, VAlign};
+    let rec = |justification, valid| TextRec {
+        truetype: true,
+        inverted: true,
+        inverted_rect: true,
+        rect: (200, 60),
+        justification,
+        valid,
+        ..TextRec::default()
+    };
+    let texts = [
+        text(&rec(3, true), "a"),
+        text(&rec(7, true), "b"),
+        text(&rec(2, true), "c"),
+        text(&rec(9, false), "d"),
+    ]
+    .concat();
+    let board = read_board(&[("Texts6", &texts)]);
+    let got: Vec<_> = board
+        .texts
+        .iter()
+        .map(|t| {
+            let f = t.frame.as_ref().unwrap();
+            (f.horizontal, f.vertical)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (HAlign::Left, VAlign::Bottom),
+            (HAlign::Right, VAlign::Top),
+            (HAlign::Left, VAlign::Middle),
+            (HAlign::Left, VAlign::Bottom),
+        ]
+    );
+    assert!(board.texts.iter().all(|t| t.knockout));
+}
+
+#[test]
+fn text_frames_hold_unstretched_text_at_their_justification() {
+    // AP11: a stroke text frame is not stretched to its rectangle and is not knocked out.
+    use ecad_model::geometry::{HAlign, VAlign};
+    let texts = [
+        text(
+            &TextRec {
+                frame: true,
+                rect: (400, 50),
+                justification: 5,
+                valid: true,
+                ..TextRec::default()
+            },
+            "framed",
+        ),
+        // An ordinary stroke text keeps its autosized box as the width to fill.
+        text(
+            &TextRec {
+                rect: (100, 30),
+                ..TextRec::default()
+            },
+            "plain",
+        ),
+        // Stroke text cannot be inverted in Altium.
+        text(
+            &TextRec {
+                inverted: true,
+                inverted_rect: true,
+                rect: (100, 30),
+                ..TextRec::default()
+            },
+            "stroke",
+        ),
+    ]
+    .concat();
+    let board = read_board(&[("Texts6", &texts)]);
+    let framed = &board.texts[0];
+    let f = framed.frame.as_ref().unwrap();
+    assert_eq!(f.size, ecad_model::geometry::Size::new(400 * MIL, 50 * MIL));
+    assert_eq!((f.horizontal, f.vertical), (HAlign::Center, VAlign::Middle));
+    assert_eq!(framed.text.style.fit_width, 0);
+    assert!(!framed.knockout);
+    let plain = &board.texts[1];
+    assert!(plain.frame.is_none());
+    assert_eq!(plain.text.style.fit_width, 100 * MIL - 2 * 10 * MIL);
+    assert!(!board.texts[2].knockout);
+    assert!(board.texts[2].frame.is_none());
+}
+
+#[test]
+fn empty_wide_strings_carry_no_bytes() {
+    // AP9: an empty entry stores length 2 and no text; the next entry follows at once.
+    let mut table = Vec::new();
+    for index in 0_u32..3 {
+        table.extend(index.to_le_bytes());
+        table.extend(2_u32.to_le_bytes());
+    }
+    let units: Vec<u8> = "ok\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    table.extend(3_u32.to_le_bytes());
+    table.extend(u32::try_from(units.len()).unwrap().to_le_bytes());
+    table.extend(units);
+    let texts = [
+        text(
+            &TextRec {
+                wide_index: 1,
+                ..TextRec::default()
+            },
+            "legacy",
+        ),
+        text(
+            &TextRec {
+                wide_index: 3,
+                ..TextRec::default()
+            },
+            "x",
+        ),
+    ]
+    .concat();
+    let board = read_board(&[("WideStrings6", &table), ("Texts6", &texts)]);
+    let got: Vec<_> = board.texts.iter().map(|t| t.text.text.as_str()).collect();
+    assert_eq!(got, ["legacy", "ok"]);
+}

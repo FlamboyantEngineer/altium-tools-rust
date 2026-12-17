@@ -95,7 +95,7 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     r.read_outline(&board_props);
 
     let read = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
-    r.wide_strings = wide_strings(&read("WideStrings6"));
+    r.wide_strings = wide_string_table(&read("WideStrings6"));
     for (i, p) in records(&read("Models")).into_iter().enumerate() {
         let compressed = cf.stream(&format!("/Models/{i}"));
         r.models
@@ -214,7 +214,29 @@ pub fn inflate(data: &[u8]) -> Option<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec_zlib(data).ok()
 }
 
-/// Reads `WideStrings6`: `|ENCODEDTEXT<n>=<utf-16 code units, comma separated>|`.
+/// Reads a PcbDoc `WideStrings6` stream: entries of `u32` index, `u32` byte length and that many
+/// bytes of UTF-16LE text ending in a NUL. An empty string has a length of 2 but no bytes at all.
+/// Reading stops at the first entry that does not fit.
+fn wide_string_table(data: &[u8]) -> HashMap<u32, String> {
+    let mut out = HashMap::new();
+    let mut c = Cursor::new(data);
+    while c.remaining() >= 8 {
+        let index = c.u32();
+        let len = c.u32() as usize;
+        if len <= 2 {
+            out.insert(index, String::new());
+            continue;
+        }
+        if len > c.remaining() {
+            break;
+        }
+        out.insert(index, utf16_z(c.bytes(len)));
+    }
+    out
+}
+
+/// Reads a PcbLib footprint's `WideStrings` stream:
+/// `|ENCODEDTEXT<n>=<utf-16 code units, comma separated>|`.
 fn wide_strings(data: &[u8]) -> HashMap<u32, String> {
     let mut out = HashMap::new();
     for p in records(data) {
@@ -1271,32 +1293,19 @@ impl<'d> PcbReader<'d> {
         let italic = c.u8() != 0;
         let font_name = utf16_z(c.bytes(64));
         c.seek(110);
-        let inverted = c.u8() != 0;
+        // Altium inverts TrueType text only.
+        let inverted = c.u8() != 0 && font_kind == 1;
         let inverted_border = units(i64::from(c.i32()));
         let wide_index = c.u32();
+        let frame = text_frame(b, inverted, inverted_border);
         // Since AD 19 each text also stores its autosized box; the glyphs are stretched to
-        // fill it, less the pen and any inverted border on both sides.
-        let box_width = if b.len() >= 128 {
+        // fill it, less the pen and any inverted border on both sides. A text frame is drawn by
+        // the user instead and holds the text at its justification, unstretched.
+        let box_width = if b.len() >= 128 && frame.is_none() {
             c.seek(124);
             units(i64::from(c.i32()))
         } else {
             0
-        };
-        let frame = if inverted && b.len() >= 133 && b[123] != 0 && box_width > 0 {
-            c.seek(128);
-            let box_height = units(i64::from(c.i32()));
-            // Altium uses the numeric keypad alignment layout (5 is centred).
-            let justification = c.u8().saturating_sub(1).min(8);
-            (box_height > 0).then_some(ecad_model::board::TextFrame {
-                size: ecad_model::geometry::Size::new(box_width, box_height),
-                border: inverted_border.max(0),
-                horizontal: [HAlign::Left, HAlign::Center, HAlign::Right]
-                    [usize::from(justification % 3)],
-                vertical: [VAlign::Bottom, VAlign::Middle, VAlign::Top]
-                    [usize::from(justification / 3)],
-            })
-        } else {
-            None
         };
         let v7 = (b.len() >= 230).then(|| {
             c.seek(226);
@@ -1661,6 +1670,47 @@ impl<'d> PcbReader<'d> {
         };
         self.board.components[component].models.push(model);
     }
+}
+
+/// The rectangle of an inverted-rectangle text or a text frame (multi-line text box).
+///
+/// Layout after the wide-string index: byte 123 inverted rectangle, `i32` 124/128 rectangle width
+/// and height, byte 132 justification (`ALTIUM_TEXT_POSITION`: 1 left-top, 2 left-centre,
+/// 3 left-bottom, 4 centre-top … 9 right-bottom), `i32` 133 text offset. Records of 240 bytes or
+/// more carry the frame flag at 230 and "border from the offset" at 231; older ones are frames
+/// when the rectangle has a size. From 252 bytes, byte 240 says whether the justification is
+/// valid; otherwise the text sits left-bottom.
+fn text_frame(b: &[u8], inverted: bool, margin: Coord) -> Option<ecad_model::board::TextFrame> {
+    if b.len() < 137 {
+        return None;
+    }
+    let mut c = Cursor::new(b);
+    c.seek(123);
+    let inverted_rect = c.u8() != 0 && inverted;
+    let width = units(i64::from(c.i32()));
+    let height = units(i64::from(c.i32()));
+    let justification = c.u8();
+    let offset = units(i64::from(c.i32()));
+    let (is_frame, offset_border) = if b.len() >= 240 {
+        (b[230] != 0, b[231] != 0)
+    } else {
+        (width != 0 && height != 0, false)
+    };
+    if !(inverted_rect || is_frame) || width <= 0 || height <= 0 {
+        return None;
+    }
+    let valid = b.len() >= 252 && b[240] != 0;
+    let j = if valid && (1..=9).contains(&justification) {
+        usize::from(justification - 1)
+    } else {
+        2 // left-bottom
+    };
+    Some(ecad_model::board::TextFrame {
+        size: Size::new(width, height),
+        border: if offset_border { offset } else { margin }.max(0),
+        horizontal: [HAlign::Left, HAlign::Center, HAlign::Right][j / 3],
+        vertical: [VAlign::Top, VAlign::Middle, VAlign::Bottom][j % 3],
+    })
 }
 
 /// Whether each side of a via is covered by solder mask.
