@@ -265,3 +265,134 @@ fn the_legacy_layer_chain_is_followed_without_stack_ids() {
     assert_eq!(layers, [Layer::Copper(1), Layer::Copper(2)]);
     assert_eq!(board.thickness, 44 * MIL);
 }
+
+/// Appends `extra` bytes to a record built by one of the helpers above and patches its length.
+fn extend_record(record: &[u8], len: usize, at: usize, value: &[u8]) -> Vec<u8> {
+    let mut body = record[5..].to_vec();
+    body.resize(len, 0);
+    body[at..at + value.len()].copy_from_slice(value);
+    let mut out = vec![record[0]];
+    block(&mut out, &body);
+    out
+}
+
+/// A fill record (type byte included) with corners in mil.
+fn fill(layer: u8, flags2: u8, a: (i32, i32), b: (i32, i32)) -> Vec<u8> {
+    let mut r = vec![0; 37];
+    r[0] = layer;
+    r[2] = flags2;
+    r[3..5].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    r[7..9].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    for (i, v) in [a.0, a.1, b.0, b.1].into_iter().enumerate() {
+        r[13 + 4 * i..17 + 4 * i].copy_from_slice(&(v * 10_000).to_le_bytes());
+    }
+    let mut out = vec![6];
+    block(&mut out, &r);
+    out
+}
+
+#[test]
+fn mechanical_layers_above_16_use_the_v7_layer_id() {
+    // AP4: the legacy byte saturates at 72 (Mechanical 16); the V7 id names the real layer.
+    let v7 = |n: u32| (0x0102_0000 + n).to_le_bytes();
+    let tracks = [
+        extend_record(&track(72, (0, 0), (10, 0)), 45, 41, &v7(17)),
+        extend_record(&track(72, (0, 0), (10, 0)), 45, 41, &v7(16)),
+        track(72, (0, 0), (10, 0)),
+    ]
+    .concat();
+    let fills = extend_record(&fill(72, 0, (0, 0), (5, 5)), 46, 42, &v7(23));
+    let board = read_board(&[("Tracks6", &tracks), ("Fills6", &fills)]);
+    let layers: Vec<_> = board.graphics.iter().map(|g| g.layer).collect();
+    assert_eq!(
+        layers,
+        [
+            Layer::Mechanical(17),
+            Layer::Mechanical(16),
+            Layer::Mechanical(16),
+            Layer::Mechanical(23)
+        ]
+    );
+}
+
+#[test]
+fn keep_out_areas_become_keep_out_zones_on_their_own_layer() {
+    // AP16 / CONTRACT D9: closed keep-out areas are zones on the restricted layer(s).
+    let fills = [
+        fill(1, 2, (0, 0), (10, 10)),
+        fill(74, 2, (20, 0), (30, 10)),
+        fill(56, 0, (40, 0), (50, 10)),
+    ]
+    .concat();
+    let regions = {
+        let mut r = plain_region(32, "|KIND=0|", &square(0.0, 20.0, 10.0), &[]);
+        r[5 + 2] = 2;
+        r
+    };
+    let tracks = {
+        let mut t = track(1, (0, 0), (10, 0));
+        t[5 + 2] = 2;
+        t
+    };
+    let board = read_board(&[
+        ("Fills6", &fills),
+        ("Regions6", &regions),
+        ("Tracks6", &tracks),
+    ]);
+    let zones: Vec<_> = board
+        .zones
+        .iter()
+        .map(|z| (z.layer, z.keepout, z.fill.len()))
+        .collect();
+    assert_eq!(
+        zones,
+        [
+            (Layer::TOP_COPPER, true, 0),
+            (Layer::TOP_COPPER, true, 0),
+            (Layer::BOTTOM_COPPER, true, 0),
+            (Layer::BOTTOM_COPPER, true, 0),
+        ]
+    );
+    assert_eq!(board.zones[0].outline.bbox().width(), 10 * MIL);
+    // Artwork drawn on the Keep-Out layer and keep-out lines stay artwork there.
+    let art: Vec<_> = board.graphics.iter().map(|g| (g.layer, g.filled)).collect();
+    assert_eq!(art, [(Layer::KeepOut, false), (Layer::KeepOut, true)]);
+}
+
+#[test]
+fn unmapped_layers_are_reported_once_per_kind_and_multi_layer_copies_to_copper() {
+    // AP17: a 2-layer board has no Mid-Layer 4 (byte 5).
+    let tracks = [
+        track(5, (0, 0), (10, 0)),
+        track(5, (0, 0), (0, 10)),
+        track(6, (0, 0), (0, 10)),
+        track(74, (0, 0), (5, 5)),
+    ]
+    .concat();
+    let fills = fill(5, 0, (0, 0), (5, 5));
+    let design = read_doc(
+        &[("Tracks6", &tracks), ("Fills6", &fills)],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let codes: Vec<_> = design
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.as_str(), d.message.as_str()))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            (
+                "altium.pcb.unmapped-layer",
+                "1 fill(s) skipped: layer 5 not in the board's layer stack"
+            ),
+            (
+                "altium.pcb.unmapped-layer",
+                "3 track(s) skipped: layer 5, 6 not in the board's layer stack"
+            ),
+        ]
+    );
+    let board = design.board.unwrap();
+    let layers: Vec<_> = board.tracks.iter().map(|t| t.layer).collect();
+    assert_eq!(layers, [Layer::TOP_COPPER, Layer::BOTTOM_COPPER]);
+}

@@ -23,7 +23,7 @@ use ecad_model::{Design, Diagnostic, SourceFormat};
 use crate::Error;
 use crate::binary::{Cursor, utf16_z};
 use crate::compound::Compound;
-use crate::props::{Props, parse_length, records};
+use crate::props::{Props, records};
 
 mod appearance;
 mod palette;
@@ -132,6 +132,7 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     }
     r.finish_texts();
     r.read_stack_regions(&board_props, &read("BoardRegions"));
+    r.report_dropped();
     design.board = Some(r.board);
     Ok(design)
 }
@@ -198,6 +199,7 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         // Library footprints store region and body vertices as plain coordinate pairs.
         r.read_primitives(&data[skip.min(data.len())..], Some(0), false);
         r.finish_texts();
+        r.report_dropped();
         design.footprints.push(r.board);
     }
     Ok(design)
@@ -226,6 +228,32 @@ fn wide_strings(data: &[u8]) -> HashMap<u32, String> {
     out
 }
 
+/// The head shared by every binary primitive record: layer byte, two flag bytes, net, polygon
+/// and component indices (9 bytes).
+struct Head {
+    layer: u8,
+    flags1: u8,
+    flags2: u8,
+    net: Option<NetId>,
+    polygon: u16,
+    component: Option<ComponentId>,
+}
+
+impl Head {
+    /// Altium marks keep-out primitives with `flags2 == 2`.
+    fn keepout(&self) -> bool {
+        self.flags2 == 2
+    }
+}
+
+/// Where a primitive goes once its layer is resolved.
+enum Placement {
+    /// One model layer.
+    One(Layer),
+    /// Altium's Multi-Layer: every copper layer.
+    AllCopper,
+}
+
 struct PolygonInfo {
     layer: Option<Layer>,
     zone: usize,
@@ -244,6 +272,8 @@ struct PcbReader<'d> {
     component_props: Vec<Props>,
     polygons: Vec<PolygonInfo>,
     texts_by_component: Vec<(usize, ComponentId, TextRole)>,
+    /// Primitives skipped because their layer has no model layer: kind → (count, layer ids).
+    dropped: std::collections::BTreeMap<&'static str, (usize, std::collections::BTreeSet<u32>)>,
     diagnostics: &'d mut Vec<Diagnostic>,
 }
 
@@ -282,6 +312,7 @@ impl<'d> PcbReader<'d> {
             component_props: Vec::new(),
             polygons: Vec::new(),
             texts_by_component: Vec::new(),
+            dropped: std::collections::BTreeMap::new(),
             diagnostics,
         };
         r.read_stack(p);
@@ -381,7 +412,7 @@ impl<'d> PcbReader<'d> {
             indices.push((i, id, substance.to_owned()));
         }
         if copper.len() < 2 {
-            self.legacy_chain(p, &mut copper, &mut stack, &mut indices);
+            Self::legacy_chain(p, &mut copper, &mut stack, &mut indices);
         }
         if copper.len() >= 2 {
             let n = copper.len();
@@ -504,7 +535,6 @@ impl<'d> PcbReader<'d> {
     /// dielectric recorded on it (`DIELHEIGHT`), except the last.
     #[allow(clippy::type_complexity)]
     fn legacy_chain(
-        &self,
         p: &Props,
         copper: &mut Vec<(u8, bool)>,
         stack: &mut Vec<(StackMaterial, Option<u8>, String, Coord)>,
@@ -685,6 +715,75 @@ impl<'d> PcbReader<'d> {
         });
     }
 
+    /// Reads the 9-byte primitive head at the cursor.
+    fn head(&self, c: &mut Cursor<'_>, fixed: Option<ComponentId>) -> Head {
+        let (layer, flags1, flags2) = (c.u8(), c.u8(), c.u8());
+        let net = self.net(c.u16());
+        let polygon = c.u16();
+        let component = self.component(c.u16(), fixed);
+        Head {
+            layer,
+            flags1,
+            flags2,
+            net,
+            polygon,
+            component,
+        }
+    }
+
+    /// Maps a primitive's layer: the V7 id when it names a mechanical layer above 16 (the legacy
+    /// byte saturates at Mechanical 16 for those), otherwise the legacy byte. `None` records the
+    /// primitive as dropped under `kind`.
+    fn place(&mut self, kind: &'static str, byte: u8, v7: Option<u32>) -> Option<Placement> {
+        const V7_MECHANICAL: u32 = 0x0102_0000;
+        if let Some(v7) = v7.filter(|v| (V7_MECHANICAL + 17..=V7_MECHANICAL + 0xFFFF).contains(v)) {
+            let placed = u8::try_from(v7 - V7_MECHANICAL).ok().map(|n| {
+                Placement::One(self.mech.get(&n).copied().unwrap_or(Layer::Mechanical(n)))
+            });
+            if placed.is_none() {
+                self.drop_on(kind, v7);
+            }
+            return placed;
+        }
+        if byte == legacy::MULTI_LAYER {
+            return Some(Placement::AllCopper);
+        }
+        let placed = self.layer(byte).map(Placement::One);
+        if placed.is_none() {
+            self.drop_on(kind, u32::from(byte));
+        }
+        placed
+    }
+
+    /// Counts a primitive skipped because its layer cannot be mapped.
+    fn drop_on(&mut self, kind: &'static str, layer: u32) {
+        let entry = self.dropped.entry(kind).or_default();
+        entry.0 += 1;
+        entry.1.insert(layer);
+    }
+
+    /// Emits one diagnostic per kind of skipped primitive.
+    fn report_dropped(&mut self) {
+        for (kind, (count, layers)) in std::mem::take(&mut self.dropped) {
+            let layers: Vec<String> = layers.iter().map(u32::to_string).collect();
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.pcb.unmapped-layer",
+                format!(
+                    "{count} {kind}(s) skipped: layer {} not in the board's layer stack",
+                    layers.join(", ")
+                ),
+            ));
+        }
+    }
+
+    /// The model layers a placement covers.
+    fn layers_of(&self, placement: &Placement) -> Vec<Layer> {
+        match placement {
+            Placement::One(layer) => vec![*layer],
+            Placement::AllCopper => self.board.copper_layers(),
+        }
+    }
+
     fn net(&self, n: u16) -> Option<NetId> {
         (n != 0xFFFF && usize::from(n) < self.board.nets.len()).then_some(usize::from(n))
     }
@@ -765,15 +864,16 @@ impl<'d> PcbReader<'d> {
 
     fn arc(&mut self, b: &[u8], fixed: Option<ComponentId>) {
         let mut c = Cursor::new(b);
-        let (layer_b, _flags1, flags2) = (c.u8(), c.u8(), c.u8());
-        let net = self.net(c.u16());
-        c.skip(2);
-        let component = self.component(c.u16(), fixed);
+        let head = self.head(&mut c, fixed);
         c.skip(4);
         let (x, y) = (c.i32(), c.i32());
         let radius = units(i64::from(c.i32()));
         let (sa, ea) = (c.f64(), c.f64());
         let width = units(i64::from(c.i32()));
+        let v7 = (b.len() >= 56).then(|| {
+            c.seek(52);
+            c.u32()
+        });
         let center = self.pt(x, y);
         let mut sweep = normalize_degrees(ea - sa);
         if sweep == 0.0 {
@@ -789,75 +889,71 @@ impl<'d> PcbReader<'d> {
                 sweep,
             }
         };
-        self.line_like(layer_b, flags2, shape, width, net, component);
+        self.line_like("arc", &head, v7, &shape, width);
     }
 
     fn track(&mut self, b: &[u8], fixed: Option<ComponentId>) {
         let mut c = Cursor::new(b);
-        let (layer_b, _flags1, flags2) = (c.u8(), c.u8(), c.u8());
-        let net = self.net(c.u16());
-        c.skip(2);
-        let component = self.component(c.u16(), fixed);
+        let head = self.head(&mut c, fixed);
         c.skip(4);
         let start = self.pt(c.i32(), c.i32());
         let end = self.pt(c.i32(), c.i32());
         let width = units(i64::from(c.i32()));
-        self.line_like(
-            layer_b,
-            flags2,
-            Shape::Line { start, end },
-            width,
-            net,
-            component,
-        );
+        let v7 = (b.len() >= 45).then(|| {
+            c.seek(41);
+            c.u32()
+        });
+        self.line_like("track", &head, v7, &Shape::Line { start, end }, width);
     }
 
+    /// Stores a track or arc. Keep-out lines have no model equivalent on their own layer (a
+    /// keep-out zone needs a closed area), so they stay artwork on [`Layer::KeepOut`].
     fn line_like(
         &mut self,
-        layer_b: u8,
-        flags2: u8,
-        shape: Shape,
+        kind: &'static str,
+        head: &Head,
+        v7: Option<u32>,
+        shape: &Shape,
         width: Coord,
-        net: Option<NetId>,
-        component: Option<ComponentId>,
     ) {
-        let keepout = flags2 == 2;
-        let Some(layer) = (if keepout {
-            Some(Layer::KeepOut)
+        let layers = if head.keepout() {
+            vec![Layer::KeepOut]
         } else {
-            self.layer(layer_b)
-        }) else {
-            return;
+            let Some(placement) = self.place(kind, head.layer, v7) else {
+                return;
+            };
+            self.layers_of(&placement)
         };
-        if layer.is_copper() && !matches!(shape, Shape::Circle { .. }) {
-            self.board.tracks.push(Track {
-                layer,
-                width,
-                shape,
-                net,
-                component,
-            });
-        } else {
-            self.board.graphics.push(Graphic {
-                clear: false,
-                layer,
-                shape,
-                stroke: Stroke {
+        for layer in layers {
+            if layer.is_copper() && !matches!(shape, Shape::Circle { .. }) {
+                self.board.tracks.push(Track {
+                    layer,
                     width,
-                    ..Stroke::default()
-                },
-                filled: false,
-                component,
-                net,
-            });
+                    shape: shape.clone(),
+                    net: head.net,
+                    component: head.component,
+                });
+            } else {
+                self.board.graphics.push(Graphic {
+                    clear: false,
+                    layer,
+                    shape: shape.clone(),
+                    stroke: Stroke {
+                        width,
+                        ..Stroke::default()
+                    },
+                    filled: false,
+                    component: head.component,
+                    net: head.net,
+                });
+            }
         }
     }
 
     fn via(&mut self, b: &[u8]) {
         let mut c = Cursor::new(b);
-        let (_layer_b, flags1, _flags2) = (c.u8(), c.u8(), c.u8());
-        let net = self.net(c.u16());
-        c.skip(8);
+        let Head { flags1, net, .. } = self.head(&mut c, None);
+        c.skip(4);
         let position = self.pt(c.i32(), c.i32());
         let diameter = units(i64::from(c.i32()));
         let drill = units(i64::from(c.i32()));
@@ -879,11 +975,13 @@ impl<'d> PcbReader<'d> {
     fn pad(&mut self, blocks: &[&[u8]], fixed: Option<ComponentId>) {
         let number = Cursor::new(blocks[0]).pascal_string();
         let mut c = Cursor::new(blocks[4]);
-        let layer_b = c.u8();
-        let (flags1, _flags2) = (c.u8(), c.u8());
-        let net = self.net(c.u16());
-        c.skip(2);
-        let component = self.component(c.u16(), fixed);
+        let Head {
+            layer: layer_b,
+            flags1,
+            net,
+            component,
+            ..
+        } = self.head(&mut c, fixed);
         c.skip(4);
         let position = self.pt(c.i32(), c.i32());
         let mut size_of = || Size::new(units(i64::from(c.i32())), units(i64::from(c.i32())));
@@ -1083,10 +1181,11 @@ impl<'d> PcbReader<'d> {
 
     fn text(&mut self, b: &[u8], s: &[u8], fixed: Option<ComponentId>) {
         let mut c = Cursor::new(b);
-        let layer_b = c.u8();
-        let (_flags1, _flags2) = (c.u8(), c.u8());
-        c.skip(4);
-        let component = self.component(c.u16(), fixed);
+        let Head {
+            layer: layer_b,
+            component,
+            ..
+        } = self.head(&mut c, fixed);
         c.skip(4);
         let position = self.pt(c.i32(), c.i32());
         let height = units(i64::from(c.i32()));
@@ -1129,7 +1228,12 @@ impl<'d> PcbReader<'d> {
         } else {
             None
         };
-        let Some(layer) = self.layer(layer_b) else {
+        let v7 = (b.len() >= 230).then(|| {
+            c.seek(226);
+            c.u32()
+        });
+        // Multi-Layer text has no single layer to draw on.
+        let Some(Placement::One(layer)) = self.place("text", layer_b, v7) else {
             return;
         };
         let mut content = self
@@ -1256,20 +1360,18 @@ impl<'d> PcbReader<'d> {
 
     fn fill(&mut self, b: &[u8], fixed: Option<ComponentId>) {
         let mut c = Cursor::new(b);
-        let (layer_b, _flags1, flags2) = (c.u8(), c.u8(), c.u8());
-        let net = self.net(c.u16());
-        c.skip(2);
-        let component = self.component(c.u16(), fixed);
+        let head = self.head(&mut c, fixed);
         c.skip(4);
         let a = self.pt(c.i32(), c.i32());
         let b2 = self.pt(c.i32(), c.i32());
         let rotation = c.f64();
-        let layer = if flags2 == 2 {
-            Some(Layer::KeepOut)
-        } else {
-            self.layer(layer_b)
+        let v7 = (b.len() >= 46).then(|| {
+            c.seek(42);
+            c.u32()
+        });
+        let Some(placement) = self.place("fill", head.layer, v7) else {
+            return;
         };
-        let Some(layer) = layer else { return };
         let center = Point::new(i64::midpoint(a.x, b2.x), i64::midpoint(a.y, b2.y));
         let corners: Vec<Point> = [
             Point::new(a.x.min(b2.x), a.y.min(b2.y)),
@@ -1280,15 +1382,38 @@ impl<'d> PcbReader<'d> {
         .iter()
         .map(|p| p.rotated(center, rotation))
         .collect();
-        self.board.graphics.push(Graphic {
-            clear: false,
-            layer,
-            shape: Shape::Polygon(Polygon::simple(Contour::from_points(&corners))),
-            stroke: Stroke::default(),
-            filled: true,
-            component,
-            net,
-        });
+        let polygon = Polygon::simple(Contour::from_points(&corners));
+        if head.keepout() {
+            self.keepout_zones(&head, &placement, &polygon.outline);
+            return;
+        }
+        for layer in self.layers_of(&placement) {
+            self.board.graphics.push(Graphic {
+                clear: false,
+                layer,
+                shape: Shape::Polygon(polygon.clone()),
+                stroke: Stroke::default(),
+                filled: true,
+                component: head.component,
+                net: head.net,
+            });
+        }
+    }
+
+    /// A closed keep-out area becomes a keep-out zone on each layer it restricts.
+    fn keepout_zones(&mut self, head: &Head, placement: &Placement, outline: &Contour) {
+        for layer in self.layers_of(placement) {
+            self.board.zones.push(Zone {
+                layer,
+                net: None,
+                outline: outline.clone(),
+                fill: Vec::new(),
+                priority: 0,
+                keepout: true,
+                component: head.component,
+                name: None,
+            });
+        }
     }
 
     /// Reads the common head of region and body records: layer, net, polygon, component, holes
@@ -1296,23 +1421,19 @@ impl<'d> PcbReader<'d> {
     fn region_head<'b>(
         &self,
         b: &'b [u8],
-    ) -> (u8, u8, Option<NetId>, u16, u16, u16, Props, Cursor<'b>) {
+        fixed: Option<ComponentId>,
+    ) -> (Head, u16, Props, Cursor<'b>) {
         let mut c = Cursor::new(b);
-        let layer_b = c.u8();
-        let (_flags1, flags2) = (c.u8(), c.u8());
-        let net = self.net(c.u16());
-        let polygon = c.u16();
-        let component = c.u16();
+        let head = self.head(&mut c, fixed);
         c.skip(5);
         let holes = c.u16();
         c.skip(2);
         let props = Props::parse(c.block());
-        (layer_b, flags2, net, polygon, component, holes, props, c)
+        (head, holes, props, c)
     }
 
     fn region(&mut self, b: &[u8], fixed: Option<ComponentId>, shape_based: bool) {
-        let (layer_b, flags2, net, polygon, component, holes, props, mut c) = self.region_head(b);
-        let component = self.component(component, fixed);
+        let (head, holes, props, mut c) = self.region_head(b, fixed);
         let outline = if shape_based {
             shape_vertices(&mut c, &|x, y| self.pt(x, y))
         } else {
@@ -1332,49 +1453,56 @@ impl<'d> PcbReader<'d> {
             // Polygon cut-outs, dashed outlines and cavities are design aids, not copper.
             return;
         }
-        let keepout = flags2 == 2;
-        let layer = if keepout {
-            Some(Layer::KeepOut)
-        } else {
-            self.layer(layer_b)
+        let placement = match props
+            .get("V7_LAYER")
+            .and_then(|name| self.layer_by_name(name))
+        {
+            Some(layer @ Layer::Mechanical(n)) if n > 16 => Some(Placement::One(layer)),
+            _ => self.place("region", head.layer, None),
         };
-        let Some(layer) = layer else { return };
-        if polygon != 0xFFFF
-            && let Some(info) = self.polygons.get(usize::from(polygon))
+        let Some(placement) = placement else { return };
+        if head.keepout() {
+            self.keepout_zones(&head, &placement, &poly.outline);
+            return;
+        }
+        if let Placement::One(layer) = placement
+            && head.polygon != 0xFFFF
+            && let Some(info) = self.polygons.get(usize::from(head.polygon))
             && info.zone != usize::MAX
             && info.layer == Some(layer)
         {
             self.board.zones[info.zone].fill.push(poly);
             return;
         }
-        if layer.is_copper() {
-            self.board.zones.push(Zone {
-                layer,
-                net,
-                outline: poly.outline.clone(),
-                fill: vec![poly],
-                priority: 0,
-                keepout: false,
-                component,
-                name: None,
-            });
-        } else {
-            self.board.graphics.push(Graphic {
-                clear: false,
-                layer,
-                shape: Shape::Polygon(poly),
-                stroke: Stroke::default(),
-                filled: true,
-                component,
-                net,
-            });
+        for layer in self.layers_of(&placement) {
+            if layer.is_copper() {
+                self.board.zones.push(Zone {
+                    layer,
+                    net: head.net,
+                    outline: poly.outline.clone(),
+                    fill: vec![poly.clone()],
+                    priority: 0,
+                    keepout: false,
+                    component: head.component,
+                    name: None,
+                });
+            } else {
+                self.board.graphics.push(Graphic {
+                    clear: false,
+                    layer,
+                    shape: Shape::Polygon(poly.clone()),
+                    stroke: Stroke::default(),
+                    filled: true,
+                    component: head.component,
+                    net: head.net,
+                });
+            }
         }
     }
 
     fn body(&mut self, b: &[u8], fixed: Option<ComponentId>, shape_based: bool) {
-        let (_layer_b, _flags2, _net, _polygon, component, _holes, props, mut c) =
-            self.region_head(b);
-        let Some(component) = self.component(component, fixed) else {
+        let (head, _holes, props, mut c) = self.region_head(b, fixed);
+        let Some(component) = head.component else {
             return;
         };
         let outline = if shape_based {
@@ -1573,11 +1701,6 @@ fn shape_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Contour
         verts.push((v, round.then_some((center, radius, sa, ea))));
     }
     build_contour(&verts)
-}
-
-#[allow(dead_code)]
-fn length_or(p: &Props, key: &str, default: Coord) -> Coord {
-    p.get(key).and_then(parse_length).unwrap_or(default)
 }
 
 #[cfg(test)]

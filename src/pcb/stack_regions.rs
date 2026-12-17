@@ -155,7 +155,7 @@ impl PcbReader<'_> {
             if kind != super::kind::REGION || block.len() < 26 {
                 continue;
             }
-            let (_, _, _, _, _, holes, props, mut c) = self.region_head(block);
+            let (_, holes, props, mut c) = self.region_head(block, None);
             if !props.str("OBJECTKIND").eq_ignore_ascii_case("BoardRegion") {
                 continue;
             }
