@@ -214,9 +214,13 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     Ok(design)
 }
 
-/// Inflates a zlib stream, as used for embedded 3D models and images.
+/// Largest inflated size accepted for one embedded file (256 MiB).
+const MAX_INFLATED: usize = 256 << 20;
+
+/// Inflates a zlib stream, as used for embedded 3D models and images. Streams that would inflate
+/// past 256 MiB are refused.
 pub fn inflate(data: &[u8]) -> Option<Vec<u8>> {
-    miniz_oxide::inflate::decompress_to_vec_zlib(data).ok()
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, MAX_INFLATED).ok()
 }
 
 /// Reads a PcbDoc `WideStrings6` stream: entries of `u32` index, `u32` byte length and that many
