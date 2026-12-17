@@ -13,7 +13,8 @@ use ecad_model::geometry::{
 };
 use ecad_model::schematic::{
     Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, PageFrame, Pin, PinDecoration,
-    PinElectrical, SchGraphic, SchImage, SchSymbol, Schematic, Sheet, SheetSymbol, Wire,
+    PinElectrical, SchArea, SchAreaKind, SchGraphic, SchHyperlink, SchImage, SchSymbol, Schematic,
+    Sheet, SheetSymbol, Wire,
 };
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
@@ -23,6 +24,7 @@ use crate::compound::Compound;
 use crate::props::{Props, snap_nm};
 
 mod artwork;
+mod directives;
 
 /// Nanometres in one schematic unit (10 mil).
 const NM_PER_UNIT: f64 = 254_000.0;
@@ -68,10 +70,13 @@ mod rec {
     pub const MAP_DEFINER: i64 = 47;
     pub const IMPL_PARAMS: i64 = 48;
     pub const NOTE: i64 = 209;
+    pub const COMPILE_MASK: i64 = 211;
     pub const HARNESS_CONNECTOR: i64 = 215;
     pub const HARNESS_ENTRY: i64 = 216;
     pub const HARNESS_TYPE: i64 = 217;
     pub const SIGNAL_HARNESS: i64 = 218;
+    pub const BLANKET: i64 = 225;
+    pub const HYPERLINK: i64 = 226;
 
     /// Drawing primitives that [`super::graphic`] converts.
     pub const DRAWINGS: [i64; 10] = [
@@ -107,12 +112,7 @@ mod rec {
     /// A readable name for a record kind the reader does not draw.
     pub fn name(kind: i64) -> &'static str {
         match kind {
-            IEEE_SYMBOL => "IEEE symbol",
-            NO_ERC => "specific No-ERC directive",
-            PARAMETER_SET => "parameter set directive",
-            211 => "compile mask",
-            225 => "blanket",
-            226 => "hyperlink",
+            IEEE_SYMBOL => "IEEE symbol without a drawn shape",
             PIN => "pin without a component",
             DESIGNATOR => "designator without a component",
             SHEET_ENTRY | SHEET_NAME | SHEET_FILE_NAME => {
@@ -309,7 +309,6 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         .stream("/Storage")
         .map(|s| storage(&s))
         .unwrap_or_default();
-    let mut library_images = 0;
     let storages = cf.root_storages();
     for name in storages {
         let Some(data) = cf.stream(&format!("/{name}/Data")) else {
@@ -351,22 +350,14 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         reader.part_override = Some(1);
         reader.read_fonts(&header);
         let mut sheet = reader.read_sheet();
-        library_images += sheet.images.len();
         if let Some(mut sym) = sheet.symbols.pop() {
             if sym.lib_id.is_empty() {
                 sym.lib_id.clone_from(&name);
             }
             sym.graphics.append(&mut sheet.graphics);
+            sym.images.append(&mut sheet.images);
             design.symbols.push(sym);
         }
-    }
-    if library_images > 0 {
-        design.diagnostics.push(Diagnostic::warning(
-            "altium.sch.unsupported-record",
-            format!(
-                "{library_images} image(s) in library symbols not shown (a model symbol has no images)"
-            ),
-        ));
     }
     Ok(design)
 }
@@ -881,13 +872,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     if let Some(&slot) = component_slot.get(&ci)
                         && self.visible_in_part(p, &self.records[ci])
                     {
-                        // Images and frames are in sheet coordinates like all symbol content;
-                        // the model has no symbol image, so images join the sheet's.
-                        if kind == rec::IMAGE {
-                            self.image(&mut sheet, p);
-                        } else {
-                            self.add_symbol_child(&mut sheet.symbols[slot], kind, p);
-                        }
+                        self.add_symbol_child(&mut sheet.symbols[slot], kind, p);
                     }
                     continue;
                 }
@@ -945,7 +930,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     if on("ISACTIVE") && on("SUPPRESSALL") {
                         sheet.no_connects.push(pt(p, "LOCATION"));
                     } else {
-                        *self.dropped.entry(kind).or_default() += 1;
+                        sheet.labels.push(self.no_erc_directive(p));
                     }
                 }
                 rec::NET_LABEL => {
@@ -972,7 +957,21 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     sheet.graphics.extend(frame);
                     sheet.texts.push(text);
                 }
-                rec::IMAGE => self.image(&mut sheet, p),
+                rec::IMAGE => sheet.images.extend(self.image(p)),
+                rec::PARAMETER_SET => {
+                    let (label, shown) = self.parameter_set(i, p);
+                    sheet.labels.push(label);
+                    sheet.texts.extend(shown);
+                }
+                rec::COMPILE_MASK | rec::BLANKET => sheet.areas.push(self.area(i, kind, p)),
+                rec::HYPERLINK => sheet.hyperlinks.push(SchHyperlink {
+                    text: self.text(p, artwork::multiline(p.str("TEXT")), pt(p, "LOCATION")),
+                    url: p.str("URL").to_owned(),
+                }),
+                rec::IEEE_SYMBOL => match directives::ieee_symbol(p) {
+                    Some(g) => sheet.graphics.extend(g),
+                    None => *self.dropped.entry(kind).or_default() += 1,
+                },
                 rec::PARAMETER => {
                     if self.owner(i).is_none() {
                         sheet
@@ -1101,6 +1100,12 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 sym.fields.push(Field { name, text, role });
             }
             rec::IMPLEMENTATION => implementation(sym, p),
+            // Images inside a symbol are in sheet coordinates like all symbol content.
+            rec::IMAGE => sym.images.extend(self.image(p)),
+            rec::IEEE_SYMBOL => match directives::ieee_symbol(p) {
+                Some(g) => sym.graphics.extend(g),
+                None => *self.dropped.entry(kind).or_default() += 1,
+            },
             rec::LABEL => {
                 let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
                 if t.visible {
@@ -1476,7 +1481,128 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         (frame, t)
     }
 
-    fn image(&mut self, sheet: &mut Sheet, p: &Props) {
+    /// A parameter-set directive (record 43): a [`LabelKind::Directive`] label named by `NAME`,
+    /// with the parameters it owns, by name, and its flag. Parameters it shows (not hidden)
+    /// are returned as sheet texts, `Name=Value` when `SHOWNAME` is set.
+    fn parameter_set(&self, i: usize, p: &Props) -> (NetLabel, Vec<Text>) {
+        let mut parameters = BTreeMap::new();
+        let mut shown = Vec::new();
+        for &c in &self.children[i] {
+            let child = &self.records[c];
+            if self.kind(c) != rec::PARAMETER {
+                continue;
+            }
+            let (name, value) = (child.str("NAME"), child.str("TEXT"));
+            parameters.insert(name.to_owned(), value.to_owned());
+            if !child.bool("ISHIDDEN") && !value.is_empty() {
+                let content = if child.bool("SHOWNAME") {
+                    format!("{name}={value}")
+                } else {
+                    value.to_owned()
+                };
+                shown.push(self.text(child, content, pt(child, "LOCATION")));
+            }
+        }
+        let mut text = self.text(p, p.str("NAME").to_owned(), pt(p, "LOCATION"));
+        text.visible = false;
+        let label = NetLabel {
+            kind: LabelKind::Directive,
+            shape: LabelShape::None,
+            text,
+            graphics: directives::parameter_set_flag(p),
+            length: None,
+            parameters,
+        };
+        (label, shown)
+    }
+
+    /// A specific (or inactive) No-ERC mark: a [`LabelKind::Directive`] whose `NoErc`
+    /// parameter holds the suppressed error kinds as written (`ErrorKindSetToSuppress`; `All`
+    /// when it suppresses everything), with `ConnectionPairsToSuppress` when present and
+    /// `IsActive` = `F` when the mark is switched off.
+    fn no_erc_directive(&self, p: &Props) -> NetLabel {
+        let mut parameters = BTreeMap::new();
+        let suppress_all = !p.has("SUPPRESSALL") || p.bool("SUPPRESSALL");
+        parameters.insert(
+            "NoErc".to_owned(),
+            if suppress_all {
+                "All".to_owned()
+            } else {
+                p.str("ERRORKINDSETTOSUPPRESS").to_owned()
+            },
+        );
+        if let Some(pairs) = p.get("CONNECTIONPAIRSTOSUPPRESS").filter(|v| !v.is_empty()) {
+            parameters.insert("ConnectionPairsToSuppress".to_owned(), pairs.to_owned());
+        }
+        if p.has("ISACTIVE") && !p.bool("ISACTIVE") {
+            parameters.insert("IsActive".to_owned(), "F".to_owned());
+        }
+        let mut text = self.text(p, "No ERC".to_owned(), pt(p, "LOCATION"));
+        text.visible = false;
+        NetLabel {
+            kind: LabelKind::Directive,
+            shape: LabelShape::None,
+            text,
+            graphics: directives::no_erc_mark(p),
+            length: None,
+            parameters,
+        }
+    }
+
+    /// A compile mask (211) or blanket (225). The outline is the record's vertices
+    /// (`LOCATIONCOUNT`, `X<n>`, `Y<n>`, as polygons store them) or, without vertices, the
+    /// rectangle `LOCATION`..`CORNER` that every rectangular Altium object uses. Parameters the
+    /// area owns become its parameters. A collapsed mask is read from `ISCOLLAPSED` (or
+    /// `COLLAPSED`); no sample shows which key Altium writes.
+    fn area(&self, i: usize, kind: i64, p: &Props) -> SchArea {
+        let vertices = points(p);
+        let (shape, outline) = if vertices.len() >= 3 {
+            let polygon = Polygon::simple(Contour::from_points(&vertices));
+            (Shape::Polygon(polygon.clone()), polygon)
+        } else {
+            let (a, b) = (pt(p, "LOCATION"), pt(p, "CORNER"));
+            let (min, max) = (
+                Point::new(a.x.min(b.x), a.y.min(b.y)),
+                Point::new(a.x.max(b.x), a.y.max(b.y)),
+            );
+            let corners = [min, Point::new(max.x, min.y), max, Point::new(min.x, max.y)];
+            (
+                Shape::Rect {
+                    min,
+                    max,
+                    corner_radius: 0,
+                },
+                Polygon::simple(Contour::from_points(&corners)),
+            )
+        };
+        let parameters = self.children[i]
+            .iter()
+            .filter(|&&c| self.kind(c) == rec::PARAMETER)
+            .map(|&c| {
+                let child = &self.records[c];
+                (child.str("NAME").to_owned(), child.str("TEXT").to_owned())
+            })
+            .collect();
+        SchArea {
+            kind: if kind == rec::BLANKET {
+                SchAreaKind::Blanket
+            } else {
+                SchAreaKind::CompileMask
+            },
+            graphic: SchGraphic {
+                shape,
+                stroke: stroke(p),
+                fill: fill(p),
+            },
+            region: outline,
+            parameters,
+            collapsed: p.bool("ISCOLLAPSED") || p.bool("COLLAPSED"),
+        }
+    }
+
+    /// An embedded image record; a linked image that the document does not embed is listed
+    /// for one diagnostic.
+    fn image(&mut self, p: &Props) -> Option<SchImage> {
         let a = pt(p, "LOCATION");
         let b = pt(p, "CORNER");
         let file = p.str("FILENAME");
@@ -1491,14 +1617,14 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         });
         let Some(data) = data else {
             self.missing_images.push(file.to_owned());
-            return;
+            return None;
         };
-        sheet.images.push(SchImage {
+        Some(SchImage {
             min: Point::new(a.x.min(b.x), a.y.min(b.y)),
             max: Point::new(a.x.max(b.x), a.y.max(b.y)),
             mime: sniff_mime(&data).to_owned(),
             data,
-        });
+        })
     }
 }
 
