@@ -147,6 +147,7 @@ pub(super) fn read_project_schdoc(
 ) -> Result<(Design, SheetFacts), Error> {
     let data = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let mut unreadable_images = 0;
+    let mut header_text = String::new();
     let (records, images) = if data
         .get(..8)
         .is_some_and(|s| s.eq_ignore_ascii_case(b"|HEADER="))
@@ -154,7 +155,11 @@ pub(super) fn read_project_schdoc(
         // A text document: one record per line. Every later `HEADER` line starts a section
         // whose records count their indices afresh, like the binary `Additional` stream.
         let mut sections: Vec<Vec<Props>> = vec![Vec::new()];
-        for line in data.split(|&c| c == b'\n').skip(1) {
+        let mut lines = data.split(|&c| c == b'\n');
+        if let Some(first) = lines.next() {
+            header_text = Props::parse(first.trim_ascii()).str("HEADER").to_owned();
+        }
+        for line in lines {
             let line = line.trim_ascii();
             if line.is_empty() {
                 continue;
@@ -179,7 +184,7 @@ pub(super) fn read_project_schdoc(
             .ok_or(Error::MissingStream("FileHeader"))?;
         let mut records = sch_records(&header);
         if !records.is_empty() {
-            records.remove(0);
+            header_text = records.remove(0).str("HEADER").to_owned();
         }
         if let Some(extra) = cf.stream("/Additional") {
             let mut more = sch_records(&extra);
@@ -198,6 +203,7 @@ pub(super) fn read_project_schdoc(
         (records, images)
     };
     let mut design = Design::new(SourceFormat::Altium, file_name);
+    design.source.version = header_version(&header_text);
     if unreadable_images > 0 {
         design.diagnostics.push(Diagnostic::warning(
             "altium.sch.image-unreadable",
@@ -259,6 +265,14 @@ pub(super) fn read_project_schdoc(
     Ok((design, facts))
 }
 
+/// The format version a schematic header names, such as `5.0` from `Protel for Windows -
+/// Schematic Capture Binary File Version 5.0`.
+fn header_version(header: &str) -> Option<String> {
+    let at = header.to_ascii_lowercase().rfind("version ")?;
+    let v = header[at + "version ".len()..].trim();
+    (!v.is_empty()).then(|| v.to_owned())
+}
+
 /// Appends the records of an additional section. Their owners count from the first record
 /// after that section's own header when `OWNERINDEXADDITIONALLIST` says so; other owner
 /// references point into the main list and stay as they are.
@@ -290,6 +304,7 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         .stream("/FileHeader")
         .map(|d| sch_records(&d).into_iter().next().unwrap_or_default())
         .unwrap_or_default();
+    design.source.version = header_version(header.str("HEADER"));
     let (images, _) = cf
         .stream("/Storage")
         .map(|s| storage(&s))
@@ -1892,6 +1907,17 @@ mod tests {
         assert_eq!(wrap("one two three four", 9), "one two\nthree\nfour");
         assert_eq!(wrap("a verylongword b", 4), "a\nverylongword\nb");
         assert_eq!(wrap("x\ny z", 80), "x\ny z");
+    }
+
+    #[test]
+    fn header_versions() {
+        assert_eq!(
+            header_version("Protel for Windows - Schematic Capture Binary File Version 5.0")
+                .as_deref(),
+            Some("5.0")
+        );
+        assert_eq!(header_version("Icon storage"), None);
+        assert_eq!(header_version("x version "), None);
     }
 
     #[test]
