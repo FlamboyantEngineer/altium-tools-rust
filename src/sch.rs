@@ -74,14 +74,22 @@ mod rec {
 ///
 /// Fails when the data is neither a schematic text document nor a readable compound document.
 pub fn read_schdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    read_project_schdoc(file_name, bytes, &[])
+    read_project_schdoc(file_name, bytes, &[]).map(|(design, _)| design)
+}
+
+/// What the project reader needs to know about a sheet beyond the model.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SheetFacts {
+    /// Indices into `Sheet::labels` of the labels made from ports (as opposed to off-sheet
+    /// connectors, which are global labels too).
+    pub ports: Vec<usize>,
 }
 
 pub(super) fn read_project_schdoc(
     file_name: &str,
     bytes: &[u8],
     documents: &[String],
-) -> Result<Design, Error> {
+) -> Result<(Design, SheetFacts), Error> {
     let data = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let (records, images) = if data
         .get(..8)
@@ -137,6 +145,9 @@ pub(super) fn read_project_schdoc(
         .to_owned();
     let mut reader = SheetReader::new(&records, images, &mut design.diagnostics);
     let mut sheet = reader.read_sheet();
+    let facts = SheetFacts {
+        ports: std::mem::take(&mut reader.port_labels),
+    };
     let mut used_ids = std::collections::HashSet::new();
     for (i, (symbol, record)) in sheet
         .sheet_symbols
@@ -175,7 +186,7 @@ pub(super) fn read_project_schdoc(
     };
     schematic.build_instances();
     design.schematic = Some(schematic);
-    Ok(design)
+    Ok((design, facts))
 }
 
 /// Reads a `.SchLib` symbol library. Each symbol is placed at the origin, showing part 1.
@@ -429,6 +440,8 @@ struct SheetReader<'a, 'd> {
     system_font: usize,
     /// Show this part of every component, instead of its saved current part.
     part_override: Option<i64>,
+    /// Indices into `Sheet::labels` of the labels made from ports.
+    port_labels: Vec<usize>,
     diagnostics: &'d mut Vec<Diagnostic>,
 }
 
@@ -466,6 +479,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             fonts: Vec::new(),
             system_font: 1,
             part_override: None,
+            port_labels: Vec::new(),
             diagnostics,
         }
     }
@@ -749,7 +763,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         }
         // Ports last: they connect at whichever end a wire or bus touches.
         for i in ports {
-            self.port(&mut sheet, &self.records[i]);
+            let records = self.records;
+            self.port(&mut sheet, &records[i]);
         }
         for sym in &mut sheet.symbols {
             resolve_fields(sym);
@@ -1076,7 +1091,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         });
     }
 
-    fn port(&self, sheet: &mut Sheet, p: &Props) {
+    fn port(&mut self, sheet: &mut Sheet, p: &Props) {
         let style = p.int("STYLE").unwrap_or(0);
         let vertical = (4..=7).contains(&style);
         let width = len(p, "WIDTH");
@@ -1127,6 +1142,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 arrow_shape(lo, hi)
             }
         };
+        self.port_labels.push(sheet.labels.len());
         sheet.labels.push(NetLabel {
             kind: LabelKind::Global,
             shape,

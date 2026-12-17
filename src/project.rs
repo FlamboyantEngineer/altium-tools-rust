@@ -3,18 +3,53 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ecad_model::schematic::Schematic;
+use ecad_model::schematic::{LabelKind, Schematic};
 use ecad_model::{Design, Diagnostic, SourceFormat, Variant};
 
 use crate::Error;
 
-/// A parsed `.PrjPcb`: its documents and variants.
+/// A parsed `.PrjPcb`: its documents, variants and the design options the readers use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectFile {
     /// Document paths as written (relative to the project, backslashes kept).
     pub documents: Vec<String>,
     /// Assembly variants.
     pub variants: Vec<Variant>,
+    /// `[Design] HierarchyMode`: how far net labels and ports reach.
+    pub net_scope: NetScope,
+}
+
+/// Altium's net identifier scope (`[Design] HierarchyMode`).
+///
+/// The values are Altium's: 0 automatic, 1 flat, 2 hierarchical, 3 global and 4 strict
+/// hierarchical; anything else reads as automatic, Altium's default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetScope {
+    /// Hierarchical when the design has sheet entries, else flat when it has ports, else
+    /// global.
+    #[default]
+    Automatic,
+    /// Ports join across all sheets; net labels stay on their sheet.
+    Flat,
+    /// Ports connect to the sheet entry of the same name in the parent sheet; net labels stay
+    /// on their sheet.
+    Hierarchical,
+    /// Net labels and ports join across all sheets.
+    Global,
+    /// Like hierarchical, and power ports stay on their sheet too.
+    StrictHierarchical,
+}
+
+impl NetScope {
+    fn from_mode(mode: Option<i64>) -> Self {
+        match mode {
+            Some(1) => Self::Flat,
+            Some(2) => Self::Hierarchical,
+            Some(3) => Self::Global,
+            Some(4) => Self::StrictHierarchical,
+            _ => Self::Automatic,
+        }
+    }
 }
 
 /// Parses the text of a `.PrjPcb` file.
@@ -31,7 +66,12 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
     let mut out = ProjectFile::default();
     for (name, keys) in &sections {
         let upper = name.to_ascii_uppercase();
-        if ["DOCUMENT", "DEVICESHEET"].iter().any(|prefix| {
+        if upper == "DESIGN" {
+            out.net_scope = NetScope::from_mode(
+                keys.get("HIERARCHYMODE")
+                    .and_then(|v| v.trim().parse().ok()),
+            );
+        } else if ["DOCUMENT", "DEVICESHEET"].iter().any(|prefix| {
             upper
                 .strip_prefix(prefix)
                 .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
@@ -82,7 +122,6 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
     }
     out
 }
-
 /// Reads a project manifest in UTF-16 (with byte order mark), UTF-8 or Windows-1252.
 pub fn parse_prjpcb_bytes(bytes: &[u8]) -> ProjectFile {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
@@ -210,6 +249,7 @@ pub fn read_project_with(
     let mut design = Design::new(SourceFormat::Altium, name);
     design.variants = project.variants;
     let mut sheets = Vec::new();
+    let mut ports: Vec<Vec<usize>> = Vec::new();
     for doc in &project.documents {
         let lower = doc.to_ascii_lowercase();
         let is_sch = lower.ends_with(".schdoc");
@@ -230,14 +270,18 @@ pub fn read_project_with(
         };
         let result = if is_sch {
             crate::sch::read_project_schdoc(doc, &data, &project.documents)
+                .map(|(d, facts)| (d, Some(facts)))
         } else {
-            crate::read_pcbdoc(doc, &data)
+            crate::read_pcbdoc(doc, &data).map(|d| (d, None))
         };
         match result {
-            Ok(mut d) => {
+            Ok((mut d, facts)) => {
                 design.diagnostics.append(&mut d.diagnostics);
                 if let Some(s) = d.schematic {
-                    sheets.extend(s.sheets);
+                    for sheet in s.sheets {
+                        sheets.push(sheet);
+                        ports.push(facts.as_ref().map(|f| f.ports.clone()).unwrap_or_default());
+                    }
                 } else if let Some(b) = d.board {
                     if design.board.is_none() {
                         design.board = Some(b);
@@ -271,15 +315,67 @@ pub fn read_project_with(
         {
             let t = sheets.remove(top);
             sheets.insert(0, t);
+            let p = ports.remove(top);
+            ports.insert(0, p);
         }
         let mut schematic = Schematic {
             sheets,
             instances: Vec::new(),
         };
         schematic.build_instances();
+        let scope = apply_net_scope(&mut schematic, &ports, project.net_scope);
+        design.diagnostics.push(Diagnostic::info(
+            "altium.project.net-scope",
+            format!(
+                "net identifier scope {:?}, used as {scope:?}",
+                project.net_scope
+            ),
+        ));
         design.schematic = Some(schematic);
     }
     design
+}
+
+/// Gives ports, net labels and power ports the reach the project's net identifier scope gives
+/// them, and returns the scope used (automatic resolved). `ports[i]` lists the port labels of
+/// sheet `i`.
+fn apply_net_scope(schematic: &mut Schematic, ports: &[Vec<usize>], scope: NetScope) -> NetScope {
+    let has_entries = schematic
+        .sheets
+        .iter()
+        .any(|s| s.sheet_symbols.iter().any(|x| !x.pins.is_empty()));
+    let has_ports = ports.iter().any(|p| !p.is_empty());
+    let scope = match scope {
+        NetScope::Automatic if has_entries => NetScope::Hierarchical,
+        NetScope::Automatic if has_ports => NetScope::Flat,
+        NetScope::Automatic => NetScope::Global,
+        other => other,
+    };
+    let hierarchical = matches!(scope, NetScope::Hierarchical | NetScope::StrictHierarchical);
+    // A sheet that no sheet symbol places has no parent to connect to: its ports stay global.
+    let mut placed = vec![false; schematic.sheets.len()];
+    for inst in &schematic.instances {
+        if inst.parent.is_some() {
+            placed[inst.sheet] = true;
+        }
+    }
+    for (i, sheet) in schematic.sheets.iter_mut().enumerate() {
+        if hierarchical && placed[i] {
+            for &l in ports.get(i).map_or(&[][..], Vec::as_slice) {
+                if let Some(label) = sheet.labels.get_mut(l) {
+                    label.kind = LabelKind::Hierarchical;
+                }
+            }
+        }
+        for label in &mut sheet.labels {
+            match (scope, label.kind) {
+                (NetScope::Global, LabelKind::Local) => label.kind = LabelKind::Global,
+                (NetScope::StrictHierarchical, LabelKind::Power) => label.kind = LabelKind::Local,
+                _ => {}
+            }
+        }
+    }
+    scope
 }
 
 fn base_name(f: &str) -> String {

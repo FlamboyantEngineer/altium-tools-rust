@@ -5,7 +5,7 @@ use std::io::{Cursor, Write};
 
 use ecad_model::Design;
 use ecad_model::geometry::{Point, mil};
-use ecad_model::schematic::Sheet;
+use ecad_model::schematic::{LabelKind, Sheet};
 
 /// A binary schematic with these `FileHeader` and `Additional` records (after their headers).
 fn schdoc(main: &[&str], extra: &[&str]) -> Vec<u8> {
@@ -73,4 +73,181 @@ fn only_parameters_owned_by_the_component_are_its_fields() {
     assert!(c.fields.iter().all(|f| f.text.position != Point::ZERO));
     assert_eq!(c.fields[1].text.position, at(110.0, 90.0));
     assert!(s.texts.is_empty());
+}
+
+/// Reads a project whose documents are the given synthetic sheets.
+fn project(manifest: &str, docs: &[(&str, Vec<u8>)]) -> Design {
+    altium_tools::read_project_with("Test.PrjPcb", manifest.as_bytes(), |rel| {
+        docs.iter()
+            .find(|(name, _)| *name == rel)
+            .map(|(_, bytes)| bytes.clone())
+            .ok_or_else(|| format!("{rel} missing"))
+    })
+}
+
+fn manifest(design: &str, docs: &[&str]) -> String {
+    let mut text = format!("[Design]\n{design}\n");
+    for (i, doc) in docs.iter().enumerate() {
+        text += &format!("[Document{}]\nDocumentPath={doc}\n", i + 1);
+    }
+    text
+}
+
+/// A top sheet placing `Channel.SchDoc` three times, each through a sheet entry `Input`, and
+/// carrying a port `Top` of its own.
+fn channel_top() -> Vec<u8> {
+    let mut rows = vec![PAPER.to_owned()];
+    for (i, name) in ["CH1", "CH2", "CH3"].iter().enumerate() {
+        let owner = rows.len();
+        let y = 500 - 100 * i;
+        rows.push(format!(
+            "|RECORD=15|LOCATION.X=600|LOCATION.Y={y}|XSIZE=100|YSIZE=60|UNIQUEID=SYM{i}"
+        ));
+        rows.push(format!(
+            "|RECORD=16|OWNERINDEX={owner}|NAME=Input|DISTANCEFROMTOP=2|IOTYPE=2"
+        ));
+        rows.push(format!("|RECORD=32|OWNERINDEX={owner}|TEXT={name}"));
+        rows.push(format!("|RECORD=33|OWNERINDEX={owner}|TEXT=Channel.SchDoc"));
+    }
+    rows.push("|RECORD=18|NAME=Top|LOCATION.X=100|LOCATION.Y=100|WIDTH=40".to_owned());
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    schdoc(&rows, &[])
+}
+
+fn channel() -> Vec<u8> {
+    schdoc(
+        &[
+            PAPER,
+            "|RECORD=18|NAME=Input|LOCATION.X=200|LOCATION.Y=400|WIDTH=40|IOTYPE=2",
+            "|RECORD=25|TEXT=Inner|LOCATION.X=300|LOCATION.Y=400",
+            "|RECORD=17|TEXT=GND|LOCATION.X=300|LOCATION.Y=300|STYLE=4",
+            "|RECORD=1|LIBREFERENCE=RES|LOCATION.X=330|LOCATION.Y=433|CURRENTPARTID=1|UNIQUEID=RRRR",
+            "|RECORD=34|OWNERINDEX=4|LOCATION.X=330|LOCATION.Y=440|TEXT=R1|NAME=Designator",
+        ],
+        &[],
+    )
+}
+
+fn label_kinds(sheet: &Sheet) -> Vec<(String, LabelKind)> {
+    sheet
+        .labels
+        .iter()
+        .map(|l| (l.text.text.clone(), l.kind))
+        .collect()
+}
+
+fn kinds(list: &[(&str, LabelKind)]) -> Vec<(String, LabelKind)> {
+    list.iter().map(|(n, k)| ((*n).to_owned(), *k)).collect()
+}
+
+#[test]
+fn sheet_entries_make_child_ports_hierarchical() {
+    let docs = [("Top.SchDoc", channel_top()), ("Channel.SchDoc", channel())];
+    let d = project(
+        &manifest("HierarchyMode=0", &["Top.SchDoc", "Channel.SchDoc"]),
+        &docs,
+    );
+    let sch = d.schematic.unwrap();
+    assert_eq!(sch.instances.len(), 4);
+    // The top sheet's own port has no parent to reach: it stays global.
+    assert_eq!(
+        label_kinds(&sch.sheets[0]),
+        kinds(&[("Top", LabelKind::Global)])
+    );
+    assert_eq!(
+        label_kinds(&sch.sheets[1]),
+        kinds(&[
+            ("Inner", LabelKind::Local),
+            ("GND", LabelKind::Power),
+            ("Input", LabelKind::Hierarchical),
+        ])
+    );
+    let pins: Vec<&str> = sch.sheets[0]
+        .sheet_symbols
+        .iter()
+        .flat_map(|s| s.pins.iter().map(|p| p.text.text.as_str()))
+        .collect();
+    assert_eq!(pins, ["Input", "Input", "Input"]);
+    assert!(sch.sheets[0].sheet_symbols[0].pins[0].kind == LabelKind::SheetPin);
+    // A strict hierarchical project keeps power ports on their sheet too.
+    let d = project(
+        &manifest("HierarchyMode=4", &["Top.SchDoc", "Channel.SchDoc"]),
+        &docs,
+    );
+    let sch = d.schematic.unwrap();
+    assert_eq!(sch.sheets[1].labels[1].kind, LabelKind::Local);
+    assert_eq!(sch.sheets[1].labels[2].kind, LabelKind::Hierarchical);
+}
+
+#[test]
+fn net_label_reach_follows_ports_and_the_explicit_scope() {
+    let a = schdoc(
+        &[
+            PAPER,
+            "|RECORD=25|TEXT=LCD_XM|LOCATION.X=100|LOCATION.Y=100",
+        ],
+        &[],
+    );
+    let b = schdoc(
+        &[
+            PAPER,
+            "|RECORD=25|TEXT=LCD_XM|LOCATION.X=100|LOCATION.Y=100",
+            "|RECORD=17|TEXT=VCC|LOCATION.X=300|LOCATION.Y=300",
+        ],
+        &[],
+    );
+    let with_port = schdoc(
+        &[
+            PAPER,
+            "|RECORD=25|TEXT=LCD_XM|LOCATION.X=100|LOCATION.Y=100",
+            "|RECORD=18|NAME=P|LOCATION.X=200|LOCATION.Y=200|WIDTH=40",
+        ],
+        &[],
+    );
+    let kinds_of = |mode: &str, second: &[u8]| {
+        let d = project(
+            &manifest(mode, &["A.SchDoc", "B.SchDoc"]),
+            &[("A.SchDoc", a.clone()), ("B.SchDoc", second.to_vec())],
+        );
+        let sch = d.schematic.unwrap();
+        sch.sheets.iter().flat_map(label_kinds).collect::<Vec<_>>()
+    };
+    // No sheet entries and no ports: net labels join across sheets.
+    assert_eq!(
+        kinds_of("HierarchyMode=0", &b),
+        kinds(&[
+            ("LCD_XM", LabelKind::Global),
+            ("LCD_XM", LabelKind::Global),
+            ("VCC", LabelKind::Power),
+        ])
+    );
+    // Ports but no sheet entries: flat, ports global and net labels local.
+    assert_eq!(
+        kinds_of("", &with_port),
+        kinds(&[
+            ("LCD_XM", LabelKind::Local),
+            ("LCD_XM", LabelKind::Local),
+            ("P", LabelKind::Global),
+        ])
+    );
+    // An explicit global scope makes net labels global even with ports.
+    assert_eq!(
+        kinds_of("HierarchyMode=3", &with_port),
+        kinds(&[
+            ("LCD_XM", LabelKind::Global),
+            ("LCD_XM", LabelKind::Global),
+            ("P", LabelKind::Global),
+        ])
+    );
+    // An explicit flat scope keeps net labels local even without ports.
+    assert_eq!(
+        kinds_of("HierarchyMode=1", &b)[0],
+        ("LCD_XM".to_owned(), LabelKind::Local)
+    );
+    // A single sheet read on its own keeps the per-file kinds.
+    let single = altium_tools::read_schdoc("B.SchDoc", &with_port).unwrap();
+    assert_eq!(
+        label_kinds(&single.schematic.unwrap().sheets[0]),
+        kinds(&[("LCD_XM", LabelKind::Local), ("P", LabelKind::Global)])
+    );
 }
