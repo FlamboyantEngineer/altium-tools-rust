@@ -528,7 +528,7 @@ fn split_planes_keep_their_outline_net_and_void_artwork() {
     assert_eq!(board.nets[zone.net.unwrap()].name, "GND");
     assert_eq!(zone.outline.segments.len(), 4);
     assert_eq!(zone.outline.bbox().width(), 100 * MIL);
-    assert!(zone.fill.is_empty());
+    assert!(zone.fill.is_empty(), "{:?}", zone.fill);
     assert_eq!(board.tracks.len(), 1);
     assert_eq!(board.tracks[0].layer, Layer::Copper(1));
 }

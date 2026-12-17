@@ -72,7 +72,7 @@ fn only_parameters_owned_by_the_component_are_its_fields() {
     assert_eq!(names, ["Designator", "Comment"]);
     assert!(c.fields.iter().all(|f| f.text.position != Point::ZERO));
     assert_eq!(c.fields[1].text.position, at(110.0, 90.0));
-    assert!(s.texts.is_empty());
+    assert!(s.texts.is_empty(), "{:?}", s.texts);
 }
 
 /// Reads a project whose documents are the given synthetic sheets.
@@ -400,7 +400,7 @@ fn hostile_counts_and_numbers_are_bounded() {
         panic!("{:?}", s.graphics[0].shape);
     };
     assert!(points.len() <= 8, "{}", points.len());
-    assert!(s.wires[0].points.is_empty());
+    assert!(s.wires[0].points.is_empty(), "{:?}", s.wires[0].points);
     assert!(s.texts[0].rotation.abs() < 1e-9);
     assert!(s.symbols[0].rotation.abs() < 1e-9);
     assert_eq!(s.symbols[0].unit_count, 0);
@@ -444,7 +444,8 @@ fn an_embedded_image_bomb_is_refused_with_a_diagnostic() {
     }
     let bytes = file.into_inner().into_inner();
     let d = altium_tools::read_schdoc("bomb.SchDoc", &bytes).unwrap();
-    assert!(d.schematic.unwrap().sheets[0].images.is_empty());
+    let sheets = d.schematic.unwrap().sheets;
+    assert!(sheets[0].images.is_empty(), "{:?}", sheets[0].images);
     assert!(
         d.diagnostics
             .iter()
