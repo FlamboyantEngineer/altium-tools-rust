@@ -115,7 +115,7 @@ fn fnv(text: &str) -> u64 {
 #[test]
 fn sample_models_are_unchanged() {
     let expected: [(&str, u64); 4] = [
-        ("simple.PcbDoc", 0x518b_5e0c_4189_e3ef),
+        ("simple.PcbDoc", 0x1649_ba64_7dce_e20e),
         ("Simple.PcbLib", 0xee4a_32b9_1bd0_fd6d),
         ("simple.SchDoc", 0x4204_5da1_cae6_f2b5),
         ("simple.SchLib", 0x8f69_b539_b2ad_5ba1),
@@ -144,7 +144,7 @@ fn project_model_is_unchanged() {
         std::fs::read(format!("tests/samples/{sample}")).map_err(|e| e.to_string())
     });
     let got = fnv(&format!("{design:?}"));
-    assert_eq!(got, 0x4e56_b49f_8bb0_f449, "model changed: {got:#018x}");
+    assert_eq!(got, 0x6dc2_4833_b2a1_4564, "model changed: {got:#018x}");
 }
 
 #[test]

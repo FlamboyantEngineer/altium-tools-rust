@@ -1782,12 +1782,9 @@ pub fn build_contour(verts: &[(Point, Option<VertexArc>)]) -> Contour {
     let Some(start) = start else {
         return Contour::default();
     };
-    if let Some(PathSegment::Line { to }) = points.last()
-        && *to == start
-    {
-        points.pop();
-    }
-    if cursor != start || points.is_empty() {
+    // The model's contour ends with a segment back to `start`. A vertex list that repeats its
+    // first vertex already does; any other gets the closing edge.
+    if points.last().map(PathSegment::end) != Some(start) {
         points.push(PathSegment::Line { to: start });
     }
     Contour {

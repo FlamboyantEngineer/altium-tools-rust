@@ -474,3 +474,61 @@ fn library_footprints_share_the_library_models() {
     let second = embedded(&design.footprints[1].components[0].models[0]);
     assert!(std::sync::Arc::ptr_eq(first, second));
 }
+
+#[test]
+fn vertex_contours_always_close_on_their_start() {
+    use altium_tools::pcb::build_contour;
+    use ecad_model::geometry::PathSegment;
+    let p = |x, y| Point::new(x, y);
+    for verts in [
+        vec![p(0, 0), p(10, 0), p(10, 10), p(0, 10)],
+        vec![p(0, 0), p(10, 0), p(10, 10), p(0, 10), p(0, 0)],
+    ] {
+        let list: Vec<_> = verts.iter().map(|&v| (v, None)).collect();
+        let c = build_contour(&list);
+        assert_eq!(c.segments.len(), 4, "{c:?}");
+        assert_eq!(c.segments.last().map(PathSegment::end), Some(c.start));
+    }
+}
+
+#[test]
+fn split_planes_keep_their_outline_net_and_void_artwork() {
+    // AP7 / CONTRACT D6: the reader lists the plane, keeps the split-plane zone with its
+    // outline and net, and stores void artwork on the plane as read. It synthesises no fill.
+    let props = concat!(
+        "|V9_STACK_LAYER0_LAYERID=16777217|V9_STACK_LAYER1_LAYERID=16842753",
+        "|V9_STACK_LAYER2_LAYERID=16842751|",
+    );
+    let mut nets = Vec::new();
+    block(&mut nets, b"|NAME=GND|");
+    let mut polygons = Vec::new();
+    block(
+        &mut polygons,
+        concat!(
+            "|LAYER=PLANE1|POLYGONTYPE=Split Plane|NET=0|POURINDEX=0",
+            "|VX0=0mil|VY0=0mil|VX1=100mil|VY1=0mil|VX2=100mil|VY2=50mil|VX3=0mil|VY3=50mil",
+            "|VX4=0mil|VY4=0mil|",
+        )
+        .as_bytes(),
+    );
+    let tracks = track(39, (0, 0), (100, 0));
+    let board = read_doc(
+        &[
+            ("Nets6", &nets),
+            ("Polygons6", &polygons),
+            ("Tracks6", &tracks),
+        ],
+        props,
+    )
+    .board
+    .unwrap();
+    assert_eq!(board.negative_planes, [Layer::Copper(1)]);
+    let zone = &board.zones[0];
+    assert_eq!(zone.layer, Layer::Copper(1));
+    assert_eq!(board.nets[zone.net.unwrap()].name, "GND");
+    assert_eq!(zone.outline.segments.len(), 4);
+    assert_eq!(zone.outline.bbox().width(), 100 * MIL);
+    assert!(zone.fill.is_empty());
+    assert_eq!(board.tracks.len(), 1);
+    assert_eq!(board.tracks[0].layer, Layer::Copper(1));
+}
