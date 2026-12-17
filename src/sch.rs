@@ -207,7 +207,7 @@ pub(super) fn read_project_schdoc(
             ),
         ));
     }
-    let stem = std::path::Path::new(file_name.rsplit(['/', '\\']).next().unwrap_or(file_name))
+    let stem = std::path::Path::new(crate::project::file_part(file_name))
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(file_name)
@@ -358,20 +358,15 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
 /// Splits schematic records. The `u32` prefix holds the length in its low 24 bits and the
 /// record kind in its high byte: 0 for text properties, 1 for a binary pin.
 fn sch_records(data: &[u8]) -> Vec<Props> {
-    let mut out = Vec::new();
-    let mut c = Cursor::new(data);
-    while c.remaining() >= 4 {
-        let head = c.u32();
-        let len = (head & 0x00FF_FFFF) as usize;
-        let kind = head >> 24;
-        let body = c.bytes(len.min(c.remaining()));
-        if kind == 1 {
-            out.push(binary_pin(body));
-        } else {
-            out.push(Props::parse(body));
-        }
-    }
-    out
+    crate::props::raw_records(data)
+        .map(|(kind, body)| {
+            if kind == 1 {
+                binary_pin(body)
+            } else {
+                Props::parse(body)
+            }
+        })
+        .collect()
 }
 
 /// Decodes a binary pin record (used by symbol libraries) into the text property form.
@@ -400,16 +395,11 @@ fn binary_pin(b: &[u8]) -> Props {
     p.set("LOCATION.X", &i32::from(c.u16() as i16).to_string());
     p.set("LOCATION.Y", &i32::from(c.u16() as i16).to_string());
     p.set("COLOR", &c.u32().to_string());
-    let name = pascal(&mut c);
+    let name = c.pascal_string();
     p.set("NAME", &name);
-    let designator = pascal(&mut c);
+    let designator = c.pascal_string();
     p.set("DESIGNATOR", &designator);
     p
-}
-
-fn pascal(c: &mut Cursor<'_>) -> String {
-    let n = c.u8() as usize;
-    crate::props::windows_1252(c.bytes(n.min(c.remaining())))
 }
 
 /// A symbol's `PinFrac` stream: records of `0xD0`, the pin ordinal as a short text, and a
@@ -463,7 +453,7 @@ fn storage(data: &[u8]) -> (HashMap<String, Vec<u8>>, usize) {
         if r.remaining() < 2 || r.u8() != 0xD0 {
             continue;
         }
-        let name = pascal(&mut r);
+        let name = r.pascal_string();
         let size = r.u32() as usize;
         let z = r.bytes(size.min(r.remaining()));
         match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, MAX_IMAGE.min(budget)) {
@@ -490,17 +480,31 @@ fn orientation(p: &Props) -> f64 {
     (p.int("ORIENTATION").unwrap_or(0).rem_euclid(4) * 90) as f64
 }
 
+/// Calls `f` with `a` and `b` joined, on the stack for the short keys records use.
+fn with_key<R>(a: &str, b: &str, f: impl FnOnce(&str) -> R) -> R {
+    let mut buf = [0u8; 48];
+    let n = a.len() + b.len();
+    if n <= buf.len() {
+        buf[..a.len()].copy_from_slice(a.as_bytes());
+        buf[a.len()..n].copy_from_slice(b.as_bytes());
+        // Two whole strings joined: always UTF-8.
+        f(std::str::from_utf8(&buf[..n]).unwrap_or_default())
+    } else {
+        f(&format!("{a}{b}"))
+    }
+}
+
 fn len(p: &Props, key: &str) -> Coord {
     units(
         p.int(key).unwrap_or(0),
-        p.int(&format!("{key}_FRAC")).unwrap_or(0),
+        with_key(key, "_FRAC", |k| p.int(k)).unwrap_or(0),
     )
 }
 
 fn pt(p: &Props, prefix: &str) -> Point {
     Point::new(
-        len(p, &format!("{prefix}.X")),
-        len(p, &format!("{prefix}.Y")),
+        with_key(prefix, ".X", |k| len(p, k)),
+        with_key(prefix, ".Y", |k| len(p, k)),
     )
 }
 
@@ -510,8 +514,17 @@ fn points(p: &Props) -> Vec<Point> {
         .int("LOCATIONCOUNT")
         .unwrap_or(0)
         .clamp(0, i64::try_from(p.len()).unwrap_or(i64::MAX));
+    let mut key = String::new();
     (1..=n)
-        .map(|i| Point::new(len(p, &format!("X{i}")), len(p, &format!("Y{i}"))))
+        .map(|i| {
+            use std::fmt::Write;
+            key.clear();
+            let _ = write!(key, "{i}");
+            Point::new(
+                with_key("X", &key, |k| len(p, k)),
+                with_key("Y", &key, |k| len(p, k)),
+            )
+        })
         .collect()
 }
 
@@ -1501,10 +1514,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let key = file.to_ascii_lowercase();
         let data = self.images.get(&key).cloned().or_else(|| {
             // Storage keeps the full path; match on the file name alone too.
-            let base = key.rsplit(['\\', '/']).next().unwrap_or(&key);
+            let base = crate::project::file_part(&key);
             self.images
                 .iter()
-                .find(|(k, _)| k.rsplit(['\\', '/']).next() == Some(base))
+                .find(|(k, _)| crate::project::file_part(k) == base)
                 .map(|(_, v)| v.clone())
         });
         let Some(data) = data else {
@@ -1776,17 +1789,9 @@ fn graphic(kind: i64, p: &Props) -> Option<SchGraphic> {
         kind,
         rec::POLYGON | rec::RECTANGLE | rec::ROUND_RECT | rec::ELLIPSE | rec::PIECHART
     );
-    let mut s = stroke(p);
-    if matches!(
-        kind,
-        rec::POLYGON | rec::RECTANGLE | rec::ROUND_RECT | rec::ELLIPSE
-    ) && !p.has("LINEWIDTH")
-    {
-        s.width = mil(2.0);
-    }
     Some(SchGraphic {
         shape,
-        stroke: s,
+        stroke: stroke(p),
         fill: if filled { fill(p) } else { Fill::None },
     })
 }

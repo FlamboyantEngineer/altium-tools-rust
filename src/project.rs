@@ -242,7 +242,7 @@ pub(super) fn sheet_target<'a>(
     }
     let mut options = files
         .iter()
-        .filter(|d| base_name(d).eq_ignore_ascii_case(base));
+        .filter(|d| file_part(d).eq_ignore_ascii_case(base));
     let only = options.next()?;
     options.next().is_none().then_some(only.as_str())
 }
@@ -614,11 +614,9 @@ fn alpha(mut n: usize) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-fn base_name(f: &str) -> String {
-    f.rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(f)
-        .to_ascii_lowercase()
+/// The file name of a path, after the last `/` or `\\`.
+pub(crate) fn file_part(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
 #[cfg(test)]

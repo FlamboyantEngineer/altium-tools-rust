@@ -185,17 +185,26 @@ pub fn windows_1252(b: &[u8]) -> String {
 
 /// Splits a stream of `u32` length-prefixed property records.
 pub fn records(data: &[u8]) -> Vec<Props> {
-    let mut out = Vec::new();
+    raw_records(data)
+        .map(|(_, body)| Props::parse(body))
+        .collect()
+}
+
+/// Splits a stream of records, each behind a `u32` whose low 24 bits are its length and whose
+/// high byte is its kind (0 for text properties; schematic libraries use 1 for binary pins).
+/// A record that runs past the end is cut there.
+pub(crate) fn raw_records(data: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
     let mut i = 0;
-    while i + 4 <= data.len() {
-        let len = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize
-            & 0x00FF_FFFF;
-        i += 4;
-        let end = (i + len).min(data.len());
-        out.push(Props::parse(&data[i..end]));
+    std::iter::from_fn(move || {
+        let head = data.get(i..i + 4)?;
+        let head = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let start = i + 4;
+        let end = start
+            .saturating_add((head & 0x00FF_FFFF) as usize)
+            .min(data.len());
         i = end;
-    }
-    out
+        Some((head >> 24, &data[start..end]))
+    })
 }
 
 #[cfg(test)]
