@@ -151,7 +151,8 @@ impl SheetReader<'_, '_> {
         if size.width <= 0 || size.height <= 0 {
             return;
         }
-        let side = p.int("SIDE").unwrap_or(0);
+        // Connectors keep their side in their own key; `SIDE` belongs to entries.
+        let side = p.int("HARNESSCONNECTORSIDE").unwrap_or(0);
         let (depth, span) = match side {
             2 | 3 => (size.height, size.width),
             _ => (size.width, size.height),

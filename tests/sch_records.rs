@@ -330,3 +330,31 @@ fn a_pin_without_an_electrical_type_is_an_input() {
     assert_eq!(pins[0].electrical, PinElectrical::Input);
     assert_eq!(pins[1].electrical, PinElectrical::Passive);
 }
+
+#[test]
+fn harness_connector_side_comes_from_its_own_key() {
+    use ecad_model::geometry::Shape;
+    // A connector 60 x 100 at (340, 540) with its contact 50 down: side 0 puts the brace tip on
+    // the left edge, side 1 on the right, 2 on the top and 3 on the bottom.
+    let tips = [
+        (0, at(340.0, 490.0)),
+        (1, at(400.0, 490.0)),
+        (2, at(390.0, 540.0)),
+        (3, at(390.0, 440.0)),
+    ];
+    for (side, tip) in tips {
+        let record = format!(
+            "|RECORD=215|LOCATION.X=340|LOCATION.Y=540|XSIZE=60|YSIZE=100|PRIMARYCONNECTIONPOSITION=50|HARNESSCONNECTORSIDE={side}"
+        );
+        let s = sheet(&[PAPER, &record]);
+        let brace = s
+            .graphics
+            .iter()
+            .find_map(|g| match &g.shape {
+                Shape::Polyline { points } => Some(points),
+                _ => None,
+            })
+            .unwrap();
+        assert!(brace.contains(&tip), "side {side}: {brace:?}");
+    }
+}
