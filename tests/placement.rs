@@ -498,3 +498,103 @@ fn display_overrides_are_distinct_from_coating_and_copper_materials() {
     assert_eq!(board.mask_color, Some(Color::rgb(12, 10, 8)));
     assert_eq!(board.stackup[1].color, Some(Color::rgb(0, 0, 0)));
 }
+
+/// Embedded STEP bodies for components given as `(component props, body props)`.
+fn step_bodies(parts: &[(&str, &str)]) -> ecad_model::board::Board {
+    let mut components = Vec::new();
+    let mut bodies = Vec::new();
+    for (index, (component, body)) in parts.iter().enumerate() {
+        block(&mut components, component.as_bytes());
+        let mut record = vec![0; 18];
+        record[7..9].copy_from_slice(&u16::try_from(index).unwrap().to_le_bytes());
+        block(
+            &mut record,
+            format!("|MODEL.MODELTYPE=1|MODEL.NAME=a.step|{body}\0").as_bytes(),
+        );
+        bodies.push(12);
+        block(&mut bodies, &record);
+    }
+    read_board(&[("Components6", &components), ("ComponentBodies6", &bodies)])
+}
+
+#[test]
+fn bottom_model_rotation_does_not_depend_on_the_component_angle() {
+    // AP5 / S3-1 / CONTRACT D1: Altium stores ROTZ = −R for bottom bodies (absolute angles), so
+    // the model's rotation inside the flipped frame Rz(R)·Rx(180°) is the same for every R.
+    let parts: Vec<(String, String)> = [0.0_f64, 45.0, 90.0, 180.0, 270.0]
+        .iter()
+        .map(|r| {
+            (
+                format!("|X=100mil|Y=100mil|ROTATION={r}|LAYER=BOTTOM|"),
+                format!(
+                    "|MODEL.3D.ROTX=90|MODEL.3D.ROTZ={}|MODEL.2D.ROTATION=0|BODYPROJECTION=1|",
+                    (360.0 - r) % 360.0
+                ),
+            )
+        })
+        .chain([(
+            "|X=0mil|Y=0mil|ROTATION=30|LAYER=TOP|".to_owned(),
+            "|MODEL.3D.ROTX=90|MODEL.3D.ROTZ=30|MODEL.2D.ROTATION=0|BODYPROJECTION=0|".to_owned(),
+        )])
+        .collect();
+    let refs: Vec<_> = parts
+        .iter()
+        .map(|(c, b)| (c.as_str(), b.as_str()))
+        .collect();
+    let board = step_bodies(&refs);
+    for component in &board.components {
+        let r = component.models[0].rotation;
+        assert!((r[0] - 90.0).abs() < 1e-9 && r[1].abs() < 1e-9, "{r:?}");
+        assert!(
+            r[2].abs() < 1e-9 || (r[2] - 360.0).abs() < 1e-9,
+            "{r:?} at {}",
+            component.rotation
+        );
+    }
+}
+
+#[test]
+fn bottom_model_offsets_use_the_flipped_frame() {
+    // CONTRACT D1: on the bottom, local Y is negated (flip about the footprint's own X axis).
+    let board = step_bodies(&[
+        (
+            "|X=110mil|Y=120mil|ROTATION=90|LAYER=BOTTOM|",
+            "|MODEL.2D.X=110mil|MODEL.2D.Y=130mil|MODEL.3D.ROTZ=270|MODEL.2D.ROTATION=0|BODYPROJECTION=1|",
+        ),
+        (
+            "|X=110mil|Y=120mil|ROTATION=90|LAYER=TOP|",
+            "|MODEL.2D.X=110mil|MODEL.2D.Y=130mil|MODEL.3D.ROTZ=90|MODEL.2D.ROTATION=0|",
+        ),
+    ]);
+    let bottom = &board.components[0];
+    let top = &board.components[1];
+    // The body is 10 mil "north" of the part, which is turned by 90°.
+    assert_eq!(
+        (top.models[0].offset.x, top.models[0].offset.y),
+        (10 * MIL, 0)
+    );
+    assert_eq!(
+        (bottom.models[0].offset.x, bottom.models[0].offset.y),
+        (10 * MIL, 0)
+    );
+    let local = Point::new(bottom.models[0].offset.x, bottom.models[0].offset.y);
+    assert_eq!(
+        bottom.local_to_board(local),
+        bottom.position + Point::new(0, 10 * MIL)
+    );
+}
+
+#[test]
+fn a_body_projected_on_the_other_side_hangs_through_the_board() {
+    let board = step_bodies(&[(
+        "|X=0mil|Y=0mil|ROTATION=0|LAYER=TOP|",
+        "|MODEL.3D.DZ=10mil|MODEL.3D.ROTZ=0|MODEL.2D.ROTATION=0|BODYPROJECTION=1|",
+    )]);
+    let model = &board.components[0].models[0];
+    assert_eq!(model.offset.z, -(board.thickness + 10 * MIL));
+    assert!(
+        (model.rotation[0] - 180.0).abs() < 1e-9,
+        "{:?}",
+        model.rotation
+    );
+}

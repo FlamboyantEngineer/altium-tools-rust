@@ -6,6 +6,7 @@
 //! binary records. Lengths are stored in units of 1/10 000 mil.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ecad_model::board::{
     Board, BoardText, Component, ComponentId, Drill, Graphic, Model3d, ModelFormat, ModelSource,
@@ -96,8 +97,9 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let read = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
     r.wide_strings = wide_strings(&read("WideStrings6"));
     for (i, p) in records(&read("Models")).into_iter().enumerate() {
-        let data = cf.stream(&format!("/Models/{i}")).and_then(|z| inflate(&z));
-        r.models.insert(p.str("ID").to_owned(), (p, data));
+        let compressed = cf.stream(&format!("/Models/{i}"));
+        r.models
+            .insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
     }
     for p in records(&read("Nets6")) {
         r.board.nets.push(ecad_model::board::Net {
@@ -132,6 +134,7 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     }
     r.finish_texts();
     r.read_stack_regions(&board_props, &read("BoardRegions"));
+    r.finish_through_bodies();
     r.report_dropped();
     design.board = Some(r.board);
     Ok(design)
@@ -153,10 +156,8 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let mut models = HashMap::new();
     let model_list = cf.stream("/Library/Models/Data").unwrap_or_default();
     for (i, p) in records(&model_list).into_iter().enumerate() {
-        let data = cf
-            .stream(&format!("/Library/Models/{i}"))
-            .and_then(|z| inflate(&z));
-        models.insert(p.str("ID").to_owned(), (p, data));
+        let compressed = cf.stream(&format!("/Library/Models/{i}"));
+        models.insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
     }
     let storages: Vec<String> = cf
         .root_storages()
@@ -177,7 +178,8 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         let mut r = PcbReader::new(&library_props, &mut design.diagnostics);
         r.origin = Point::ZERO;
         r.wide_strings = wide_strings(&wide);
-        r.models = models.clone();
+        // Lend the shared model table to this footprint's reader; bytes are inflated once.
+        r.models = std::mem::take(&mut models);
         let pattern = params
             .get("PATTERN")
             .map_or_else(|| name.clone(), str::to_owned);
@@ -199,7 +201,9 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         // Library footprints store region and body vertices as plain coordinate pairs.
         r.read_primitives(&data[skip.min(data.len())..], Some(0), false);
         r.finish_texts();
+        r.finish_through_bodies();
         r.report_dropped();
+        models = std::mem::take(&mut r.models);
         design.footprints.push(r.board);
     }
     Ok(design)
@@ -254,6 +258,33 @@ enum Placement {
     AllCopper,
 }
 
+/// An entry of the `Models` table. The zlib stream is inflated on first use, and every body that
+/// uses the model shares the same bytes.
+struct EmbeddedModel {
+    props: Props,
+    /// The zlib stream until it is first inflated.
+    compressed: Option<Vec<u8>>,
+    data: Option<Arc<[u8]>>,
+}
+
+impl EmbeddedModel {
+    fn new(props: Props, compressed: Option<Vec<u8>>) -> Self {
+        Self {
+            props,
+            compressed,
+            data: None,
+        }
+    }
+
+    /// The model's file name and its inflated bytes, if they inflate.
+    fn get(&mut self) -> (String, Option<Arc<[u8]>>) {
+        if let Some(z) = self.compressed.take() {
+            self.data = inflate(&z).map(Arc::from);
+        }
+        (self.props.str("NAME").to_owned(), self.data.clone())
+    }
+}
+
 struct PolygonInfo {
     layer: Option<Layer>,
     zone: usize,
@@ -268,10 +299,13 @@ struct PcbReader<'d> {
     legacy_copper: HashMap<u8, Layer>,
     mech: HashMap<u8, Layer>,
     wide_strings: HashMap<u32, String>,
-    models: HashMap<String, (Props, Option<Vec<u8>>)>,
+    models: HashMap<String, EmbeddedModel>,
     component_props: Vec<Props>,
     polygons: Vec<PolygonInfo>,
     texts_by_component: Vec<(usize, ComponentId, TextRole)>,
+    /// Models projected on the side opposite their component, whose height still lacks the
+    /// board thickness: (component, model index).
+    through_bodies: Vec<(ComponentId, usize)>,
     /// Primitives skipped because their layer has no model layer: kind → (count, layer ids).
     dropped: std::collections::BTreeMap<&'static str, (usize, std::collections::BTreeSet<u32>)>,
     diagnostics: &'d mut Vec<Diagnostic>,
@@ -313,6 +347,7 @@ impl<'d> PcbReader<'d> {
             polygons: Vec::new(),
             texts_by_component: Vec::new(),
             dropped: std::collections::BTreeMap::new(),
+            through_bodies: Vec::new(),
             diagnostics,
         };
         r.read_stack(p);
@@ -753,6 +788,16 @@ impl<'d> PcbReader<'d> {
             self.drop_on(kind, u32::from(byte));
         }
         placed
+    }
+
+    /// Lowers bodies projected through the board by its thickness.
+    fn finish_through_bodies(&mut self) {
+        let thickness = self.board.thickness;
+        for (component, index) in std::mem::take(&mut self.through_bodies) {
+            if let Some(model) = self.board.components[component].models.get_mut(index) {
+                model.offset.z -= thickness;
+            }
+        }
     }
 
     /// Counts a primitive skipped because its layer cannot be mapped.
@@ -1510,16 +1555,20 @@ impl<'d> PcbReader<'d> {
         } else {
             float_vertices(&mut c, &|x, y| self.pt(x, y))
         };
+        let model_type = props.int("MODEL.MODELTYPE").unwrap_or(0);
+        let embedded = (model_type == 1)
+            .then(|| {
+                self.models
+                    .get_mut(props.str("MODELID"))
+                    .map(EmbeddedModel::get)
+            })
+            .flatten();
         let comp = &self.board.components[component];
         let opacity = props.float("BODYOPACITY3D").unwrap_or(1.0);
         let color = props.color("BODYCOLOR3D");
-        let model_type = props.int("MODEL.MODELTYPE").unwrap_or(0);
         let model = if model_type == 1 {
-            let id = props.str("MODELID");
-            let (name, data) = match self.models.get(id) {
-                Some((mp, data)) => (mp.str("NAME").to_owned(), data.clone()),
-                None => (props.str("MODEL.NAME").to_owned(), None),
-            };
+            let (name, data) =
+                embedded.unwrap_or_else(|| (props.str("MODEL.NAME").to_owned(), None));
             // MODEL.2D coordinates are absolute. Omitted axes inherit the
             // owner's placement instead of moving every model to file zero.
             let owner = comp.position + self.origin;
@@ -1527,17 +1576,24 @@ impl<'d> PcbReader<'d> {
                 props.length("MODEL.2D.X").unwrap_or(owner.x),
                 props.length("MODEL.2D.Y").unwrap_or(owner.y),
             );
+            // CONTRACT D1: the frame is Rz(rotation) on top and Rz(rotation)·Rx(180°) on the
+            // bottom, so a bottom offset has its local Y negated.
             let local = (at - owner).rotated(Point::ZERO, -comp.rotation);
             let local = if comp.side == Side::Bottom {
-                Point::new(-local.x, local.y)
+                Point::new(local.x, -local.y)
             } else {
                 local
             };
             let dz = props.length("MODEL.3D.DZ").unwrap_or(0);
+            let (rotation, z, through) = body_rotation(&props, comp.rotation, comp.side, dz);
+            if through {
+                let index = comp.models.len();
+                self.through_bodies.push((component, index));
+            }
             let source = match data {
                 Some(data) => ModelSource::Embedded {
                     name: name.clone(),
-                    data: data.into(),
+                    data,
                 },
                 None => ModelSource::Path { path: name.clone() },
             };
@@ -1547,15 +1603,9 @@ impl<'d> PcbReader<'d> {
                 offset: Point3 {
                     x: local.x,
                     y: local.y,
-                    z: dz,
+                    z,
                 },
-                rotation: [
-                    props.float("MODEL.3D.ROTX").unwrap_or(0.0),
-                    props.float("MODEL.3D.ROTY").unwrap_or(0.0),
-                    props.float("MODEL.3D.ROTZ").unwrap_or(0.0)
-                        + props.float("MODEL.2D.ROTATION").unwrap_or(comp.rotation)
-                        - comp.rotation,
-                ],
+                rotation,
                 scale: [1.0; 3],
                 opacity,
                 visible: true,
@@ -1586,6 +1636,50 @@ impl<'d> PcbReader<'d> {
         };
         self.board.components[component].models.push(model);
     }
+}
+
+/// The rotation of an embedded model body in its component's frame (CONTRACT D1), and its
+/// height above the component's own surface.
+///
+/// Altium stores absolute angles: the body's world orientation is
+/// `Rz(ROTZ − MODEL.2D.ROTATION)·Ry(ROTY)·Rx(ROTX)` for a body projected on the top side and
+/// `Rz(MODEL.2D.ROTATION − ROTZ)·Rx(180°)·Ry(ROTY)·Rx(ROTX)` for one projected on the bottom
+/// (`BODYPROJECTION=1`), whatever the component's angle. This returns the local rotation that
+/// gives that world orientation inside `Rz(angle)` (top) or `Rz(angle)·Rx(180°)` (bottom). A body
+/// projected on the side opposite its component hangs through the board: its height becomes
+/// `−(thickness + DZ)`; this returns `−DZ` and `true`, and the caller subtracts the thickness
+/// once it is known.
+///
+/// Older records without any angle keep the model aligned with its footprint.
+fn body_rotation(props: &Props, angle: f64, side: Side, dz: Coord) -> ([f64; 3], Coord, bool) {
+    let rotz = props.float("MODEL.3D.ROTZ");
+    let rot2d = props.float("MODEL.2D.ROTATION");
+    let (rotx, roty) = (
+        props.float("MODEL.3D.ROTX").unwrap_or(0.0),
+        props.float("MODEL.3D.ROTY").unwrap_or(0.0),
+    );
+    if rotz.is_none() && rot2d.is_none() {
+        return ([rotx, roty, 0.0], dz, false);
+    }
+    let spin = rotz.unwrap_or(0.0) - rot2d.unwrap_or(0.0);
+    let flipped = side == Side::Bottom;
+    // Without the key the body sits on its component's side.
+    let projected_bottom = props.int("BODYPROJECTION").map_or(flipped, |p| p == 1);
+    let (rotation, z) = match (flipped, projected_bottom) {
+        // Rz(θ)·Rz(r2) = Rz(spin).
+        (false, false) => ([rotx, roty, spin - angle], dz),
+        // Rz(θ)·Rx(180)·Rz(r2) = Rz(θ − r2)·Rx(180) = Rz(−spin)·Rx(180).
+        (true, true) => ([rotx, roty, angle + spin], dz),
+        // Rz(θ)·L = Rz(−spin)·Rx(180)·Ry(a)·Rx(b) and Rx(180)·Ry(a) = Ry(−a)·Rx(180).
+        (false, true) => ([rotx + 180.0, -roty, -spin - angle], -dz),
+        // Rz(θ)·Rx(180)·L = Rz(spin)·Ry(a)·Rx(b), so L = Rz(θ − spin)·Rx(180)·Ry(a)·Rx(b).
+        (true, false) => ([rotx + 180.0, -roty, angle - spin], -dz),
+    };
+    (
+        rotation.map(normalize_degrees),
+        z,
+        flipped != projected_bottom,
+    )
 }
 
 /// Reads `KIND<n>`, `VX<n>`, `VY<n>`, `CX<n>`, `CY<n>`, `R<n>`, `SA<n>`, `EA<n>` vertex lists

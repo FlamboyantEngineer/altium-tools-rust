@@ -18,14 +18,16 @@ fn block(out: &mut Vec<u8>, payload: &[u8]) {
 fn compound(streams: &[(&str, &[u8])]) -> Vec<u8> {
     let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
     for &(name, bytes) in streams {
-        let (storage, stream) = name.split_once('/').unwrap_or((name, "Data"));
+        let path = if name.contains('/') {
+            name.to_owned()
+        } else {
+            format!("{name}/Data")
+        };
+        let storage = &path[..path.rfind('/').unwrap()];
         if !cf.exists(storage) {
-            cf.create_storage(storage).unwrap();
+            cf.create_storage_all(storage).unwrap();
         }
-        cf.create_stream(format!("{storage}/{stream}"))
-            .unwrap()
-            .write_all(bytes)
-            .unwrap();
+        cf.create_stream(&path).unwrap().write_all(bytes).unwrap();
     }
     cf.into_inner().into_inner()
 }
@@ -395,4 +397,80 @@ fn unmapped_layers_are_reported_once_per_kind_and_multi_layer_copies_to_copper()
     let board = design.board.unwrap();
     let layers: Vec<_> = board.tracks.iter().map(|t| t.layer).collect();
     assert_eq!(layers, [Layer::TOP_COPPER, Layer::BOTTOM_COPPER]);
+}
+
+/// `zlib.compress(b"Altium embedded model " * 20, 9)`.
+const ZMODEL: [u8; 35] = [
+    120, 218, 115, 204, 41, 201, 44, 205, 85, 72, 205, 77, 74, 77, 73, 73, 77, 81, 200, 205, 79,
+    73, 205, 81, 112, 28, 21, 29, 228, 162, 0, 127, 10, 160, 141,
+];
+
+fn step_body(component: u16) -> Vec<u8> {
+    let mut record = region_head(0, 0);
+    record[7..9].copy_from_slice(&component.to_le_bytes());
+    block(
+        &mut record,
+        b"|MODEL.MODELTYPE=1|MODELID={M}|MODEL.3D.ROTZ=0|MODEL.2D.ROTATION=0|\0",
+    );
+    let mut out = vec![12];
+    block(&mut out, &record);
+    out
+}
+
+fn embedded(model: &ecad_model::board::Model3d) -> &std::sync::Arc<[u8]> {
+    match &model.source {
+        ecad_model::board::ModelSource::Embedded { data, .. } => data,
+        other => panic!("embedded model expected, got {other:?}"),
+    }
+}
+
+#[test]
+fn instances_of_an_embedded_model_share_one_buffer() {
+    // AP22 / S3-7: every body that uses a model holds the same bytes, not a copy.
+    let mut models = Vec::new();
+    block(&mut models, b"|ID={M}|NAME=part.step|\0");
+    let mut components = Vec::new();
+    block(&mut components, b"|X=0mil|Y=0mil|PATTERN=A|");
+    block(&mut components, b"|X=100mil|Y=0mil|PATTERN=A|");
+    let bodies = [step_body(0), step_body(1)].concat();
+    let board = read_doc(
+        &[
+            ("Models", &models),
+            ("Models/0", &ZMODEL),
+            ("Components6", &components),
+            ("ComponentBodies6", &bodies),
+        ],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    )
+    .board
+    .unwrap();
+    let a = embedded(&board.components[0].models[0]);
+    let b = embedded(&board.components[1].models[0]);
+    assert_eq!(&a[..], &b"Altium embedded model ".repeat(20)[..]);
+    assert!(std::sync::Arc::ptr_eq(a, b));
+}
+
+#[test]
+fn library_footprints_share_the_library_models() {
+    // AP23: the model table is lent to each footprint, not copied, and the bytes are shared.
+    let mut models = Vec::new();
+    block(&mut models, b"|ID={M}|NAME=part.step|\0");
+    let footprint = |name: &[u8]| {
+        let mut data = Vec::new();
+        block(&mut data, name);
+        data.extend(step_body(0));
+        data
+    };
+    let (a, b) = (footprint(b"A"), footprint(b"B"));
+    let bytes = compound(&[
+        ("Library/Models/Data", &models),
+        ("Library/Models/0", &ZMODEL),
+        ("A", &a),
+        ("B", &b),
+    ]);
+    let design = altium_tools::read_pcblib("lib.PcbLib", &bytes).unwrap();
+    assert_eq!(design.footprints.len(), 2);
+    let first = embedded(&design.footprints[0].components[0].models[0]);
+    let second = embedded(&design.footprints[1].components[0].models[0]);
+    assert!(std::sync::Arc::ptr_eq(first, second));
 }
