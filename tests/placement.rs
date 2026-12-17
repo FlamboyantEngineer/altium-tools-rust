@@ -598,3 +598,25 @@ fn a_body_projected_on_the_other_side_hangs_through_the_board() {
         model.rotation
     );
 }
+
+#[test]
+fn pads_on_non_copper_layers_become_filled_artwork() {
+    // AP6: Altium allows pads on any layer; off copper they are plain filled shapes.
+    use ecad_model::layer::Side;
+    let pads = [stack(33, 0), stack(35, 0), stack(10, 0), stack(1, 0)].concat();
+    let board = read_board(&[("Pads6", &pads)]);
+    assert_eq!(board.pads.len(), 1, "only the top-copper pad stays a pad");
+    assert_eq!(board.pads[0].copper.from, Layer::TOP_COPPER);
+    let layers: Vec<_> = board.graphics.iter().map(|g| (g.layer, g.filled)).collect();
+    assert_eq!(
+        layers,
+        [
+            (Layer::Silkscreen(Side::Top), true),
+            (Layer::SolderPaste(Side::Top), true)
+        ]
+    );
+    // 40 × 20 mil rectangle turned by 90°, centred on the copper centre.
+    let bb = board.graphics[0].shape.bbox();
+    assert_eq!((bb.width(), bb.height()), (20 * MIL, 40 * MIL));
+    assert_eq!(bb.center(), board.pads[0].position);
+}

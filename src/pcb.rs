@@ -1124,7 +1124,9 @@ impl<'d> PcbReader<'d> {
         let copper = if through {
             LayerSpan::THROUGH
         } else {
-            let l = self.layer(layer_b).unwrap_or(Layer::TOP_COPPER);
+            let Some(Placement::One(l)) = self.place("pad", layer_b, None) else {
+                return;
+            };
             LayerSpan { from: l, to: l }
         };
         let side = match copper.from {
@@ -1205,7 +1207,7 @@ impl<'d> PcbReader<'d> {
             mask[i] = flags1 & (0x20 << i) == 0 && opening(mask_margin);
             paste[i] = !through && opening(paste_margin);
         }
-        self.board.pads.push(Pad {
+        let pad = Pad {
             component,
             number,
             kind,
@@ -1221,7 +1223,29 @@ impl<'d> PcbReader<'d> {
             paste_margin,
             drill,
             net,
-        });
+        };
+        if through || copper.from.is_copper() {
+            self.board.pads.push(pad);
+            return;
+        }
+        // A pad on a silkscreen, paste, mask or mechanical layer is a plain filled shape there;
+        // `Pad.copper` holds copper layers only.
+        let face = PadCopper {
+            shape: pad.shape.clone(),
+            size: pad.size,
+            offset: Point::ZERO,
+        };
+        for polygon in pad.placed_polygons(&face, 0) {
+            self.board.graphics.push(Graphic {
+                clear: false,
+                layer: copper.from,
+                shape: Shape::Polygon(polygon),
+                stroke: Stroke::default(),
+                filled: true,
+                component,
+                net,
+            });
+        }
     }
 
     fn text(&mut self, b: &[u8], s: &[u8], fixed: Option<ComponentId>) {
