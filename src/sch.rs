@@ -816,45 +816,48 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             .find(|r| r.int("RECORD") == Some(rec::SHEET))
         {
             self.read_fonts(p);
-            let (mut w, mut h) = if p.bool("USECUSTOMSHEET") {
-                (
-                    p.int("CUSTOMX").unwrap_or(1150),
-                    p.int("CUSTOMY").unwrap_or(760),
-                )
+            let custom = p.bool("USECUSTOMSHEET");
+            // A custom length with its fraction, or the default when the sheet has none.
+            let custom_len = |key: &str, default: i64| {
+                if custom && (p.has(key) || p.has(&format!("{key}_FRAC"))) {
+                    len(p, key)
+                } else {
+                    units(default, 0)
+                }
+            };
+            let (mut w, mut h) = if custom {
+                (custom_len("CUSTOMX", 1150), custom_len("CUSTOMY", 760))
             } else {
                 let style = p
                     .int("SHEETSTYLE")
                     .and_then(|s| usize::try_from(s).ok())
                     .unwrap_or(0);
-                SHEET_SIZES.get(style).copied().unwrap_or(SHEET_SIZES[0])
+                let (w, h) = SHEET_SIZES.get(style).copied().unwrap_or(SHEET_SIZES[0]);
+                (units(w, 0), units(h, 0))
             };
             if p.int("WORKSPACEORIENTATION") == Some(1) {
                 std::mem::swap(&mut w, &mut h);
             }
-            sheet.paper = Some(Size::new(units(w, 0), units(h, 0)));
+            sheet.paper = Some(Size::new(w, h));
             sheet.background = p.color("AREACOLOR");
             if p.bool("VISIBLEGRIDON") {
                 let pitch = len(p, "VISIBLEGRIDSIZE");
                 sheet.visible_grid = (pitch > 0).then_some(pitch);
             }
-            let custom = p.bool("USECUSTOMSHEET");
-            let zones = |key: &str, size: i64| {
+            let zones = |key: &str, size: Coord| {
                 p.int(key)
                     .filter(|_| custom)
                     .and_then(|v| u32::try_from(v).ok())
                     .filter(|&v| v > 0)
-                    // Altium's standard sheets divide every 300 to 400 mil of paper into a zone.
-                    .unwrap_or_else(|| u32::try_from((size / 350).max(4)).unwrap_or(4))
+                    // Altium's standard sheets divide every 3500 mil or so of paper into a zone.
+                    .unwrap_or_else(|| u32::try_from((size / units(350, 0)).max(4)).unwrap_or(4))
             };
             sheet.frame = Some(PageFrame {
                 border: !p.has("BORDERON") || p.bool("BORDERON"),
                 title_block: p.bool("TITLEBLOCKON"),
                 zones_x: zones("CUSTOMXZONES", w),
                 zones_y: zones("CUSTOMYZONES", h),
-                margin: units(
-                    p.int("CUSTOMMARGINWIDTH").filter(|_| custom).unwrap_or(20),
-                    0,
-                ),
+                margin: custom_len("CUSTOMMARGINWIDTH", 20),
                 color: p.color("COLOR"),
             });
         }

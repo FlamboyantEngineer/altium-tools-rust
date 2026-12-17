@@ -567,3 +567,16 @@ fn a_second_header_in_a_text_document_starts_an_additional_section() {
     assert_eq!(s.labels.len(), 1);
     assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
 }
+
+#[test]
+fn custom_sheet_size_and_margin_keep_their_fractions() {
+    let s = sheet(&[
+        "|RECORD=31|USECUSTOMSHEET=T|CUSTOMX=1181|CUSTOMX_FRAC=10240|CUSTOMY=787|CUSTOMY_FRAC=40160|CUSTOMMARGINWIDTH=19|CUSTOMMARGINWIDTH_FRAC=68504",
+    ]);
+    let paper = s.paper.unwrap();
+    // 11811.024 mil (300 mm) by 7874.016 mil (200 mm), margin 196.85 mil (5 mm).
+    assert!((paper.width - 300_000_000).abs() < 1_000, "{paper:?}");
+    assert!((paper.height - 200_000_000).abs() < 1_000, "{paper:?}");
+    let margin = s.frame.unwrap().margin;
+    assert!((margin - 5_000_000).abs() < 1_000, "{margin}");
+}
