@@ -22,6 +22,11 @@ pub struct ProjectFile {
     pub channel_designator_format: Option<String>,
     /// `[Design] ChannelRoomLevelSeperator` (sic): joins room names of nested channels.
     pub channel_room_separator: Option<String>,
+    /// Project parameters (`[ParameterN]` `Name` and `Value`), by name as written.
+    pub parameters: BTreeMap<String, String>,
+    /// Variant entries that fit an alternate part, as (variant name, designator). The model's
+    /// [`Variant`] cannot express them; the project reader reports them.
+    pub alternate_parts: Vec<(String, String)>,
 }
 
 /// Altium's net identifier scope (`[Design] HierarchyMode`).
@@ -99,6 +104,13 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
             {
                 out.documents.push(path.to_owned());
             }
+        } else if numbered(&upper, "PARAMETER").is_some() {
+            if let Some(name) = keys.get("NAME").map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                out.parameters.insert(
+                    name.to_owned(),
+                    keys.get("VALUE").cloned().unwrap_or_default(),
+                );
+            }
         } else if upper.starts_with("PROJECTVARIANT") {
             let mut v = Variant {
                 name: keys
@@ -107,21 +119,37 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                     .unwrap_or_else(|| name.clone()),
                 ..Variant::default()
             };
+            // Parameter variations name their part in a separate `ParamDesignatorN` key in
+            // the files Altium writes; an inline `Designator=` is accepted too.
+            let mut params: BTreeMap<&str, (BTreeMap<String, String>, Option<String>)> =
+                BTreeMap::new();
             for (k, val) in keys {
-                let fields = pipe_fields(val);
-                let des = fields.get("DESIGNATOR").cloned().unwrap_or_default();
+                if numbered(k, "VARIATION").is_some() {
+                    let variation = parse_variation(val);
+                    if variation.designator.is_empty() {
+                        continue;
+                    }
+                    if variation.kind == 1 {
+                        v.not_fitted.insert(variation.designator);
+                    } else if variation.alternate {
+                        out.alternate_parts
+                            .push((v.name.clone(), variation.designator));
+                    }
+                } else if let Some(n) = numbered(k, "PARAMVARIATION") {
+                    params.entry(n).or_default().0 = pipe_fields(val);
+                } else if let Some(n) = numbered(k, "PARAMDESIGNATOR") {
+                    params.entry(n).or_default().1 = Some(val.trim().to_owned());
+                }
+            }
+            for (fields, designator) in params.into_values() {
+                let des = designator
+                    .or_else(|| fields.get("DESIGNATOR").cloned())
+                    .unwrap_or_default();
                 if des.is_empty() {
                     continue;
                 }
-                if k.starts_with("VARIATION") && !k.ends_with("COUNT") {
-                    // Kind 1 leaves the part off the board; other kinds swap the part.
-                    if fields.get("KIND").map(String::as_str) == Some("1") {
-                        v.not_fitted.insert(des);
-                    }
-                } else if k.starts_with("PARAMVARIATION")
-                    && !k.ends_with("COUNT")
-                    && let (Some(param), Some(value)) =
-                        (fields.get("PARAMETERNAME"), fields.get("VARIANTVALUE"))
+                if let (Some(param), Some(value)) =
+                    (fields.get("PARAMETERNAME"), fields.get("VARIANTVALUE"))
                 {
                     v.overrides
                         .entry(des)
@@ -219,6 +247,46 @@ pub(super) fn sheet_target<'a>(
     options.next().is_none().then_some(only.as_str())
 }
 
+/// The number after `prefix` in `key`, when the rest is all digits.
+fn numbered<'k>(key: &'k str, prefix: &str) -> Option<&'k str> {
+    key.strip_prefix(prefix)
+        .filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// One `VariationN` entry of a project variant.
+struct Variation {
+    designator: String,
+    /// 1 = not fitted; 0 (and 2 in some files) = fitted, possibly as an alternate part.
+    kind: i64,
+    /// Whether the entry swaps in an alternate part (any value from `AlternatePart` on).
+    alternate: bool,
+}
+
+/// Parses `Designator=C2|UniqueId=..|Kind=0|AlternatePart=X|Comment=..`: every field from
+/// `AlternatePart` on describes the alternate part, not the placed one.
+fn parse_variation(v: &str) -> Variation {
+    let mut out = Variation {
+        designator: String::new(),
+        kind: 0,
+        alternate: false,
+    };
+    let mut in_alternate = false;
+    for (k, val) in v.split('|').filter_map(|f| f.split_once('=')) {
+        let (k, val) = (k.trim(), val.trim());
+        if k.eq_ignore_ascii_case("ALTERNATEPART") {
+            in_alternate = true;
+            out.alternate |= !val.is_empty();
+        } else if in_alternate {
+            out.alternate |= !val.is_empty();
+        } else if k.eq_ignore_ascii_case("DESIGNATOR") {
+            out.designator = val.to_owned();
+        } else if k.eq_ignore_ascii_case("KIND") {
+            out.kind = val.parse().unwrap_or(0);
+        }
+    }
+    out
+}
+
 /// Splits `Key=Value|Key=Value` into upper-cased keys and values.
 fn pipe_fields(v: &str) -> BTreeMap<String, String> {
     v.split('|')
@@ -259,7 +327,33 @@ pub fn read_project_with(
 ) -> Design {
     let project = parse_prjpcb_bytes(bytes);
     let mut design = Design::new(SourceFormat::Altium, name);
-    design.variants = project.variants;
+    design.variants = project.variants.clone();
+    if !project.alternate_parts.is_empty() {
+        let list: Vec<String> = project
+            .alternate_parts
+            .iter()
+            .take(10)
+            .map(|(variant, des)| format!("{des} ({variant})"))
+            .collect();
+        design.diagnostics.push(Diagnostic::warning(
+            "altium.project.variant-alternate-part",
+            format!(
+                "{} variant entr{} fit an alternate part, which is not read: {}{}",
+                project.alternate_parts.len(),
+                if project.alternate_parts.len() == 1 {
+                    "y"
+                } else {
+                    "ies"
+                },
+                list.join(", "),
+                if project.alternate_parts.len() > 10 {
+                    ", …"
+                } else {
+                    ""
+                }
+            ),
+        ));
+    }
     let mut sheets = Vec::new();
     let mut ports: Vec<Vec<usize>> = Vec::new();
     for doc in &project.documents {
@@ -329,6 +423,18 @@ pub fn read_project_with(
             sheets.insert(0, t);
             let p = ports.remove(top);
             ports.insert(0, p);
+        }
+        // Project parameters answer special strings that the sheet itself does not define.
+        for sheet in &mut sheets {
+            for (name, value) in &project.parameters {
+                if !sheet
+                    .title_block
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(name))
+                {
+                    sheet.title_block.insert(name.clone(), value.clone());
+                }
+            }
         }
         let mut schematic = Schematic {
             sheets,
@@ -538,6 +644,33 @@ mod tests {
         assert_eq!(alpha(1), "A");
         assert_eq!(alpha(26), "Z");
         assert_eq!(alpha(27), "AA");
+    }
+
+    #[test]
+    fn variants_as_altium_writes_them() {
+        let p = parse_prjpcb(
+            "[ProjectVariant1]\nDescription=Pilot\nVariationCount=3\n\
+             Variation1=Designator=C1|Kind=1\n\
+             Variation2=Designator=C2|Kind=2|AlternatePart=X|AlternateComment=22uF\n\
+             Variation3=Designator=R1|UniqueId=\\A\\|Kind=1|AlternatePart=\n\
+             ParamVariationCount=2\n\
+             ParamVariation1=ParameterName=Manufacturer Part Number|VariantValue=PN-ALT\n\
+             ParamDesignator1=C2\n\
+             ParamVariation2=ParameterName=Comment|VariantValue=1k\nParamDesignator2=R5\n\
+             [Parameter1]\nName=PRJ_DrawnBy\nValue=Ada\n[ParameterEngine]\nName=No\n",
+        );
+        let v = &p.variants[0];
+        assert_eq!(v.name, "Pilot");
+        assert_eq!(
+            v.not_fitted.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["C1", "R1"]
+        );
+        assert_eq!(v.overrides["C2"]["Manufacturer Part Number"], "PN-ALT");
+        assert_eq!(v.overrides["R5"]["Comment"], "1k");
+        assert_eq!(v.overrides.len(), 2);
+        assert_eq!(p.alternate_parts, [("Pilot".to_owned(), "C2".to_owned())]);
+        assert_eq!(p.parameters.len(), 1);
+        assert_eq!(p.parameters["PRJ_DrawnBy"], "Ada");
     }
 
     #[test]

@@ -289,3 +289,30 @@ fn components_of_a_sheet_placed_three_times_get_channel_designators() {
             .all(|s| s.instance_designators.is_empty())
     );
 }
+
+#[test]
+fn project_parameters_answer_sheet_special_strings_and_alternates_are_reported() {
+    let sheet = schdoc(
+        &[
+            PAPER,
+            "|RECORD=41|NAME=Title|TEXT=Board",
+            "|RECORD=41|NAME=ProjectTitle|TEXT=Own",
+        ],
+        &[],
+    );
+    let text = "[Document1]\nDocumentPath=A.SchDoc\n[Parameter1]\nName=PRJ_DrawnBy\nValue=Ada\n\
+                [Parameter2]\nName=projecttitle\nValue=Project\n\
+                [ProjectVariant1]\nDescription=Lite\nVariation1=Designator=U1|Kind=0|AlternatePart=U1-ALT\n";
+    let d = project(text, &[("A.SchDoc", sheet)]);
+    let tb = &d.schematic.unwrap().sheets[0].title_block;
+    assert_eq!(tb["PRJ_DrawnBy"], "Ada");
+    assert_eq!(tb["ProjectTitle"], "Own");
+    assert!(!tb.contains_key("projecttitle"));
+    let alt: Vec<_> = d
+        .diagnostics
+        .iter()
+        .filter(|g| g.code == "altium.project.variant-alternate-part")
+        .collect();
+    assert_eq!(alt.len(), 1);
+    assert!(alt[0].message.contains("U1 (Lite)"), "{}", alt[0].message);
+}
