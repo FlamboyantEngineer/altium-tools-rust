@@ -580,3 +580,47 @@ fn custom_sheet_size_and_margin_keep_their_fractions() {
     let margin = s.frame.unwrap().margin;
     assert!((margin - 5_000_000).abs() < 1_000, "{margin}");
 }
+
+#[test]
+fn omitted_values_mean_zero() {
+    use ecad_model::geometry::{Color, Fill, Shape};
+    use ecad_model::schematic::PinDecoration;
+    let s = sheet(&[
+        PAPER,
+        // A 50 x 5 mil ellipse: the secondary radius has only a fraction.
+        "|RECORD=8|LOCATION.X=100|LOCATION.Y=100|RADIUS=5|SECONDARYRADIUS_FRAC=50000",
+        // A solid rectangle and a line with no colours: black.
+        "|RECORD=14|LOCATION.X=10|LOCATION.Y=10|CORNER.X=20|CORNER.Y=20|ISSOLID=T",
+        "|RECORD=13|LOCATION.X=10|LOCATION.Y=10|CORNER.X=20|CORNER.Y=20",
+        // A component whose primitives of part 0 belong to every part.
+        "|RECORD=1|LIBREFERENCE=U|CURRENTPARTID=2|PARTCOUNT=3",
+        "|RECORD=2|OWNERINDEX=4|OWNERPARTID=0|NAME=VCC|DESIGNATOR=1|SYMBOL_OUTEREDGE=4",
+        "|RECORD=2|OWNERINDEX=4|OWNERPARTID=2|NAME=Q|DESIGNATOR=2|SYMBOL_OUTEREDGE=17",
+        "|RECORD=2|OWNERINDEX=4|OWNERPARTID=1|NAME=A|DESIGNATOR=3",
+    ]);
+    assert_eq!(
+        s.graphics[0].shape,
+        Shape::Ellipse {
+            center: at(100.0, 100.0),
+            radius_x: mil(50.0),
+            radius_y: mil(5.0),
+            rotation: 0.0
+        }
+    );
+    let black = Color::rgb(0, 0, 0);
+    assert_eq!(s.graphics[1].fill, Fill::Color(black));
+    assert_eq!(s.graphics[1].stroke.color, Some(black));
+    assert_eq!(s.graphics[2].stroke.color, Some(black));
+    let pins: Vec<(&str, PinDecoration)> = s.symbols[0]
+        .pins
+        .iter()
+        .map(|p| (p.name.as_str(), p.decoration))
+        .collect();
+    assert_eq!(
+        pins,
+        [
+            ("VCC", PinDecoration::InputLow),
+            ("Q", PinDecoration::OutputLow)
+        ]
+    );
+}

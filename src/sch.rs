@@ -538,17 +538,21 @@ fn dash(p: &Props) -> Dash {
     }
 }
 
+/// Altium does not write properties whose value is zero, and colour 0 is black: an absent
+/// `COLOR` or `AREACOLOR` is explicit black, not the viewer's theme colour.
+const ABSENT_COLOR: Color = Color::rgb(0, 0, 0);
+
 fn stroke(p: &Props) -> Stroke {
     Stroke {
         width: line_width(p),
-        color: p.color("COLOR"),
+        color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
         dash: dash(p),
     }
 }
 
 fn fill(p: &Props) -> Fill {
     if p.bool("ISSOLID") {
-        p.color("AREACOLOR").map_or(Fill::Background, Fill::Color)
+        Fill::Color(p.color("AREACOLOR").unwrap_or(ABSENT_COLOR))
     } else {
         Fill::None
     }
@@ -1048,7 +1052,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             .part_override
             .unwrap_or_else(|| comp.int("CURRENTPARTID").unwrap_or(1));
         let mode = p.int("OWNERPARTDISPLAYMODE").unwrap_or(0);
-        (part == -1 || part == current) && mode == comp.int("DISPLAYMODE").unwrap_or(0)
+        // Part 0 or below is common to all parts.
+        (part <= 0 || part == current) && mode == comp.int("DISPLAYMODE").unwrap_or(0)
     }
 
     fn component(&self, p: &Props) -> SchSymbol {
@@ -1154,11 +1159,15 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         );
         let inner = p.int("SYMBOL_INNEREDGE").unwrap_or(0);
         let outer = p.int("SYMBOL_OUTEREDGE").unwrap_or(0);
-        let decoration = match (outer == 1, inner == 3) {
-            (true, true) => PinDecoration::InvertedClock,
-            (true, false) => PinDecoration::Inverted,
-            (false, true) => PinDecoration::Clock,
-            (false, false) => PinDecoration::Line,
+        // Outer edge 1 is a bubble, 4 an active-low input and 17 an active-low output; inner
+        // edge 3 is a clock. The model has no low-input clock: it is drawn as a low input.
+        let decoration = match (outer, inner == 3) {
+            (1, true) => PinDecoration::InvertedClock,
+            (1, false) => PinDecoration::Inverted,
+            (4, _) => PinDecoration::InputLow,
+            (17, _) => PinDecoration::OutputLow,
+            (_, true) => PinDecoration::Clock,
+            (_, false) => PinDecoration::Line,
         };
         // Altium omits values of zero, and 0 is Input.
         let electrical = match p.int("ELECTRICAL").unwrap_or(0) {
@@ -1664,7 +1673,8 @@ fn graphic(kind: i64, p: &Props) -> Option<SchGraphic> {
         }
         rec::ELLIPSE => {
             let rx = len(p, "RADIUS");
-            let ry = if p.has("SECONDARYRADIUS") {
+            // A radius under one unit has only its fraction written.
+            let ry = if p.has("SECONDARYRADIUS") || p.has("SECONDARYRADIUS_FRAC") {
                 len(p, "SECONDARYRADIUS")
             } else {
                 rx
