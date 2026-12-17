@@ -316,3 +316,17 @@ fn project_parameters_answer_sheet_special_strings_and_alternates_are_reported()
     assert_eq!(alt.len(), 1);
     assert!(alt[0].message.contains("U1 (Lite)"), "{}", alt[0].message);
 }
+
+#[test]
+fn a_pin_without_an_electrical_type_is_an_input() {
+    use ecad_model::schematic::PinElectrical;
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=U|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=100|PINLENGTH=10|NAME=EN|DESIGNATOR=1",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=110|PINLENGTH=10|NAME=P|DESIGNATOR=2|ELECTRICAL=4",
+    ]);
+    let pins = &s.symbols[0].pins;
+    assert_eq!(pins[0].electrical, PinElectrical::Input);
+    assert_eq!(pins[1].electrical, PinElectrical::Passive);
+}

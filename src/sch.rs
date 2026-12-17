@@ -878,7 +878,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             (false, true) => PinDecoration::Clock,
             (false, false) => PinDecoration::Line,
         };
-        let electrical = match p.int("ELECTRICAL").unwrap_or(4) {
+        // Altium omits values of zero, and 0 is Input.
+        let electrical = match p.int("ELECTRICAL").unwrap_or(0) {
             0 => PinElectrical::Input,
             1 => PinElectrical::Bidirectional,
             2 => PinElectrical::Output,
