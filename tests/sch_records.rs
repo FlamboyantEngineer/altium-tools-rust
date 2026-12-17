@@ -5,7 +5,7 @@ use std::io::{Cursor, Write};
 
 use ecad_model::Design;
 use ecad_model::geometry::{Point, mil};
-use ecad_model::schematic::{LabelKind, Sheet};
+use ecad_model::schematic::{LabelKind, SchAreaKind, Sheet};
 
 /// A binary schematic with these `FileHeader` and `Additional` records (after their headers).
 fn schdoc(main: &[&str], extra: &[&str]) -> Vec<u8> {
@@ -460,31 +460,73 @@ fn an_embedded_image_bomb_is_refused_with_a_diagnostic() {
 }
 
 #[test]
-fn unsupported_records_are_counted_and_component_frames_kept() {
+fn sheet_objects_go_to_their_model_places_and_unknown_records_are_counted() {
+    // AS11 / R12: directives, areas, hyperlinks and IEEE symbols have model places now.
     let d = design(&[
         PAPER,
+        // 1
         "|RECORD=9|LOCATION.X=100|LOCATION.Y=100|RADIUS=10|STARTANGLE=0|ENDANGLE=90|ISSOLID=T|AREACOLOR=255",
-        "|RECORD=43|LOCATION.X=10|LOCATION.Y=10|NAME=DIFFPAIR",
-        "|RECORD=41|OWNERINDEX=2|NAME=Rule|TEXT=x",
-        "|RECORD=43|LOCATION.X=20|LOCATION.Y=10|NAME=DIFFPAIR",
-        "|RECORD=226|LOCATION.X=20|LOCATION.Y=20|URL=x",
+        // 2, 3: a parameter set with a hidden and a shown parameter.
+        "|RECORD=43|LOCATION.X=10|LOCATION.Y=10|NAME=DIFFPAIR|ORIENTATION=2",
+        "|RECORD=41|OWNERINDEX=2|NAME=DifferentialPair|TEXT=True|ISHIDDEN=T",
+        // 4
+        "|RECORD=41|OWNERINDEX=2|NAME=Net Class Name|TEXT=FAST|SHOWNAME=T|LOCATION.X=12|LOCATION.Y=12",
+        // 5
+        "|RECORD=226|LOCATION.X=20|LOCATION.Y=20|TEXT=Datasheet|URL=https://example.com/a.pdf",
+        // 6: component with a frame, an IEEE clock and an IEEE "And" (no drawn shape).
         "|RECORD=1|LIBREFERENCE=MPCIE|LOCATION.X=300|LOCATION.Y=300|CURRENTPARTID=1",
         "|RECORD=28|OWNERINDEX=6|LOCATION.X=300|LOCATION.Y=300|CORNER.X=400|CORNER.Y=330|SHOWBORDER=T|TEXT=Nomenclature: ~1mPCIe",
-        "|RECORD=3|OWNERINDEX=6|LOCATION.X=310|LOCATION.Y=310",
+        "|RECORD=3|OWNERINDEX=6|LOCATION.X=310|LOCATION.Y=310|SYMBOL=3",
+        "|RECORD=3|OWNERINDEX=6|LOCATION.X=310|LOCATION.Y=310|SYMBOL=26",
+        // 10, 11: a compile mask (rectangle) and a blanket (polygon) with a parameter.
+        "|RECORD=211|LOCATION.X=500|LOCATION.Y=500|CORNER.X=600|CORNER.Y=550|ISCOLLAPSED=T",
+        "|RECORD=225|LOCATIONCOUNT=3|X1=0|Y1=0|X2=100|Y2=0|X3=0|Y3=100|LINESTYLE=1",
+        "|RECORD=41|OWNERINDEX=11|NAME=Scope|TEXT=All",
         "|RECORD=30|LOCATION.X=10|LOCATION.Y=10|CORNER.X=50|CORNER.Y=50|FILENAME=c:\\logo.bmp",
         "|RECORD=30|LOCATION.X=10|LOCATION.Y=10|CORNER.X=50|CORNER.Y=50|FILENAME=c:\\logo2.bmp",
+        "|RECORD=99|LOCATION.X=10|LOCATION.Y=10",
     ]);
     let s = &d.schematic.as_ref().unwrap().sheets[0];
     let pie = &s.graphics[0];
     assert!(matches!(pie.shape, ecad_model::geometry::Shape::Polygon(_)));
     assert_eq!(pie.shape.bbox().max, at(110.0, 110.0));
+    // Parameter set.
+    let set = &s.labels[0];
+    assert_eq!(set.kind, LabelKind::Directive);
+    assert_eq!(set.text.text, "DIFFPAIR");
+    assert!(!set.text.visible);
+    assert_eq!(set.parameters["DifferentialPair"], "True");
+    assert_eq!(set.parameters["Net Class Name"], "FAST");
+    assert_eq!(set.graphics.len(), 2);
+    // The flag points left (orientation 2) from its location.
+    assert_eq!(set.graphics[0].shape.bbox().min, at(0.0, 10.0));
+    assert!(s.texts.iter().any(|t| t.text == "Net Class Name=FAST"));
+    // Hyperlink.
+    assert_eq!(s.hyperlinks.len(), 1);
+    assert_eq!(s.hyperlinks[0].url, "https://example.com/a.pdf");
+    assert_eq!(s.hyperlinks[0].text.text, "Datasheet");
+    // Symbol: frame text, frame outline and the clock wedge (10 units wide by default).
     let sym = &s.symbols[0];
     assert!(
         sym.fields
             .iter()
             .any(|f| f.text.text == "Nomenclature: \nmPCIe")
     );
-    assert_eq!(sym.graphics.len(), 1);
+    assert_eq!(sym.graphics.len(), 2);
+    assert_eq!(sym.graphics[1].shape.bbox().min, at(310.0, 310.0));
+    assert_eq!(sym.graphics[1].shape.bbox().max, at(320.0, 320.0));
+    // Areas.
+    assert_eq!(s.areas.len(), 2);
+    assert_eq!(s.areas[0].kind, SchAreaKind::CompileMask);
+    assert!(s.areas[0].collapsed);
+    assert_eq!(s.areas[0].region.outline.bbox().min, at(500.0, 500.0));
+    assert_eq!(s.areas[0].region.outline.bbox().max, at(600.0, 550.0));
+    assert_eq!(s.areas[1].kind, SchAreaKind::Blanket);
+    assert_eq!(s.areas[1].parameters["Scope"], "All");
+    assert_eq!(
+        s.areas[1].graphic.stroke.dash,
+        ecad_model::geometry::Dash::Dash
+    );
     let mut codes: Vec<(&str, &str)> = d
         .diagnostics
         .iter()
@@ -500,15 +542,11 @@ fn unsupported_records_are_counted_and_component_frames_kept() {
             ),
             (
                 "altium.sch.unsupported-record",
-                "1 record(s) of kind 226 (hyperlink) not shown"
+                "1 record(s) of kind 3 (IEEE symbol without a drawn shape) not shown"
             ),
             (
                 "altium.sch.unsupported-record",
-                "1 record(s) of kind 3 (IEEE symbol) not shown"
-            ),
-            (
-                "altium.sch.unsupported-record",
-                "2 record(s) of kind 43 (parameter set directive) not shown"
+                "1 record(s) of kind 99 (unknown) not shown"
             ),
         ]
     );
@@ -516,20 +554,47 @@ fn unsupported_records_are_counted_and_component_frames_kept() {
 
 #[test]
 fn only_active_generic_no_erc_marks_are_no_connects() {
+    // AS10 / AS11: specific or inactive marks are directives with what they suppress.
     let d = design(&[
         PAPER,
         "|RECORD=22|LOCATION.X=10|LOCATION.Y=10|SYMBOL=Thin Cross|ISACTIVE=T|SUPPRESSALL=T",
         "|RECORD=22|LOCATION.X=20|LOCATION.Y=10",
-        "|RECORD=22|LOCATION.X=30|LOCATION.Y=10|SYMBOL=Checkbox|ISACTIVE=T|SUPPRESSALL=F",
+        "|RECORD=22|LOCATION.X=30|LOCATION.Y=10|SYMBOL=Checkbox|ISACTIVE=T|SUPPRESSALL=F|ERRORKINDSETTOSUPPRESS=Nets with no driving source|CONNECTIONPAIRSTOSUPPRESS=PNB_PNR",
         "|RECORD=22|LOCATION.X=40|LOCATION.Y=10|ISACTIVE=F",
     ]);
     let s = &d.schematic.as_ref().unwrap().sheets[0];
     assert_eq!(s.no_connects, [at(10.0, 10.0), at(20.0, 10.0)]);
-    assert_eq!(d.diagnostics.len(), 1);
-    assert!(
-        d.diagnostics[0]
-            .message
-            .starts_with("2 record(s) of kind 22")
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    let marks: Vec<_> = s
+        .labels
+        .iter()
+        .map(|l| (l.kind, l.text.position, &l.parameters, l.graphics.len()))
+        .collect();
+    let params = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        marks,
+        [
+            (
+                LabelKind::Directive,
+                at(30.0, 10.0),
+                &params(&[
+                    ("NoErc", "Nets with no driving source"),
+                    ("ConnectionPairsToSuppress", "PNB_PNR")
+                ]),
+                2
+            ),
+            (
+                LabelKind::Directive,
+                at(40.0, 10.0),
+                &params(&[("NoErc", "All"), ("IsActive", "F")]),
+                2
+            ),
+        ]
     );
 }
 
