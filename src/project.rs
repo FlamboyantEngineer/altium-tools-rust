@@ -310,9 +310,36 @@ pub fn read_project(path: &Path) -> Result<Design, Error> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     Ok(read_project_with(&name, &bytes, |rel| {
-        let rel: PathBuf = rel.split('/').collect();
-        std::fs::read(dir.join(rel)).map_err(|e| e.to_string())
+        let exact: PathBuf = rel.split('/').collect();
+        std::fs::read(dir.join(exact)).or_else(|e| {
+            // Projects come from Windows, where names differ from the files in case only.
+            find_ignoring_case(&dir, rel)
+                .ok_or(e)
+                .and_then(std::fs::read)
+                .map_err(|e| e.to_string())
+        })
     }))
+}
+
+/// The file at `rel` (`/` separators) under `dir`, matching every name ASCII
+/// case-insensitively where no exact match exists.
+fn find_ignoring_case(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let mut path = dir.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        let exact = path.join(part);
+        if part == ".." || exact.exists() {
+            path = exact;
+            continue;
+        }
+        let found = std::fs::read_dir(&path).ok()?.flatten().find(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(part))
+        })?;
+        path = found.path();
+    }
+    Some(path)
 }
 
 /// Reads an Altium project from any file source, such as files held in memory on the web.
@@ -358,7 +385,8 @@ pub fn read_project_with(
     let mut ports: Vec<Vec<usize>> = Vec::new();
     for doc in &project.documents {
         let lower = doc.to_ascii_lowercase();
-        let is_sch = lower.ends_with(".schdoc");
+        // Sheet templates (`.SchDot`) are schematic documents of the same format.
+        let is_sch = lower.ends_with(".schdoc") || lower.ends_with(".schdot");
         let is_pcb = lower.ends_with(".pcbdoc");
         if !is_sch && !is_pcb {
             continue;

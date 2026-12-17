@@ -670,3 +670,31 @@ fn text_of_mirrored_parts_stays_readable() {
     assert!(!s.symbols[0].fields[0].text.style.mirrored);
     assert!(!s.texts[0].style.mirrored);
 }
+
+#[test]
+fn project_documents_match_files_in_any_case_and_templates_read_as_sheets() {
+    let dir = std::env::temp_dir().join(format!(
+        "altium-tools-case-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Sub")).unwrap();
+    let sheet_bytes = schdoc(&[PAPER, "|RECORD=25|TEXT=N|LOCATION.X=1|LOCATION.Y=1"], &[]);
+    std::fs::write(dir.join("Sub").join("power.SchDoc"), &sheet_bytes).unwrap();
+    std::fs::write(dir.join("Frame.SchDot"), &sheet_bytes).unwrap();
+    std::fs::write(
+        dir.join("Case.PrjPcb"),
+        "[Document1]\r\nDocumentPath=SUB\\Power.SCHDOC\r\n[Document2]\r\nDocumentPath=frame.schdot\r\n",
+    )
+    .unwrap();
+    let d = altium_tools::read_project(&dir.join("Case.PrjPcb")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        d.diagnostics.iter().all(|g| !g.code.contains("document")),
+        "{:?}",
+        d.diagnostics
+    );
+    assert_eq!(d.schematic.unwrap().sheets.len(), 2);
+    assert!(altium_tools::read_any("Frame.SchDot", &sheet_bytes).is_ok());
+}

@@ -32,7 +32,7 @@ pub fn read_any(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         read_pcbdoc(file_name, bytes)
     } else if lower.ends_with(".pcblib") {
         read_pcblib(file_name, bytes)
-    } else if lower.ends_with(".schdoc") {
+    } else if lower.ends_with(".schdoc") || lower.ends_with(".schdot") {
         read_schdoc(file_name, bytes)
     } else if lower.ends_with(".schlib") {
         read_schlib(file_name, bytes)
