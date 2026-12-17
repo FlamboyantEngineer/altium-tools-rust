@@ -1099,8 +1099,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         }
         // Kinds old versions cannot represent are stored in newer keys. 0 standard,
         // 1 mechanical, 2 graphical, 3 net tie (in BOM), 4 net tie (no BOM), 5 standard (no
-        // BOM), 6 jumper. Mechanical parts are in the BOM; graphical ones are neither in the
-        // BOM nor on the board.
+        // BOM), 6 jumper. Altium's part properties page: mechanical and graphical parts are
+        // not synchronized with the PCB (placed by hand in both editors, so the board need not
+        // hold them); mechanical parts are in the BOM, graphical ones are not.
         let kind = p
             .int("COMPONENTKINDVERSION3")
             .or_else(|| p.int("COMPONENTKINDVERSION2"))
@@ -1124,7 +1125,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 .unwrap_or(0),
             properties,
             exclude_from_bom,
-            exclude_from_board: kind == 2,
+            exclude_from_board: matches!(kind, 1 | 2),
             do_not_populate: p.bool("DISABLED") || p.bool("NOTFITTED"),
             uid: p.get("UNIQUEID").map(str::to_owned),
             ..SchSymbol::default()

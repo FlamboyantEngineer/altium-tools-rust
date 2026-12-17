@@ -518,7 +518,8 @@ fn component_kind_comes_from_the_newest_key() {
         .collect();
     assert_eq!(
         flags,
-        [(true, false), (true, true), (false, false), (false, false)]
+        // AS8 / R17: a mechanical part is in the BOM but not synchronized to the board.
+        [(true, false), (true, true), (false, true), (false, false)]
     );
 }
 
