@@ -335,6 +335,24 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
                 }
             }
         }
+        // Long pin texts (UTF-16) and pin symbol line widths live in side streams too; their
+        // properties replace those of the binary pin record.
+        for stream in ["PinWideText", "PinSymbolLineWidth"] {
+            let Some(props) = cf
+                .stream(&format!("/{name}/{stream}"))
+                .map(|d| pin_wide_props(&d))
+            else {
+                continue;
+            };
+            let pins = records
+                .iter_mut()
+                .filter(|r| r.int("RECORD") == Some(rec::PIN));
+            for (k, pin) in pins.enumerate() {
+                for (key, value) in props.get(&k).into_iter().flat_map(Props::iter) {
+                    pin.set(key, value);
+                }
+            }
+        }
         // In a library every record after the component belongs to it.
         let records: Vec<Props> = records
             .into_iter()
@@ -409,9 +427,10 @@ fn binary_pin(b: &[u8]) -> Props {
     p
 }
 
-/// A symbol's `PinFrac` stream: records of `0xD0`, the pin ordinal as a short text, and a
-/// `u32`-sized zlib block of three `i32` fractions (x, y, length) in 1/100 000 unit.
-fn pin_fracs(data: &[u8]) -> HashMap<usize, [i32; 3]> {
+/// The entries of a symbol's pin side stream (`PinFrac`, `PinWideText`,
+/// `PinSymbolLineWidth`, …) by pin ordinal: after a text header, records of `0xD0`, the pin
+/// ordinal as a short text, and a `u32`-sized zlib block, inflated up to `limit` bytes.
+fn pin_side_entries(data: &[u8], limit: usize) -> HashMap<usize, Vec<u8>> {
     let mut out = HashMap::new();
     let mut c = Cursor::new(data);
     while c.remaining() >= 4 {
@@ -424,15 +443,47 @@ fn pin_fracs(data: &[u8]) -> HashMap<usize, [i32; 3]> {
             continue;
         };
         let z = r.block();
-        let Ok(bytes) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, 64) else {
-            continue;
-        };
-        let mut v = Cursor::new(&bytes);
-        if v.remaining() >= 12 {
-            out.insert(index, [v.i32(), v.i32(), v.i32()]);
+        if let Ok(bytes) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, limit) {
+            out.insert(index, bytes);
         }
     }
     out
+}
+
+/// A symbol's `PinFrac` stream: per pin three `i32` fractions (x, y, length) in 1/100 000
+/// unit.
+fn pin_fracs(data: &[u8]) -> HashMap<usize, [i32; 3]> {
+    pin_side_entries(data, 64)
+        .into_iter()
+        .filter_map(|(index, bytes)| {
+            let mut v = Cursor::new(&bytes);
+            (v.remaining() >= 12).then(|| (index, [v.i32(), v.i32(), v.i32()]))
+        })
+        .collect()
+}
+
+/// A symbol's `PinWideText` or `PinSymbolLineWidth` stream: per pin a `u32` byte length and
+/// that much UTF-16LE property text (`|NAME=…` with the full pin name that the binary pin
+/// record cuts at 255 bytes, `|SYMBOL_LINEWIDTH=1`, …).
+fn pin_wide_props(data: &[u8]) -> HashMap<usize, Props> {
+    pin_side_entries(data, 1 << 20)
+        .into_iter()
+        .map(|(index, bytes)| {
+            let mut v = Cursor::new(&bytes);
+            let len = (v.u32() as usize).min(v.remaining());
+            let (pairs, _) = v.bytes(len).as_chunks::<2>();
+            let units: Vec<u16> = pairs.iter().map(|&u| u16::from_le_bytes(u)).collect();
+            let text = String::from_utf16_lossy(&units);
+            // Split here rather than through `Props::parse`, which reads Windows-1252 bytes.
+            let mut props = Props::default();
+            for field in text.trim_end_matches('\0').split('|') {
+                if let Some((key, value)) = field.split_once('=') {
+                    props.set(key, value);
+                }
+            }
+            (index, props)
+        })
+        .collect()
 }
 
 /// Largest embedded image the reader inflates, and the most it inflates for one document.

@@ -907,3 +907,69 @@ fn project_documents_match_files_in_any_case_and_templates_read_as_sheets() {
     assert_eq!(d.schematic.unwrap().sheets.len(), 2);
     assert!(altium_tools::read_any("Frame.SchDot", &sheet_bytes).is_ok());
 }
+
+/// One record of a pin side stream: `0xD0`, the pin ordinal as a short text, a zlib block.
+fn pin_side_record(ordinal: usize, payload: &[u8]) -> Vec<u8> {
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(payload, 6);
+    let index = ordinal.to_string();
+    let mut body = vec![0xD0, u8::try_from(index.len()).unwrap()];
+    body.extend(index.as_bytes());
+    body.extend(u32::try_from(z.len()).unwrap().to_le_bytes());
+    body.extend(z);
+    let mut out = (u32::try_from(body.len()).unwrap() | 0x0100_0000)
+        .to_le_bytes()
+        .to_vec();
+    out.extend(body);
+    out
+}
+
+fn text_records(rows: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for record in rows {
+        out.extend(u32::try_from(record.len() + 1).unwrap().to_le_bytes());
+        out.extend(record.as_bytes());
+        out.push(0);
+    }
+    out
+}
+
+#[test]
+fn schlib_pins_take_long_names_from_the_wide_text_stream() {
+    // AS6 / R17: `PinWideText` holds, per pin ordinal, a u32 byte length and UTF-16LE property
+    // text with the full name the binary pin record cuts (layout read from the pluots
+    // `long-pindata.SchLib` and `simple.SchLib` samples).
+    let long = format!("Ünïcode {}", "x".repeat(300));
+    let wide: Vec<u8> = format!("|NAME={long}")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut entry = u32::try_from(wide.len()).unwrap().to_le_bytes().to_vec();
+    entry.extend(&wide);
+    let mut side = text_records(&["|HEADER=PinWideText|Weight=1"]);
+    side.extend(pin_side_record(1, &entry));
+    let data = text_records(&[
+        "|RECORD=1|LIBREFERENCE=U|PARTCOUNT=2",
+        "|RECORD=2|OWNERPARTID=1|LOCATION.X=0|LOCATION.Y=0|PINLENGTH=10|NAME=A|DESIGNATOR=1",
+        "|RECORD=2|OWNERPARTID=1|LOCATION.X=0|LOCATION.Y=10|PINLENGTH=10|NAME=cut|DESIGNATOR=2",
+    ]);
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    file.create_stream("/FileHeader")
+        .unwrap()
+        .write_all(&text_records(&[
+            "|HEADER=Protel for Windows - Schematic Library Editor Binary File Version 5.0",
+        ]))
+        .unwrap();
+    file.create_storage("/U").unwrap();
+    file.create_stream("/U/Data")
+        .unwrap()
+        .write_all(&data)
+        .unwrap();
+    file.create_stream("/U/PinWideText")
+        .unwrap()
+        .write_all(&side)
+        .unwrap();
+    let bytes = file.into_inner().into_inner();
+    let d = altium_tools::read_schlib("lib.SchLib", &bytes).unwrap();
+    let names: Vec<&str> = d.symbols[0].pins.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["A", long.as_str()]);
+}
