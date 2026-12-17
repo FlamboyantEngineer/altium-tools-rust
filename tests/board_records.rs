@@ -5,6 +5,7 @@ use std::io::{Cursor, Write as _};
 use ecad_model::Design;
 use ecad_model::board::Board;
 use ecad_model::geometry::{Point, Shape};
+use ecad_model::layer::Layer;
 
 const MIL: i64 = 25_400;
 
@@ -197,4 +198,70 @@ fn board_regions_ignore_the_shape_based_property() {
         assert_eq!(region.polygon.outline.segments.len(), 4);
         assert_eq!(region.polygon.outline.bbox().width(), 10 * MIL);
     }
+}
+
+/// A track record (type byte included) from `(x0, y0)` to `(x1, y1)` mil, 10 mil wide.
+fn track(layer: u8, from: (i32, i32), to: (i32, i32)) -> Vec<u8> {
+    let mut b = vec![0; 33];
+    b[0] = layer;
+    b[3..5].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    b[7..9].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    for (i, v) in [from.0, from.1, to.0, to.1, 10].into_iter().enumerate() {
+        b[13 + 4 * i..17 + 4 * i].copy_from_slice(&(v * 10_000).to_le_bytes());
+    }
+    let mut out = vec![4];
+    block(&mut out, &b);
+    out
+}
+
+#[test]
+fn v8_layer_keys_describe_the_stack_when_v9_keys_are_absent() {
+    // AP3: an AD 14-era board with two internal planes and no V9 keys.
+    let props = concat!(
+        "|LAYER_V8_0NAME=Top Solder|LAYER_V8_0LAYERID=16973834|LAYER_V8_0DIELHEIGHT=0.4mil",
+        "|LAYER_V8_1NAME=Top Layer|LAYER_V8_1LAYERID=16777217|LAYER_V8_1COPTHICK=1.4mil",
+        "|LAYER_V8_2NAME=Dielectric1|LAYER_V8_2LAYERID=17039361|LAYER_V8_2DIELHEIGHT=12.6mil",
+        "|LAYER_V8_3NAME=Internal Plane 1|LAYER_V8_3LAYERID=16842753|LAYER_V8_3COPTHICK=1.4mil",
+        "|LAYER_V8_4NAME=Dielectric2|LAYER_V8_4LAYERID=17039362|LAYER_V8_4DIELHEIGHT=35mil",
+        "|LAYER_V8_5NAME=Internal Plane 2|LAYER_V8_5LAYERID=16842754|LAYER_V8_5COPTHICK=1.4mil",
+        "|LAYER_V8_6NAME=Dielectric3|LAYER_V8_6LAYERID=17039363|LAYER_V8_6DIELHEIGHT=12.6mil",
+        "|LAYER_V8_7NAME=Bottom Layer|LAYER_V8_7LAYERID=16842751|LAYER_V8_7COPTHICK=1.4mil",
+        "|LAYER_V8_8NAME=Bottom Solder|LAYER_V8_8LAYERID=16973835|LAYER_V8_8DIELHEIGHT=0.4mil|",
+    );
+    let tracks = [track(39, (0, 0), (100, 0)), track(40, (0, 0), (0, 100))].concat();
+    let board = read_doc(&[("Tracks6", &tracks)], props).board.unwrap();
+    assert_eq!(board.copper_layer_count, 4);
+    assert_eq!(board.negative_planes, [Layer::Copper(1), Layer::Copper(2)]);
+    let layers: Vec<_> = board.tracks.iter().map(|t| t.layer).collect();
+    assert_eq!(layers, [Layer::Copper(1), Layer::Copper(2)]);
+    // 4 × 1.4 + 12.6 + 35 + 12.6 mil (solder mask is not structural).
+    let mil10 = |tenths: i64| tenths * MIL / 10;
+    assert!((board.thickness - mil10(56 + 126 + 350 + 126)).abs() <= 10);
+    assert_eq!(
+        board
+            .layers
+            .iter()
+            .find(|l| l.layer == Layer::Copper(2))
+            .unwrap()
+            .name,
+        "Internal Plane 2"
+    );
+}
+
+#[test]
+fn the_legacy_layer_chain_is_followed_without_stack_ids() {
+    // AP3 (b): only `LAYER<n>NEXT` links, top → plane 1 → mid 1 → bottom.
+    let props = concat!(
+        "|LAYER1NAME=Top|LAYER1NEXT=39|LAYER1COPTHICK=1mil|LAYER1DIELHEIGHT=10mil",
+        "|LAYER39NAME=GND|LAYER39NEXT=2|LAYER39COPTHICK=1mil|LAYER39DIELHEIGHT=20mil",
+        "|LAYER2NAME=Mid|LAYER2NEXT=32|LAYER2COPTHICK=1mil|LAYER2DIELHEIGHT=10mil",
+        "|LAYER32NAME=Bottom|LAYER32NEXT=0|LAYER32COPTHICK=1mil|",
+    );
+    let tracks = [track(39, (0, 0), (100, 0)), track(2, (0, 0), (0, 100))].concat();
+    let board = read_doc(&[("Tracks6", &tracks)], props).board.unwrap();
+    assert_eq!(board.copper_layer_count, 4);
+    assert_eq!(board.negative_planes, [Layer::Copper(1)]);
+    let layers: Vec<_> = board.tracks.iter().map(|t| t.layer).collect();
+    assert_eq!(layers, [Layer::Copper(1), Layer::Copper(2)]);
+    assert_eq!(board.thickness, 44 * MIL);
 }

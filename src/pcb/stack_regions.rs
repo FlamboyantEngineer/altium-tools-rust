@@ -11,7 +11,8 @@ use super::{
 };
 
 pub(super) struct Row {
-    pub index: usize,
+    /// Key prefix of the row's per-substack `CONTEXT` flags.
+    pub context: String,
     pub id: i64,
     pub substance: String,
     pub entry: StackEntry,
@@ -50,7 +51,7 @@ fn profiles(props: &Props, rows: &[Row]) -> Vec<Profile> {
     for (_, prefix, id) in &ids {
         let contexts: Vec<_> = rows
             .iter()
-            .map(|row| props.get(&format!("V9_STACK_LAYER{}_{id}CONTEXT", row.index)))
+            .map(|row| props.get(&format!("{}{id}CONTEXT", row.context)))
             .collect();
         let has_context = contexts.iter().any(Option::is_some);
         let members: Vec<_> = ["LAYERS", "LAYERIDS", "LAYER_IDS", "STACKLAYERS"]

@@ -297,8 +297,19 @@ impl<'d> PcbReader<'d> {
         let mut stack: Vec<(StackMaterial, Option<u8>, String, Coord)> = Vec::new();
         let mut coating_colors = HashMap::new();
         let mut indices = Vec::new();
+        // AD 19+ stores the physical stack under `V9_STACK_LAYER<i>_`; older documents keep the
+        // same ids under `LAYER_V8_<i>` (no underscore after the index).
+        let family = if (0..3).any(|i| p.has(&format!("V9_STACK_LAYER{i}_LAYERID"))) {
+            "V9_STACK_LAYER"
+        } else {
+            "LAYER_V8_"
+        };
         for i in 0.. {
-            let pre = format!("V9_STACK_LAYER{i}_");
+            let pre = if family == "V9_STACK_LAYER" {
+                format!("V9_STACK_LAYER{i}_")
+            } else {
+                format!("LAYER_V8_{i}")
+            };
             let Some(id) = p.int(&format!("{pre}LAYERID")) else {
                 if i > 2 {
                     break;
@@ -369,6 +380,9 @@ impl<'d> PcbReader<'d> {
             }
             indices.push((i, id, substance.to_owned()));
         }
+        if copper.len() < 2 {
+            self.legacy_chain(p, &mut copper, &mut stack, &mut indices);
+        }
         if copper.len() >= 2 {
             let n = copper.len();
             self.board.copper_layer_count = n.min(254) as u8;
@@ -414,7 +428,11 @@ impl<'d> PcbReader<'d> {
                 color: legacy.and_then(|id| coating_colors.get(&id).copied()),
             };
             self.source_stack.push(stack_regions::Row {
-                index,
+                context: if family == "V9_STACK_LAYER" {
+                    format!("V9_STACK_LAYER{index}_")
+                } else {
+                    format!("LAYER_V8_{index}_")
+                },
                 id,
                 substance,
                 entry: entry.clone(),
@@ -477,6 +495,52 @@ impl<'d> PcbReader<'d> {
                     name: p.str(&format!("LAYER{id}NAME")).to_owned(),
                     color: palette.layer(id, None),
                 });
+            }
+        }
+    }
+
+    /// Rebuilds the copper order from the legacy `LAYER<n>NEXT` chain of documents that store no
+    /// physical stack ids, starting at the top layer. Each copper layer is followed by the
+    /// dielectric recorded on it (`DIELHEIGHT`), except the last.
+    #[allow(clippy::type_complexity)]
+    fn legacy_chain(
+        &self,
+        p: &Props,
+        copper: &mut Vec<(u8, bool)>,
+        stack: &mut Vec<(StackMaterial, Option<u8>, String, Coord)>,
+        indices: &mut Vec<(usize, i64, String)>,
+    ) {
+        let mut chain = Vec::new();
+        let mut n = i64::from(legacy::TOP);
+        while let Ok(b) = u8::try_from(n) {
+            let signal = (legacy::TOP..=legacy::BOTTOM).contains(&b);
+            let plane = (legacy::PLANE1..=legacy::PLANE16).contains(&b);
+            if !(signal || plane) || chain.iter().any(|&(c, _)| c == b) {
+                break;
+            }
+            chain.push((b, plane));
+            if b == legacy::BOTTOM {
+                break;
+            }
+            n = p.int(&format!("LAYER{b}NEXT")).unwrap_or(0);
+        }
+        if chain.last().map(|c| c.0) != Some(legacy::BOTTOM) || chain.len() < 2 {
+            return;
+        }
+        copper.clear();
+        stack.clear();
+        indices.clear();
+        for (i, &(b, plane)) in chain.iter().enumerate() {
+            let name = p.str(&format!("LAYER{b}NAME")).to_owned();
+            let t = p.length(&format!("LAYER{b}COPTHICK")).unwrap_or(0);
+            copper.push((b, plane));
+            stack.push((StackMaterial::Copper, Some(b), name, t));
+            indices.push((usize::MAX, -1, String::new()));
+            if i + 1 < chain.len() {
+                let h = p.length(&format!("LAYER{b}DIELHEIGHT")).unwrap_or(0);
+                let material = p.str(&format!("LAYER{b}DIELMATERIAL")).to_owned();
+                stack.push((StackMaterial::Dielectric, None, String::new(), h));
+                indices.push((usize::MAX, -1, material));
             }
         }
     }
