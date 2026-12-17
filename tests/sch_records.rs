@@ -449,3 +449,58 @@ fn an_embedded_image_bomb_is_refused_with_a_diagnostic() {
         d.diagnostics
     );
 }
+
+#[test]
+fn unsupported_records_are_counted_and_component_frames_kept() {
+    let d = design(&[
+        PAPER,
+        "|RECORD=9|LOCATION.X=100|LOCATION.Y=100|RADIUS=10|STARTANGLE=0|ENDANGLE=90|ISSOLID=T|AREACOLOR=255",
+        "|RECORD=43|LOCATION.X=10|LOCATION.Y=10|NAME=DIFFPAIR",
+        "|RECORD=41|OWNERINDEX=2|NAME=Rule|TEXT=x",
+        "|RECORD=43|LOCATION.X=20|LOCATION.Y=10|NAME=DIFFPAIR",
+        "|RECORD=226|LOCATION.X=20|LOCATION.Y=20|URL=x",
+        "|RECORD=1|LIBREFERENCE=MPCIE|LOCATION.X=300|LOCATION.Y=300|CURRENTPARTID=1",
+        "|RECORD=28|OWNERINDEX=6|LOCATION.X=300|LOCATION.Y=300|CORNER.X=400|CORNER.Y=330|SHOWBORDER=T|TEXT=Nomenclature: ~1mPCIe",
+        "|RECORD=3|OWNERINDEX=6|LOCATION.X=310|LOCATION.Y=310",
+        "|RECORD=30|LOCATION.X=10|LOCATION.Y=10|CORNER.X=50|CORNER.Y=50|FILENAME=c:\\logo.bmp",
+        "|RECORD=30|LOCATION.X=10|LOCATION.Y=10|CORNER.X=50|CORNER.Y=50|FILENAME=c:\\logo2.bmp",
+    ]);
+    let s = &d.schematic.as_ref().unwrap().sheets[0];
+    let pie = &s.graphics[0];
+    assert!(matches!(pie.shape, ecad_model::geometry::Shape::Polygon(_)));
+    assert_eq!(pie.shape.bbox().max, at(110.0, 110.0));
+    let sym = &s.symbols[0];
+    assert!(
+        sym.fields
+            .iter()
+            .any(|f| f.text.text == "Nomenclature: \nmPCIe")
+    );
+    assert_eq!(sym.graphics.len(), 1);
+    let mut codes: Vec<(&str, &str)> = d
+        .diagnostics
+        .iter()
+        .map(|g| (g.code.as_str(), g.message.as_str()))
+        .collect();
+    codes.sort_unstable();
+    assert_eq!(
+        codes,
+        [
+            (
+                "altium.sch.image-missing",
+                "2 image(s) linked, not embedded: c:\\logo.bmp, c:\\logo2.bmp"
+            ),
+            (
+                "altium.sch.unsupported-record",
+                "1 record(s) of kind 226 (hyperlink) not shown"
+            ),
+            (
+                "altium.sch.unsupported-record",
+                "1 record(s) of kind 3 (IEEE symbol) not shown"
+            ),
+            (
+                "altium.sch.unsupported-record",
+                "2 record(s) of kind 43 (parameter set directive) not shown"
+            ),
+        ]
+    );
+}

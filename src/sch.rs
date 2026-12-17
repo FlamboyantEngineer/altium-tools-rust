@@ -31,11 +31,13 @@ const NM_PER_UNIT: f64 = 254_000.0;
 mod rec {
     pub const COMPONENT: i64 = 1;
     pub const PIN: i64 = 2;
+    pub const IEEE_SYMBOL: i64 = 3;
     pub const LABEL: i64 = 4;
     pub const BEZIER: i64 = 5;
     pub const POLYLINE: i64 = 6;
     pub const POLYGON: i64 = 7;
     pub const ELLIPSE: i64 = 8;
+    pub const PIECHART: i64 = 9;
     pub const ROUND_RECT: i64 = 10;
     pub const ELLIPTICAL_ARC: i64 = 11;
     pub const ARC: i64 = 12;
@@ -57,14 +59,68 @@ mod rec {
     pub const SHEET_FILE_NAME: i64 = 33;
     pub const DESIGNATOR: i64 = 34;
     pub const BUS_ENTRY: i64 = 37;
+    pub const TEMPLATE: i64 = 39;
     pub const PARAMETER: i64 = 41;
+    pub const PARAMETER_SET: i64 = 43;
     pub const IMPLEMENTATION_LIST: i64 = 44;
     pub const IMPLEMENTATION: i64 = 45;
+    pub const MAP_DEFINER_LIST: i64 = 46;
+    pub const MAP_DEFINER: i64 = 47;
+    pub const IMPL_PARAMS: i64 = 48;
     pub const NOTE: i64 = 209;
     pub const HARNESS_CONNECTOR: i64 = 215;
     pub const HARNESS_ENTRY: i64 = 216;
     pub const HARNESS_TYPE: i64 = 217;
     pub const SIGNAL_HARNESS: i64 = 218;
+
+    /// Drawing primitives that [`super::graphic`] converts.
+    pub const DRAWINGS: [i64; 10] = [
+        LINE,
+        POLYLINE,
+        POLYGON,
+        RECTANGLE,
+        ROUND_RECT,
+        ELLIPSE,
+        PIECHART,
+        ARC,
+        ELLIPTICAL_ARC,
+        BEZIER,
+    ];
+
+    /// Records that carry nothing to draw on their own (they are read through their owner or
+    /// hold only model data).
+    pub const QUIET: [i64; 12] = [
+        COMPONENT,
+        SHEET_SYMBOL,
+        SHEET,
+        TEMPLATE,
+        PARAMETER,
+        IMPLEMENTATION_LIST,
+        IMPLEMENTATION,
+        MAP_DEFINER_LIST,
+        MAP_DEFINER,
+        IMPL_PARAMS,
+        HARNESS_ENTRY,
+        HARNESS_TYPE,
+    ];
+
+    /// A readable name for a record kind the reader does not draw.
+    pub fn name(kind: i64) -> &'static str {
+        match kind {
+            IEEE_SYMBOL => "IEEE symbol",
+            NO_ERC => "specific No-ERC directive",
+            PARAMETER_SET => "parameter set directive",
+            211 => "compile mask",
+            225 => "blanket",
+            226 => "hyperlink",
+            PIN => "pin without a component",
+            DESIGNATOR => "designator without a component",
+            SHEET_ENTRY | SHEET_NAME | SHEET_FILE_NAME => {
+                "sheet symbol part without a sheet symbol"
+            }
+            _ => "unknown",
+        }
+    }
 }
 
 /// Reads a `.SchDoc` schematic sheet.
@@ -155,7 +211,7 @@ pub(super) fn read_project_schdoc(
         .and_then(|s| s.to_str())
         .unwrap_or(file_name)
         .to_owned();
-    let mut reader = SheetReader::new(&records, images, &mut design.diagnostics);
+    let mut reader = SheetReader::new(&records, &images, &mut design.diagnostics);
     let mut sheet = reader.read_sheet();
     let facts = SheetFacts {
         ports: std::mem::take(&mut reader.port_labels),
@@ -214,6 +270,11 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         .stream("/FileHeader")
         .map(|d| sch_records(&d).into_iter().next().unwrap_or_default())
         .unwrap_or_default();
+    let (images, _) = cf
+        .stream("/Storage")
+        .map(|s| storage(&s))
+        .unwrap_or_default();
+    let mut library_images = 0;
     let storages = cf.root_storages();
     for name in storages {
         let Some(data) = cf.stream(&format!("/{name}/Data")) else {
@@ -251,10 +312,11 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
                 r
             })
             .collect();
-        let mut reader = SheetReader::new(&records, HashMap::new(), &mut design.diagnostics);
+        let mut reader = SheetReader::new(&records, &images, &mut design.diagnostics);
         reader.part_override = Some(1);
         reader.read_fonts(&header);
         let mut sheet = reader.read_sheet();
+        library_images += sheet.images.len();
         if let Some(mut sym) = sheet.symbols.pop() {
             if sym.lib_id.is_empty() {
                 sym.lib_id.clone_from(&name);
@@ -262,6 +324,14 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             sym.graphics.append(&mut sheet.graphics);
             design.symbols.push(sym);
         }
+    }
+    if library_images > 0 {
+        design.diagnostics.push(Diagnostic::warning(
+            "altium.sch.unsupported-record",
+            format!(
+                "{library_images} image(s) in library symbols not shown (a model symbol has no images)"
+            ),
+        ));
     }
     Ok(design)
 }
@@ -513,20 +583,24 @@ struct SheetReader<'a, 'd> {
     owners: Vec<Option<usize>>,
     /// Records owned directly by each record.
     children: Vec<Vec<usize>>,
-    images: HashMap<String, Vec<u8>>,
+    images: &'a HashMap<String, Vec<u8>>,
     fonts: Vec<Font>,
     system_font: usize,
     /// Show this part of every component, instead of its saved current part.
     part_override: Option<i64>,
     /// Indices into `Sheet::labels` of the labels made from ports.
     port_labels: Vec<usize>,
+    /// Records skipped because the reader cannot show them, by kind.
+    dropped: BTreeMap<i64, usize>,
+    /// Linked images that the document does not embed.
+    missing_images: Vec<String>,
     diagnostics: &'d mut Vec<Diagnostic>,
 }
 
 impl<'a, 'd> SheetReader<'a, 'd> {
     fn new(
         records: &'a [Props],
-        images: HashMap<String, Vec<u8>>,
+        images: &'a HashMap<String, Vec<u8>>,
         diagnostics: &'d mut Vec<Diagnostic>,
     ) -> Self {
         let kinds: Vec<i64> = records
@@ -558,6 +632,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             system_font: 1,
             part_override: None,
             port_labels: Vec::new(),
+            dropped: BTreeMap::new(),
+            missing_images: Vec::new(),
             diagnostics,
         }
     }
@@ -752,7 +828,13 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     if let Some(&slot) = component_slot.get(&ci)
                         && self.visible_in_part(p, &self.records[ci])
                     {
-                        self.add_symbol_child(&mut sheet.symbols[slot], kind, p);
+                        // Images and frames are in sheet coordinates like all symbol content;
+                        // the model has no symbol image, so images join the sheet's.
+                        if kind == rec::IMAGE {
+                            self.image(&mut sheet, p);
+                        } else {
+                            self.add_symbol_child(&mut sheet.symbols[slot], kind, p);
+                        }
                     }
                     continue;
                 }
@@ -822,7 +904,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         sheet.texts.push(t);
                     }
                 }
-                rec::TEXT_FRAME | rec::NOTE => self.text_frame(&mut sheet, p),
+                rec::TEXT_FRAME | rec::NOTE => {
+                    let (frame, text) = self.text_frame(p);
+                    sheet.graphics.extend(frame);
+                    sheet.texts.push(text);
+                }
                 rec::IMAGE => self.image(&mut sheet, p),
                 rec::PARAMETER => {
                     if self.owner(i).is_none() {
@@ -835,11 +921,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         }
                     }
                 }
-                _ => {
-                    if let Some(g) = graphic(kind, p) {
-                        sheet.graphics.push(g);
-                    }
-                }
+                _ if rec::DRAWINGS.contains(&kind) => sheet.graphics.extend(graphic(kind, p)),
+                _ if rec::QUIET.contains(&kind) => {}
+                _ => *self.dropped.entry(kind).or_default() += 1,
             }
         }
         // Ports last: they connect at whichever end a wire or bus touches.
@@ -850,7 +934,32 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         for sym in &mut sheet.symbols {
             resolve_fields(sym);
         }
+        self.report();
         sheet
+    }
+
+    /// One diagnostic per kind of record left out, and one for linked images.
+    fn report(&mut self) {
+        for (kind, count) in std::mem::take(&mut self.dropped) {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.sch.unsupported-record",
+                format!(
+                    "{count} record(s) of kind {kind} ({}) not shown",
+                    rec::name(kind)
+                ),
+            ));
+        }
+        let missing = std::mem::take(&mut self.missing_images);
+        if !missing.is_empty() {
+            self.diagnostics.push(Diagnostic::info(
+                "altium.sch.image-missing",
+                format!(
+                    "{} image(s) linked, not embedded: {}",
+                    missing.len(),
+                    missing.join(", ")
+                ),
+            ));
+        }
     }
 
     fn visible_in_part(&self, p: &Props, comp: &Props) -> bool {
@@ -908,7 +1017,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         }
     }
 
-    fn add_symbol_child(&self, sym: &mut SchSymbol, kind: i64, p: &Props) {
+    fn add_symbol_child(&mut self, sym: &mut SchSymbol, kind: i64, p: &Props) {
         match kind {
             rec::PIN => sym.pins.push(self.pin(p)),
             rec::DESIGNATOR => {
@@ -938,11 +1047,18 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     });
                 }
             }
-            _ => {
-                if let Some(g) = graphic(kind, p) {
-                    sym.graphics.push(g);
-                }
+            rec::TEXT_FRAME | rec::NOTE => {
+                let (frame, text) = self.text_frame(p);
+                sym.graphics.extend(frame);
+                sym.fields.push(Field {
+                    name: String::new(),
+                    text,
+                    role: FieldRole::Other,
+                });
             }
+            _ if rec::DRAWINGS.contains(&kind) => sym.graphics.extend(graphic(kind, p)),
+            _ if rec::QUIET.contains(&kind) => {}
+            _ => *self.dropped.entry(kind).or_default() += 1,
         }
     }
 
@@ -1241,18 +1357,19 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         });
     }
 
-    fn text_frame(&self, sheet: &mut Sheet, p: &Props) {
+    /// A text frame or note: its box (when drawn) and its text.
+    fn text_frame(&self, p: &Props) -> (Option<SchGraphic>, Text) {
         let a = pt(p, "LOCATION");
         let b = pt(p, "CORNER");
         let min = Point::new(a.x.min(b.x), a.y.min(b.y));
         let max = Point::new(a.x.max(b.x), a.y.max(b.y));
-        if p.bool("SHOWBORDER") || p.bool("ISSOLID") {
+        let frame = (p.bool("SHOWBORDER") || p.bool("ISSOLID")).then(|| {
             let mut s = stroke(p);
             if !p.bool("SHOWBORDER") {
                 s.width = 0;
                 s.color = Some(Color::rgba(0, 0, 0, 0));
             }
-            sheet.graphics.push(SchGraphic {
+            SchGraphic {
                 shape: Shape::Rect {
                     min,
                     max,
@@ -1260,8 +1377,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 },
                 stroke: s,
                 fill: fill(p),
-            });
-        }
+            }
+        });
         let content = artwork::multiline(p.str("TEXT"));
         let margin = len(p, "TEXTMARGIN").max(mil(20.0));
         let (h_align, x) = match p.int("ALIGNMENT").unwrap_or(1) {
@@ -1274,7 +1391,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         t.style.h_align = h_align;
         t.style.v_align = VAlign::Top;
         t.style.color = p.color("TEXTCOLOR").or(t.style.color);
-        sheet.texts.push(t);
+        (frame, t)
     }
 
     fn image(&mut self, sheet: &mut Sheet, p: &Props) {
@@ -1291,10 +1408,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 .map(|(_, v)| v.clone())
         });
         let Some(data) = data else {
-            self.diagnostics.push(Diagnostic::info(
-                "altium.image_missing",
-                format!("image {file} is linked, not embedded"),
-            ));
+            self.missing_images.push(file.to_owned());
             return;
         };
         sheet.images.push(SchImage {
@@ -1452,6 +1566,26 @@ fn graphic(kind: i64, p: &Props) -> Option<SchGraphic> {
                 }
             }
         }
+        rec::PIECHART => {
+            // A sector: the arc and both radii, filled when solid.
+            let r = len(p, "RADIUS");
+            let start = p.float("STARTANGLE").unwrap_or(0.0);
+            let end = p.float("ENDANGLE").unwrap_or(360.0);
+            let mut sweep = normalize_degrees(end - start);
+            if sweep == 0.0 {
+                sweep = 360.0;
+            }
+            let steps = 48;
+            let mut points = vec![at];
+            points.extend((0..=steps).map(|i| {
+                let a = (start + sweep * f64::from(i) / f64::from(steps)).to_radians();
+                Point::from_f64(
+                    at.x as f64 + r as f64 * a.cos(),
+                    at.y as f64 + r as f64 * a.sin(),
+                )
+            }));
+            Shape::Polygon(Polygon::simple(Contour::from_points(&points)))
+        }
         rec::ARC | rec::ELLIPTICAL_ARC => {
             let rx = len(p, "RADIUS");
             let ry = if kind == rec::ELLIPTICAL_ARC {
@@ -1513,7 +1647,7 @@ fn graphic(kind: i64, p: &Props) -> Option<SchGraphic> {
     };
     let filled = matches!(
         kind,
-        rec::POLYGON | rec::RECTANGLE | rec::ROUND_RECT | rec::ELLIPSE
+        rec::POLYGON | rec::RECTANGLE | rec::ROUND_RECT | rec::ELLIPSE | rec::PIECHART
     );
     let mut s = stroke(p);
     if matches!(

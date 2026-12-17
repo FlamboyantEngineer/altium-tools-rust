@@ -118,7 +118,7 @@ fn sample_models_are_unchanged() {
         ("simple.PcbDoc", 0x79a5_67df_6504_8edf),
         ("Simple.PcbLib", 0xe01f_d7e4_ceab_e4aa),
         ("simple.SchDoc", 0xe2a6_dbe7_31e0_ff9b),
-        ("simple.SchLib", 0xb697_357f_0da3_5182),
+        ("simple.SchLib", 0x6a89_98c8_50c4_5d0b),
     ];
     let mut wrong = Vec::new();
     for (name, hash) in expected {
