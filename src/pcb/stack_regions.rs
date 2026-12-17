@@ -7,11 +7,12 @@ use i_overlay::float::single::SingleFloatOverlay;
 
 use super::{
     Board, Contour, Coord, Cursor, PcbReader, Point, Polygon, Props, StackEntry, StackMaterial,
-    float_vertices, shape_vertices,
+    float_vertices,
 };
 
 pub(super) struct Row {
-    pub index: usize,
+    /// Key prefix of the row's per-substack `CONTEXT` flags.
+    pub context: String,
     pub id: i64,
     pub substance: String,
     pub entry: StackEntry,
@@ -50,7 +51,7 @@ fn profiles(props: &Props, rows: &[Row]) -> Vec<Profile> {
     for (_, prefix, id) in &ids {
         let contexts: Vec<_> = rows
             .iter()
-            .map(|row| props.get(&format!("V9_STACK_LAYER{}_{id}CONTEXT", row.index)))
+            .map(|row| props.get(&format!("{}{id}CONTEXT", row.context)))
             .collect();
         let has_context = contexts.iter().any(Option::is_some);
         let members: Vec<_> = ["LAYERS", "LAYERIDS", "LAYER_IDS", "STACKLAYERS"]
@@ -154,7 +155,7 @@ impl PcbReader<'_> {
             if kind != super::kind::REGION || block.len() < 26 {
                 continue;
             }
-            let (_, _, _, _, _, holes, props, mut c) = self.region_head(block);
+            let (_, holes, props, mut c) = self.region_head(block, None);
             if !props.str("OBJECTKIND").eq_ignore_ascii_case("BoardRegion") {
                 continue;
             }
@@ -170,11 +171,8 @@ impl PcbReader<'_> {
                 let snap = |v: i32| (f64::from(v) / 100.0).round() as Coord * 254;
                 Point::new(snap(x), snap(y)) - self.origin
             };
-            let outline = if props.bool("ISSHAPEBASED") {
-                shape_vertices(&mut c, &point)
-            } else {
-                float_vertices(&mut c, &point)
-            };
+            // `BoardRegions` always uses plain coordinate pairs, whatever `ISSHAPEBASED` says.
+            let outline = float_vertices(&mut c, &point);
             if outline.segments.len() < 3 || outline.signed_area().abs() < 1.0 {
                 continue;
             }

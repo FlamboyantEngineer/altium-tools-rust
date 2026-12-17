@@ -151,7 +151,8 @@ impl SheetReader<'_, '_> {
         if size.width <= 0 || size.height <= 0 {
             return;
         }
-        let side = p.int("SIDE").unwrap_or(0);
+        // Connectors keep their side in their own key; `SIDE` belongs to entries.
+        let side = p.int("HARNESSCONNECTORSIDE").unwrap_or(0);
         let (depth, span) = match side {
             2 | 3 => (size.height, size.width),
             _ => (size.width, size.height),
@@ -190,8 +191,9 @@ impl SheetReader<'_, '_> {
             },
             fill: Fill::None,
         });
-        for (i, child) in self.records.iter().enumerate() {
-            if self.owner(i) != Some(index) || child.bool("ISHIDDEN") {
+        for &i in &self.children[index] {
+            let child = &self.records[i];
+            if child.bool("ISHIDDEN") {
                 continue;
             }
             match self.kind(i) {

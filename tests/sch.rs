@@ -104,3 +104,31 @@ fn project_reads_the_same_from_memory() {
         from_disk.schematic.as_ref().map(|s| s.sheets.len())
     );
 }
+
+#[test]
+fn schlib_pin_fractions_place_off_grid_pins() {
+    let bytes = std::fs::read("tests/samples/simple.SchLib").unwrap();
+    let d = altium_tools::read_schlib("simple.SchLib", &bytes).unwrap();
+    let sym = d
+        .symbols
+        .iter()
+        .find(|s| s.lib_id == "CombinedPins")
+        .unwrap();
+    let pin = sym
+        .pins
+        .iter()
+        .find(|p| p.name == "Pin (1005,200)")
+        .unwrap();
+    let end = pin.body_end();
+    assert_eq!((end.x, end.y), (mil(1005.0), mil(200.0)));
+}
+
+#[test]
+fn schematic_sources_name_their_format_version() {
+    let bytes = std::fs::read("tests/samples/simple.SchDoc").unwrap();
+    let d = altium_tools::read_schdoc("simple.SchDoc", &bytes).unwrap();
+    assert_eq!(d.source.version.as_deref(), Some("5.0"));
+    let bytes = std::fs::read("tests/samples/simple.SchLib").unwrap();
+    let d = altium_tools::read_schlib("simple.SchLib", &bytes).unwrap();
+    assert_eq!(d.source.version.as_deref(), Some("5.0"));
+}

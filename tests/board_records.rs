@@ -1,0 +1,1010 @@
+//! Binary record regressions for the board reader, built from synthetic documents.
+
+use std::io::{Cursor, Write as _};
+
+use ecad_model::Design;
+use ecad_model::board::Board;
+use ecad_model::geometry::{Point, Shape};
+use ecad_model::layer::Layer;
+
+const MIL: i64 = 25_400;
+
+fn block(out: &mut Vec<u8>, payload: &[u8]) {
+    out.extend(u32::try_from(payload.len()).unwrap().to_le_bytes());
+    out.extend(payload);
+}
+
+/// Writes a compound file with one `<storage>/Data` stream per entry.
+fn compound(streams: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    for &(name, bytes) in streams {
+        let path = if name.contains('/') {
+            name.to_owned()
+        } else {
+            format!("{name}/Data")
+        };
+        let storage = &path[..path.rfind('/').unwrap()];
+        if !cf.exists(storage) {
+            cf.create_storage_all(storage).unwrap();
+        }
+        cf.create_stream(&path).unwrap().write_all(bytes).unwrap();
+    }
+    cf.into_inner().into_inner()
+}
+
+fn read_doc(streams: &[(&str, &[u8])], board_props: &str) -> Design {
+    let mut props = Vec::new();
+    block(&mut props, board_props.as_bytes());
+    let mut all = streams.to_vec();
+    all.push(("Board6", &props));
+    altium_tools::read_pcbdoc("records.PcbDoc", &compound(&all)).unwrap()
+}
+
+fn read_board(streams: &[(&str, &[u8])]) -> Board {
+    read_doc(
+        streams,
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    )
+    .board
+    .unwrap()
+}
+
+fn pairs(out: &mut Vec<u8>, points: &[(f64, f64)]) {
+    out.extend(u32::try_from(points.len()).unwrap().to_le_bytes());
+    for (x, y) in points {
+        out.extend((x * 10_000.0).to_le_bytes());
+        out.extend((y * 10_000.0).to_le_bytes());
+    }
+}
+
+fn square(x: f64, y: f64, size: f64) -> [(f64, f64); 4] {
+    [(x, y), (x + size, y), (x + size, y + size), (x, y + size)]
+}
+
+/// The 18-byte head of a region or body record: layer, flags, net, polygon, component, five
+/// unknown bytes, the hole count at offset 14 and two more bytes.
+fn region_head(layer: u8, holes: u16) -> Vec<u8> {
+    let mut head = vec![0; 18];
+    head[0] = layer;
+    head[3..5].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    head[5..7].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    head[7..9].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    head[14..16].copy_from_slice(&holes.to_le_bytes());
+    head
+}
+
+/// A plain-vertex region record (type byte included) with `holes` square holes.
+fn plain_region(
+    layer: u8,
+    props: &str,
+    outline: &[(f64, f64)],
+    holes: &[[(f64, f64); 4]],
+) -> Vec<u8> {
+    let mut record = region_head(layer, u16::try_from(holes.len()).unwrap());
+    block(&mut record, format!("{props}\0").as_bytes());
+    pairs(&mut record, outline);
+    for hole in holes {
+        pairs(&mut record, hole);
+    }
+    let mut out = vec![11];
+    block(&mut out, &record);
+    out
+}
+
+#[test]
+fn region_hole_count_is_read_at_offset_14() {
+    // AP1: 300 holes do not fit a byte; the count sits in the u16 at offset 14.
+    let holes: Vec<_> = (0..300)
+        .map(|i| {
+            square(
+                f64::from(i % 20) * 10.0 + 2.0,
+                f64::from(i / 20) * 10.0 + 2.0,
+                5.0,
+            )
+        })
+        .collect();
+    let mut record = region_head(1, 300);
+    // A non-zero byte just before the count must not leak into it.
+    record[13] = 0x5A;
+    block(&mut record, b"|KIND=0|\0");
+    // Shape-based outline: count + 1 vertices of 37 bytes.
+    let outline = square(0.0, 0.0, 200.0);
+    record.extend(4_u32.to_le_bytes());
+    for (x, y) in outline.iter().chain(&outline[..1]) {
+        record.push(0);
+        record.extend(((x * 10_000.0) as i32).to_le_bytes());
+        record.extend(((y * 10_000.0) as i32).to_le_bytes());
+        record.extend([0; 28]);
+    }
+    for hole in &holes {
+        pairs(&mut record, hole);
+    }
+    let mut stream = vec![11];
+    block(&mut stream, &record);
+    let board = read_board(&[("ShapeBasedRegions6", &stream)]);
+    assert_eq!(board.zones.len(), 1);
+    let fill = &board.zones[0].fill[0];
+    assert_eq!(fill.holes.len(), 300);
+    assert!(fill.holes.iter().all(|h| h.segments.len() >= 3));
+    assert_eq!(fill.outline.bbox().width(), 200 * MIL);
+}
+
+#[test]
+fn library_regions_and_bodies_use_plain_vertices() {
+    // AP2: footprint streams in a PcbLib store `count` pairs of f64, not 37-byte vertices.
+    let mut data = Vec::new();
+    block(&mut data, b"FP");
+    data.extend(plain_region(
+        57,
+        "|KIND=0|",
+        &square(-10.0, -10.0, 20.0),
+        &[],
+    ));
+    let mut body = region_head(57, 0);
+    block(
+        &mut body,
+        b"|MODEL.MODELTYPE=0|MODEL.EXTRUDED.MAXZ=10mil|\0",
+    );
+    pairs(&mut body, &square(-5.0, -5.0, 10.0));
+    data.push(12);
+    block(&mut data, &body);
+    let bytes = compound(&[("FP", &data)]);
+    let design = altium_tools::read_pcblib("lib.PcbLib", &bytes).unwrap();
+    let fp = &design.footprints[0];
+    let Shape::Polygon(poly) = &fp.graphics[0].shape else {
+        panic!("region graphic expected")
+    };
+    assert_eq!(poly.outline.segments.len(), 4);
+    let bb = poly.outline.bbox();
+    assert_eq!(
+        (bb.min, bb.max),
+        (
+            Point::new(-10 * MIL, -10 * MIL),
+            Point::new(10 * MIL, 10 * MIL)
+        )
+    );
+    let ecad_model::board::ModelSource::Extruded { outline, .. } =
+        &fp.components[0].models[0].source
+    else {
+        panic!("extruded body expected")
+    };
+    assert_eq!(outline.bbox().width(), 10 * MIL);
+    assert_eq!(outline.bbox().center(), Point::ZERO);
+}
+
+#[test]
+fn board_regions_ignore_the_shape_based_property() {
+    // AP19: a `BoardRegions` record marked ISSHAPEBASED=TRUE still holds plain vertices.
+    let props = concat!(
+        "|V9_SUBSTACK0_ID={R}|V9_SUBSTACK0_NAME=Rigid|V9_SUBSTACK0_ISFLEX=FALSE",
+        "|V9_SUBSTACK1_ID={F}|V9_SUBSTACK1_NAME=Flex|V9_SUBSTACK1_ISFLEX=TRUE",
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER0_COPTHICK=1mil|V9_STACK_LAYER0_{R}CONTEXT=0",
+        "|V9_STACK_LAYER1_LAYERID=262145|V9_STACK_LAYER1_DIELHEIGHT=10mil|V9_STACK_LAYER1_{F}CONTEXT=1",
+        "|V9_STACK_LAYER2_LAYERID=262146|V9_STACK_LAYER2_DIELHEIGHT=2mil",
+        "|V9_STACK_LAYER3_LAYERID=65535|V9_STACK_LAYER3_COPTHICK=1mil|",
+    );
+    let mut regions = Vec::new();
+    for (id, x0) in [("R", 0.0), ("F", 10.0)] {
+        regions.extend(plain_region(
+            56,
+            &format!("|ISSHAPEBASED=TRUE|OBJECTKIND=BoardRegion|LAYERSTACKID={{{id}}}|"),
+            &[(x0, 0.0), (x0 + 10.0, 0.0), (x0 + 10.0, 8.0), (x0, 8.0)],
+            &[],
+        ));
+    }
+    let board = read_doc(&[("BoardRegions", &regions)], props)
+        .board
+        .unwrap();
+    assert_eq!(board.stack_regions.len(), 2);
+    for region in &board.stack_regions {
+        assert_eq!(region.polygon.outline.segments.len(), 4);
+        assert_eq!(region.polygon.outline.bbox().width(), 10 * MIL);
+    }
+}
+
+/// A track record (type byte included) from `(x0, y0)` to `(x1, y1)` mil, 10 mil wide.
+fn track(layer: u8, from: (i32, i32), to: (i32, i32)) -> Vec<u8> {
+    let mut b = vec![0; 33];
+    b[0] = layer;
+    b[3..5].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    b[7..9].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    for (i, v) in [from.0, from.1, to.0, to.1, 10].into_iter().enumerate() {
+        b[13 + 4 * i..17 + 4 * i].copy_from_slice(&(v * 10_000).to_le_bytes());
+    }
+    let mut out = vec![4];
+    block(&mut out, &b);
+    out
+}
+
+#[test]
+fn v8_layer_keys_describe_the_stack_when_v9_keys_are_absent() {
+    // AP3: an AD 14-era board with two internal planes and no V9 keys.
+    let props = concat!(
+        "|LAYER_V8_0NAME=Top Solder|LAYER_V8_0LAYERID=16973834|LAYER_V8_0DIELHEIGHT=0.4mil",
+        "|LAYER_V8_1NAME=Top Layer|LAYER_V8_1LAYERID=16777217|LAYER_V8_1COPTHICK=1.4mil",
+        "|LAYER_V8_2NAME=Dielectric1|LAYER_V8_2LAYERID=17039361|LAYER_V8_2DIELHEIGHT=12.6mil",
+        "|LAYER_V8_3NAME=Internal Plane 1|LAYER_V8_3LAYERID=16842753|LAYER_V8_3COPTHICK=1.4mil",
+        "|LAYER_V8_4NAME=Dielectric2|LAYER_V8_4LAYERID=17039362|LAYER_V8_4DIELHEIGHT=35mil",
+        "|LAYER_V8_5NAME=Internal Plane 2|LAYER_V8_5LAYERID=16842754|LAYER_V8_5COPTHICK=1.4mil",
+        "|LAYER_V8_6NAME=Dielectric3|LAYER_V8_6LAYERID=17039363|LAYER_V8_6DIELHEIGHT=12.6mil",
+        "|LAYER_V8_7NAME=Bottom Layer|LAYER_V8_7LAYERID=16842751|LAYER_V8_7COPTHICK=1.4mil",
+        "|LAYER_V8_8NAME=Bottom Solder|LAYER_V8_8LAYERID=16973835|LAYER_V8_8DIELHEIGHT=0.4mil|",
+    );
+    let tracks = [track(39, (0, 0), (100, 0)), track(40, (0, 0), (0, 100))].concat();
+    let board = read_doc(&[("Tracks6", &tracks)], props).board.unwrap();
+    assert_eq!(board.copper_layer_count, 4);
+    assert_eq!(board.negative_planes, [Layer::Copper(1), Layer::Copper(2)]);
+    let layers: Vec<_> = board.tracks.iter().map(|t| t.layer).collect();
+    assert_eq!(layers, [Layer::Copper(1), Layer::Copper(2)]);
+    // 4 × 1.4 + 12.6 + 35 + 12.6 mil (solder mask is not structural).
+    let mil10 = |tenths: i64| tenths * MIL / 10;
+    assert!((board.thickness - mil10(56 + 126 + 350 + 126)).abs() <= 10);
+    assert_eq!(
+        board
+            .layers
+            .iter()
+            .find(|l| l.layer == Layer::Copper(2))
+            .unwrap()
+            .name,
+        "Internal Plane 2"
+    );
+}
+
+#[test]
+fn the_legacy_layer_chain_is_followed_without_stack_ids() {
+    // AP3 (b): only `LAYER<n>NEXT` links, top → plane 1 → mid 1 → bottom.
+    let props = concat!(
+        "|LAYER1NAME=Top|LAYER1NEXT=39|LAYER1COPTHICK=1mil|LAYER1DIELHEIGHT=10mil",
+        "|LAYER39NAME=GND|LAYER39NEXT=2|LAYER39COPTHICK=1mil|LAYER39DIELHEIGHT=20mil",
+        "|LAYER2NAME=Mid|LAYER2NEXT=32|LAYER2COPTHICK=1mil|LAYER2DIELHEIGHT=10mil",
+        "|LAYER32NAME=Bottom|LAYER32NEXT=0|LAYER32COPTHICK=1mil|",
+    );
+    let tracks = [track(39, (0, 0), (100, 0)), track(2, (0, 0), (0, 100))].concat();
+    let board = read_doc(&[("Tracks6", &tracks)], props).board.unwrap();
+    assert_eq!(board.copper_layer_count, 4);
+    assert_eq!(board.negative_planes, [Layer::Copper(1)]);
+    let layers: Vec<_> = board.tracks.iter().map(|t| t.layer).collect();
+    assert_eq!(layers, [Layer::Copper(1), Layer::Copper(2)]);
+    assert_eq!(board.thickness, 44 * MIL);
+}
+
+/// Appends `extra` bytes to a record built by one of the helpers above and patches its length.
+fn extend_record(record: &[u8], len: usize, at: usize, value: &[u8]) -> Vec<u8> {
+    let mut body = record[5..].to_vec();
+    body.resize(len, 0);
+    body[at..at + value.len()].copy_from_slice(value);
+    let mut out = vec![record[0]];
+    block(&mut out, &body);
+    out
+}
+
+/// A fill record (type byte included) with corners in mil.
+fn fill(layer: u8, flags2: u8, a: (i32, i32), b: (i32, i32)) -> Vec<u8> {
+    let mut r = vec![0; 37];
+    r[0] = layer;
+    r[2] = flags2;
+    r[3..5].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    r[7..9].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    for (i, v) in [a.0, a.1, b.0, b.1].into_iter().enumerate() {
+        r[13 + 4 * i..17 + 4 * i].copy_from_slice(&(v * 10_000).to_le_bytes());
+    }
+    let mut out = vec![6];
+    block(&mut out, &r);
+    out
+}
+
+#[test]
+fn mechanical_layers_above_16_use_the_v7_layer_id() {
+    // AP4: the legacy byte saturates at 72 (Mechanical 16); the V7 id names the real layer.
+    let v7 = |n: u32| (0x0102_0000 + n).to_le_bytes();
+    let tracks = [
+        extend_record(&track(72, (0, 0), (10, 0)), 45, 41, &v7(17)),
+        extend_record(&track(72, (0, 0), (10, 0)), 45, 41, &v7(16)),
+        track(72, (0, 0), (10, 0)),
+    ]
+    .concat();
+    let fills = extend_record(&fill(72, 0, (0, 0), (5, 5)), 46, 42, &v7(23));
+    let board = read_board(&[("Tracks6", &tracks), ("Fills6", &fills)]);
+    let layers: Vec<_> = board.graphics.iter().map(|g| g.layer).collect();
+    assert_eq!(
+        layers,
+        [
+            Layer::Mechanical(17),
+            Layer::Mechanical(16),
+            Layer::Mechanical(16),
+            Layer::Mechanical(23)
+        ]
+    );
+}
+
+#[test]
+fn keep_out_areas_become_keep_out_zones_on_their_own_layer() {
+    // AP16 / CONTRACT D9: closed keep-out areas are zones on the restricted layer(s).
+    let fills = [
+        fill(1, 2, (0, 0), (10, 10)),
+        fill(74, 2, (20, 0), (30, 10)),
+        fill(56, 0, (40, 0), (50, 10)),
+    ]
+    .concat();
+    let regions = {
+        let mut r = plain_region(32, "|KIND=0|", &square(0.0, 20.0, 10.0), &[]);
+        r[5 + 2] = 2;
+        r
+    };
+    let tracks = {
+        let mut t = track(1, (0, 0), (10, 0));
+        t[5 + 2] = 2;
+        t
+    };
+    let board = read_board(&[
+        ("Fills6", &fills),
+        ("Regions6", &regions),
+        ("Tracks6", &tracks),
+    ]);
+    let zones: Vec<_> = board
+        .zones
+        .iter()
+        .map(|z| (z.layer, z.keepout, z.fill.len()))
+        .collect();
+    assert_eq!(
+        zones,
+        [
+            (Layer::TOP_COPPER, true, 0),
+            (Layer::TOP_COPPER, true, 0),
+            (Layer::BOTTOM_COPPER, true, 0),
+            (Layer::BOTTOM_COPPER, true, 0),
+        ]
+    );
+    assert_eq!(board.zones[0].outline.bbox().width(), 10 * MIL);
+    // Artwork drawn on the Keep-Out layer and keep-out lines stay artwork there.
+    let art: Vec<_> = board.graphics.iter().map(|g| (g.layer, g.filled)).collect();
+    assert_eq!(art, [(Layer::KeepOut, false), (Layer::KeepOut, true)]);
+}
+
+#[test]
+fn unmapped_layers_are_reported_once_per_kind_and_multi_layer_copies_to_copper() {
+    // AP17: a 2-layer board has no Mid-Layer 4 (byte 5).
+    let tracks = [
+        track(5, (0, 0), (10, 0)),
+        track(5, (0, 0), (0, 10)),
+        track(6, (0, 0), (0, 10)),
+        track(74, (0, 0), (5, 5)),
+    ]
+    .concat();
+    let fills = fill(5, 0, (0, 0), (5, 5));
+    let design = read_doc(
+        &[("Tracks6", &tracks), ("Fills6", &fills)],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let codes: Vec<_> = design
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.as_str(), d.message.as_str()))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            (
+                "altium.pcb.unmapped-layer",
+                "1 fill(s) skipped: layer 5 not in the board's layer stack"
+            ),
+            (
+                "altium.pcb.unmapped-layer",
+                "3 track(s) skipped: layer 5, 6 not in the board's layer stack"
+            ),
+        ]
+    );
+    let board = design.board.unwrap();
+    let layers: Vec<_> = board.tracks.iter().map(|t| t.layer).collect();
+    assert_eq!(layers, [Layer::TOP_COPPER, Layer::BOTTOM_COPPER]);
+}
+
+/// `zlib.compress(b"Altium embedded model " * 20, 9)`.
+const ZMODEL: [u8; 35] = [
+    120, 218, 115, 204, 41, 201, 44, 205, 85, 72, 205, 77, 74, 77, 73, 73, 77, 81, 200, 205, 79,
+    73, 205, 81, 112, 28, 21, 29, 228, 162, 0, 127, 10, 160, 141,
+];
+
+fn step_body(component: u16) -> Vec<u8> {
+    let mut record = region_head(0, 0);
+    record[7..9].copy_from_slice(&component.to_le_bytes());
+    block(
+        &mut record,
+        b"|MODEL.MODELTYPE=1|MODELID={M}|MODEL.3D.ROTZ=0|MODEL.2D.ROTATION=0|\0",
+    );
+    let mut out = vec![12];
+    block(&mut out, &record);
+    out
+}
+
+fn embedded(model: &ecad_model::board::Model3d) -> &std::sync::Arc<[u8]> {
+    match &model.source {
+        ecad_model::board::ModelSource::Embedded { data, .. } => data,
+        other => panic!("embedded model expected, got {other:?}"),
+    }
+}
+
+#[test]
+fn instances_of_an_embedded_model_share_one_buffer() {
+    // AP22 / S3-7: every body that uses a model holds the same bytes, not a copy.
+    let mut models = Vec::new();
+    block(&mut models, b"|ID={M}|NAME=part.step|\0");
+    let mut components = Vec::new();
+    block(&mut components, b"|X=0mil|Y=0mil|PATTERN=A|");
+    block(&mut components, b"|X=100mil|Y=0mil|PATTERN=A|");
+    let bodies = [step_body(0), step_body(1)].concat();
+    let board = read_doc(
+        &[
+            ("Models", &models),
+            ("Models/0", &ZMODEL),
+            ("Components6", &components),
+            ("ComponentBodies6", &bodies),
+        ],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    )
+    .board
+    .unwrap();
+    let a = embedded(&board.components[0].models[0]);
+    let b = embedded(&board.components[1].models[0]);
+    assert_eq!(&a[..], &b"Altium embedded model ".repeat(20)[..]);
+    assert!(std::sync::Arc::ptr_eq(a, b));
+}
+
+#[test]
+fn library_footprints_share_the_library_models() {
+    // AP23: the model table is lent to each footprint, not copied, and the bytes are shared.
+    let mut models = Vec::new();
+    block(&mut models, b"|ID={M}|NAME=part.step|\0");
+    let footprint = |name: &[u8]| {
+        let mut data = Vec::new();
+        block(&mut data, name);
+        data.extend(step_body(0));
+        data
+    };
+    let (a, b) = (footprint(b"A"), footprint(b"B"));
+    let bytes = compound(&[
+        ("Library/Models/Data", &models),
+        ("Library/Models/0", &ZMODEL),
+        ("A", &a),
+        ("B", &b),
+    ]);
+    let design = altium_tools::read_pcblib("lib.PcbLib", &bytes).unwrap();
+    assert_eq!(design.footprints.len(), 2);
+    let first = embedded(&design.footprints[0].components[0].models[0]);
+    let second = embedded(&design.footprints[1].components[0].models[0]);
+    assert!(std::sync::Arc::ptr_eq(first, second));
+}
+
+#[test]
+fn vertex_contours_always_close_on_their_start() {
+    use altium_tools::pcb::build_contour;
+    use ecad_model::geometry::PathSegment;
+    let p = |x, y| Point::new(x, y);
+    for verts in [
+        vec![p(0, 0), p(10, 0), p(10, 10), p(0, 10)],
+        vec![p(0, 0), p(10, 0), p(10, 10), p(0, 10), p(0, 0)],
+    ] {
+        let list: Vec<_> = verts.iter().map(|&v| (v, None)).collect();
+        let c = build_contour(&list);
+        assert_eq!(c.segments.len(), 4, "{c:?}");
+        assert_eq!(c.segments.last().map(PathSegment::end), Some(c.start));
+    }
+}
+
+#[test]
+fn split_planes_keep_their_outline_net_and_void_artwork() {
+    // AP7 / CONTRACT D6: the reader lists the plane, keeps the split-plane zone with its
+    // outline and net, and stores void artwork on the plane as read. It synthesises no fill.
+    let props = concat!(
+        "|V9_STACK_LAYER0_LAYERID=16777217|V9_STACK_LAYER1_LAYERID=16842753",
+        "|V9_STACK_LAYER2_LAYERID=16842751|",
+    );
+    let mut nets = Vec::new();
+    block(&mut nets, b"|NAME=GND|");
+    let mut polygons = Vec::new();
+    block(
+        &mut polygons,
+        concat!(
+            "|LAYER=PLANE1|POLYGONTYPE=Split Plane|NET=0|POURINDEX=0",
+            "|VX0=0mil|VY0=0mil|VX1=100mil|VY1=0mil|VX2=100mil|VY2=50mil|VX3=0mil|VY3=50mil",
+            "|VX4=0mil|VY4=0mil|",
+        )
+        .as_bytes(),
+    );
+    let tracks = track(39, (0, 0), (100, 0));
+    let board = read_doc(
+        &[
+            ("Nets6", &nets),
+            ("Polygons6", &polygons),
+            ("Tracks6", &tracks),
+        ],
+        props,
+    )
+    .board
+    .unwrap();
+    assert_eq!(board.negative_planes, [Layer::Copper(1)]);
+    let zone = &board.zones[0];
+    assert_eq!(zone.layer, Layer::Copper(1));
+    assert_eq!(board.nets[zone.net.unwrap()].name, "GND");
+    assert_eq!(zone.outline.segments.len(), 4);
+    assert_eq!(zone.outline.bbox().width(), 100 * MIL);
+    assert!(zone.fill.is_empty(), "{:?}", zone.fill);
+    assert_eq!(board.tracks.len(), 1);
+    assert_eq!(board.tracks[0].layer, Layer::Copper(1));
+}
+
+/// A 246-byte via record: 10 mil hole on a 20 mil land with the given mask settings.
+fn via(flags1: u8, front_mil: i32, manual: bool, from_hole: bool, back: Option<i32>) -> Vec<u8> {
+    let mut v = vec![0; 246];
+    v[0] = 74;
+    v[1] = flags1;
+    v[21..25].copy_from_slice(&200_000_i32.to_le_bytes());
+    v[25..29].copy_from_slice(&100_000_i32.to_le_bytes());
+    v[29] = 1;
+    v[30] = 32;
+    v[54..58].copy_from_slice(&(front_mil * 10_000).to_le_bytes());
+    v[66] = if manual { 0x02 } else { 0 };
+    v[67] = u8::from(from_hole);
+    match back {
+        Some(mil) => v[242..246].copy_from_slice(&(mil * 10_000).to_le_bytes()),
+        None => v[241] = 1,
+    }
+    let mut out = vec![3];
+    block(&mut out, &v);
+    out
+}
+
+#[test]
+fn via_tenting_follows_manual_expansions_from_the_hole_edge() {
+    // AP8: an opening measured from the hole that fits on the land leaves the land covered.
+    let vias = [
+        via(0x0c, 0, true, true, None), // eDP: 0 from the hole edge → covered
+        via(0x0c, 2, true, true, Some(6)), // 14 mil top opening ≤ 20 mil land; back 22 mil
+        via(0x0c, 2, false, true, None), // not manual: the byte is stale
+        via(0x0c, 2, true, false, None), // from the land edge: opening
+        via(0x2c, 6, true, true, Some(6)), // the top flag tents whatever the expansion
+    ]
+    .concat();
+    let board = read_board(&[("Vias6", &vias)]);
+    let tented: Vec<_> = board.vias.iter().map(|v| v.tented).collect();
+    assert_eq!(
+        tented,
+        [
+            [true, true],
+            [true, false],
+            [false, false],
+            [false, false],
+            [true, false]
+        ]
+    );
+}
+
+/// Options of a synthetic 252-byte text record.
+#[derive(Default)]
+struct TextRec {
+    truetype: bool,
+    inverted: bool,
+    inverted_rect: bool,
+    frame: bool,
+    rect: (i32, i32),
+    justification: u8,
+    valid: bool,
+    wide_index: u32,
+}
+
+fn text(t: &TextRec, pascal: &str) -> Vec<u8> {
+    let mut b = vec![0; 252];
+    b[0] = 33;
+    b[7..9].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    b[21..25].copy_from_slice(&600_000_i32.to_le_bytes());
+    b[36..40].copy_from_slice(&100_000_i32.to_le_bytes());
+    b[43] = u8::from(t.truetype);
+    b[110] = u8::from(t.inverted);
+    b[111..115].copy_from_slice(&20_000_i32.to_le_bytes());
+    b[115..119].copy_from_slice(&t.wide_index.to_le_bytes());
+    b[123] = u8::from(t.inverted_rect);
+    b[124..128].copy_from_slice(&(t.rect.0 * 10_000).to_le_bytes());
+    b[128..132].copy_from_slice(&(t.rect.1 * 10_000).to_le_bytes());
+    b[132] = t.justification;
+    b[230] = u8::from(t.frame);
+    b[240] = u8::from(t.valid);
+    let mut out = vec![5];
+    block(&mut out, &b);
+    let mut s = vec![u8::try_from(pascal.len()).unwrap()];
+    s.extend(pascal.as_bytes());
+    block(&mut out, &s);
+    out
+}
+
+#[test]
+fn wide_strings_are_read_from_the_binary_table() {
+    // AP9: `WideStrings6` holds index, byte length and UTF-16LE text.
+    let mut table = Vec::new();
+    for (index, s) in [(0_u32, "Ωμ 测试"), (1, "second")] {
+        let mut units: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        units.extend([0, 0]);
+        table.extend(index.to_le_bytes());
+        table.extend(u32::try_from(units.len()).unwrap().to_le_bytes());
+        table.extend(units);
+    }
+    let texts = [
+        text(&TextRec::default(), "??"),
+        text(
+            &TextRec {
+                wide_index: 1,
+                ..TextRec::default()
+            },
+            "x",
+        ),
+        text(
+            &TextRec {
+                wide_index: 7,
+                ..TextRec::default()
+            },
+            "pascal",
+        ),
+    ]
+    .concat();
+    let board = read_board(&[("WideStrings6", &table), ("Texts6", &texts)]);
+    let got: Vec<_> = board.texts.iter().map(|t| t.text.text.as_str()).collect();
+    assert_eq!(got, ["Ωμ 测试", "second", "pascal"]);
+}
+
+#[test]
+fn text_rectangle_justification_is_column_major_from_the_top() {
+    // AP10: 1 left-top, 2 left-centre, 3 left-bottom, … 7 right-top, 9 right-bottom.
+    use ecad_model::geometry::{HAlign, VAlign};
+    let rec = |justification, valid| TextRec {
+        truetype: true,
+        inverted: true,
+        inverted_rect: true,
+        rect: (200, 60),
+        justification,
+        valid,
+        ..TextRec::default()
+    };
+    let texts = [
+        text(&rec(3, true), "a"),
+        text(&rec(7, true), "b"),
+        text(&rec(2, true), "c"),
+        text(&rec(9, false), "d"),
+    ]
+    .concat();
+    let board = read_board(&[("Texts6", &texts)]);
+    let got: Vec<_> = board
+        .texts
+        .iter()
+        .map(|t| {
+            let f = t.frame.as_ref().unwrap();
+            (f.horizontal, f.vertical)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (HAlign::Left, VAlign::Bottom),
+            (HAlign::Right, VAlign::Top),
+            (HAlign::Left, VAlign::Middle),
+            (HAlign::Left, VAlign::Bottom),
+        ]
+    );
+    assert!(board.texts.iter().all(|t| t.knockout));
+}
+
+#[test]
+fn text_frames_hold_unstretched_text_at_their_justification() {
+    // AP11: a stroke text frame is not stretched to its rectangle and is not knocked out.
+    use ecad_model::geometry::{HAlign, VAlign};
+    let texts = [
+        text(
+            &TextRec {
+                frame: true,
+                rect: (400, 50),
+                justification: 5,
+                valid: true,
+                ..TextRec::default()
+            },
+            "framed",
+        ),
+        // An ordinary stroke text keeps its autosized box as the width to fill.
+        text(
+            &TextRec {
+                rect: (100, 30),
+                ..TextRec::default()
+            },
+            "plain",
+        ),
+        // Stroke text cannot be inverted in Altium.
+        text(
+            &TextRec {
+                inverted: true,
+                inverted_rect: true,
+                rect: (100, 30),
+                ..TextRec::default()
+            },
+            "stroke",
+        ),
+    ]
+    .concat();
+    let board = read_board(&[("Texts6", &texts)]);
+    let framed = &board.texts[0];
+    let f = framed.frame.as_ref().unwrap();
+    assert_eq!(f.size, ecad_model::geometry::Size::new(400 * MIL, 50 * MIL));
+    assert_eq!((f.horizontal, f.vertical), (HAlign::Center, VAlign::Middle));
+    assert_eq!(framed.text.style.fit_width, 0);
+    assert!(!framed.knockout);
+    let plain = &board.texts[1];
+    assert!(plain.frame.is_none());
+    assert_eq!(plain.text.style.fit_width, 100 * MIL - 2 * 10 * MIL);
+    assert!(!board.texts[2].knockout);
+    assert!(board.texts[2].frame.is_none());
+}
+
+#[test]
+fn empty_wide_strings_carry_no_bytes() {
+    // AP9: an empty entry stores length 2 and no text; the next entry follows at once.
+    let mut table = Vec::new();
+    for index in 0_u32..3 {
+        table.extend(index.to_le_bytes());
+        table.extend(2_u32.to_le_bytes());
+    }
+    let units: Vec<u8> = "ok\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    table.extend(3_u32.to_le_bytes());
+    table.extend(u32::try_from(units.len()).unwrap().to_le_bytes());
+    table.extend(units);
+    let texts = [
+        text(
+            &TextRec {
+                wide_index: 1,
+                ..TextRec::default()
+            },
+            "legacy",
+        ),
+        text(
+            &TextRec {
+                wide_index: 3,
+                ..TextRec::default()
+            },
+            "x",
+        ),
+    ]
+    .concat();
+    let board = read_board(&[("WideStrings6", &table), ("Texts6", &texts)]);
+    let got: Vec<_> = board.texts.iter().map(|t| t.text.text.as_str()).collect();
+    assert_eq!(got, ["legacy", "ok"]);
+}
+
+#[test]
+fn extended_primitive_information_opens_mask_and_paste_over_copper() {
+    use ecad_model::layer::Side;
+    // AP13: index 1 of the region stream and index 0 of the track stream carry expansions.
+    let mut info = Vec::new();
+    for record in [
+        "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Region|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=2mil|PASTEMASKEXPANSIONMODE=None|",
+        "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Track|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=1mil|PASTEMASKEXPANSIONMODE=Manual|PASTEMASKEXPANSION_MANUAL=-1mil|",
+        "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Fill|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=-1mil|",
+    ] {
+        block(&mut info, record.as_bytes());
+    }
+    let regions = [
+        plain_region(1, "|KIND=0|", &square(0.0, 0.0, 10.0), &[]),
+        plain_region(32, "|KIND=0|", &square(20.0, 0.0, 10.0), &[]),
+    ]
+    .concat();
+    let tracks = track(1, (0, 50), (100, 50));
+    let fills = fill(1, 0, (0, 0), (5, 5));
+    let design = read_doc(
+        &[
+            ("ExtendedPrimitiveInformation", &info),
+            ("Regions6", &regions),
+            ("Tracks6", &tracks),
+            ("Fills6", &fills),
+        ],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let board = design.board.unwrap();
+    let openings: Vec<_> = board
+        .graphics
+        .iter()
+        .filter(|g| !g.layer.is_copper())
+        .map(|g| (g.layer, g.filled, g.stroke.width))
+        .collect();
+    assert_eq!(
+        openings,
+        [
+            // Track: 10 mil wide, 1 mil each side on the mask; paste 10 − 2 mil.
+            (Layer::SolderMask(Side::Top), false, 12 * MIL),
+            (Layer::SolderPaste(Side::Top), false, 8 * MIL),
+            // Second region (bottom copper), grown by 2 mil.
+            (Layer::SolderMask(Side::Bottom), true, 4 * MIL),
+        ]
+    );
+    let Shape::Polygon(p) = &board
+        .graphics
+        .iter()
+        .find(|g| g.layer == Layer::SolderMask(Side::Bottom))
+        .unwrap()
+        .shape
+    else {
+        panic!("polygon expected")
+    };
+    assert_eq!(p.outline.bbox().width(), 10 * MIL);
+    // The fill's negative mask expansion cannot be drawn; it is reported once.
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "altium.pcb.negative-opening" && d.message.starts_with("1 "))
+    );
+}
+
+fn polygon_record(layer: &str, net: i64, pour: i64) -> String {
+    format!(
+        "|LAYER={layer}|NET={net}|POURINDEX={pour}|VX0=0mil|VY0=0mil|VX1=10mil|VY1=0mil|VX2=10mil|VY2=10mil|"
+    )
+}
+
+#[test]
+fn nets_classes_and_pour_order() {
+    // CX22: no empty-named net; AP15: classes from Classes6; AP18: inverted pour index.
+    let mut nets = Vec::new();
+    for name in ["GND", "", "USB_D_P", "USB_D_N"] {
+        block(&mut nets, format!("|NAME={name}|").as_bytes());
+    }
+    let mut classes = Vec::new();
+    for record in [
+        "|KIND=0|NAME=All Nets|SUPERCLASS=TRUE|M0=GND|M1=USB_D_P|M2=USB_D_N|",
+        "|KIND=0|NAME=DIFF90|SUPERCLASS=FALSE|M0=USB_D_P|M1=USB_D_N|",
+        "|KIND=0|NAME=Other|SUPERCLASS=FALSE|M0=USB_D_N|M1=GND|",
+        "|KIND=1|NAME=Parts|M0=GND|",
+    ] {
+        block(&mut classes, record.as_bytes());
+    }
+    let mut polygons = Vec::new();
+    for (net, pour) in [(0, 1), (2, 18), (1, 5)] {
+        block(&mut polygons, polygon_record("TOP", net, pour).as_bytes());
+    }
+    // Primitives name nets by file index: index 1 has no name, index 3 is USB_D_N.
+    let mut tracks = track(1, (0, 0), (10, 0));
+    tracks[5 + 3..5 + 5].copy_from_slice(&1_u16.to_le_bytes());
+    let mut second = track(1, (0, 0), (10, 0));
+    second[5 + 3..5 + 5].copy_from_slice(&3_u16.to_le_bytes());
+    tracks.extend(second);
+    let board = read_board(&[
+        ("Nets6", &nets),
+        ("Classes6", &classes),
+        ("Polygons6", &polygons),
+        ("Tracks6", &tracks),
+    ]);
+    let names: Vec<_> = board
+        .nets
+        .iter()
+        .map(|n| (n.name.as_str(), n.class.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("GND", Some("Other")),
+            ("USB_D_P", Some("DIFF90")),
+            ("USB_D_N", Some("DIFF90"))
+        ]
+    );
+    let nets_of: Vec<_> = board
+        .tracks
+        .iter()
+        .map(|t| t.net.map(|n| board.nets[n].name.as_str()))
+        .collect();
+    assert_eq!(nets_of, [None, Some("USB_D_N")]);
+    let zones: Vec<_> = board
+        .zones
+        .iter()
+        .map(|z| (z.net.map(|n| board.nets[n].name.as_str()), z.priority))
+        .collect();
+    assert_eq!(zones, [(Some("GND"), 17), (Some("USB_D_P"), 0), (None, 13)]);
+}
+
+#[test]
+fn layer_names_out_of_range_name_no_layer() {
+    // AP20: MID255, PLANE0, PLANE250 and MECHANICAL0 are not layers.
+    let mut polygons = Vec::new();
+    for layer in ["MID255", "PLANE0", "PLANE250", "MECHANICAL0", "MID0", "TOP"] {
+        block(&mut polygons, polygon_record(layer, -1, 0).as_bytes());
+    }
+    let board = read_board(&[("Polygons6", &polygons)]);
+    let layers: Vec<_> = board.zones.iter().map(|z| z.layer).collect();
+    assert_eq!(layers, [Layer::TOP_COPPER]);
+}
+
+#[test]
+fn layer_name_and_file_name_special_strings_are_substituted() {
+    // AP21: `.Layer_Name` is the text's own layer; the file name is known too.
+    let texts = [
+        text(&TextRec::default(), "'.Layer_Name'"),
+        text(&TextRec::default(), ".layer_name"),
+        text(
+            &TextRec::default(),
+            "rev '.PCB_Revision' of '.Pcb_File_Name_No_Path'",
+        ),
+    ]
+    .concat();
+    let design = read_doc(
+        &[("Texts6", &texts)],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|LAYER33NAME=Top Overlay|",
+    );
+    let got: Vec<_> = design
+        .board
+        .as_ref()
+        .unwrap()
+        .texts
+        .iter()
+        .map(|t| t.text.text.as_str())
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "Top Overlay",
+            "Top Overlay",
+            "rev '.PCB_Revision' of records.PcbDoc"
+        ]
+    );
+}
+
+#[test]
+fn components_have_normalised_angles_canonical_keys_and_schematic_ids() {
+    // CX4, CX18, CX19, CONTRACT D9 (non-finite numbers).
+    let mut components = Vec::new();
+    for record in [
+        "|X=0mil|Y=0mil|ROTATION=360|SOURCEUNIQUEID=\\SHEETA\\SYMBOLB|UNIQUEID=OWN|SOURCEDESCRIPTION=Part|FOOTPRINTDESCRIPTION=Footprint|",
+        "|X=0mil|Y=0mil|ROTATION=-90|UNIQUEID=OWN2|FOOTPRINTDESCRIPTION=Only footprint|",
+        "|X=inf|Y=NaNmil|ROTATION=NaN|SOURCEDESCRIPTION=x|UNICODE__SOURCEDESCRIPTION=177,49,48,37|",
+    ] {
+        block(&mut components, record.as_bytes());
+    }
+    let mut pad = vec![0_u8; 110];
+    pad[0] = 1;
+    pad[3..5].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    pad[7..9].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    pad[52..60].copy_from_slice(&(-450.0_f64).to_le_bytes());
+    let mut pads = vec![2];
+    for bytes in [&[1, b'1'][..], &[], &[], &[], &pad, &[]] {
+        block(&mut pads, bytes);
+    }
+    let board = read_board(&[("Components6", &components), ("Pads6", &pads)]);
+    let c = &board.components;
+    assert_eq!(
+        c.iter().map(|c| c.rotation).collect::<Vec<_>>(),
+        [0.0, 270.0, 0.0]
+    );
+    assert_eq!(c[0].uid.as_deref(), Some("SYMBOLB"));
+    assert_eq!(c[1].uid.as_deref(), Some("OWN2"));
+    assert_eq!(c[0].properties["description"], "Part");
+    assert_eq!(c[1].properties["description"], "Only footprint");
+    assert_eq!(c[2].properties["description"], "±10%");
+    assert_eq!(c[2].position, Point::ZERO);
+    assert!((board.pads[0].rotation - 270.0).abs() < 1e-9);
+}
+
+#[test]
+fn board_diagnostic_codes_follow_the_shared_grammar() {
+    // CX23: `altium.pcb.kebab-name`.
+    let tracks = [track(5, (0, 0), (10, 0)), vec![99, 0, 0, 0, 0]].concat();
+    let design = read_doc(
+        &[("Tracks6", &tracks)],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    assert!(design.diagnostics.len() >= 2);
+    for d in &design.diagnostics {
+        let rest = d
+            .code
+            .strip_prefix("altium.pcb.")
+            .unwrap_or_else(|| panic!("{}", d.code));
+        assert!(
+            !rest.is_empty()
+                && rest.split('-').all(|w| !w.is_empty()
+                    && w.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())),
+            "{}",
+            d.code
+        );
+    }
+}
