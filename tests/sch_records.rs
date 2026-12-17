@@ -317,6 +317,81 @@ fn strict_hierarchy_keeps_power_ports_on_their_sheet() {
 }
 
 #[test]
+fn a_repeat_sheet_symbol_creates_one_channel_per_index() {
+    // AS5 / CX3 / R17 (Altium "Creating a Multi-channel Design"): Repeat(CH,1,3) makes
+    // channels CH1..CH3; Repeat(Input) joins net Input<i> to channel i's port Input, and a
+    // plain entry is shared by every channel.
+    let top = schdoc(
+        &[
+            PAPER,
+            "|RECORD=15|LOCATION.X=600|LOCATION.Y=500|XSIZE=100|YSIZE=60|UNIQUEID=SYM",
+            "|RECORD=16|OWNERINDEX=1|NAME=Repeat(Input)|DISTANCEFROMTOP=2|IOTYPE=2",
+            "|RECORD=16|OWNERINDEX=1|NAME=Shared|DISTANCEFROMTOP=4|IOTYPE=2",
+            "|RECORD=32|OWNERINDEX=1|TEXT=Repeat(CH, 1, 3)",
+            "|RECORD=33|OWNERINDEX=1|TEXT=Channel.SchDoc",
+        ],
+        &[],
+    );
+    let d = project(
+        &manifest(
+            "ChannelDesignatorFormatString=$Component_$RoomName",
+            &["Top.SchDoc", "Channel.SchDoc"],
+        ),
+        &[("Top.SchDoc", top), ("Channel.SchDoc", channel())],
+    );
+    let sch = d.schematic.unwrap();
+    let names: Vec<&str> = sch.sheets[0]
+        .sheet_symbols
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names, ["CH1", "CH2", "CH3"]);
+    assert_eq!(sch.instances.len(), 4);
+    let r1 = &sch.sheets[1].symbols[0];
+    let got: Vec<&str> = sch.instances[1..]
+        .iter()
+        .map(|inst| r1.designator_in(&inst.path))
+        .collect();
+    assert_eq!(got, ["R1_CH1", "R1_CH2", "R1_CH3"]);
+    // Each channel's Repeat entry sits on its own point, named Input<i> there by a hidden
+    // local label; the shared entry stays on the original point for all three.
+    let hidden: Vec<_> = sch.sheets[0]
+        .labels
+        .iter()
+        .map(|l| {
+            (
+                l.text.text.as_str(),
+                l.kind,
+                l.text.visible,
+                l.text.position,
+            )
+        })
+        .collect();
+    let mut repeat_points = Vec::new();
+    for (i, s) in sch.sheets[0].sheet_symbols.iter().enumerate() {
+        let input = &s.pins[0];
+        assert_eq!(input.text.text, "Input");
+        assert_eq!(input.text.visible, i == 0);
+        repeat_points.push(input.text.position);
+        assert_eq!(
+            hidden[i],
+            (
+                ["Input1", "Input2", "Input3"][i],
+                LabelKind::Local,
+                false,
+                input.text.position
+            )
+        );
+        assert_eq!(
+            s.pins[1].text.position,
+            sch.sheets[0].sheet_symbols[0].pins[1].text.position
+        );
+    }
+    repeat_points.dedup();
+    assert_eq!(repeat_points.len(), 3);
+}
+
+#[test]
 fn components_of_a_sheet_placed_three_times_get_channel_designators() {
     let docs = [("Top.SchDoc", channel_top()), ("Channel.SchDoc", channel())];
     let d = project(

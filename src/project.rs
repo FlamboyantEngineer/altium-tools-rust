@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ecad_model::schematic::{LabelKind, Schematic};
+use ecad_model::geometry::Point;
+use ecad_model::schematic::{LabelKind, LabelShape, NetLabel, Schematic, Sheet};
 use ecad_model::{AlternatePart, Design, Diagnostic, SourceFormat, Variant};
 
 use crate::Error;
@@ -468,6 +469,9 @@ pub fn read_project_with(
             let file_name = sheet.file_name.clone();
             crate::sch::canonical_title_block(&mut sheet.title_block, &file_name);
         }
+        for sheet in &mut sheets {
+            expand_repeated_sheet_symbols(sheet);
+        }
         let mut schematic = Schematic {
             sheets,
             instances: Vec::new(),
@@ -492,6 +496,98 @@ pub fn read_project_with(
         design.schematic = Some(schematic);
     }
     design
+}
+
+/// `Repeat(Name, First, Last)` in `text` (ASCII case-insensitive, spaces allowed):
+/// the channel identifier and the index range.
+fn parse_repeat(text: &str) -> Option<(String, i64, i64)> {
+    let t = text.trim();
+    let head = t.get(..7)?;
+    if !head.eq_ignore_ascii_case("repeat(") || !t.ends_with(')') {
+        return None;
+    }
+    let args: Vec<&str> = t[7..t.len() - 1].split(',').map(str::trim).collect();
+    match args.as_slice() {
+        [name, first, last] => {
+            let (first, last) = (first.parse().ok()?, last.parse().ok()?);
+            (!name.is_empty() && 0 <= first && first <= last && last - first < 1024)
+                .then(|| ((*name).to_owned(), first, last))
+        }
+        _ => None,
+    }
+}
+
+/// The port name inside a `Repeat(Port)` sheet entry name.
+fn repeat_entry(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let head = t.get(..7)?;
+    (head.eq_ignore_ascii_case("repeat(") && t.ends_with(')') && !t.contains(','))
+        .then(|| t[7..t.len() - 1].trim())
+        .filter(|port| !port.is_empty())
+}
+
+/// Expands every sheet symbol named `Repeat(Name, First, Last)` into one sheet symbol per
+/// channel index `i`, named `Name<i>` (Altium's multi-channel design: the channel designator
+/// is the identifier followed by the index), so each channel becomes its own sheet instance.
+///
+/// Sheet entries named `Repeat(Port)` connect the parent's net `Port<i>` to the child port
+/// `Port` of channel `i`: the model joins a sheet entry by position, so each channel's entry is
+/// moved `k + 1` nanometres into the symbol body (off any wire or bus end) and a hidden local
+/// net label `Port<i>` is placed there. Other entries stay where they are and are shared by all
+/// channels. The first channel keeps the drawing; the copies draw nothing new (their texts are
+/// hidden and their shapes coincide with the first).
+fn expand_repeated_sheet_symbols(sheet: &mut Sheet) {
+    let mut expanded = Vec::with_capacity(sheet.sheet_symbols.len());
+    let mut hidden_labels = Vec::new();
+    for symbol in std::mem::take(&mut sheet.sheet_symbols) {
+        let Some((name, first, last)) = parse_repeat(&symbol.name) else {
+            expanded.push(symbol);
+            continue;
+        };
+        for (k, index) in (first..=last).enumerate() {
+            let mut channel = symbol.clone();
+            channel.name = format!("{name}{index}");
+            channel.uid = Some(format!(
+                "{}{index}",
+                symbol.uid.as_deref().unwrap_or(&symbol.name)
+            ));
+            let copy = k > 0;
+            for text in [&mut channel.name_text, &mut channel.file_text]
+                .into_iter()
+                .flatten()
+            {
+                text.visible &= !copy;
+            }
+            for pin in &mut channel.pins {
+                pin.text.visible &= !copy;
+                let Some(port) = repeat_entry(&pin.text.text).map(str::to_owned) else {
+                    continue;
+                };
+                let (sin, cos) = pin.text.rotation.to_radians().sin_cos();
+                let step = (k + 1) as f64;
+                let at = Point::from_f64(
+                    pin.text.position.x as f64 + cos * step,
+                    pin.text.position.y as f64 + sin * step,
+                );
+                pin.text.position = at;
+                pin.text.text.clone_from(&port);
+                let mut text = pin.text.clone();
+                text.text = format!("{port}{index}");
+                text.visible = false;
+                hidden_labels.push(NetLabel {
+                    kind: LabelKind::Local,
+                    shape: LabelShape::None,
+                    text,
+                    graphics: Vec::new(),
+                    length: None,
+                    parameters: BTreeMap::new(),
+                });
+            }
+            expanded.push(channel);
+        }
+    }
+    sheet.sheet_symbols = expanded;
+    sheet.labels.extend(hidden_labels);
 }
 
 /// Gives ports, net labels and power ports the reach the project's net identifier scope gives
