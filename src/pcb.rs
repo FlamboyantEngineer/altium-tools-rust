@@ -593,21 +593,18 @@ impl<'d> PcbReader<'d> {
         } else {
             "LAYER_V8_"
         };
+        let mut k = Keys::default();
         for i in 0.. {
-            let pre = if family == "V9_STACK_LAYER" {
-                format!("V9_STACK_LAYER{i}_")
-            } else {
-                format!("LAYER_V8_{i}")
-            };
-            let Some(id) = p.int(&format!("{pre}LAYERID")) else {
+            k.at(family, i, if family == "V9_STACK_LAYER" { "_" } else { "" });
+            let Some(id) = p.int(k.key("LAYERID")) else {
                 if i > 2 {
                     break;
                 }
                 continue;
             };
-            let name = p.str(&format!("{pre}NAME")).to_owned();
+            let name = p.str(k.key("NAME")).to_owned();
             let (group, index) = ((id >> 16) & 0xFF, id & 0xFFFF);
-            let substance = p.str(&format!("{pre}DIELMATERIAL"));
+            let substance = p.str(k.key("DIELMATERIAL"));
             match group {
                 0 => {
                     let legacy = match index {
@@ -615,18 +612,18 @@ impl<'d> PcbReader<'d> {
                         0xFFFF => legacy::BOTTOM,
                         n => (n as u8).saturating_add(legacy::TOP - 1),
                     };
-                    let t = p.length(&format!("{pre}COPTHICK")).unwrap_or(0);
+                    let t = p.length(k.key("COPTHICK")).unwrap_or(0);
                     copper.push((legacy, false));
                     stack.push((StackMaterial::Copper, Some(legacy), name, t));
                 }
                 1 => {
                     let legacy = (index as u8).saturating_add(legacy::PLANE1 - 1);
-                    let t = p.length(&format!("{pre}COPTHICK")).unwrap_or(0);
+                    let t = p.length(k.key("COPTHICK")).unwrap_or(0);
                     copper.push((legacy, true));
                     stack.push((StackMaterial::Copper, Some(legacy), name, t));
                 }
                 3 => {
-                    let t = p.length(&format!("{pre}DIELHEIGHT")).unwrap_or(0);
+                    let t = p.length(k.key("DIELHEIGHT")).unwrap_or(0);
                     let (material, layer) = match index {
                         8 => (StackMaterial::SolderPaste, legacy::TOP_PASTE),
                         9 => (StackMaterial::SolderPaste, legacy::BOTTOM_PASTE),
@@ -636,7 +633,7 @@ impl<'d> PcbReader<'d> {
                         7 => (StackMaterial::Silkscreen, legacy::BOTTOM_OVERLAY),
                         _ => continue,
                     };
-                    if let Some(color) = appearance::material_color(p, &pre) {
+                    if let Some(color) = appearance::material_color(p, k.key("")) {
                         coating_colors.insert(layer, color);
                     }
                     let material = if material == StackMaterial::SolderMask
@@ -651,14 +648,11 @@ impl<'d> PcbReader<'d> {
                     stack.push((material, Some(layer), name, t));
                 }
                 4 => {
-                    let t = p.length(&format!("{pre}DIELHEIGHT")).unwrap_or(0);
-                    let material = if p.bool(&format!("{pre}ISADHESIVE"))
-                        || p.bool(&format!("{pre}IS_ADHESIVE"))
-                    {
+                    let t = p.length(k.key("DIELHEIGHT")).unwrap_or(0);
+                    let mut flag = |a: &str, b: &str| p.bool(k.key(a)) || p.bool(k.key(b));
+                    let material = if flag("ISADHESIVE", "IS_ADHESIVE") {
                         StackMaterial::Adhesive
-                    } else if p.bool(&format!("{pre}ISSTIFFENER"))
-                        || p.bool(&format!("{pre}IS_STIFFENER"))
-                    {
+                    } else if flag("ISSTIFFENER", "IS_STIFFENER") {
                         StackMaterial::Stiffener
                     } else {
                         StackMaterial::Dielectric
@@ -733,8 +727,8 @@ impl<'d> PcbReader<'d> {
         }
         // Mechanical layer roles (assembly, courtyard, …) from the layer cache.
         for i in 0..512 {
-            let pre = format!("V9_CACHE_LAYER{i}_");
-            let Some(id) = p.int(&format!("{pre}LAYERID")) else {
+            k.at("V9_CACHE_LAYER", i, "_");
+            let Some(id) = p.int(k.key("LAYERID")) else {
                 if i > 200 {
                     break;
                 }
@@ -744,7 +738,7 @@ impl<'d> PcbReader<'d> {
                 continue;
             }
             let n = (id & 0xFFFF) as u8;
-            let layer = match p.str(&format!("{pre}MECHKIND")) {
+            let layer = match p.str(k.key("MECHKIND")) {
                 "AssemblyTop" => Layer::Fabrication(Side::Top),
                 "AssemblyBottom" => Layer::Fabrication(Side::Bottom),
                 "CourtyardTop" => Layer::Courtyard(Side::Top),
@@ -753,7 +747,7 @@ impl<'d> PcbReader<'d> {
                 _ => Layer::Mechanical(n),
             };
             self.mech.insert(n, layer);
-            let name = p.str(&format!("{pre}NAME"));
+            let name = p.str(k.key("NAME"));
             if !name.is_empty() && !self.board.layers.iter().any(|l| l.layer == layer) {
                 self.board.layers.push(LayerInfo {
                     layer,
@@ -798,6 +792,7 @@ impl<'d> PcbReader<'d> {
         stack: &mut Vec<(StackMaterial, Option<u8>, String, Coord)>,
         indices: &mut Vec<(usize, i64, String)>,
     ) {
+        let mut k = Keys::default();
         let mut chain = Vec::new();
         let mut n = i64::from(legacy::TOP);
         while let Ok(b) = u8::try_from(n) {
@@ -810,7 +805,7 @@ impl<'d> PcbReader<'d> {
             if b == legacy::BOTTOM {
                 break;
             }
-            n = p.int(&format!("LAYER{b}NEXT")).unwrap_or(0);
+            n = p.int(k.at("LAYER", b, "").key("NEXT")).unwrap_or(0);
         }
         if chain.last().map(|c| c.0) != Some(legacy::BOTTOM) || chain.len() < 2 {
             return;
@@ -819,14 +814,15 @@ impl<'d> PcbReader<'d> {
         stack.clear();
         indices.clear();
         for (i, &(b, plane)) in chain.iter().enumerate() {
-            let name = p.str(&format!("LAYER{b}NAME")).to_owned();
-            let t = p.length(&format!("LAYER{b}COPTHICK")).unwrap_or(0);
+            k.at("LAYER", b, "");
+            let name = p.str(k.key("NAME")).to_owned();
+            let t = p.length(k.key("COPTHICK")).unwrap_or(0);
             copper.push((b, plane));
             stack.push((StackMaterial::Copper, Some(b), name, t));
             indices.push((usize::MAX, -1, String::new()));
             if i + 1 < chain.len() {
-                let h = p.length(&format!("LAYER{b}DIELHEIGHT")).unwrap_or(0);
-                let material = p.str(&format!("LAYER{b}DIELMATERIAL")).to_owned();
+                let h = p.length(k.key("DIELHEIGHT")).unwrap_or(0);
+                let material = p.str(k.key("DIELMATERIAL")).to_owned();
                 stack.push((StackMaterial::Dielectric, None, String::new(), h));
                 indices.push((usize::MAX, -1, material));
             }
@@ -2319,23 +2315,51 @@ fn body_rotation(props: &Props, angle: f64, side: Side, dz: Coord) -> ([f64; 3],
 /// Reads `KIND<n>`, `VX<n>`, `VY<n>`, `CX<n>`, `CY<n>`, `R<n>`, `SA<n>`, `EA<n>` vertex lists
 /// used by board outlines and polygon pours.
 fn vertex_contour(p: &Props, pt: &dyn Fn(&Props, &str, &str) -> Point) -> Contour {
+    let (mut kx, mut ky) = (Keys::default(), Keys::default());
     let mut verts = Vec::new();
     for i in 0.. {
-        if !p.has(&format!("VX{i}")) {
+        if !p.has(kx.at("VX", i, "").key("")) {
             break;
         }
-        let v = pt(p, &format!("VX{i}"), &format!("VY{i}"));
-        let arc = (p.int(&format!("KIND{i}")) == Some(1)).then(|| {
+        let v = pt(p, kx.key(""), ky.at("VY", i, "").key(""));
+        let arc = (p.int(kx.at("KIND", i, "").key("")) == Some(1)).then(|| {
             (
-                pt(p, &format!("CX{i}"), &format!("CY{i}")),
-                p.length(&format!("R{i}")).unwrap_or(0),
-                p.float(&format!("SA{i}")).unwrap_or(0.0),
-                p.float(&format!("EA{i}")).unwrap_or(0.0),
+                pt(p, kx.at("CX", i, "").key(""), ky.at("CY", i, "").key("")),
+                p.length(kx.at("R", i, "").key("")).unwrap_or(0),
+                p.float(kx.at("SA", i, "").key("")).unwrap_or(0.0),
+                p.float(kx.at("EA", i, "").key("")).unwrap_or(0.0),
             )
         });
         verts.push((v, arc));
     }
     build_contour(&verts)
+}
+
+/// Builds numbered property keys such as `V9_STACK_LAYER3_NAME` or `VX12` in one reused
+/// buffer instead of a new `String` per key.
+#[derive(Default)]
+struct Keys {
+    buf: String,
+    stem: usize,
+}
+
+impl Keys {
+    /// Starts a family of keys: `prefix`, the number, then `infix`.
+    fn at(&mut self, prefix: &str, index: impl std::fmt::Display, infix: &str) -> &mut Self {
+        use std::fmt::Write as _;
+        self.buf.clear();
+        // Writing into a `String` cannot fail.
+        let _ = write!(self.buf, "{prefix}{index}{infix}");
+        self.stem = self.buf.len();
+        self
+    }
+
+    /// The key of the current family ending in `suffix`.
+    fn key(&mut self, suffix: &str) -> &str {
+        self.buf.truncate(self.stem);
+        self.buf.push_str(suffix);
+        &self.buf
+    }
 }
 
 /// An arc that starts at a contour vertex: `(center, radius, start, end)`, angles in degrees.
