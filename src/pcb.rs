@@ -398,6 +398,15 @@ fn via_mask_from_hole(data: &[u8]) -> bool {
     best.is_some_and(|(_, from_hole)| from_hole)
 }
 
+/// The layers a keep-out restricts: its own, or [`Layer::KeepOut`] (every copper layer) for
+/// Multi-Layer.
+fn keepout_layers(placement: &Placement) -> Vec<Layer> {
+    match placement {
+        Placement::One(layer) => vec![*layer],
+        Placement::AllCopper => vec![Layer::KeepOut],
+    }
+}
+
 /// A filled polygon shrunk by `distance` (> 0): the outline inset with the model's polygon
 /// helper (arcs flattened within the default tolerance), the holes grown by the same amount.
 /// `None` when the outline collapses.
@@ -509,6 +518,8 @@ struct PcbReader<'d> {
     primitive_index: usize,
     /// Mask or paste openings that a negative expansion shrinks to nothing.
     collapsed_openings: usize,
+    /// Keep-out primitives that restrict nothing.
+    empty_keepouts: usize,
     /// Models projected on the side opposite their component, whose height still lacks the
     /// board thickness: (component, model index).
     through_bodies: Vec<(ComponentId, usize)>,
@@ -559,6 +570,7 @@ impl<'d> PcbReader<'d> {
             net_map: Vec::new(),
             primitive_index: 0,
             collapsed_openings: 0,
+            empty_keepouts: 0,
             diagnostics,
         };
         r.read_stack(p);
@@ -981,6 +993,34 @@ impl<'d> PcbReader<'d> {
             .map(|(&b, _)| usize::from(b - 1))
     }
 
+    /// What a keep-out primitive restricts, from Altium's restriction bits (KiCad's importer:
+    /// 0x01 vias, 0x02 tracks, 0x04 copper pours, 0x08 SMD pads, 0x10 through pads; records
+    /// too short to hold them restrict everything, 0x1F). Pads are kept out only when both pad
+    /// bits are set; Altium keep-outs never restrict footprint placement. On an internal plane
+    /// every primitive also cuts the plane copper. A keep-out with no restriction restricts
+    /// nothing on a signal layer: it is skipped and counted, except on the Keep-Out layer, where
+    /// it restricts everything.
+    fn keepout_rule(&mut self, head: &Head, restrictions: Option<u8>) -> Option<KeepOut> {
+        let mut bits = restrictions.unwrap_or(0x1F);
+        if (legacy::PLANE1..=legacy::PLANE16).contains(&head.layer) {
+            bits |= 0x04;
+        }
+        if bits.trailing_zeros() >= 5 {
+            if head.layer != legacy::KEEP_OUT {
+                self.empty_keepouts += 1;
+                return None;
+            }
+            bits = 0x1F;
+        }
+        Some(KeepOut {
+            vias: bits & 0x01 != 0,
+            tracks: bits & 0x02 != 0,
+            pours: bits & 0x04 != 0,
+            pads: bits & 0x18 == 0x18,
+            footprints: false,
+        })
+    }
+
     /// Reads the 9-byte primitive head at the cursor.
     fn head(&self, c: &mut Cursor<'_>, fixed: Option<ComponentId>) -> Head {
         let (layer, flags1, flags2) = (c.u8(), c.u8(), c.u8());
@@ -1053,6 +1093,15 @@ impl<'d> PcbReader<'d> {
 
     /// Emits one diagnostic per kind of skipped primitive.
     fn report_dropped(&mut self) {
+        if self.empty_keepouts > 0 {
+            self.diagnostics.push(Diagnostic::info(
+                "altium.pcb.empty-keepout",
+                format!(
+                    "{} keep-out primitive(s) without restrictions skipped",
+                    std::mem::take(&mut self.empty_keepouts)
+                ),
+            ));
+        }
         if self.collapsed_openings > 0 {
             self.diagnostics.push(Diagnostic::warning(
                 "altium.pcb.collapsed-opening",
@@ -1175,6 +1224,7 @@ impl<'d> PcbReader<'d> {
             c.seek(52);
             c.u32()
         });
+        let restrictions = b.get(56).copied();
         let center = self.pt(x, y);
         let mut sweep = normalize_degrees(ea - sa);
         if sweep == 0.0 {
@@ -1190,7 +1240,7 @@ impl<'d> PcbReader<'d> {
                 sweep,
             }
         };
-        self.line_like("arc", &head, v7, &shape, width);
+        self.line_like("arc", &head, (v7, restrictions), &shape, width);
     }
 
     fn track(&mut self, b: &[u8], fixed: Option<ComponentId>) {
@@ -1204,36 +1254,59 @@ impl<'d> PcbReader<'d> {
             c.seek(41);
             c.u32()
         });
-        self.line_like("track", &head, v7, &Shape::Line { start, end }, width);
+        let restrictions = b.get(45).copied();
+        self.line_like(
+            "track",
+            &head,
+            (v7, restrictions),
+            &Shape::Line { start, end },
+            width,
+        );
     }
 
-    /// Stores a track or arc. Keep-out lines have no model equivalent on their own layer (a
-    /// keep-out zone needs a closed area), so they stay artwork on [`Layer::KeepOut`].
+    /// Stores a track or arc. `layer_info` holds the V7 layer id and the keep-out restriction
+    /// byte when the record has them. A keep-out line is a [`Graphic`] with its restrictions on
+    /// the layer it restricts ([`Layer::KeepOut`] for Multi-Layer: every copper layer).
     fn line_like(
         &mut self,
         kind: &'static str,
         head: &Head,
-        v7: Option<u32>,
+        layer_info: (Option<u32>, Option<u8>),
         shape: &Shape,
         width: Coord,
     ) {
-        if !head.keepout() {
-            let record = if kind == "arc" {
-                kind::ARC
-            } else {
-                kind::TRACK
-            };
-            self.openings(record, head.layer, shape, width, false);
-        }
-        let layers = if head.keepout() {
-            vec![Layer::KeepOut]
-        } else {
-            let Some(placement) = self.place(kind, head.layer, v7) else {
+        let (v7, restrictions) = layer_info;
+        let Some(placement) = self.place(kind, head.layer, v7) else {
+            return;
+        };
+        if head.keepout() {
+            let Some(keepout) = self.keepout_rule(head, restrictions) else {
                 return;
             };
-            self.layers_of(&placement)
+            for layer in keepout_layers(&placement) {
+                self.board.graphics.push(Graphic {
+                    clear: false,
+                    keepout: Some(keepout),
+                    layer,
+                    shape: shape.clone(),
+                    stroke: Stroke {
+                        width,
+                        ..Stroke::default()
+                    },
+                    filled: false,
+                    component: head.component,
+                    net: None,
+                });
+            }
+            return;
+        }
+        let record = if kind == "arc" {
+            kind::ARC
+        } else {
+            kind::TRACK
         };
-        for layer in layers {
+        self.openings(record, head.layer, shape, width, false);
+        for layer in self.layers_of(&placement) {
             if layer.is_copper() && !matches!(shape, Shape::Circle { .. }) {
                 self.board.tracks.push(Track {
                     layer,
@@ -1734,6 +1807,7 @@ impl<'d> PcbReader<'d> {
             c.seek(42);
             c.u32()
         });
+        let restrictions = b.get(46).copied();
         let Some(placement) = self.place("fill", head.layer, v7) else {
             return;
         };
@@ -1749,7 +1823,7 @@ impl<'d> PcbReader<'d> {
         .collect();
         let polygon = Polygon::simple(Contour::from_points(&corners));
         if head.keepout() {
-            self.keepout_zones(&head, &placement, &polygon.outline);
+            self.keepout_zones(&head, restrictions, &placement, &polygon.outline);
             return;
         }
         self.openings(
@@ -1835,16 +1909,26 @@ impl<'d> PcbReader<'d> {
         }
     }
 
-    /// A closed keep-out area becomes a keep-out zone on each layer it restricts.
-    fn keepout_zones(&mut self, head: &Head, placement: &Placement, outline: &Contour) {
-        for layer in self.layers_of(placement) {
+    /// A closed keep-out area becomes a keep-out zone with its restrictions on the layer it
+    /// restricts ([`Layer::KeepOut`] for Multi-Layer: every copper layer).
+    fn keepout_zones(
+        &mut self,
+        head: &Head,
+        restrictions: Option<u8>,
+        placement: &Placement,
+        outline: &Contour,
+    ) {
+        let Some(keepout) = self.keepout_rule(head, restrictions) else {
+            return;
+        };
+        for layer in keepout_layers(placement) {
             self.board.zones.push(Zone {
                 layer,
                 net: None,
                 outline: outline.clone(),
                 fill: Vec::new(),
                 priority: 0,
-                keepout: Some(KeepOut::ALL),
+                keepout: Some(keepout),
                 component: head.component,
                 name: None,
                 holes: Vec::new(),
@@ -1898,7 +1982,10 @@ impl<'d> PcbReader<'d> {
         };
         let Some(placement) = placement else { return };
         if head.keepout() {
-            self.keepout_zones(&head, &placement, &poly.outline);
+            let restrictions = props
+                .int("KEEPOUTRESTRICTIONS")
+                .and_then(|r| u8::try_from(r).ok());
+            self.keepout_zones(&head, restrictions, &placement, &poly.outline);
             return;
         }
         self.openings(
