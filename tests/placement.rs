@@ -413,3 +413,88 @@ fn a_single_flexible_profile_uses_the_routed_outline() {
     assert_eq!(flex.layers[1].material, StackMaterial::Adhesive);
     assert_eq!(flex.top - flex.bottom, 5 * MIL);
 }
+
+/// A signal foil can be separated from its neighbour by several reordered
+/// negative planes. Their editable names must not determine the palette.
+#[test]
+fn display_colours_follow_native_ids_in_physical_order() {
+    use ecad_model::geometry::Color;
+    use ecad_model::layer::{Layer, Side};
+    use std::fmt::Write;
+
+    let mut props = String::new();
+    let rows = [
+        (0x0103_0006, Layer::Silkscreen(Side::Top), [255, 255, 0]),
+        (0x0103_000a, Layer::SolderMask(Side::Top), [128, 0, 128]),
+        (0x0100_0001, Layer::TOP_COPPER, [255, 0, 0]),
+        (0x0100_0003, Layer::Copper(1), [112, 219, 250]),
+        (0x0101_0003, Layer::Copper(2), [128, 0, 128]),
+        (0x0100_0002, Layer::Copper(3), [188, 142, 0]),
+        (0x0101_0001, Layer::Copper(4), [0, 128, 0]),
+        (0x0101_0004, Layer::Copper(5), [0, 128, 128]),
+        (0x0101_0002, Layer::Copper(6), [128, 0, 0]),
+        (0x0100_0004, Layer::Copper(7), [0, 204, 102]),
+        (0x0100_ffff, Layer::BOTTOM_COPPER, [0, 0, 255]),
+        (0x0103_000b, Layer::SolderMask(Side::Bottom), [255, 0, 255]),
+        (0x0103_0007, Layer::Silkscreen(Side::Bottom), [128, 128, 0]),
+    ];
+    for (index, (id, _, _)) in rows.iter().enumerate() {
+        write!(
+            props,
+            "|V9_STACK_LAYER{index}_LAYERID={id}|V9_STACK_LAYER{index}_NAME=Route{index}"
+        )
+        .unwrap();
+    }
+    let board = read_stack(&[], props.as_bytes());
+    for (i, (_, layer, [r, g, b])) in rows.into_iter().enumerate() {
+        assert_eq!(board.stackup[i].layer, Some(layer));
+        assert_eq!(board.layers[i].layer, layer);
+        assert_eq!(board.layers[i].name, format!("Route{i}"));
+        assert_eq!(board.layers[i].color, Some(Color::rgb(r, g, b)));
+        assert_eq!(board.stackup[i].color, None);
+    }
+    assert_eq!(
+        board.negative_planes,
+        [
+            Layer::Copper(2),
+            Layer::Copper(4),
+            Layer::Copper(5),
+            Layer::Copper(6)
+        ]
+    );
+}
+
+#[test]
+fn display_overrides_are_distinct_from_coating_and_copper_materials() {
+    use ecad_model::geometry::Color;
+    use ecad_model::layer::{Layer, Side};
+    let doc = concat!(
+        "|V9_STACK_LAYER0_LAYERID=196618|V9_STACK_LAYER0_MATERIALCOLOR=#0C0A08",
+        "|V9_STACK_LAYER1_LAYERID=1|V9_STACK_LAYER1_COLOR=197121",
+        "|V9_STACK_LAYER2_LAYERID=65537|V9_STACK_LAYER2_LAYERCOLOR=#aabbcc",
+        "|V9_STACK_LAYER3_LAYERID=2|V9_STACK_LAYER4_LAYERID=65535",
+        "|V9_CACHE_LAYER1_LAYERID=2|V9_CACHE_LAYER1_DISPLAYCOLOR=#456789",
+        "|V9_CACHE_LAYER2_LAYERID=131075|V9_CACHE_LAYER2_MECHKIND=CourtyardTop|V9_CACHE_LAYER2_NAME=Boundary",
+        "|LAYER32COLOR=#3456ab|LAYER37COLOR=0",
+        "|2DCONFIGURATION=CFG2D.LAYERCOLOR.INTERNALPLANE1=#cdef01`CFG2D.LAYERCOLOR.MECHANICAL3=255",
+        "|3DCONFIGURATION=CFG3D.COPPERCOLOR=0|",
+    );
+    let board = read_stack(&[], doc.as_bytes());
+    let color = |layer| {
+        board
+            .layers
+            .iter()
+            .find(|entry| entry.layer == layer)
+            .unwrap()
+            .color
+            .unwrap()
+    };
+    assert_eq!(color(Layer::SolderMask(Side::Top)), Color::rgb(0, 0, 0));
+    assert_eq!(color(Layer::TOP_COPPER), Color::rgb(1, 2, 3));
+    assert_eq!(color(Layer::Copper(1)), Color::rgb(0xcd, 0xef, 1));
+    assert_eq!(color(Layer::Copper(2)), Color::rgb(0x45, 0x67, 0x89));
+    assert_eq!(color(Layer::BOTTOM_COPPER), Color::rgb(0x34, 0x56, 0xab));
+    assert_eq!(color(Layer::Courtyard(Side::Top)), Color::rgb(255, 0, 0));
+    assert_eq!(board.mask_color, Some(Color::rgb(12, 10, 8)));
+    assert_eq!(board.stackup[1].color, Some(Color::rgb(0, 0, 0)));
+}

@@ -26,6 +26,7 @@ use crate::compound::Compound;
 use crate::props::{Props, parse_length, records};
 
 mod appearance;
+mod palette;
 mod stack_regions;
 
 /// Converts Altium internal units (1/10 000 mil) to nanometres.
@@ -78,12 +79,13 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let mut design = Design::new(SourceFormat::Altium, file_name);
     let mut details = records(&board_props).into_iter();
     let mut board_props = details.next().unwrap_or_default();
-    // A document may store its 3D display settings in a separate Board6 record.
-    if board_props.str("3DCONFIGURATION").is_empty() {
-        for record in details {
-            if let Some(value) = record.get("3DCONFIGURATION").filter(|s| !s.is_empty()) {
-                board_props.set("3DCONFIGURATION", value);
-                break;
+    // Display settings may be stored in separate Board6 records.
+    for record in details {
+        for key in ["2DCONFIGURATION", "3DCONFIGURATION"] {
+            if board_props.str(key).is_empty()
+                && let Some(value) = record.get(key).filter(|s| !s.is_empty())
+            {
+                board_props.set(key, value);
             }
         }
     }
@@ -289,7 +291,8 @@ impl<'d> PcbReader<'d> {
     /// Builds the copper order, stack-up and mechanical layer roles from `Board6`.
     fn read_stack(&mut self, p: &Props) {
         // Preserve the layer group separately from the editable display name.
-        let mut copper: Vec<(u8, String, bool)> = Vec::new();
+        let mut copper = Vec::new();
+        let palette = palette::Palette::new(p);
         let mut stack: Vec<(StackMaterial, Option<u8>, String, Coord)> = Vec::new();
         let mut coating_colors = HashMap::new();
         let mut indices = Vec::new();
@@ -312,13 +315,13 @@ impl<'d> PcbReader<'d> {
                         n => (n as u8).saturating_add(legacy::TOP - 1),
                     };
                     let t = p.length(&format!("{pre}COPTHICK")).unwrap_or(0);
-                    copper.push((legacy, name.clone(), false));
+                    copper.push((legacy, false));
                     stack.push((StackMaterial::Copper, Some(legacy), name, t));
                 }
                 1 => {
                     let legacy = (index as u8).saturating_add(legacy::PLANE1 - 1);
                     let t = p.length(&format!("{pre}COPTHICK")).unwrap_or(0);
-                    copper.push((legacy, name.clone(), true));
+                    copper.push((legacy, true));
                     stack.push((StackMaterial::Copper, Some(legacy), name, t));
                 }
                 3 => {
@@ -368,7 +371,7 @@ impl<'d> PcbReader<'d> {
         if copper.len() >= 2 {
             let n = copper.len();
             self.board.copper_layer_count = n.min(254) as u8;
-            for (i, (legacy, name, plane)) in copper.iter().enumerate() {
+            for (i, (legacy, plane)) in copper.iter().enumerate() {
                 let layer = if i == 0 {
                     Layer::TOP_COPPER
                 } else if i == n - 1 {
@@ -380,11 +383,6 @@ impl<'d> PcbReader<'d> {
                 if *plane && layer.side().is_none() {
                     self.board.negative_planes.push(layer);
                 }
-                self.board.layers.push(LayerInfo {
-                    layer,
-                    name: name.clone(),
-                    color: None,
-                });
             }
         } else {
             self.legacy_copper.insert(legacy::TOP, Layer::TOP_COPPER);
@@ -398,11 +396,13 @@ impl<'d> PcbReader<'d> {
                 total += t;
             }
             let layer = legacy.and_then(|l| self.layer(l));
-            if let Some(layer) = layer.filter(|l| !l.is_copper()) {
+            // Keep the display list in physical order. Use the source ID for
+            // the colour even when a plane and a signal layer trade places.
+            if let (Some(layer), Some(native)) = (layer, legacy) {
                 self.board.layers.push(LayerInfo {
                     layer,
                     name: name.clone(),
-                    color: None,
+                    color: palette.layer(native, Some((index, id))),
                 });
             }
             let entry = StackEntry {
@@ -450,7 +450,31 @@ impl<'d> PcbReader<'d> {
                 self.board.layers.push(LayerInfo {
                     layer,
                     name: name.to_owned(),
-                    color: None,
+                    color: palette.mechanical(n, id),
+                });
+            }
+        }
+        // Legacy documents and footprint libraries can omit the physical
+        // stack entirely. Retain colour identities for those logical layers.
+        for id in [
+            legacy::TOP,
+            legacy::BOTTOM,
+            legacy::TOP_OVERLAY,
+            legacy::BOTTOM_OVERLAY,
+            legacy::TOP_SOLDER,
+            legacy::BOTTOM_SOLDER,
+            legacy::TOP_PASTE,
+            legacy::BOTTOM_PASTE,
+            legacy::KEEP_OUT,
+            legacy::DRILL_DRAWING,
+        ] {
+            if let Some(layer) = self.layer(id)
+                && !self.board.layers.iter().any(|l| l.layer == layer)
+            {
+                self.board.layers.push(LayerInfo {
+                    layer,
+                    name: p.str(&format!("LAYER{id}NAME")).to_owned(),
+                    color: palette.layer(id, None),
                 });
             }
         }
