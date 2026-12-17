@@ -523,3 +523,30 @@ fn only_active_generic_no_erc_marks_are_no_connects() {
             .starts_with("2 record(s) of kind 22")
     );
 }
+
+#[test]
+fn word_wrapped_frames_break_inside_their_width() {
+    let sentence = "This sentence is long enough that it cannot fit on one line of the frame.";
+    let rows = [
+        PAPER.to_owned(),
+        format!(
+            "|RECORD=28|LOCATION.X=100|LOCATION.Y=100|CORNER.X=200|CORNER.Y=130|WORDWRAP=T|FONTID=1|TEXT={sentence}"
+        ),
+        format!(
+            "|RECORD=28|LOCATION.X=100|LOCATION.Y=200|CORNER.X=200|CORNER.Y=230|FONTID=1|TEXT={sentence}"
+        ),
+    ];
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let s = sheet(&rows);
+    let wrapped = &s.texts[0];
+    let lines: Vec<&str> = wrapped.text.lines().collect();
+    assert!(lines.len() > 1, "{lines:?}");
+    assert_eq!(lines.join(" "), sentence);
+    // A 10 point Times em is 90 mil, about 45 mil per character; the frame is 1000 mil wide
+    // with 20 mil margins.
+    assert!(
+        lines.iter().all(|l| l.chars().count() * 45 <= 960),
+        "{lines:?}"
+    );
+    assert_eq!(s.texts[1].text, sentence);
+}

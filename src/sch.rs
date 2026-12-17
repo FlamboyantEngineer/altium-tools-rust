@@ -1437,8 +1437,19 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 fill: fill(p),
             }
         });
-        let content = artwork::multiline(p.str("TEXT"));
+        let mut content = artwork::multiline(p.str("TEXT"));
         let margin = len(p, "TEXTMARGIN").max(mil(20.0));
+        if p.bool("WORDWRAP") {
+            // The model text has no box width: break the lines here, with the drawer's
+            // estimate of the font's average advance.
+            let font = self.font(p);
+            let family = Family::of(font.name.as_deref().unwrap_or(""));
+            let advance = font.size as f64 / family.cap_ratio() * family.advance_ratio();
+            let room = (max.x - min.x - 2 * margin) as f64;
+            if advance > 0.0 && room > 0.0 {
+                content = wrap(&content, (room / advance).floor() as usize);
+            }
+        }
         let (h_align, x) = match p.int("ALIGNMENT").unwrap_or(1) {
             0 => (HAlign::Center, i64::midpoint(min.x, max.x)),
             2 => (HAlign::Right, max.x - margin),
@@ -1476,6 +1487,32 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             data,
         });
     }
+}
+
+/// Breaks every line of `text` at spaces so that no line is longer than `columns` characters,
+/// except a single word that is longer by itself.
+fn wrap(text: &str, columns: usize) -> String {
+    let columns = columns.max(1);
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let mut width = 0;
+        for word in line.split(' ') {
+            let n = word.chars().count();
+            if width > 0 && width + 1 + n > columns {
+                out.push('\n');
+                width = 0;
+            } else if width > 0 {
+                out.push(' ');
+                width += 1;
+            }
+            out.push_str(word);
+            width += n;
+        }
+    }
+    out
 }
 
 /// Where a record belongs, by its owner.
@@ -1740,6 +1777,13 @@ mod tests {
         assert_eq!(cap_ratio("Microsoft Sans Serif"), 0.716);
         assert_eq!(cap_ratio("Georgia"), 0.662);
         assert_eq!(cap_ratio("KiCad Font"), 1.0);
+    }
+
+    #[test]
+    fn wraps_at_spaces() {
+        assert_eq!(wrap("one two three four", 9), "one two\nthree\nfour");
+        assert_eq!(wrap("a verylongword b", 4), "a\nverylongword\nb");
+        assert_eq!(wrap("x\ny z", 80), "x\ny z");
     }
 
     #[test]
