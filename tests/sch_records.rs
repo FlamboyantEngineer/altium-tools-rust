@@ -251,3 +251,41 @@ fn net_label_reach_follows_ports_and_the_explicit_scope() {
         kinds(&[("LCD_XM", LabelKind::Local), ("P", LabelKind::Global)])
     );
 }
+
+#[test]
+fn components_of_a_sheet_placed_three_times_get_channel_designators() {
+    let docs = [("Top.SchDoc", channel_top()), ("Channel.SchDoc", channel())];
+    let d = project(
+        &manifest(
+            "ChannelDesignatorFormatString=$Component_$RoomName",
+            &["Top.SchDoc", "Channel.SchDoc"],
+        ),
+        &docs,
+    );
+    let sch = d.schematic.unwrap();
+    let r1 = &sch.sheets[1].symbols[0];
+    assert_eq!(r1.designator, "R1");
+    let got: Vec<&str> = sch.instances[1..]
+        .iter()
+        .map(|inst| r1.designator_in(&inst.path))
+        .collect();
+    assert_eq!(got, ["R1_CH1", "R1_CH2", "R1_CH3"]);
+    // A different format string.
+    let d = project(
+        &manifest(
+            "ChannelDesignatorFormatString=$Component$ChannelAlpha",
+            &["Top.SchDoc", "Channel.SchDoc"],
+        ),
+        &docs,
+    );
+    let sch = d.schematic.unwrap();
+    let r1 = &sch.sheets[1].symbols[0];
+    assert_eq!(r1.designator_in(&sch.instances[3].path), "R1C");
+    // A sheet placed once keeps its plain designators.
+    assert!(
+        sch.sheets[0]
+            .symbols
+            .iter()
+            .all(|s| s.instance_designators.is_empty())
+    );
+}

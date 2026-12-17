@@ -17,6 +17,11 @@ pub struct ProjectFile {
     pub variants: Vec<Variant>,
     /// `[Design] HierarchyMode`: how far net labels and ports reach.
     pub net_scope: NetScope,
+    /// `[Design] ChannelDesignatorFormatString`: how components of a sheet placed more than
+    /// once are named per channel, such as `$Component_$RoomName`.
+    pub channel_designator_format: Option<String>,
+    /// `[Design] ChannelRoomLevelSeperator` (sic): joins room names of nested channels.
+    pub channel_room_separator: Option<String>,
 }
 
 /// Altium's net identifier scope (`[Design] HierarchyMode`).
@@ -71,6 +76,13 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                 keys.get("HIERARCHYMODE")
                     .and_then(|v| v.trim().parse().ok()),
             );
+            let text = |key: &str| {
+                keys.get(key)
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            };
+            out.channel_designator_format = text("CHANNELDESIGNATORFORMATSTRING");
+            out.channel_room_separator = text("CHANNELROOMLEVELSEPERATOR");
         } else if ["DOCUMENT", "DEVICESHEET"].iter().any(|prefix| {
             upper
                 .strip_prefix(prefix)
@@ -324,6 +336,14 @@ pub fn read_project_with(
         };
         schematic.build_instances();
         let scope = apply_net_scope(&mut schematic, &ports, project.net_scope);
+        channel_designators(
+            &mut schematic,
+            project
+                .channel_designator_format
+                .as_deref()
+                .unwrap_or("$Component_$RoomName"),
+            project.channel_room_separator.as_deref().unwrap_or("_"),
+        );
         design.diagnostics.push(Diagnostic::info(
             "altium.project.net-scope",
             format!(
@@ -378,6 +398,116 @@ fn apply_net_scope(schematic: &mut Schematic, ports: &[Vec<usize>], scope: NetSc
     scope
 }
 
+/// Names the components of every sheet placed more than once per channel, in
+/// `SchSymbol::instance_designators`, after the project's channel designator format.
+///
+/// The room name of a channel is the name of the sheet symbol that places it, prefixed by the
+/// room names of enclosing channels (sheets that are themselves placed more than once) joined
+/// by `separator`. The channel index counts the sheet's instances from 1 in instance order, and
+/// the channel prefix is the sheet symbol's name.
+fn channel_designators(schematic: &mut Schematic, format: &str, separator: &str) {
+    let mut count = vec![0usize; schematic.sheets.len()];
+    for inst in &schematic.instances {
+        count[inst.sheet] += 1;
+    }
+    let mut ordinal = vec![0usize; schematic.sheets.len()];
+    for i in 0..schematic.instances.len() {
+        let inst = &schematic.instances[i];
+        if inst.parent.is_none() || count[inst.sheet] < 2 {
+            continue;
+        }
+        ordinal[inst.sheet] += 1;
+        let mut rooms = Vec::new();
+        let mut cur = Some(i);
+        while let Some(c) = cur {
+            let x = &schematic.instances[c];
+            if x.parent.is_some() && count[x.sheet] > 1 {
+                rooms.push(x.name.as_str());
+            }
+            cur = x.parent;
+        }
+        rooms.reverse();
+        let channel = Channel {
+            room: rooms.join(separator),
+            prefix: inst.name.clone(),
+            index: ordinal[inst.sheet],
+        };
+        let path = inst.path.clone();
+        for sym in &mut schematic.sheets[inst.sheet].symbols {
+            if sym.designator.is_empty() {
+                continue;
+            }
+            let name = channel.designator(format, &sym.designator);
+            sym.instance_designators.insert(path.clone(), name);
+        }
+    }
+}
+
+/// One channel of a sheet placed more than once.
+struct Channel {
+    room: String,
+    prefix: String,
+    index: usize,
+}
+
+impl Channel {
+    /// Expands `$Component`, `$ComponentPrefix`, `$ComponentIndex`, `$RoomName`,
+    /// `$ChannelPrefix`, `$ChannelIndex` and `$ChannelAlpha` (ASCII case-insensitive) in
+    /// `format`; other text is copied.
+    fn designator(&self, format: &str, component: &str) -> String {
+        let digits = component.len()
+            - component
+                .bytes()
+                .rev()
+                .take_while(u8::is_ascii_digit)
+                .count();
+        let (prefix, index) = component.split_at(digits);
+        let alpha = alpha(self.index);
+        let index_text = self.index.to_string();
+        // Longer names first, so that `$Component` does not eat `$ComponentPrefix`.
+        let tokens: [(&str, &str); 7] = [
+            ("$componentprefix", prefix),
+            ("$componentindex", index),
+            ("$component", component),
+            ("$roomname", &self.room),
+            ("$channelprefix", &self.prefix),
+            ("$channelindex", &index_text),
+            ("$channelalpha", &alpha),
+        ];
+        let mut out = String::new();
+        let mut rest = format;
+        while let Some(at) = rest.find('$') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let hit = tokens.iter().find(|(name, _)| {
+                rest.get(..name.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(name))
+            });
+            if let Some((name, value)) = hit {
+                out.push_str(value);
+                rest = &rest[name.len()..];
+            } else {
+                out.push('$');
+                rest = &rest[1..];
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// 1 → `A`, 26 → `Z`, 27 → `AA`.
+fn alpha(mut n: usize) -> String {
+    let mut out = Vec::new();
+    while n > 0 {
+        n -= 1;
+        out.push(b'A' + (n % 26) as u8);
+        n /= 26;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
 fn base_name(f: &str) -> String {
     f.rsplit(['\\', '/'])
         .next()
@@ -388,6 +518,27 @@ fn base_name(f: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_designator_tokens() {
+        let ch = Channel {
+            room: "CH2".to_owned(),
+            prefix: "CH2".to_owned(),
+            index: 28,
+        };
+        assert_eq!(ch.designator("$Component_$RoomName", "R12"), "R12_CH2");
+        assert_eq!(
+            ch.designator("$ComponentPrefix$ChannelAlpha$ComponentIndex", "R12"),
+            "RAB12"
+        );
+        assert_eq!(
+            ch.designator("$COMPONENT.$channelindex$ChannelPrefix$x", "U1"),
+            "U1.28CH2$x"
+        );
+        assert_eq!(alpha(1), "A");
+        assert_eq!(alpha(26), "Z");
+        assert_eq!(alpha(27), "AA");
+    }
 
     #[test]
     fn parses_documents_and_variants() {
