@@ -974,3 +974,39 @@ fn schlib_pins_take_long_names_from_the_wide_text_stream() {
     let names: Vec<&str> = d.symbols[0].pins.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["A", long.as_str()]);
 }
+
+#[test]
+fn binary_storage_records_of_a_text_document_hold_its_images() {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    // AS13 / R17 (KiCad's ASCH_STORAGE_FILE): `|BINARY` records carry NAME, DATA_LEN and the
+    // zlib bytes in hexadecimal; images name them by file name.
+    let png = b"\x89PNG\r\n\x1a\nfake";
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(png, 6);
+    let hex: String = z
+        .iter()
+        .flat_map(|b| [HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]])
+        .map(char::from)
+        .collect();
+    let text = format!(
+        "|HEADER=Protel for Windows - Schematic Capture Ascii File Version 5.0\r\n\
+         |RECORD=31|FONTIDCOUNT=1|FONTNAME1=Arial|SIZE1=10\r\n\
+         |RECORD=30|LOCATION.X=10|LOCATION.Y=10|CORNER.X=50|CORNER.Y=50|EMBEDIMAGE=T|FILENAME=C:\\logo.png\r\n\
+         |RECORD=30|LOCATION.X=60|LOCATION.Y=10|CORNER.X=90|CORNER.Y=50|EMBEDIMAGE=T|FILENAME=C:\\other.png\r\n\
+         |HEADER=Icon storage\r\n\
+         |BINARY=1|NAME=C:\\logo.png|DATA_LEN={}|DATA={hex}\r\n\
+         |BINARY=1|NAME=C:\\other.png|DATA_LEN=99|DATA=00\r\n",
+        z.len()
+    );
+    let d = altium_tools::read_schdoc("ascii.SchDoc", text.as_bytes()).unwrap();
+    let s = &d.schematic.as_ref().unwrap().sheets[0];
+    assert_eq!(s.images.len(), 1);
+    assert_eq!(s.images[0].mime, "image/png");
+    assert_eq!(s.images[0].data, png);
+    let codes: Vec<&str> = d.diagnostics.iter().map(|g| g.code.as_str()).collect();
+    assert_eq!(
+        codes,
+        ["altium.sch.image-unreadable", "altium.sch.image-missing"],
+        "{:?}",
+        d.diagnostics
+    );
+}

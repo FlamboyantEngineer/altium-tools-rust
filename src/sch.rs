@@ -155,6 +155,8 @@ pub(super) fn read_project_schdoc(
         // A text document: one record per line. Every later `HEADER` line starts a section
         // whose records count their indices afresh, like the binary `Additional` stream.
         let mut sections: Vec<Vec<Props>> = vec![Vec::new()];
+        let mut images = HashMap::new();
+        let mut budget = MAX_IMAGES;
         let mut lines = data.split(|&c| c == b'\n');
         if let Some(first) = lines.next() {
             header_text = Props::parse(first.trim_ascii()).str("HEADER").to_owned();
@@ -165,7 +167,16 @@ pub(super) fn read_project_schdoc(
                 continue;
             }
             let record = Props::parse(line);
-            if record.has("HEADER") {
+            if record.has("BINARY") {
+                // Embedded files of a text document (the binary `Storage` stream's content).
+                match binary_storage(&record, budget) {
+                    Some((name, bytes)) => {
+                        budget -= bytes.len();
+                        images.insert(name, bytes);
+                    }
+                    None => unreadable_images += 1,
+                }
+            } else if record.has("HEADER") {
                 sections.push(Vec::new());
             } else if let Some(last) = sections.last_mut() {
                 last.push(record);
@@ -176,7 +187,7 @@ pub(super) fn read_project_schdoc(
         for more in sections {
             append_additional(&mut records, more);
         }
-        (records, HashMap::new())
+        (records, images)
     } else {
         let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
         let header = cf
@@ -523,6 +534,28 @@ fn storage(data: &[u8]) -> (HashMap<String, Vec<u8>>, usize) {
         }
     }
     (out, failed)
+}
+
+/// A `BINARY` storage record of a text document (KiCad's `ASCH_STORAGE_FILE`): `NAME` the
+/// file name, `DATA_LEN` the byte count and `DATA` the bytes in hexadecimal, a zlib stream like
+/// the binary `Storage` entries. Returns the lower-case name and the inflated bytes, or `None`
+/// when the hex does not match its length or the stream does not inflate within the limits.
+fn binary_storage(p: &Props, budget: usize) -> Option<(String, Vec<u8>)> {
+    let hex = p.str("DATA").trim().as_bytes();
+    let len = usize::try_from(p.int("DATA_LEN")?).ok()?;
+    if hex.len() != len.checked_mul(2)? {
+        return None;
+    }
+    let digit = |c: u8| char::from(c).to_digit(16);
+    let (pairs, _) = hex.as_chunks::<2>();
+    let raw: Vec<u8> = pairs
+        .iter()
+        .map(|&[hi, lo]| Some((digit(hi)? * 16 + digit(lo)?) as u8))
+        .collect::<Option<_>>()?;
+    let bytes =
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw, MAX_IMAGE.min(budget))
+            .ok()?;
+    Some((p.str("NAME").to_ascii_lowercase(), bytes))
 }
 
 /// Converts a length in schematic units with its fraction. Altium keeps coordinates in 32 bits;
