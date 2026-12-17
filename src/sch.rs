@@ -23,6 +23,8 @@ use crate::compound::Compound;
 use crate::pcb::inflate;
 use crate::props::{Props, snap_nm};
 
+mod artwork;
+
 /// Nanometres in one schematic unit (10 mil).
 const NM_PER_UNIT: f64 = 254_000.0;
 
@@ -59,41 +61,111 @@ mod rec {
     pub const PARAMETER: i64 = 41;
     pub const IMPLEMENTATION: i64 = 45;
     pub const NOTE: i64 = 209;
+    pub const HARNESS_CONNECTOR: i64 = 215;
+    pub const HARNESS_ENTRY: i64 = 216;
+    pub const HARNESS_TYPE: i64 = 217;
+    pub const SIGNAL_HARNESS: i64 = 218;
 }
 
 /// Reads a `.SchDoc` schematic sheet.
 ///
 /// # Errors
 ///
-/// Fails when the bytes are not a compound file or have no `FileHeader` stream.
+/// Fails when the data is neither a schematic text document nor a readable compound document.
 pub fn read_schdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
-    let header = cf
-        .stream("/FileHeader")
-        .ok_or(Error::MissingStream("FileHeader"))?;
-    let mut records = sch_records(&header);
-    if !records.is_empty() {
-        records.remove(0);
-    }
-    if let Some(extra) = cf.stream("/Additional") {
-        let mut more = sch_records(&extra);
-        if !more.is_empty() {
-            more.remove(0);
+    read_project_schdoc(file_name, bytes, &[])
+}
+
+pub(super) fn read_project_schdoc(
+    file_name: &str,
+    bytes: &[u8],
+    documents: &[String],
+) -> Result<Design, Error> {
+    let data = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let (records, images) = if data
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"|HEADER="))
+    {
+        let records = data
+            .split(|&c| c == b'\n')
+            .skip(1)
+            .filter(|line| !line.trim_ascii().is_empty())
+            .map(|line| Props::parse(line.trim_ascii()))
+            .collect::<Vec<_>>();
+        (records, HashMap::new())
+    } else {
+        let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+        let header = cf
+            .stream("/FileHeader")
+            .ok_or(Error::MissingStream("FileHeader"))?;
+        let mut records = sch_records(&header);
+        if !records.is_empty() {
+            records.remove(0);
         }
-        records.extend(more);
-    }
-    let images = cf
-        .stream("/Storage")
-        .map(|s| storage(&s))
-        .unwrap_or_default();
+        if let Some(extra) = cf.stream("/Additional") {
+            let mut more = sch_records(&extra);
+            if !more.is_empty() {
+                more.remove(0);
+            }
+            // Additional-list owners count from the first record after that stream's own
+            // header. Offset only these local indices. Other references point to FileHeader.
+            let offset = records.len();
+            for record in &mut more {
+                if record.bool("OWNERINDEXADDITIONALLIST") {
+                    let local = record.int("OWNERINDEX").unwrap_or(0);
+                    if let Ok(index) = usize::try_from(local)
+                        && let Some(owner) = offset.checked_add(index)
+                    {
+                        record.set("OWNERINDEX", &owner.to_string());
+                    }
+                }
+            }
+            records.extend(more);
+        }
+        let images = cf
+            .stream("/Storage")
+            .map(|s| storage(&s))
+            .unwrap_or_default();
+        (records, images)
+    };
     let mut design = Design::new(SourceFormat::Altium, file_name);
-    let stem = std::path::Path::new(file_name)
+    let stem = std::path::Path::new(file_name.rsplit(['/', '\\']).next().unwrap_or(file_name))
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(file_name)
         .to_owned();
     let mut reader = SheetReader::new(&records, images, &mut design.diagnostics);
     let mut sheet = reader.read_sheet();
+    let mut used_ids = std::collections::HashSet::new();
+    for (i, (symbol, record)) in sheet
+        .sheet_symbols
+        .iter_mut()
+        .zip(
+            records
+                .iter()
+                .filter(|p| p.int("RECORD") == Some(rec::SHEET_SYMBOL)),
+        )
+        .enumerate()
+    {
+        if let Some(resolved) = crate::project::sheet_target(
+            documents,
+            file_name,
+            &symbol.file_name,
+            record.str("REVISIONGUID"),
+        ) && resolved != symbol.file_name
+        {
+            if symbol.file_text.is_none() {
+                let mut label = reader.text(record, symbol.file_name.clone(), symbol.position);
+                label.style.color = Some(artwork::BLACK);
+                symbol.file_text = Some(label);
+            }
+            symbol.file_name = resolved.to_owned();
+        }
+        let key = symbol.uid.as_ref().unwrap_or(&symbol.name).clone();
+        if !used_ids.insert(key.clone()) {
+            symbol.uid = Some(format!("{key}-{}", i + 1));
+        }
+    }
     sheet.name = stem;
     sheet.file_name = file_name.to_owned();
     let mut schematic = Schematic {
@@ -395,7 +467,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
 
     fn font(&self, p: &Props) -> Font {
         let id = p
-            .int("FONTID")
+            .int("TEXTFONTID")
+            .or_else(|| p.int("FONTID"))
             .and_then(|v| usize::try_from(v).ok())
             .unwrap_or(self.system_font);
         self.fonts.get(id.wrapping_sub(1)).cloned().unwrap_or(Font {
@@ -476,6 +549,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             }
             sheet.paper = Some(Size::new(units(w, 0), units(h, 0)));
             sheet.background = p.color("AREACOLOR");
+            if p.bool("VISIBLEGRIDON") {
+                let pitch = len(p, "VISIBLEGRIDSIZE");
+                sheet.visible_grid = (pitch > 0).then_some(pitch);
+            }
             let custom = p.bool("USECUSTOMSHEET");
             let zones = |key: &str, size: i64| {
                 p.int(key)
@@ -497,15 +574,35 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 color: p.color("COLOR"),
             });
         }
-        // Components first, so their children can be attached by index.
+        // Collect owners before attaching children, even for out-of-order records.
+        let mut sheet_slot = HashMap::new();
         let mut component_slot: HashMap<usize, usize> = HashMap::new();
         for i in 0..self.records.len() {
             if self.kind(i) == rec::COMPONENT {
                 component_slot.insert(i, sheet.symbols.len());
                 sheet.symbols.push(self.component(&self.records[i]));
+            } else if self.kind(i) == rec::SHEET_SYMBOL {
+                let p = &self.records[i];
+                sheet_slot.insert(i, sheet.sheet_symbols.len());
+                sheet.sheet_symbols.push(SheetSymbol {
+                    name: p.str("NAME").to_owned(),
+                    file_name: p.str("FILENAME").to_owned(),
+                    device_sheet: p.bool("ISDEVICESHEET")
+                        || p.str("SYMBOLTYPE").eq_ignore_ascii_case("Design Item")
+                        || p.str("SYMBOLTYPE").eq_ignore_ascii_case("Device Sheet"),
+                    position: pt(p, "LOCATION"),
+                    size: Size::new(len(p, "XSIZE"), len(p, "YSIZE")),
+                    stroke: stroke(p),
+                    fill: if p.bool("TRANSPARENT") {
+                        Fill::None
+                    } else {
+                        fill(p)
+                    },
+                    uid: p.get("UNIQUEID").map(str::to_owned),
+                    ..SheetSymbol::default()
+                });
             }
         }
-        let mut sheet_slot: HashMap<usize, usize> = HashMap::new();
         let mut ports = Vec::new();
         for i in 0..self.records.len() {
             let p = &self.records[i];
@@ -530,18 +627,20 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 continue;
             }
             match kind {
-                rec::SHEET_SYMBOL => {
-                    sheet_slot.insert(i, sheet.sheet_symbols.len());
-                    let size = Size::new(len(p, "XSIZE"), len(p, "YSIZE"));
-                    sheet.sheet_symbols.push(SheetSymbol {
-                        position: pt(p, "LOCATION"),
-                        size,
-                        stroke: stroke(p),
-                        fill: fill(p),
-                        uid: p.get("UNIQUEID").map(str::to_owned),
-                        ..SheetSymbol::default()
-                    });
-                }
+                rec::HARNESS_CONNECTOR => self.harness_connector(&mut sheet, i),
+                rec::SIGNAL_HARNESS => sheet.harnesses.push(Wire {
+                    points: points(p),
+                    // The harness stroke uses the schematic display width scale.
+                    stroke: Stroke {
+                        width: mil(match p.int("LINEWIDTH") {
+                            Some(1) => 10.0,
+                            Some(2) => 20.0,
+                            Some(3) => 40.0,
+                            _ => 4.0,
+                        }),
+                        ..stroke(p)
+                    },
+                }),
                 rec::WIRE => sheet.wires.push(Wire {
                     points: points(p),
                     stroke: stroke(p),
@@ -759,7 +858,15 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 } else {
                     s.file_name.clone_from(&value);
                 }
-                let t = self.text(p, value, pt(p, "LOCATION"));
+                let mut t = self.text(p, value, pt(p, "LOCATION"));
+                // Zero (black) and bottom-left placement are often omitted from the record.
+                t.style.color = Some(t.style.color.unwrap_or(artwork::BLACK));
+                if !p.has("LOCATION.X") && !p.has("LOCATION.Y") {
+                    t.position = s.position;
+                    if kind == rec::SHEET_NAME {
+                        t.position.y += mil(100.0);
+                    }
+                }
                 if kind == rec::SHEET_NAME {
                     s.name_text = Some(t);
                 } else {
@@ -767,29 +874,17 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }
             }
             rec::SHEET_ENTRY => {
-                // Distance from the top (or left) edge is in units of 100 mil.
-                let d = units(
-                    p.int("DISTANCEFROMTOP").unwrap_or(0) * 10
-                        + p.int("DISTANCEFROMTOP_FRAC1").unwrap_or(0),
-                    0,
-                );
-                let (x0, y0) = (s.position.x, s.position.y);
-                let (w, h) = (s.size.width, s.size.height);
-                let (position, rotation) = match p.int("SIDE").unwrap_or(0) {
-                    1 => (Point::new(x0 + w, y0 - d), 180.0),
-                    2 => (Point::new(x0 + d, y0), 270.0),
-                    3 => (Point::new(x0 + d, y0 - h), 90.0),
-                    _ => (Point::new(x0, y0 - d), 0.0),
-                };
+                let (position, rotation) = artwork::entry_anchor(s.position, s.size, p);
                 let mut text = self.text(p, p.str("NAME").to_owned(), position);
                 text.rotation = rotation;
-                text.visible = true;
+                text.style.color = Some(p.color("TEXTCOLOR").unwrap_or(artwork::BLACK));
+                let shape = io_shape(p.int("IOTYPE").unwrap_or(0));
                 s.pins.push(NetLabel {
                     kind: LabelKind::SheetPin,
-                    shape: io_shape(p.int("IOTYPE").unwrap_or(0)),
+                    shape,
+                    graphics: vec![artwork::entry_flag(&text, p, shape)],
                     text,
-                    graphics: Vec::new(),
-                    length: None,
+                    length: Some(mil(150.0)),
                 });
             }
             _ => {}
@@ -806,7 +901,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         };
         let s = Stroke {
             width: mil(10.0),
-            color: p.color("COLOR"),
+            color: Some(p.color("COLOR").unwrap_or(artwork::BLACK)),
             dash: Dash::Solid,
         };
         let local = |x: f64, y: f64| Point::new(at.x + mil(x), at.y + mil(y)).rotated(at, dir);
@@ -833,11 +928,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 LabelShape::None
             }
             0 => {
-                shapes.push((line((0.0, 0.0), (30.0, 0.0)), false));
+                shapes.push((line((0.0, 0.0), (50.0, 0.0)), false));
                 shapes.push((
                     Shape::Circle {
-                        center: local(40.0, 0.0),
-                        radius: mil(10.0),
+                        center: local(75.0, 0.0),
+                        radius: mil(25.0),
                     },
                     false,
                 ));
@@ -900,6 +995,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             }
         };
         let reach = match shape {
+            LabelShape::PowerCircle => 125.0,
             LabelShape::Ground | LabelShape::SignalGround => 90.0,
             LabelShape::Earth | LabelShape::None => 70.0,
             LabelShape::PowerArrow | LabelShape::PowerWave => 60.0,
@@ -917,9 +1013,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 },
             })
             .collect();
-        let name = p.str("TEXT").to_owned();
-        let mut label_text = self.text(p, name.clone(), at);
-        label_text.visible = false;
+        let mut label_text = self.text(p, p.str("TEXT").to_owned(), at);
+        label_text.visible &= p.bool("SHOWNETNAME");
+        label_text.style.color = Some(p.color("TEXTCOLOR").unwrap_or(artwork::BLACK));
         sheet.labels.push(NetLabel {
             kind: if style == -1 {
                 LabelKind::Global
@@ -929,19 +1025,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             shape,
             text: label_text,
             graphics,
-            length: None,
+            length: Some(mil(reach)),
         });
-        if p.bool("SHOWNETNAME") {
-            let mut t = self.text(p, name, local(reach, 0.0));
-            t.rotation = 0.0;
-            (t.style.h_align, t.style.v_align) = match normalize_degrees(dir) as i64 {
-                90 => (HAlign::Center, VAlign::Bottom),
-                180 => (HAlign::Right, VAlign::Middle),
-                270 => (HAlign::Center, VAlign::Top),
-                _ => (HAlign::Left, VAlign::Middle),
-            };
-            sheet.texts.push(t);
-        }
     }
 
     fn port(&self, sheet: &mut Sheet, p: &Props) {
@@ -955,12 +1040,17 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             Point::new(low.x + width, low.y)
         };
         let touches = |at: Point| {
-            sheet.wires.iter().chain(&sheet.buses).any(|w| {
-                [w.points.first(), w.points.last()]
-                    .into_iter()
-                    .flatten()
-                    .any(|e| e.distance(at) < 1_000.0)
-            })
+            sheet
+                .wires
+                .iter()
+                .chain(&sheet.buses)
+                .chain(&sheet.harnesses)
+                .any(|w| {
+                    [w.points.first(), w.points.last()]
+                        .into_iter()
+                        .flatten()
+                        .any(|e| e.distance(at) < 1_000.0)
+                })
         };
         let at_high = !touches(low) && touches(high);
         let mut text = self.text(
@@ -974,8 +1064,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             (true, false) => 90.0,
             (true, true) => 270.0,
         };
-        text.visible = true;
-        text.style.color = p.color("TEXTCOLOR").or(text.style.color);
+        text.style.color = Some(p.color("TEXTCOLOR").unwrap_or(artwork::BLACK));
         // Explicit styles fix which end has an arrow: the low end (left or bottom) or the high
         // end. Without one, Altium draws the arrow from the port's electrical direction.
         let shape = if matches!(style, 0 | 4) {
@@ -994,8 +1083,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         sheet.labels.push(NetLabel {
             kind: LabelKind::Global,
             shape,
+            graphics: artwork::port_flag(&text, p, shape, width)
+                .into_iter()
+                .collect(),
             text,
-            graphics: Vec::new(),
             length: Some(width),
         });
     }
@@ -1021,7 +1112,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 fill: fill(p),
             });
         }
-        let content = p.str("TEXT").replace("~1", "\n").replace("~~", "~");
+        let content = artwork::multiline(p.str("TEXT"));
         let margin = len(p, "TEXTMARGIN").max(mil(20.0));
         let (h_align, x) = match p.int("ALIGNMENT").unwrap_or(1) {
             0 => (HAlign::Center, i64::midpoint(min.x, max.x)),

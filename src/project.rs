@@ -20,8 +20,8 @@ pub struct ProjectFile {
 /// Parses the text of a `.PrjPcb` file.
 pub fn parse_prjpcb(text: &str) -> ProjectFile {
     let mut sections: Vec<(String, BTreeMap<String, String>)> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_end_matches('\r');
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             sections.push((name.to_owned(), BTreeMap::new()));
         } else if let (Some((k, v)), Some(last)) = (line.split_once('='), sections.last_mut()) {
@@ -31,9 +31,21 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
     let mut out = ProjectFile::default();
     for (name, keys) in &sections {
         let upper = name.to_ascii_uppercase();
-        if upper.starts_with("DOCUMENT") && upper[8..].chars().all(|c| c.is_ascii_digit()) {
-            if let Some(p) = keys.get("DOCUMENTPATH").filter(|p| !p.is_empty()) {
-                out.documents.push(p.clone());
+        if ["DOCUMENT", "DEVICESHEET"].iter().any(|prefix| {
+            upper
+                .strip_prefix(prefix)
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        }) {
+            if let Some(path) = keys
+                .get("DOCUMENTPATH")
+                .map(|s| s.trim())
+                .filter(|p| !p.is_empty())
+                && !out
+                    .documents
+                    .iter()
+                    .any(|doc| doc.eq_ignore_ascii_case(path))
+            {
+                out.documents.push(path.to_owned());
             }
         } else if upper.starts_with("PROJECTVARIANT") {
             let mut v = Variant {
@@ -69,6 +81,91 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
         }
     }
     out
+}
+
+/// Reads a project manifest in UTF-16 (with byte order mark), UTF-8 or Windows-1252.
+pub fn parse_prjpcb_bytes(bytes: &[u8]) -> ProjectFile {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        let words = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&p| {
+                if bytes[0] == 0xff {
+                    u16::from_le_bytes(p)
+                } else {
+                    u16::from_be_bytes(p)
+                }
+            })
+            .collect::<Vec<_>>();
+        return parse_prjpcb(&String::from_utf16_lossy(&words));
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => parse_prjpcb(text),
+        Err(_) => parse_prjpcb(&crate::props::windows_1252(bytes)),
+    }
+}
+
+/// Resolve a sheet reference only against the project's declared documents. The
+/// revision folder disambiguates different managed copies sharing the same name.
+pub(super) fn sheet_target<'a>(
+    files: &'a [String],
+    parent: &str,
+    target: &str,
+    revision: &str,
+) -> Option<&'a str> {
+    let find = |name: &str| {
+        files
+            .iter()
+            .find(|d| d.replace('\\', "/").eq_ignore_ascii_case(name))
+            .map(String::as_str)
+    };
+    let path = target.trim().replace('\\', "/");
+    let base = path.rsplit('/').next()?;
+    if base.is_empty() {
+        return None;
+    }
+    let rev = revision.trim().trim_matches(['{', '}']);
+    if rev.len() == 36
+        && rev.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+        && let Some(found) = find(&format!("Managed/Sheets/{rev}/{base}"))
+    {
+        return Some(found);
+    }
+    let parent = parent.replace('\\', "/");
+    if let Some((dir, _)) = parent.rsplit_once('/') {
+        let relative = format!("{dir}/{path}");
+        let mut parts = Vec::new();
+        for part in relative.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                _ => parts.push(part),
+            }
+        }
+        if let Some(found) = find(&parts.join("/")) {
+            return Some(found);
+        }
+    }
+    if let Some(root) = find(&path) {
+        return Some(root);
+    }
+    if path.contains('/') {
+        return None;
+    }
+    let mut options = files
+        .iter()
+        .filter(|d| base_name(d).eq_ignore_ascii_case(base));
+    let only = options.next()?;
+    options.next().is_none().then_some(only.as_str())
 }
 
 /// Splits `Key=Value|Key=Value` into upper-cased keys and values.
@@ -109,8 +206,7 @@ pub fn read_project_with(
     bytes: &[u8],
     mut load: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Design {
-    let text = crate::props::windows_1252(bytes);
-    let project = parse_prjpcb(&text);
+    let project = parse_prjpcb_bytes(bytes);
     let mut design = Design::new(SourceFormat::Altium, name);
     design.variants = project.variants;
     let mut sheets = Vec::new();
@@ -133,7 +229,7 @@ pub fn read_project_with(
             }
         };
         let result = if is_sch {
-            crate::read_schdoc(doc, &data)
+            crate::sch::read_project_schdoc(doc, &data, &project.documents)
         } else {
             crate::read_pcbdoc(doc, &data)
         };
@@ -163,11 +259,15 @@ pub fn read_project_with(
         // The top sheet is one that no sheet symbol places.
         let placed: Vec<String> = sheets
             .iter()
-            .flat_map(|s| s.sheet_symbols.iter().map(|x| base_name(&x.file_name)))
+            .flat_map(|s| {
+                s.sheet_symbols
+                    .iter()
+                    .map(|x| x.file_name.to_ascii_lowercase())
+            })
             .collect();
         if let Some(top) = sheets
             .iter()
-            .position(|s| !placed.contains(&base_name(&s.file_name)))
+            .position(|s| !placed.contains(&s.file_name.to_ascii_lowercase()))
         {
             let t = sheets.remove(top);
             sheets.insert(0, t);
