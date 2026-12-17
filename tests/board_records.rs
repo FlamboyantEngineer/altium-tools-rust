@@ -3,7 +3,7 @@
 use std::io::{Cursor, Write as _};
 
 use ecad_model::Design;
-use ecad_model::board::Board;
+use ecad_model::board::{Board, KeepOut};
 use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::{Layer, Side};
 
@@ -319,46 +319,117 @@ fn mechanical_layers_above_16_use_the_v7_layer_id() {
 
 #[test]
 fn keep_out_areas_become_keep_out_zones_on_their_own_layer() {
-    // AP16 / CONTRACT D9: closed keep-out areas are zones on the restricted layer(s).
+    // AP16 / CONTRACT D9 / R4: keep-outs restrict the layer they are drawn on (Multi-Layer:
+    // every copper layer, `Layer::KeepOut`) with the restrictions the record stores.
     let fills = [
         fill(1, 2, (0, 0), (10, 10)),
         fill(74, 2, (20, 0), (30, 10)),
         fill(56, 0, (40, 0), (50, 10)),
+        // Vias and tracks only (restriction byte at 46).
+        extend_record(&fill(1, 2, (60, 0), (70, 10)), 47, 46, &[0x03]),
+        // No restriction at all: skipped and reported.
+        extend_record(&fill(1, 2, (80, 0), (90, 10)), 47, 46, &[0]),
     ]
     .concat();
     let regions = {
-        let mut r = plain_region(32, "|KIND=0|", &square(0.0, 20.0, 10.0), &[]);
+        let mut r = plain_region(
+            32,
+            "|KIND=0|KEEPOUTRESTRICTIONS=28|",
+            &square(0.0, 20.0, 10.0),
+            &[],
+        );
         r[5 + 2] = 2;
         r
     };
-    let tracks = {
-        let mut t = track(1, (0, 0), (10, 0));
+    let flagged = |t: &[u8]| {
+        let mut t = t.to_vec();
         t[5 + 2] = 2;
         t
     };
-    let board = read_board(&[
-        ("Fills6", &fills),
-        ("Regions6", &regions),
-        ("Tracks6", &tracks),
-    ]);
+    let tracks = [
+        flagged(&track(1, (0, 0), (10, 0))),
+        // Tracks only (restriction byte at 45).
+        flagged(&extend_record(&track(32, (0, 0), (10, 0)), 46, 45, &[0x02])),
+        flagged(&track(74, (0, 0), (10, 0))),
+    ]
+    .concat();
+    let design = read_doc(
+        &[
+            ("Fills6", &fills),
+            ("Regions6", &regions),
+            ("Tracks6", &tracks),
+        ],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let board = design.board.unwrap();
+    let all = KeepOut {
+        footprints: false,
+        ..KeepOut::ALL
+    };
     let zones: Vec<_> = board
         .zones
         .iter()
-        .map(|z| (z.layer, z.keepout.is_some(), z.fill.len()))
+        .map(|z| (z.layer, z.keepout, z.fill.len()))
         .collect();
     assert_eq!(
         zones,
         [
-            (Layer::TOP_COPPER, true, 0),
-            (Layer::TOP_COPPER, true, 0),
-            (Layer::BOTTOM_COPPER, true, 0),
-            (Layer::BOTTOM_COPPER, true, 0),
+            (Layer::TOP_COPPER, Some(all), 0),
+            (Layer::KeepOut, Some(all), 0),
+            (
+                Layer::TOP_COPPER,
+                Some(KeepOut {
+                    vias: true,
+                    tracks: true,
+                    ..KeepOut::NONE
+                }),
+                0
+            ),
+            // 28 = copper pours and both pad kinds.
+            (
+                Layer::BOTTOM_COPPER,
+                Some(KeepOut {
+                    pours: true,
+                    pads: true,
+                    ..KeepOut::NONE
+                }),
+                0
+            ),
         ]
     );
     assert_eq!(board.zones[0].outline.bbox().width(), 10 * MIL);
-    // Artwork drawn on the Keep-Out layer and keep-out lines stay artwork there.
-    let art: Vec<_> = board.graphics.iter().map(|g| (g.layer, g.filled)).collect();
-    assert_eq!(art, [(Layer::KeepOut, false), (Layer::KeepOut, true)]);
+    // Keep-out lines (read first: tracks come before fills) are graphics on the layer they
+    // restrict, carrying their restrictions; artwork drawn on the Keep-Out layer stays plain.
+    let art: Vec<_> = board
+        .graphics
+        .iter()
+        .map(|g| (g.layer, g.filled, g.keepout))
+        .collect();
+    assert_eq!(
+        art,
+        [
+            (Layer::TOP_COPPER, false, Some(all)),
+            (
+                Layer::BOTTOM_COPPER,
+                false,
+                Some(KeepOut {
+                    tracks: true,
+                    ..KeepOut::NONE
+                })
+            ),
+            (Layer::KeepOut, false, Some(all)),
+            (Layer::KeepOut, true, None),
+        ]
+    );
+    assert!(board.tracks.is_empty(), "{:?}", board.tracks);
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "altium.pcb.empty-keepout" && d.message.starts_with("1 ")),
+        "{:?}",
+        design.diagnostics
+    );
 }
 
 #[test]
