@@ -836,11 +836,16 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 properties.insert(key.to_owned(), v.to_owned());
             }
         }
-        // Altium does not store DNP and BOM flags as separate keys in every version; read
-        // the common spellings.
-        let exclude_from_bom = p
-            .int("COMPONENTKIND")
-            .is_some_and(|k| matches!(k, 1 | 2 | 4 | 5));
+        // Kinds old versions cannot represent are stored in newer keys. 0 standard,
+        // 1 mechanical, 2 graphical, 3 net tie (in BOM), 4 net tie (no BOM), 5 standard (no
+        // BOM), 6 jumper. Mechanical parts are in the BOM; graphical ones are neither in the
+        // BOM nor on the board.
+        let kind = p
+            .int("COMPONENTKINDVERSION3")
+            .or_else(|| p.int("COMPONENTKINDVERSION2"))
+            .or_else(|| p.int("COMPONENTKIND"))
+            .unwrap_or(0);
+        let exclude_from_bom = matches!(kind, 2 | 4 | 5);
         SchSymbol {
             lib_id: p.str("LIBREFERENCE").to_owned(),
             position: pt(p, "LOCATION"),
@@ -858,7 +863,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 .unwrap_or(0),
             properties,
             exclude_from_bom,
-            exclude_from_board: p.int("COMPONENTKIND") == Some(2),
+            exclude_from_board: kind == 2,
             do_not_populate: p.bool("DISABLED") || p.bool("NOTFITTED"),
             uid: p.get("UNIQUEID").map(str::to_owned),
             ..SchSymbol::default()

@@ -358,3 +358,23 @@ fn harness_connector_side_comes_from_its_own_key() {
         assert!(brace.contains(&tip), "side {side}: {brace:?}");
     }
 }
+
+#[test]
+fn component_kind_comes_from_the_newest_key() {
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=FID|COMPONENTKINDVERSION2=5",
+        "|RECORD=1|LIBREFERENCE=OLD|COMPONENTKIND=0|COMPONENTKINDVERSION2=4|COMPONENTKINDVERSION3=2",
+        "|RECORD=1|LIBREFERENCE=HEATSINK|COMPONENTKIND=1",
+        "|RECORD=1|LIBREFERENCE=R",
+    ]);
+    let flags: Vec<(bool, bool)> = s
+        .symbols
+        .iter()
+        .map(|c| (c.exclude_from_bom, c.exclude_from_board))
+        .collect();
+    assert_eq!(
+        flags,
+        [(true, false), (true, true), (false, false), (false, false)]
+    );
+}
