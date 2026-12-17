@@ -1007,13 +1007,14 @@ impl<'d> PcbReader<'d> {
             (Some(from), Some(to)) => LayerSpan { from, to },
             _ => LayerSpan::THROUGH,
         };
+        let tented = via_tenting(b, flags1, drill, diameter);
         self.board.vias.push(Via {
             position,
             diameter,
             drill,
             span,
             net,
-            tented: [flags1 & 0x20 != 0, flags1 & 0x40 != 0],
+            tented,
         });
     }
 
@@ -1660,6 +1661,40 @@ impl<'d> PcbReader<'d> {
         };
         self.board.components[component].models.push(model);
     }
+}
+
+/// Whether each side of a via is covered by solder mask.
+///
+/// A side is tented when its tent flag (`0x20` top, `0x40` bottom) is set, or when the via has a
+/// manual mask expansion measured from the hole edge (byte 66 bit `0x02`, byte 67 bit `0x01`)
+/// whose opening, `drill + 2 · expansion`, does not exceed the land: the mask then covers the
+/// land (the model cannot express the smaller opening over the hole). The front expansion is the
+/// `i32` at 54; records of 246 bytes or more carry a back expansion at 242 unless byte 241 links
+/// it to the front. Expansions from the hole edge are only honoured when set manually: other
+/// records carry that byte with stale values.
+fn via_tenting(b: &[u8], flags1: u8, drill: Coord, diameter: Coord) -> [bool; 2] {
+    let flags = [flags1 & 0x20 != 0, flags1 & 0x40 != 0];
+    if b.len() <= 74 {
+        return flags;
+    }
+    let mut c = Cursor::new(b);
+    c.seek(54);
+    let front = units(i64::from(c.i32()));
+    c.seek(66);
+    let manual = c.u8() & 0x02 != 0;
+    let from_hole = c.u8() & 0x01 != 0;
+    let back = if b.len() >= 246 {
+        c.seek(241);
+        let linked = c.u8() & 0x01 != 0;
+        let back = units(i64::from(c.i32()));
+        if linked { front } else { back }
+    } else {
+        front
+    };
+    let covered = |expansion: Coord| {
+        manual && from_hole && drill.saturating_add(expansion.saturating_mul(2)) <= diameter
+    };
+    [flags[0] || covered(front), flags[1] || covered(back)]
 }
 
 /// The rotation of an embedded model body in its component's frame (CONTRACT D1), and its

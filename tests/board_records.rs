@@ -532,3 +532,49 @@ fn split_planes_keep_their_outline_net_and_void_artwork() {
     assert_eq!(board.tracks.len(), 1);
     assert_eq!(board.tracks[0].layer, Layer::Copper(1));
 }
+
+/// A 246-byte via record: 10 mil hole on a 20 mil land with the given mask settings.
+fn via(flags1: u8, front_mil: i32, manual: bool, from_hole: bool, back: Option<i32>) -> Vec<u8> {
+    let mut v = vec![0; 246];
+    v[0] = 74;
+    v[1] = flags1;
+    v[21..25].copy_from_slice(&200_000_i32.to_le_bytes());
+    v[25..29].copy_from_slice(&100_000_i32.to_le_bytes());
+    v[29] = 1;
+    v[30] = 32;
+    v[54..58].copy_from_slice(&(front_mil * 10_000).to_le_bytes());
+    v[66] = if manual { 0x02 } else { 0 };
+    v[67] = u8::from(from_hole);
+    match back {
+        Some(mil) => v[242..246].copy_from_slice(&(mil * 10_000).to_le_bytes()),
+        None => v[241] = 1,
+    }
+    let mut out = vec![3];
+    block(&mut out, &v);
+    out
+}
+
+#[test]
+fn via_tenting_follows_manual_expansions_from_the_hole_edge() {
+    // AP8: an opening measured from the hole that fits on the land leaves the land covered.
+    let vias = [
+        via(0x0c, 0, true, true, None), // eDP: 0 from the hole edge → covered
+        via(0x0c, 2, true, true, Some(6)), // 14 mil top opening ≤ 20 mil land; back 22 mil
+        via(0x0c, 2, false, true, None), // not manual: the byte is stale
+        via(0x0c, 2, true, false, None), // from the land edge: opening
+        via(0x2c, 6, true, true, Some(6)), // the top flag tents whatever the expansion
+    ]
+    .concat();
+    let board = read_board(&[("Vias6", &vias)]);
+    let tented: Vec<_> = board.vias.iter().map(|v| v.tented).collect();
+    assert_eq!(
+        tented,
+        [
+            [true, true],
+            [true, false],
+            [false, false],
+            [false, false],
+            [true, false]
+        ]
+    );
+}
