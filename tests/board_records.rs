@@ -773,3 +773,67 @@ fn empty_wide_strings_carry_no_bytes() {
     let got: Vec<_> = board.texts.iter().map(|t| t.text.text.as_str()).collect();
     assert_eq!(got, ["legacy", "ok"]);
 }
+
+#[test]
+fn extended_primitive_information_opens_mask_and_paste_over_copper() {
+    use ecad_model::layer::Side;
+    // AP13: index 1 of the region stream and index 0 of the track stream carry expansions.
+    let mut info = Vec::new();
+    for record in [
+        "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Region|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=2mil|PASTEMASKEXPANSIONMODE=None|",
+        "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Track|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=1mil|PASTEMASKEXPANSIONMODE=Manual|PASTEMASKEXPANSION_MANUAL=-1mil|",
+        "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Fill|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=-1mil|",
+    ] {
+        block(&mut info, record.as_bytes());
+    }
+    let regions = [
+        plain_region(1, "|KIND=0|", &square(0.0, 0.0, 10.0), &[]),
+        plain_region(32, "|KIND=0|", &square(20.0, 0.0, 10.0), &[]),
+    ]
+    .concat();
+    let tracks = track(1, (0, 50), (100, 50));
+    let fills = fill(1, 0, (0, 0), (5, 5));
+    let design = read_doc(
+        &[
+            ("ExtendedPrimitiveInformation", &info),
+            ("Regions6", &regions),
+            ("Tracks6", &tracks),
+            ("Fills6", &fills),
+        ],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let board = design.board.unwrap();
+    let openings: Vec<_> = board
+        .graphics
+        .iter()
+        .filter(|g| !g.layer.is_copper())
+        .map(|g| (g.layer, g.filled, g.stroke.width))
+        .collect();
+    assert_eq!(
+        openings,
+        [
+            // Track: 10 mil wide, 1 mil each side on the mask; paste 10 − 2 mil.
+            (Layer::SolderMask(Side::Top), false, 12 * MIL),
+            (Layer::SolderPaste(Side::Top), false, 8 * MIL),
+            // Second region (bottom copper), grown by 2 mil.
+            (Layer::SolderMask(Side::Bottom), true, 4 * MIL),
+        ]
+    );
+    let Shape::Polygon(p) = &board
+        .graphics
+        .iter()
+        .find(|g| g.layer == Layer::SolderMask(Side::Bottom))
+        .unwrap()
+        .shape
+    else {
+        panic!("polygon expected")
+    };
+    assert_eq!(p.outline.bbox().width(), 10 * MIL);
+    // The fill's negative mask expansion cannot be drawn; it is reported once.
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "altium.pcb.negative-opening" && d.message.starts_with("1 "))
+    );
+}

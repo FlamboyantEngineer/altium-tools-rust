@@ -96,6 +96,7 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
 
     let read = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
     r.wide_strings = wide_string_table(&read("WideStrings6"));
+    r.expansions = expansions(&read("ExtendedPrimitiveInformation"));
     for (i, p) in records(&read("Models")).into_iter().enumerate() {
         let compressed = cf.stream(&format!("/Models/{i}"));
         r.models
@@ -178,6 +179,10 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         let mut r = PcbReader::new(&library_props, &mut design.diagnostics);
         r.origin = Point::ZERO;
         r.wide_strings = wide_strings(&wide);
+        r.expansions = expansions(
+            &cf.stream(&format!("/{name}/ExtendedPrimitiveInformation/Data"))
+                .unwrap_or_default(),
+        );
         // Lend the shared model table to this footprint's reader; bytes are inflated once.
         r.models = std::mem::take(&mut models);
         let pattern = params
@@ -307,6 +312,49 @@ impl EmbeddedModel {
     }
 }
 
+/// Solder mask and paste expansions stored for one primitive.
+#[derive(Debug, Clone, Copy, Default)]
+struct Expansion {
+    mask: Option<Coord>,
+    paste: Option<Coord>,
+}
+
+/// Reads `ExtendedPrimitiveInformation`: property records naming a primitive by type and index
+/// in its stream, with `TYPE=Mask` and the solder and paste expansion modes. Like KiCad's
+/// importer, the `_MANUAL` value is used when the mode is `Manual` or `Rule`.
+fn expansions(data: &[u8]) -> HashMap<(u8, usize), Expansion> {
+    let mut out: HashMap<(u8, usize), Expansion> = HashMap::new();
+    for p in records(data) {
+        if !p.str("TYPE").trim().eq_ignore_ascii_case("Mask") {
+            continue;
+        }
+        let record = match p.str("PRIMITIVEOBJECTID").trim() {
+            "Arc" => kind::ARC,
+            "Track" => kind::TRACK,
+            "Fill" => kind::FILL,
+            "Region" => kind::REGION,
+            _ => continue,
+        };
+        let Some(index) = p
+            .int("PRIMITIVEINDEX")
+            .and_then(|i| usize::try_from(i).ok())
+        else {
+            continue;
+        };
+        let value = |mode: &str, manual: &str| {
+            matches!(p.str(mode).trim(), "Manual" | "Rule").then(|| p.length(manual).unwrap_or(0))
+        };
+        let e = out.entry((record, index)).or_default();
+        if let Some(m) = value("SOLDERMASKEXPANSIONMODE", "SOLDERMASKEXPANSION_MANUAL") {
+            e.mask = Some(m);
+        }
+        if let Some(m) = value("PASTEMASKEXPANSIONMODE", "PASTEMASKEXPANSION_MANUAL") {
+            e.paste = Some(m);
+        }
+    }
+    out
+}
+
 struct PolygonInfo {
     layer: Option<Layer>,
     zone: usize,
@@ -325,6 +373,13 @@ struct PcbReader<'d> {
     component_props: Vec<Props>,
     polygons: Vec<PolygonInfo>,
     texts_by_component: Vec<(usize, ComponentId, TextRole)>,
+    /// Manual or rule mask and paste expansions of tracks, arcs, fills and regions from
+    /// `ExtendedPrimitiveInformation`, by (record type, index of the record in its stream).
+    expansions: HashMap<(u8, usize), Expansion>,
+    /// Index of the record being read in its stream.
+    primitive_index: usize,
+    /// Mask or paste openings whose negative expansion the model cannot express.
+    shrunk_openings: usize,
     /// Models projected on the side opposite their component, whose height still lacks the
     /// board thickness: (component, model index).
     through_bodies: Vec<(ComponentId, usize)>,
@@ -370,6 +425,9 @@ impl<'d> PcbReader<'d> {
             texts_by_component: Vec::new(),
             dropped: std::collections::BTreeMap::new(),
             through_bodies: Vec::new(),
+            expansions: HashMap::new(),
+            primitive_index: 0,
+            shrunk_openings: 0,
             diagnostics,
         };
         r.read_stack(p);
@@ -831,6 +889,15 @@ impl<'d> PcbReader<'d> {
 
     /// Emits one diagnostic per kind of skipped primitive.
     fn report_dropped(&mut self) {
+        if self.shrunk_openings > 0 {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.pcb.negative-opening",
+                format!(
+                    "{} mask or paste opening(s) with a negative expansion skipped",
+                    std::mem::take(&mut self.shrunk_openings)
+                ),
+            ));
+        }
         for (kind, (count, layers)) in std::mem::take(&mut self.dropped) {
             let layers: Vec<String> = layers.iter().map(u32::to_string).collect();
             self.diagnostics.push(Diagnostic::warning(
@@ -870,8 +937,11 @@ impl<'d> PcbReader<'d> {
         shape_based: bool,
     ) {
         let mut c = Cursor::new(data);
+        let mut index = 0;
         while !c.at_end() {
             let t = c.u8();
+            self.primitive_index = index;
+            index += 1;
             let result = match t {
                 kind::ARC => {
                     let b = c.block();
@@ -983,6 +1053,14 @@ impl<'d> PcbReader<'d> {
         shape: &Shape,
         width: Coord,
     ) {
+        if !head.keepout() {
+            let record = if kind == "arc" {
+                kind::ARC
+            } else {
+                kind::TRACK
+            };
+            self.openings(record, head.layer, shape, width, false);
+        }
         let layers = if head.keepout() {
             vec![Layer::KeepOut]
         } else {
@@ -1479,6 +1557,13 @@ impl<'d> PcbReader<'d> {
             self.keepout_zones(&head, &placement, &polygon.outline);
             return;
         }
+        self.openings(
+            kind::FILL,
+            head.layer,
+            &Shape::Polygon(polygon.clone()),
+            0,
+            true,
+        );
         for layer in self.layers_of(&placement) {
             self.board.graphics.push(Graphic {
                 clear: false,
@@ -1489,6 +1574,55 @@ impl<'d> PcbReader<'d> {
                 component: head.component,
                 net: head.net,
             });
+        }
+    }
+
+    /// Adds the solder mask and paste openings `ExtendedPrimitiveInformation` stores for the
+    /// current record: the primitive's own shape grown by the expansion, on the mask or paste
+    /// layer of each outer copper side it is on. A line grows its width; a filled shape is
+    /// stroked with twice the expansion, which grows it with round corners.
+    fn openings(&mut self, record: u8, layer: u8, shape: &Shape, width: Coord, filled: bool) {
+        let Some(e) = self
+            .expansions
+            .get(&(record, self.primitive_index))
+            .copied()
+        else {
+            return;
+        };
+        let sides: &[Side] = match layer {
+            legacy::TOP => &[Side::Top],
+            legacy::BOTTOM => &[Side::Bottom],
+            legacy::MULTI_LAYER => &[Side::Top, Side::Bottom],
+            _ => return,
+        };
+        for &side in sides {
+            for (target, expansion) in [
+                (Layer::SolderMask(side), e.mask),
+                (Layer::SolderPaste(side), e.paste),
+            ] {
+                let Some(expansion) = expansion else { continue };
+                let stroke = if filled {
+                    2 * expansion
+                } else {
+                    width + 2 * expansion
+                };
+                if stroke < 0 || (!filled && stroke == 0) {
+                    self.shrunk_openings += 1;
+                    continue;
+                }
+                self.board.graphics.push(Graphic {
+                    clear: false,
+                    layer: target,
+                    shape: shape.clone(),
+                    stroke: Stroke {
+                        width: stroke,
+                        ..Stroke::default()
+                    },
+                    filled,
+                    component: None,
+                    net: None,
+                });
+            }
         }
     }
 
@@ -1557,6 +1691,13 @@ impl<'d> PcbReader<'d> {
             self.keepout_zones(&head, &placement, &poly.outline);
             return;
         }
+        self.openings(
+            kind::REGION,
+            head.layer,
+            &Shape::Polygon(poly.clone()),
+            0,
+            true,
+        );
         if let Placement::One(layer) = placement
             && head.polygon != 0xFFFF
             && let Some(info) = self.polygons.get(usize::from(head.polygon))
