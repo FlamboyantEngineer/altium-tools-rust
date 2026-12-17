@@ -151,12 +151,26 @@ pub(super) fn read_project_schdoc(
         .get(..8)
         .is_some_and(|s| s.eq_ignore_ascii_case(b"|HEADER="))
     {
-        let records = data
-            .split(|&c| c == b'\n')
-            .skip(1)
-            .filter(|line| !line.trim_ascii().is_empty())
-            .map(|line| Props::parse(line.trim_ascii()))
-            .collect::<Vec<_>>();
+        // A text document: one record per line. Every later `HEADER` line starts a section
+        // whose records count their indices afresh, like the binary `Additional` stream.
+        let mut sections: Vec<Vec<Props>> = vec![Vec::new()];
+        for line in data.split(|&c| c == b'\n').skip(1) {
+            let line = line.trim_ascii();
+            if line.is_empty() {
+                continue;
+            }
+            let record = Props::parse(line);
+            if record.has("HEADER") {
+                sections.push(Vec::new());
+            } else if let Some(last) = sections.last_mut() {
+                last.push(record);
+            }
+        }
+        let mut sections = sections.into_iter();
+        let mut records = sections.next().unwrap_or_default();
+        for more in sections {
+            append_additional(&mut records, more);
+        }
         (records, HashMap::new())
     } else {
         let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
@@ -172,20 +186,7 @@ pub(super) fn read_project_schdoc(
             if !more.is_empty() {
                 more.remove(0);
             }
-            // Additional-list owners count from the first record after that stream's own
-            // header. Offset only these local indices. Other references point to FileHeader.
-            let offset = records.len();
-            for record in &mut more {
-                if record.bool("OWNERINDEXADDITIONALLIST") {
-                    let local = record.int("OWNERINDEX").unwrap_or(0);
-                    if let Ok(index) = usize::try_from(local)
-                        && let Some(owner) = offset.checked_add(index)
-                    {
-                        record.set("OWNERINDEX", &owner.to_string());
-                    }
-                }
-            }
-            records.extend(more);
+            append_additional(&mut records, more);
         }
         let (images, failed) = cf
             .stream("/Storage")
@@ -255,6 +256,24 @@ pub(super) fn read_project_schdoc(
     schematic.build_instances();
     design.schematic = Some(schematic);
     Ok((design, facts))
+}
+
+/// Appends the records of an additional section. Their owners count from the first record
+/// after that section's own header when `OWNERINDEXADDITIONALLIST` says so; other owner
+/// references point into the main list and stay as they are.
+fn append_additional(records: &mut Vec<Props>, mut more: Vec<Props>) {
+    let offset = records.len();
+    for record in &mut more {
+        if record.bool("OWNERINDEXADDITIONALLIST") {
+            let local = record.int("OWNERINDEX").unwrap_or(0);
+            if let Ok(index) = usize::try_from(local)
+                && let Some(owner) = offset.checked_add(index)
+            {
+                record.set("OWNERINDEX", &owner.to_string());
+            }
+        }
+    }
+    records.extend(more);
 }
 
 /// Reads a `.SchLib` symbol library. Each symbol is placed at the origin, showing part 1.

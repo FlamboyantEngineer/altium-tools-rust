@@ -550,3 +550,20 @@ fn word_wrapped_frames_break_inside_their_width() {
     );
     assert_eq!(s.texts[1].text, sentence);
 }
+
+#[test]
+fn a_second_header_in_a_text_document_starts_an_additional_section() {
+    let text = "|HEADER=Protel for Windows - Schematic Capture Ascii File Version 5.0\r\n\
+        |RECORD=31|FONTIDCOUNT=1|FONTNAME1=Arial|SIZE1=10\r\n\
+        |RECORD=25|TEXT=A|LOCATION.X=10|LOCATION.Y=10\r\n\
+        |HEADER=Protel for Windows - Schematic Capture Ascii File Version 5.0\r\n\
+        |RECORD=215|LOCATION.X=340|LOCATION.Y=540|XSIZE=60|YSIZE=100|PRIMARYCONNECTIONPOSITION=50\r\n\
+        |RECORD=216|OWNERINDEXADDITIONALLIST=T|NAME=Clock|SIDE=1|DISTANCEFROMTOP=1\r\n\
+        |RECORD=217|OWNERINDEXADDITIONALLIST=T|OWNERINDEX=0|TEXT=Bus\r\n";
+    let d = altium_tools::read_schdoc("ascii.SchDoc", text.as_bytes()).unwrap();
+    let s = &d.schematic.as_ref().unwrap().sheets[0];
+    let texts: Vec<&str> = s.texts.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(texts, ["Clock", "Bus"]);
+    assert_eq!(s.labels.len(), 1);
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+}
