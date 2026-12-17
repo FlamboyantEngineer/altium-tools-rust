@@ -624,3 +624,36 @@ fn omitted_values_mean_zero() {
         ]
     );
 }
+
+#[test]
+fn canonical_title_block_and_property_keys() {
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=41|NAME=Title|TEXT=Adapter",
+        "|RECORD=41|NAME=Revision|TEXT=B",
+        "|RECORD=41|NAME=CompanyName|TEXT=ACME",
+        "|RECORD=41|NAME=Date|TEXT=*",
+        "|RECORD=41|NAME=SheetNumber|TEXT=2",
+        "|RECORD=41|NAME=SheetTotal|TEXT=5",
+        "|RECORD=1|LIBREFERENCE=U|COMPONENTDESCRIPTION=Bridge IC",
+        "|RECORD=41|OWNERINDEX=7|NAME=ComponentLink1Description|TEXT=Datasheet",
+        "|RECORD=41|OWNERINDEX=7|NAME=ComponentLink1URL|TEXT=https://example.com/ds.pdf",
+    ]);
+    let tb = &s.title_block;
+    for (k, v) in [
+        ("title", "Adapter"),
+        ("revision", "B"),
+        ("company", "ACME"),
+        ("sheet_number", "2"),
+        ("sheet_count", "5"),
+        ("Title", "Adapter"),
+        ("CompanyName", "ACME"),
+    ] {
+        assert_eq!(tb.get(k).map(String::as_str), Some(v), "{k}");
+    }
+    assert!(!tb.contains_key("date"));
+    let props = &s.symbols[0].properties;
+    assert_eq!(props["description"], "Bridge IC");
+    assert_eq!(props["COMPONENTDESCRIPTION"], "Bridge IC");
+    assert_eq!(props["datasheet"], "https://example.com/ds.pdf");
+}

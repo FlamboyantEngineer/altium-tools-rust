@@ -249,6 +249,7 @@ pub(super) fn read_project_schdoc(
     }
     sheet.name = stem;
     sheet.file_name = file_name.to_owned();
+    canonical_title_block(&mut sheet.title_block, file_name);
     let mut schematic = Schematic {
         sheets: vec![sheet],
         instances: Vec::new(),
@@ -1615,6 +1616,76 @@ fn resolve_fields(sym: &mut SchSymbol) {
         {
             v.clone_from(r);
         }
+    }
+    // Canonical keys next to the tool's own.
+    let set = |v: Option<&String>| v.filter(|v| !v.is_empty() && *v != "*").cloned();
+    if let Some(d) = set(sym.properties.get("COMPONENTDESCRIPTION")) {
+        sym.properties.insert("description".to_owned(), d);
+    }
+    let datasheet = sym
+        .properties
+        .iter()
+        .find(|(k, _)| {
+            ["Datasheet", "Datasheet URL", "DatasheetURL"]
+                .iter()
+                .any(|n| k.eq_ignore_ascii_case(n))
+        })
+        .map(|(_, v)| v)
+        .or_else(|| {
+            // Component links: `ComponentLinkNURL` described as a datasheet.
+            sym.properties.iter().find_map(|(k, v)| {
+                let n = k.strip_prefix("ComponentLink")?.strip_suffix("URL")?;
+                sym.properties
+                    .get(&format!("ComponentLink{n}Description"))
+                    .filter(|d| d.to_ascii_lowercase().contains("datasheet"))
+                    .map(|_| v)
+            })
+        });
+    if let Some(d) = set(datasheet) {
+        sym.properties.insert("datasheet".to_owned(), d);
+    }
+}
+
+/// Adds the canonical title block keys (`title`, `revision`, `date`, `company`,
+/// `sheet_number`, `sheet_count`) for Altium's sheet parameters, keeping Altium's own names
+/// for special strings. A value `=Name` is resolved one step through the title block (and
+/// `=DocumentName` to `file_name`); unset (`*`, empty) and unresolved values are left out.
+pub(crate) fn canonical_title_block(tb: &mut BTreeMap<String, String>, file_name: &str) {
+    let lookup = |name: &str| {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("DocumentName") {
+            return Some(crate::project::file_part(file_name).to_owned());
+        }
+        if name.eq_ignore_ascii_case("DocumentFullPathAndName") {
+            return Some(file_name.to_owned());
+        }
+        tb.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_owned())
+    };
+    let mut found = Vec::new();
+    for (altium, canonical) in [
+        ("Title", "title"),
+        ("Revision", "revision"),
+        ("Date", "date"),
+        ("CompanyName", "company"),
+        ("SheetNumber", "sheet_number"),
+        ("SheetTotal", "sheet_count"),
+    ] {
+        let value = tb
+            .iter()
+            .find(|(k, _)| k.as_str() != canonical && k.eq_ignore_ascii_case(altium))
+            .map(|(_, v)| v.trim().to_owned());
+        let value = match value {
+            Some(v) if v.starts_with('=') => lookup(&v[1..]),
+            other => other,
+        };
+        if let Some(v) = value.filter(|v| !v.is_empty() && !v.starts_with(['*', '='])) {
+            found.push((canonical, v));
+        }
+    }
+    for (k, v) in found {
+        tb.insert(k.to_owned(), v);
     }
 }
 

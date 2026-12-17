@@ -435,6 +435,8 @@ pub fn read_project_with(
                     sheet.title_block.insert(name.clone(), value.clone());
                 }
             }
+            let file_name = sheet.file_name.clone();
+            crate::sch::canonical_title_block(&mut sheet.title_block, &file_name);
         }
         let mut schematic = Schematic {
             sheets,
