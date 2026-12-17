@@ -1897,12 +1897,18 @@ mod tests {
 
     #[test]
     fn font_families_match_the_drawer() {
-        assert_eq!(cap_ratio("Times New Roman"), 0.662);
-        assert_eq!(cap_ratio("Courier New"), 0.66);
-        assert_eq!(cap_ratio("Arial"), 0.716);
-        assert_eq!(cap_ratio("Microsoft Sans Serif"), 0.716);
-        assert_eq!(cap_ratio("Georgia"), 0.662);
-        assert_eq!(cap_ratio("KiCad Font"), 1.0);
+        for (name, family) in [
+            ("Times New Roman", Family::Serif),
+            ("Courier New", Family::Mono),
+            ("Arial", Family::Sans),
+            ("Microsoft Sans Serif", Family::Sans),
+            ("Georgia", Family::Serif),
+            ("KiCad Font", Family::Stroke),
+        ] {
+            assert_eq!(Family::of(name), family, "{name}");
+        }
+        assert!((cap_ratio("Courier New") - 0.66).abs() < 1e-12);
+        assert!((cap_ratio("Times New Roman") - 0.662).abs() < 1e-12);
     }
 
     #[test]

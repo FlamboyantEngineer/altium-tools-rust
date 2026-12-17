@@ -86,9 +86,10 @@ fn project(manifest: &str, docs: &[(&str, Vec<u8>)]) -> Design {
 }
 
 fn manifest(design: &str, docs: &[&str]) -> String {
+    use std::fmt::Write as _;
     let mut text = format!("[Design]\n{design}\n");
     for (i, doc) in docs.iter().enumerate() {
-        text += &format!("[Document{}]\nDocumentPath={doc}\n", i + 1);
+        let _ = write!(text, "[Document{}]\nDocumentPath={doc}\n", i + 1);
     }
     text
 }
@@ -168,7 +169,10 @@ fn sheet_entries_make_child_ports_hierarchical() {
         .flat_map(|s| s.pins.iter().map(|p| p.text.text.as_str()))
         .collect();
     assert_eq!(pins, ["Input", "Input", "Input"]);
-    assert!(sch.sheets[0].sheet_symbols[0].pins[0].kind == LabelKind::SheetPin);
+    assert_eq!(
+        sch.sheets[0].sheet_symbols[0].pins[0].kind,
+        LabelKind::SheetPin
+    );
     // A strict hierarchical project keeps power ports on their sheet too.
     let d = project(
         &manifest("HierarchyMode=4", &["Top.SchDoc", "Channel.SchDoc"]),
@@ -397,8 +401,8 @@ fn hostile_counts_and_numbers_are_bounded() {
     };
     assert!(points.len() <= 8, "{}", points.len());
     assert!(s.wires[0].points.is_empty());
-    assert_eq!(s.texts[0].rotation, 0.0);
-    assert_eq!(s.symbols[0].rotation, 0.0);
+    assert!(s.texts[0].rotation.abs() < 1e-9);
+    assert!(s.symbols[0].rotation.abs() < 1e-9);
     assert_eq!(s.symbols[0].unit_count, 0);
 }
 
