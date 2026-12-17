@@ -190,8 +190,9 @@ impl SheetReader<'_, '_> {
             },
             fill: Fill::None,
         });
-        for (i, child) in self.records.iter().enumerate() {
-            if self.owner(i) != Some(index) || child.bool("ISHIDDEN") {
+        for &i in &self.children[index] {
+            let child = &self.records[i];
+            if child.bool("ISHIDDEN") {
                 continue;
             }
             match self.kind(i) {

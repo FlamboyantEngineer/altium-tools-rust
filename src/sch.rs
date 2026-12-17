@@ -59,6 +59,7 @@ mod rec {
     pub const DESIGNATOR: i64 = 34;
     pub const BUS_ENTRY: i64 = 37;
     pub const PARAMETER: i64 = 41;
+    pub const IMPLEMENTATION_LIST: i64 = 44;
     pub const IMPLEMENTATION: i64 = 45;
     pub const NOTE: i64 = 209;
     pub const HARNESS_CONNECTOR: i64 = 215;
@@ -417,6 +418,12 @@ struct Font {
 
 struct SheetReader<'a, 'd> {
     records: &'a [Props],
+    /// `RECORD` of every record, parsed once.
+    kinds: Vec<i64>,
+    /// Direct owner of every record (`OWNERINDEX` when it names another record).
+    owners: Vec<Option<usize>>,
+    /// Records owned directly by each record.
+    children: Vec<Vec<usize>>,
     images: HashMap<String, Vec<u8>>,
     fonts: Vec<Font>,
     system_font: usize,
@@ -431,8 +438,30 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         images: HashMap<String, Vec<u8>>,
         diagnostics: &'d mut Vec<Diagnostic>,
     ) -> Self {
+        let kinds: Vec<i64> = records
+            .iter()
+            .map(|r| r.int("RECORD").unwrap_or(-1))
+            .collect();
+        let owners: Vec<Option<usize>> = records
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                r.int("OWNERINDEX")
+                    .and_then(|o| usize::try_from(o).ok())
+                    .filter(|&o| o < records.len() && o != i)
+            })
+            .collect();
+        let mut children = vec![Vec::new(); records.len()];
+        for (i, o) in owners.iter().enumerate() {
+            if let Some(o) = *o {
+                children[o].push(i);
+            }
+        }
         Self {
             records,
+            kinds,
+            owners,
+            children,
             images,
             fonts: Vec::new(),
             system_font: 1,
@@ -442,27 +471,43 @@ impl<'a, 'd> SheetReader<'a, 'd> {
     }
 
     fn kind(&self, i: usize) -> i64 {
-        self.records[i].int("RECORD").unwrap_or(-1)
+        self.kinds[i]
     }
 
     fn owner(&self, i: usize) -> Option<usize> {
-        let o = self.records[i].int("OWNERINDEX")?;
-        usize::try_from(o)
-            .ok()
-            .filter(|&o| o < self.records.len() && o != i)
+        self.owners[i]
     }
 
-    /// The component that owns record `i`, directly or through an implementation list.
-    fn owning_component(&self, i: usize) -> Option<usize> {
-        let mut cur = i;
-        for _ in 0..4 {
-            let o = self.owner(cur)?;
-            if self.kind(o) == rec::COMPONENT {
-                return Some(o);
-            }
-            cur = o;
+    /// Where record `i` belongs. Only records owned directly by a component are symbol
+    /// content; parameters of pins and everything below an implementation list (footprint and
+    /// simulation models with their parameters) are not, except the footprint implementation
+    /// itself, which is found through its list.
+    fn placement(&self, i: usize) -> Placement {
+        let Some(o) = self.owner(i) else {
+            return Placement::Sheet;
+        };
+        match self.kind(o) {
+            rec::COMPONENT => return Placement::Symbol(o),
+            rec::SHEET_SYMBOL => return Placement::SheetSymbol(o),
+            _ => {}
         }
-        None
+        if self.kind(i) == rec::IMPLEMENTATION
+            && self.kind(o) == rec::IMPLEMENTATION_LIST
+            && let Some(c) = self.owner(o)
+            && self.kind(c) == rec::COMPONENT
+        {
+            return Placement::Footprint(c);
+        }
+        // Anything further below a component (pin parameters, model data) is not drawn.
+        let mut cur = o;
+        for _ in 0..8 {
+            match self.owner(cur) {
+                Some(up) if self.kind(up) == rec::COMPONENT => return Placement::Skip,
+                Some(up) => cur = up,
+                None => break,
+            }
+        }
+        Placement::Sheet
     }
 
     fn font(&self, p: &Props) -> Font {
@@ -607,24 +652,29 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         for i in 0..self.records.len() {
             let p = &self.records[i];
             let kind = self.kind(i);
-            if let Some(ci) = self.owning_component(i) {
-                let Some(&slot) = component_slot.get(&ci) else {
-                    continue;
-                };
-                let comp = &self.records[ci];
-                if !self.visible_in_part(p, comp) {
+            match self.placement(i) {
+                Placement::Symbol(ci) => {
+                    if let Some(&slot) = component_slot.get(&ci)
+                        && self.visible_in_part(p, &self.records[ci])
+                    {
+                        self.add_symbol_child(&mut sheet.symbols[slot], kind, p);
+                    }
                     continue;
                 }
-                self.add_symbol_child(&mut sheet.symbols[slot], kind, p);
-                continue;
-            }
-            if let Some(o) = self.owner(i)
-                && self.kind(o) == rec::SHEET_SYMBOL
-            {
-                if let Some(&slot) = sheet_slot.get(&o) {
-                    self.add_sheet_symbol_child(&mut sheet.sheet_symbols[slot], kind, p);
+                Placement::Footprint(ci) => {
+                    if let Some(&slot) = component_slot.get(&ci) {
+                        implementation(&mut sheet.symbols[slot], p);
+                    }
+                    continue;
                 }
-                continue;
+                Placement::SheetSymbol(o) => {
+                    if let Some(&slot) = sheet_slot.get(&o) {
+                        self.add_sheet_symbol_child(&mut sheet.sheet_symbols[slot], kind, p);
+                    }
+                    continue;
+                }
+                Placement::Skip => continue,
+                Placement::Sheet => {}
             }
             match kind {
                 rec::HARNESS_CONNECTOR => self.harness_connector(&mut sheet, i),
@@ -776,13 +826,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 let role = FieldRole::from_name(&name);
                 sym.fields.push(Field { name, text, role });
             }
-            rec::IMPLEMENTATION => {
-                if p.str("MODELTYPE").eq_ignore_ascii_case("PCBLIB")
-                    && (p.bool("ISCURRENT") || sym.footprint.is_none())
-                {
-                    sym.footprint = Some(p.str("MODELNAME").to_owned());
-                }
-            }
+            rec::IMPLEMENTATION => implementation(sym, p),
             rec::LABEL => {
                 let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
                 if t.visible {
@@ -1156,6 +1200,29 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             mime: sniff_mime(&data).to_owned(),
             data,
         });
+    }
+}
+
+/// Where a record belongs, by its owner.
+enum Placement {
+    /// Drawn on the sheet.
+    Sheet,
+    /// Content of the component at this index.
+    Symbol(usize),
+    /// Footprint implementation of the component at this index.
+    Footprint(usize),
+    /// Content of the sheet symbol at this index.
+    SheetSymbol(usize),
+    /// Data below a component that is not symbol content.
+    Skip,
+}
+
+/// Takes the footprint name from a PCB implementation (the current one wins).
+fn implementation(sym: &mut SchSymbol, p: &Props) {
+    if p.str("MODELTYPE").eq_ignore_ascii_case("PCBLIB")
+        && (p.bool("ISCURRENT") || sym.footprint.is_none())
+    {
+        sym.footprint = Some(p.str("MODELNAME").to_owned());
     }
 }
 
