@@ -837,3 +837,174 @@ fn extended_primitive_information_opens_mask_and_paste_over_copper() {
             .any(|d| d.code == "altium.pcb.negative-opening" && d.message.starts_with("1 "))
     );
 }
+
+fn polygon_record(layer: &str, net: i64, pour: i64) -> String {
+    format!(
+        "|LAYER={layer}|NET={net}|POURINDEX={pour}|VX0=0mil|VY0=0mil|VX1=10mil|VY1=0mil|VX2=10mil|VY2=10mil|"
+    )
+}
+
+#[test]
+fn nets_classes_and_pour_order() {
+    // CX22: no empty-named net; AP15: classes from Classes6; AP18: inverted pour index.
+    let mut nets = Vec::new();
+    for name in ["GND", "", "USB_D_P", "USB_D_N"] {
+        block(&mut nets, format!("|NAME={name}|").as_bytes());
+    }
+    let mut classes = Vec::new();
+    for record in [
+        "|KIND=0|NAME=All Nets|SUPERCLASS=TRUE|M0=GND|M1=USB_D_P|M2=USB_D_N|",
+        "|KIND=0|NAME=DIFF90|SUPERCLASS=FALSE|M0=USB_D_P|M1=USB_D_N|",
+        "|KIND=0|NAME=Other|SUPERCLASS=FALSE|M0=USB_D_N|M1=GND|",
+        "|KIND=1|NAME=Parts|M0=GND|",
+    ] {
+        block(&mut classes, record.as_bytes());
+    }
+    let mut polygons = Vec::new();
+    for (net, pour) in [(0, 1), (2, 18), (1, 5)] {
+        block(&mut polygons, polygon_record("TOP", net, pour).as_bytes());
+    }
+    // Primitives name nets by file index: index 1 has no name, index 3 is USB_D_N.
+    let mut tracks = track(1, (0, 0), (10, 0));
+    tracks[5 + 3..5 + 5].copy_from_slice(&1_u16.to_le_bytes());
+    let mut second = track(1, (0, 0), (10, 0));
+    second[5 + 3..5 + 5].copy_from_slice(&3_u16.to_le_bytes());
+    tracks.extend(second);
+    let board = read_board(&[
+        ("Nets6", &nets),
+        ("Classes6", &classes),
+        ("Polygons6", &polygons),
+        ("Tracks6", &tracks),
+    ]);
+    let names: Vec<_> = board
+        .nets
+        .iter()
+        .map(|n| (n.name.as_str(), n.class.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("GND", Some("Other")),
+            ("USB_D_P", Some("DIFF90")),
+            ("USB_D_N", Some("DIFF90"))
+        ]
+    );
+    let nets_of: Vec<_> = board
+        .tracks
+        .iter()
+        .map(|t| t.net.map(|n| board.nets[n].name.as_str()))
+        .collect();
+    assert_eq!(nets_of, [None, Some("USB_D_N")]);
+    let zones: Vec<_> = board
+        .zones
+        .iter()
+        .map(|z| (z.net.map(|n| board.nets[n].name.as_str()), z.priority))
+        .collect();
+    assert_eq!(zones, [(Some("GND"), 17), (Some("USB_D_P"), 0), (None, 13)]);
+}
+
+#[test]
+fn layer_names_out_of_range_name_no_layer() {
+    // AP20: MID255, PLANE0, PLANE250 and MECHANICAL0 are not layers.
+    let mut polygons = Vec::new();
+    for layer in ["MID255", "PLANE0", "PLANE250", "MECHANICAL0", "MID0", "TOP"] {
+        block(&mut polygons, polygon_record(layer, -1, 0).as_bytes());
+    }
+    let board = read_board(&[("Polygons6", &polygons)]);
+    let layers: Vec<_> = board.zones.iter().map(|z| z.layer).collect();
+    assert_eq!(layers, [Layer::TOP_COPPER]);
+}
+
+#[test]
+fn layer_name_and_file_name_special_strings_are_substituted() {
+    // AP21: `.Layer_Name` is the text's own layer; the file name is known too.
+    let texts = [
+        text(&TextRec::default(), "'.Layer_Name'"),
+        text(&TextRec::default(), ".layer_name"),
+        text(
+            &TextRec::default(),
+            "rev '.PCB_Revision' of '.Pcb_File_Name_No_Path'",
+        ),
+    ]
+    .concat();
+    let design = read_doc(
+        &[("Texts6", &texts)],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|LAYER33NAME=Top Overlay|",
+    );
+    let got: Vec<_> = design
+        .board
+        .as_ref()
+        .unwrap()
+        .texts
+        .iter()
+        .map(|t| t.text.text.as_str())
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "Top Overlay",
+            "Top Overlay",
+            "rev '.PCB_Revision' of records.PcbDoc"
+        ]
+    );
+}
+
+#[test]
+fn components_have_normalised_angles_canonical_keys_and_schematic_ids() {
+    // CX4, CX18, CX19, CONTRACT D9 (non-finite numbers).
+    let mut components = Vec::new();
+    for record in [
+        "|X=0mil|Y=0mil|ROTATION=360|SOURCEUNIQUEID=\\SHEETA\\SYMBOLB|UNIQUEID=OWN|SOURCEDESCRIPTION=Part|FOOTPRINTDESCRIPTION=Footprint|",
+        "|X=0mil|Y=0mil|ROTATION=-90|UNIQUEID=OWN2|FOOTPRINTDESCRIPTION=Only footprint|",
+        "|X=inf|Y=NaNmil|ROTATION=NaN|SOURCEDESCRIPTION=x|UNICODE__SOURCEDESCRIPTION=177,49,48,37|",
+    ] {
+        block(&mut components, record.as_bytes());
+    }
+    let mut pad = vec![0_u8; 110];
+    pad[0] = 1;
+    pad[3..5].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    pad[7..9].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    pad[52..60].copy_from_slice(&(-450.0_f64).to_le_bytes());
+    let mut pads = vec![2];
+    for bytes in [&[1, b'1'][..], &[], &[], &[], &pad, &[]] {
+        block(&mut pads, bytes);
+    }
+    let board = read_board(&[("Components6", &components), ("Pads6", &pads)]);
+    let c = &board.components;
+    assert_eq!(
+        c.iter().map(|c| c.rotation).collect::<Vec<_>>(),
+        [0.0, 270.0, 0.0]
+    );
+    assert_eq!(c[0].uid.as_deref(), Some("SYMBOLB"));
+    assert_eq!(c[1].uid.as_deref(), Some("OWN2"));
+    assert_eq!(c[0].properties["description"], "Part");
+    assert_eq!(c[1].properties["description"], "Only footprint");
+    assert_eq!(c[2].properties["description"], "±10%");
+    assert_eq!(c[2].position, Point::ZERO);
+    assert!((board.pads[0].rotation - 270.0).abs() < 1e-9);
+}
+
+#[test]
+fn board_diagnostic_codes_follow_the_shared_grammar() {
+    // CX23: `altium.pcb.kebab-name`.
+    let tracks = [track(5, (0, 0), (10, 0)), vec![99, 0, 0, 0, 0]].concat();
+    let design = read_doc(
+        &[("Tracks6", &tracks)],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    assert!(design.diagnostics.len() >= 2);
+    for d in &design.diagnostics {
+        let rest = d
+            .code
+            .strip_prefix("altium.pcb.")
+            .unwrap_or_else(|| panic!("{}", d.code));
+        assert!(
+            !rest.is_empty()
+                && rest.split('-').all(|w| !w.is_empty()
+                    && w.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())),
+            "{}",
+            d.code
+        );
+    }
+}

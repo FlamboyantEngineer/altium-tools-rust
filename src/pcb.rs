@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use ecad_model::board::{
     Board, BoardText, Component, ComponentId, Drill, Graphic, Model3d, ModelFormat, ModelSource,
-    NetId, Pad, PadCopper, PadKind, PadShape, TextRole, Track, Via, Zone,
+    NetId, NetInterner, Pad, PadCopper, PadKind, PadShape, TextRole, Track, Via, Zone,
 };
 use ecad_model::geometry::{
     Contour, Coord, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke, Text,
@@ -102,18 +102,20 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         r.models
             .insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
     }
+    // Primitives name nets by their index in Nets6; a net without a name is "no net".
+    let mut interner = NetInterner::new(&r.board);
     for p in records(&read("Nets6")) {
-        r.board.nets.push(ecad_model::board::Net {
-            name: p.str("NAME").to_owned(),
-            class: None,
-        });
+        let id = interner.intern(&mut r.board, p.str("NAME"));
+        r.net_map.push(id);
     }
+    read_net_classes(&mut r.board, &interner, &read("Classes6"));
     for p in records(&read("Components6")) {
         r.add_component(&p);
     }
     for p in records(&read("Polygons6")) {
         r.add_polygon(&p);
     }
+    r.invert_pour_order();
     let regions = {
         let shape_based = read("ShapeBasedRegions6");
         if shape_based.is_empty() {
@@ -133,7 +135,7 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     } else {
         r.read_primitives(&bodies, None, true);
     }
-    r.finish_texts();
+    r.finish_texts(file_name);
     r.read_stack_regions(&board_props, &read("BoardRegions"));
     r.finish_through_bodies();
     r.report_dropped();
@@ -194,8 +196,13 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             properties: params
                 .get("DESCRIPTION")
                 .filter(|d| !d.is_empty())
-                .map(|d| ("Description".to_owned(), d.to_owned()))
                 .into_iter()
+                .flat_map(|d| {
+                    [
+                        ("Description".to_owned(), d.to_owned()),
+                        ("description".to_owned(), d.to_owned()),
+                    ]
+                })
                 .collect(),
             ..Component::default()
         });
@@ -205,7 +212,7 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         let skip = header.len() + 4;
         // Library footprints store region and body vertices as plain coordinate pairs.
         r.read_primitives(&data[skip.min(data.len())..], Some(0), false);
-        r.finish_texts();
+        r.finish_texts(file_name);
         r.finish_through_bodies();
         r.report_dropped();
         models = std::mem::take(&mut r.models);
@@ -359,9 +366,74 @@ fn expansions(data: &[u8]) -> HashMap<(u8, usize), Expansion> {
     out
 }
 
+/// The id linking a placed part to its schematic symbol: the last segment of `SOURCEUNIQUEID`
+/// (`\SHEET\SYMBOL` paths name the symbol last), else the part's own `UNIQUEID`.
+fn component_uid(p: &Props) -> Option<String> {
+    p.get("SOURCEUNIQUEID")
+        .and_then(|s| s.rsplit('\\').find(|seg| !seg.trim().is_empty()))
+        .or_else(|| p.get("UNIQUEID").filter(|s| !s.trim().is_empty()))
+        .map(|s| s.trim().to_owned())
+}
+
+/// A text value, preferring its `UNICODE__<KEY>` twin (comma-separated code points) over the
+/// Windows-1252 copy.
+fn unicode_value(p: &Props, key: &str) -> Option<String> {
+    p.get(&format!("UNICODE__{key}"))
+        .and_then(|v| {
+            v.split(',')
+                .map(|c| c.trim().parse::<u32>().ok().and_then(char::from_u32))
+                .collect::<Option<String>>()
+        })
+        .or_else(|| p.get(key).map(str::to_owned))
+}
+
+/// Substitutes the special string `key` (ASCII case-insensitive) in `text`: the whole text, or
+/// a quoted `'key'` inside a longer one.
+fn special_string(text: &str, key: &str, value: &str) -> String {
+    if text.trim().eq_ignore_ascii_case(key) {
+        return value.to_owned();
+    }
+    let quoted = format!("'{}'", key.to_ascii_lowercase());
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = 0;
+    while let Some(i) = lower[rest..].find(&quoted) {
+        out.push_str(&text[rest..rest + i]);
+        out.push_str(value);
+        rest += i + quoted.len();
+    }
+    out.push_str(&text[rest..]);
+    out
+}
+
+/// Reads net classes from `Classes6`: records with `KIND=0` that are not the built-in super
+/// class list their member nets as `M0`, `M1`, … A net in several classes keeps the first.
+fn read_net_classes(board: &mut Board, nets: &NetInterner, data: &[u8]) {
+    for p in records(data) {
+        if p.int("KIND") != Some(0) || p.bool("SUPERCLASS") {
+            continue;
+        }
+        let class = p.str("NAME").trim();
+        if class.is_empty() {
+            continue;
+        }
+        for i in 0.. {
+            let Some(member) = p.get(&format!("M{i}")) else {
+                break;
+            };
+            if let Some(id) = nets.get(member)
+                && board.nets[id].class.is_none()
+            {
+                board.nets[id].class = Some(class.to_owned());
+            }
+        }
+    }
+}
+
 struct PolygonInfo {
     layer: Option<Layer>,
     zone: usize,
+    pour_index: i32,
 }
 
 struct PcbReader<'d> {
@@ -377,6 +449,8 @@ struct PcbReader<'d> {
     component_props: Vec<Props>,
     polygons: Vec<PolygonInfo>,
     texts_by_component: Vec<(usize, ComponentId, TextRole)>,
+    /// Model net of each `Nets6` record (`None` for a net without a name).
+    net_map: Vec<Option<NetId>>,
     /// Manual or rule mask and paste expansions of tracks, arcs, fills and regions from
     /// `ExtendedPrimitiveInformation`, by (record type, index of the record in its stream).
     expansions: HashMap<(u8, usize), Expansion>,
@@ -430,6 +504,7 @@ impl<'d> PcbReader<'d> {
             dropped: std::collections::BTreeMap::new(),
             through_bodies: Vec::new(),
             expansions: HashMap::new(),
+            net_map: Vec::new(),
             primitive_index: 0,
             shrunk_openings: 0,
             diagnostics,
@@ -735,11 +810,11 @@ impl<'d> PcbReader<'d> {
             "MULTILAYER" => legacy::MULTI_LAYER,
             _ => {
                 if let Some(k) = num("MID") {
-                    k + 1
+                    (1..=30).contains(&k).then(|| k + 1)?
                 } else if let Some(k) = num("PLANE") {
-                    legacy::PLANE1 + k - 1
+                    (1..=16).contains(&k).then(|| legacy::PLANE1 + k - 1)?
                 } else {
-                    let k = num("MECHANICAL")?;
+                    let k = num("MECHANICAL").filter(|&k| k > 0)?;
                     if k <= 16 {
                         legacy::MECH1 + k - 1
                     } else {
@@ -780,9 +855,17 @@ impl<'d> PcbReader<'d> {
             "FOOTPRINTDESCRIPTION",
             "SOURCEHIERARCHICALPATH",
         ] {
-            if let Some(v) = p.get(key).filter(|v| !v.is_empty()) {
-                properties.insert(key.to_ascii_lowercase(), v.to_owned());
+            if let Some(v) = unicode_value(p, key).filter(|v| !v.is_empty()) {
+                properties.insert(key.to_ascii_lowercase(), v);
             }
+        }
+        // Canonical key (CX18): the part's description, else the footprint's.
+        if let Some(d) = properties
+            .get("sourcedescription")
+            .or_else(|| properties.get("footprintdescription"))
+            .cloned()
+        {
+            properties.insert("description".to_owned(), d);
         }
         self.board.components.push(Component {
             designator: p.str("SOURCEDESIGNATOR").to_owned(),
@@ -790,14 +873,11 @@ impl<'d> PcbReader<'d> {
             footprint: p.str("PATTERN").to_owned(),
             library: p.get("SOURCEFOOTPRINTLIBRARY").map(str::to_owned),
             position: self.mil_pt(p, "X", "Y"),
-            rotation: p.float("ROTATION").unwrap_or(0.0),
+            rotation: normalize_degrees(p.float("ROTATION").unwrap_or(0.0)),
             side,
             properties,
             height: p.length("HEIGHT"),
-            uid: p
-                .get("SOURCEUNIQUEID")
-                .or_else(|| p.get("UNIQUEID"))
-                .map(str::to_owned),
+            uid: component_uid(p),
             ..Component::default()
         });
         self.component_props.push(p.clone());
@@ -807,8 +887,8 @@ impl<'d> PcbReader<'d> {
         let layer = self.layer_by_name(p.str("LAYER"));
         let net = p
             .int("NET")
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n < self.board.nets.len());
+            .and_then(|n| u16::try_from(n).ok())
+            .and_then(|n| self.net(n));
         let outline = vertex_contour(p, &|p, x, y| self.mil_pt(p, x, y));
         let name: String = p
             .str("NAME")
@@ -816,13 +896,17 @@ impl<'d> PcbReader<'d> {
             .filter_map(|c| c.trim().parse::<u32>().ok().and_then(char::from_u32))
             .collect();
         let zone = self.board.zones.len();
+        let priority = p
+            .int("POURINDEX")
+            .and_then(|i| i32::try_from(i).ok())
+            .unwrap_or(0);
         if let Some(layer) = layer {
             self.board.zones.push(Zone {
                 layer,
                 net,
                 outline,
                 fill: Vec::new(),
-                priority: p.int("POURINDEX").unwrap_or(0) as i32,
+                priority,
                 keepout: false,
                 component: None,
                 name: (!name.is_empty()).then_some(name),
@@ -831,6 +915,7 @@ impl<'d> PcbReader<'d> {
         self.polygons.push(PolygonInfo {
             layer,
             zone: if layer.is_some() { zone } else { usize::MAX },
+            pour_index: priority,
         });
     }
 
@@ -872,6 +957,19 @@ impl<'d> PcbReader<'d> {
             self.drop_on(kind, u32::from(byte));
         }
         placed
+    }
+
+    /// Altium pours the lowest pour index first and later pours give way to it; the model's
+    /// `Zone.priority` runs the other way (higher fills first and wins).
+    fn invert_pour_order(&mut self) {
+        let Some(max) = self.polygons.iter().map(|p| p.pour_index).max() else {
+            return;
+        };
+        for info in &self.polygons {
+            if let Some(zone) = self.board.zones.get_mut(info.zone) {
+                zone.priority = max.saturating_sub(info.pour_index);
+            }
+        }
     }
 
     /// Lowers bodies projected through the board by its thickness.
@@ -923,7 +1021,7 @@ impl<'d> PcbReader<'d> {
     }
 
     fn net(&self, n: u16) -> Option<NetId> {
-        (n != 0xFFFF && usize::from(n) < self.board.nets.len()).then_some(usize::from(n))
+        self.net_map.get(usize::from(n)).copied().flatten()
     }
 
     fn component(&self, c: u16, fixed: Option<ComponentId>) -> Option<ComponentId> {
@@ -1138,7 +1236,7 @@ impl<'d> PcbReader<'d> {
         let (top, mid, bottom) = (size_of(), size_of(), size_of());
         let hole = units(i64::from(c.i32()));
         let (top_shape, mid_shape, bottom_shape) = (c.u8(), c.u8(), c.u8());
-        let rotation = c.f64();
+        let rotation = normalize_degrees(c.f64());
         let plated = c.u8() != 0;
         c.skip(1);
         let mode = c.u8();
@@ -1506,8 +1604,10 @@ impl<'d> PcbReader<'d> {
         }
     }
 
-    /// Replaces `.Designator` / `.Comment` placeholders once all components are known.
-    fn finish_texts(&mut self) {
+    /// Replaces `.Designator` / `.Comment` placeholders once all components are known, and the
+    /// special strings the reader can know: `.Layer_Name` (the text's own layer) and
+    /// `.Pcb_File_Name` / `.Pcb_File_Name_No_Path`. Others (board parameters, `.Legend`) stay.
+    fn finish_texts(&mut self, file_name: &str) {
         for (idx, ci, role) in std::mem::take(&mut self.texts_by_component) {
             let comp = &self.board.components[ci];
             let replacement = match role {
@@ -1529,6 +1629,26 @@ impl<'d> PcbReader<'d> {
                     .replace(".Designator", &comp.designator)
                     .replace(".Comment", &comp.value);
             }
+        }
+        let no_path = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+        for t in &mut self.board.texts {
+            if !t.text.text.contains('.') {
+                continue;
+            }
+            let layer_name = self
+                .board
+                .layers
+                .iter()
+                .find(|l| l.layer == t.layer)
+                .map(|l| l.name.as_str())
+                .filter(|n| !n.is_empty());
+            let mut text = std::mem::take(&mut t.text.text);
+            if let Some(name) = layer_name {
+                text = special_string(&text, ".Layer_Name", name);
+            }
+            text = special_string(&text, ".Pcb_File_Name_No_Path", no_path);
+            text = special_string(&text, ".Pcb_File_Name", file_name);
+            t.text.text = text;
         }
     }
 

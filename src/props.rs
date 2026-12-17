@@ -72,9 +72,14 @@ impl Props {
             .or_else(|| v.parse::<f64>().ok().map(|f| f.round() as i64))
     }
 
-    /// A float, accepting Delphi's ` 3.15000000000000E+0002` spelling.
+    /// A float, accepting Delphi's ` 3.15000000000000E+0002` spelling. `NaN` and infinities
+    /// are rejected (`None`).
     pub fn float(&self, key: &str) -> Option<f64> {
-        self.get(key)?.trim().parse().ok()
+        self.get(key)?
+            .trim()
+            .parse()
+            .ok()
+            .filter(|v: &f64| v.is_finite())
     }
 
     /// A length such as `12.5mil`, `0.3mm` or a bare number of mils.
@@ -112,6 +117,10 @@ pub fn snap_nm(nm: f64) -> Coord {
 }
 
 fn parse_length_nm(v: &str) -> Option<f64> {
+    parse_length_any(v).filter(|nm| nm.is_finite())
+}
+
+fn parse_length_any(v: &str) -> Option<f64> {
     const NM_PER_MIL: f64 = 25_400.0;
     let v = v.trim();
     for (unit, nm) in [
