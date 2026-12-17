@@ -257,6 +257,66 @@ fn net_label_reach_follows_ports_and_the_explicit_scope() {
 }
 
 #[test]
+fn global_scope_promotes_only_names_that_join_something() {
+    // AS2 / R17 (KiCad's ApplyNetIdentifierScope): under the global scope a net label becomes
+    // global only when its name is on more than one sheet or names a power port.
+    let a = schdoc(
+        &[
+            PAPER,
+            "|RECORD=25|TEXT=SHARED|LOCATION.X=100|LOCATION.Y=100",
+            "|RECORD=25|TEXT=ONLY_A|LOCATION.X=100|LOCATION.Y=200",
+            "|RECORD=25|TEXT=VCC|LOCATION.X=100|LOCATION.Y=300",
+            "|RECORD=25|TEXT={BUS}|LOCATION.X=100|LOCATION.Y=400",
+        ],
+        &[],
+    );
+    let b = schdoc(
+        &[
+            PAPER,
+            "|RECORD=25|TEXT=SHARED|LOCATION.X=100|LOCATION.Y=100",
+            "|RECORD=25|TEXT={BUS}|LOCATION.X=100|LOCATION.Y=400",
+            "|RECORD=17|TEXT=VCC|LOCATION.X=300|LOCATION.Y=300",
+        ],
+        &[],
+    );
+    let d = project(
+        &manifest("HierarchyMode=3", &["A.SchDoc", "B.SchDoc"]),
+        &[("A.SchDoc", a), ("B.SchDoc", b)],
+    );
+    let sch = d.schematic.unwrap();
+    assert_eq!(
+        sch.sheets.iter().flat_map(label_kinds).collect::<Vec<_>>(),
+        kinds(&[
+            ("SHARED", LabelKind::Global),
+            ("ONLY_A", LabelKind::Local),
+            ("VCC", LabelKind::Global),
+            ("{BUS}", LabelKind::Local),
+            ("SHARED", LabelKind::Global),
+            ("{BUS}", LabelKind::Local),
+            ("VCC", LabelKind::Power),
+        ])
+    );
+}
+
+#[test]
+fn strict_hierarchy_keeps_power_ports_on_their_sheet() {
+    // AS2 / R17 (Altium project options: "power ports are kept local to each sheet").
+    let a = schdoc(
+        &[PAPER, "|RECORD=17|TEXT=VCC|LOCATION.X=300|LOCATION.Y=300"],
+        &[],
+    );
+    let d = project(
+        &manifest("HierarchyMode=4", &["A.SchDoc"]),
+        &[("A.SchDoc", a)],
+    );
+    let sch = d.schematic.unwrap();
+    assert_eq!(
+        label_kinds(&sch.sheets[0]),
+        kinds(&[("VCC", LabelKind::Local)])
+    );
+}
+
+#[test]
 fn components_of_a_sheet_placed_three_times_get_channel_designators() {
     let docs = [("Top.SchDoc", channel_top()), ("Channel.SchDoc", channel())];
     let d = project(
