@@ -98,6 +98,7 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let read = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
     r.wide_strings = wide_string_table(&read("WideStrings6"));
     r.expansions = expansions(&read("ExtendedPrimitiveInformation"));
+    r.via_mask_from_hole = via_mask_from_hole(&read("Rules6"));
     for (i, p) in records(&read("Models")).into_iter().enumerate() {
         let compressed = cf.stream(&format!("/Models/{i}"));
         r.models
@@ -367,6 +368,36 @@ fn expansions(data: &[u8]) -> HashMap<(u8, usize), Expansion> {
     out
 }
 
+/// Whether the solder mask expansion rule that applies to vias measures from the hole edge
+/// (`SOLDERMASKFROMHOLE=TRUE`). `Rules6` records are a `u16` kind and a `u32`-sized property
+/// text. Of the enabled `SolderMaskExpansion` rules whose first scope is `All` or `IsVia`, the
+/// one with the lowest `PRIORITY` number wins, as in Altium; rules with other scopes are not
+/// evaluated.
+fn via_mask_from_hole(data: &[u8]) -> bool {
+    let mut c = Cursor::new(data);
+    let mut best: Option<(i64, bool)> = None;
+    while c.remaining() >= 6 {
+        c.skip(2);
+        let p = Props::parse(c.block());
+        let scope = p.str("SCOPE1EXPRESSION").trim();
+        if !p
+            .str("RULEKIND")
+            .trim()
+            .eq_ignore_ascii_case("SolderMaskExpansion")
+            || p.get("ENABLED")
+                .is_some_and(|e| !e.trim().eq_ignore_ascii_case("TRUE"))
+            || !(scope.eq_ignore_ascii_case("All") || scope.eq_ignore_ascii_case("IsVia"))
+        {
+            continue;
+        }
+        let priority = p.int("PRIORITY").unwrap_or(i64::MAX);
+        if best.is_none_or(|(b, _)| priority < b) {
+            best = Some((priority, p.bool("SOLDERMASKFROMHOLE")));
+        }
+    }
+    best.is_some_and(|(_, from_hole)| from_hole)
+}
+
 /// The id linking a placed part to its schematic symbol: the last segment of `SOURCEUNIQUEID`
 /// (`\SHEET\SYMBOL` paths name the symbol last), else the part's own `UNIQUEID`.
 fn component_uid(p: &Props) -> Option<String> {
@@ -443,6 +474,8 @@ struct PcbReader<'d> {
     source_stack: Vec<stack_regions::Row>,
     default_mask: Option<Coord>,
     default_paste: Option<Coord>,
+    /// Whether the board's via solder mask rule measures the expansion from the hole edge.
+    via_mask_from_hole: bool,
     legacy_copper: HashMap<u8, Layer>,
     mech: HashMap<u8, Layer>,
     wide_strings: HashMap<u32, String>,
@@ -495,6 +528,7 @@ impl<'d> PcbReader<'d> {
             ]
             .iter()
             .find_map(|key| p.length(key)),
+            via_mask_from_hole: false,
             legacy_copper: HashMap::new(),
             mech: HashMap::new(),
             wide_strings: HashMap::new(),
@@ -921,6 +955,15 @@ impl<'d> PcbReader<'d> {
         });
     }
 
+    /// Altium's pad-stack index of a signal mid layer (N for Mid-Layer N, legacy byte N + 1);
+    /// `None` for an internal plane or a layer that is no mid layer.
+    fn mid_layer_index(&self, layer: Layer) -> Option<usize> {
+        self.legacy_copper
+            .iter()
+            .find(|&(&b, &l)| l == layer && (2..=31).contains(&b))
+            .map(|(&b, _)| usize::from(b - 1))
+    }
+
     /// Reads the 9-byte primitive head at the cursor.
     fn head(&self, c: &mut Cursor<'_>, fixed: Option<ComponentId>) -> Head {
         let (layer, flags1, flags2) = (c.u8(), c.u8(), c.u8());
@@ -1212,23 +1255,25 @@ impl<'d> PcbReader<'d> {
             (Some(from), Some(to)) => LayerSpan { from, to },
             _ => LayerSpan::THROUGH,
         };
-        let tented = via_tenting(b, flags1, drill, diameter);
-        let mask = tented.map(|t| {
-            if t {
-                ViaMask::Covered
-            } else {
-                ViaMask::Open { diameter }
-            }
-        });
-        self.board.vias.push(Via {
+        let layers: Vec<(Layer, Option<usize>)> = self
+            .board
+            .copper_layers()
+            .into_iter()
+            .map(|layer| (layer, self.mid_layer_index(layer)))
+            .collect();
+        let mut via = Via {
             position,
             diameter,
             drill,
             span,
             net,
-            mask,
-            layer_diameters: Vec::new(),
-        });
+            mask: [ViaMask::Covered; 2],
+            layer_diameters: via_layer_diameters(b, diameter, span, &layers),
+        };
+        let land = |layer| via.diameter_on(layer).unwrap_or(diameter);
+        let lands = [land(Layer::TOP_COPPER), land(Layer::BOTTOM_COPPER)];
+        via.mask = via_mask(b, flags1, drill, lands, self.via_mask_from_hole);
+        self.board.vias.push(via);
     }
 
     fn pad(&mut self, blocks: &[&[u8]], fixed: Option<ComponentId>) {
@@ -1389,11 +1434,7 @@ impl<'d> PcbReader<'d> {
                 } else if mode == 1 {
                     Some(1)
                 } else {
-                    // Mid-Layer N is legacy byte N + 1.
-                    self.legacy_copper
-                        .iter()
-                        .find(|&(&b, &l)| l == layer && (2..=31).contains(&b))
-                        .map(|(&b, _)| usize::from(b - 1))
+                    self.mid_layer_index(layer)
                 };
                 let mut copper = face(index);
                 if copper != base {
@@ -2009,26 +2050,58 @@ fn text_frame(b: &[u8], inverted: bool, margin: Coord) -> Option<ecad_model::boa
     })
 }
 
-/// Whether each side of a via is covered by solder mask.
+/// The solder mask over each side of a via: covered, or open with the exact opening diameter.
 ///
-/// A side is tented when its tent flag (`0x20` top, `0x40` bottom) is set, or when the via has a
-/// manual mask expansion measured from the hole edge (byte 66 bit `0x02`, byte 67 bit `0x01`)
-/// whose opening, `drill + 2 · expansion`, does not exceed the land: the mask then covers the
-/// land (the model cannot express the smaller opening over the hole). The front expansion is the
-/// `i32` at 54; records of 246 bytes or more carry a back expansion at 242 unless byte 241 links
-/// it to the front. Expansions from the hole edge are only honoured when set manually: other
-/// records carry that byte with stale values.
-fn via_tenting(b: &[u8], flags1: u8, drill: Coord, diameter: Coord) -> [bool; 2] {
+/// The record (KiCad's `AVIA6` layout) holds the tenting flags (`flags1` 0x20 top, 0x40 bottom),
+/// the front expansion (i32 at 54), a manual flag (byte 66 & 2), "expansion from the hole edge"
+/// (byte 67 & 1) and, when it is at least 246 bytes long, a back expansion (i32 at 242) unless
+/// linked to the front (byte 241 & 1). The opening is the hole (from the hole edge) or the land
+/// of that side, plus twice the expansion. A manual expansion is the via's own; otherwise the
+/// record holds the value the board's rule gave it, and the hole-edge byte can be stale, so the
+/// board's via mask rule (`rule_from_hole`) decides where the expansion is measured from. A
+/// side is covered when its flag is set or when the opening is no wider than the hole: nothing
+/// of the land shows. Short records carry only the flags; their opening is the land.
+fn via_mask(
+    b: &[u8],
+    flags1: u8,
+    drill: Coord,
+    lands: [Coord; 2],
+    rule_from_hole: bool,
+) -> [ViaMask; 2] {
     let flags = [flags1 & 0x20 != 0, flags1 & 0x40 != 0];
+    let open = |side: usize, from_hole: bool, expansion: Coord| {
+        if flags[side] {
+            return ViaMask::Covered;
+        }
+        let base = if from_hole { drill } else { lands[side] };
+        let opening = base.saturating_add(expansion.saturating_mul(2));
+        if opening <= drill {
+            ViaMask::Covered
+        } else {
+            ViaMask::Open { diameter: opening }
+        }
+    };
     if b.len() <= 74 {
-        return flags;
+        return [0, 1].map(|side| {
+            if flags[side] {
+                ViaMask::Covered
+            } else {
+                ViaMask::Open {
+                    diameter: lands[side],
+                }
+            }
+        });
     }
     let mut c = Cursor::new(b);
     c.seek(54);
     let front = units(i64::from(c.i32()));
     c.seek(66);
     let manual = c.u8() & 0x02 != 0;
-    let from_hole = c.u8() & 0x01 != 0;
+    let from_hole = if manual {
+        c.u8() & 0x01 != 0
+    } else {
+        rule_from_hole
+    };
     let back = if b.len() >= 246 {
         c.seek(241);
         let linked = c.u8() & 0x01 != 0;
@@ -2037,10 +2110,50 @@ fn via_tenting(b: &[u8], flags1: u8, drill: Coord, diameter: Coord) -> [bool; 2]
     } else {
         front
     };
-    let covered = |expansion: Coord| {
-        manual && from_hole && drill.saturating_add(expansion.saturating_mul(2)) <= diameter
-    };
-    [flags[0] || covered(front), flags[1] || covered(back)]
+    [open(0, from_hole, front), open(1, from_hole, back)]
+}
+
+/// The land diameter of a via on each copper layer that differs from its nominal `diameter`
+/// (records over 74 bytes: pad mode at 74, 32 diameters from 75 indexed like pad stacks: 0 top,
+/// N for Mid-Layer N, 31 bottom). Mode 1 (top, middle, bottom) uses entry 1 for every inner
+/// layer; internal planes have no entry and keep the nominal land, as in KiCad's importer.
+fn via_layer_diameters(
+    b: &[u8],
+    diameter: Coord,
+    span: LayerSpan,
+    layers: &[(Layer, Option<usize>)],
+) -> Vec<(Layer, Coord)> {
+    if b.len() < 75 + 32 * 4 {
+        return Vec::new();
+    }
+    let mut c = Cursor::new(b);
+    c.seek(74);
+    let mode = c.u8();
+    if mode == 0 {
+        return Vec::new();
+    }
+    let by_index: Vec<Coord> = (0..32).map(|_| units(i64::from(c.i32()))).collect();
+    let mut out = Vec::new();
+    for &(layer, mid) in layers {
+        if !span.contains(layer) {
+            continue;
+        }
+        let index = if layer == Layer::TOP_COPPER {
+            Some(0)
+        } else if layer == Layer::BOTTOM_COPPER {
+            Some(31)
+        } else if mode == 1 {
+            Some(1)
+        } else {
+            mid
+        };
+        if let Some(d) = index.map(|i| by_index[i])
+            && d != diameter
+        {
+            out.push((layer, d));
+        }
+    }
+    out
 }
 
 /// The rotation of an embedded model body in its component's frame (CONTRACT D1), and its
