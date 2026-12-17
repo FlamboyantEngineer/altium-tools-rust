@@ -81,7 +81,9 @@ impl<'a> Compound<'a> {
         };
         // The FAT's sectors are listed in the header (109 ids) and then in a chain of DIFAT
         // sectors, each ending with the id of the next.
-        let fat_sectors = u32_at(data, 0x2C) as usize;
+        // A file cannot hold more FAT sectors than sectors; the count comes from the file and must
+        // not size an allocation unchecked.
+        let fat_sectors = (u32_at(data, 0x2C) as usize).min(data.len() / sector_size);
         let mut fat_ids: Vec<u32> = (0..109).map(|i| u32_at(data, 0x4C + 4 * i)).collect();
         let mut difat = u32_at(data, 0x44);
         let per_difat = sector_size / 4 - 1;
@@ -180,8 +182,8 @@ impl<'a> Compound<'a> {
 
     /// Reads a chain of 64-byte mini sectors from the mini stream.
     fn mini_chain(&self, mut id: u32, size: u64) -> io::Result<Vec<u8>> {
-        let size = size as usize;
-        let mut out = Vec::with_capacity(size);
+        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        let mut out = Vec::with_capacity(size.min(self.mini_stream.len()));
         let mut steps = 0;
         while id != END && id <= MAX_SECTOR && out.len() < size {
             let start = id as usize * 64;
@@ -274,6 +276,28 @@ mod tests {
     fn refuses_other_bytes() {
         assert!(Compound::open(b"PK\x03\x04 not a compound file").is_err());
         assert!(Compound::open(&[0u8; 1024]).is_err());
+    }
+
+    /// Header fields that size allocations come from the file; corrupt values must give an error
+    /// or a parse, never an allocation failure (which aborts the process).
+    #[test]
+    fn corrupt_header_counts_do_not_abort() {
+        let original = std::fs::read("tests/samples/simple.PcbDoc").unwrap();
+        for (at, value) in [
+            (0x2C, 0xFFFF_FFF0_u32),
+            (0x2C, 0x3200_0000),
+            (0x38, 0xFFFF_FFFF),
+            (0x38, 0),
+        ] {
+            let mut bytes = original.clone();
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            if let Ok(c) = Compound::open(&bytes) {
+                let _ = c.stream("/Board6/Data");
+            }
+        }
+        // Huge stream sizes in directory entries are bounded by the data actually present.
+        let c = Compound::open(&original).unwrap();
+        let _ = c.mini_chain(0, u64::MAX);
     }
 
     #[test]

@@ -51,6 +51,16 @@ impl Props {
         self.get(key).unwrap_or("")
     }
 
+    /// Number of keys.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Whether the record has no keys.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     /// Whether `key` is set.
     pub fn has(&self, key: &str) -> bool {
         self.map.contains_key(key)
@@ -72,9 +82,14 @@ impl Props {
             .or_else(|| v.parse::<f64>().ok().map(|f| f.round() as i64))
     }
 
-    /// A float, accepting Delphi's ` 3.15000000000000E+0002` spelling.
+    /// A float, accepting Delphi's ` 3.15000000000000E+0002` spelling. `NaN` and infinities
+    /// are rejected (`None`).
     pub fn float(&self, key: &str) -> Option<f64> {
-        self.get(key)?.trim().parse().ok()
+        self.get(key)?
+            .trim()
+            .parse()
+            .ok()
+            .filter(|v: &f64| v.is_finite())
     }
 
     /// A length such as `12.5mil`, `0.3mm` or a bare number of mils.
@@ -112,6 +127,10 @@ pub fn snap_nm(nm: f64) -> Coord {
 }
 
 fn parse_length_nm(v: &str) -> Option<f64> {
+    parse_length_any(v).filter(|nm| nm.is_finite())
+}
+
+fn parse_length_any(v: &str) -> Option<f64> {
     const NM_PER_MIL: f64 = 25_400.0;
     let v = v.trim();
     for (unit, nm) in [
@@ -166,17 +185,26 @@ pub fn windows_1252(b: &[u8]) -> String {
 
 /// Splits a stream of `u32` length-prefixed property records.
 pub fn records(data: &[u8]) -> Vec<Props> {
-    let mut out = Vec::new();
+    raw_records(data)
+        .map(|(_, body)| Props::parse(body))
+        .collect()
+}
+
+/// Splits a stream of records, each behind a `u32` whose low 24 bits are its length and whose
+/// high byte is its kind (0 for text properties; schematic libraries use 1 for binary pins).
+/// A record that runs past the end is cut there.
+pub(crate) fn raw_records(data: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
     let mut i = 0;
-    while i + 4 <= data.len() {
-        let len = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize
-            & 0x00FF_FFFF;
-        i += 4;
-        let end = (i + len).min(data.len());
-        out.push(Props::parse(&data[i..end]));
+    std::iter::from_fn(move || {
+        let head = data.get(i..i + 4)?;
+        let head = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let start = i + 4;
+        let end = start
+            .saturating_add((head & 0x00FF_FFFF) as usize)
+            .min(data.len());
         i = end;
-    }
-    out
+        Some((head >> 24, &data[start..end]))
+    })
 }
 
 #[cfg(test)]

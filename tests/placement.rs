@@ -100,14 +100,14 @@ fn each_face_turns_around_the_same_hole() {
         hole + Point::new(2 * MIL, 8 * MIL)
     );
     assert_eq!(pad.shape, PadShape::Rect);
+    // Mid-Layer 1 is the record's middle face; the first inner row is Mid-Layer 2 (AP12).
     assert_eq!(
         pad.copper_on(Layer::Copper(1)).unwrap().size,
-        Size::new(30 * MIL, 30 * MIL)
+        Size::new(32 * MIL, 22 * MIL)
     );
-    // An unpopulated full-stack row inherits the middle face.
     assert_eq!(
         pad.copper_on(Layer::Copper(2)).unwrap().size,
-        Size::new(32 * MIL, 22 * MIL)
+        Size::new(30 * MIL, 30 * MIL)
     );
     assert_eq!(
         pad.copper_on(Layer::BOTTOM_COPPER).unwrap().shape,
@@ -212,9 +212,14 @@ fn internal_plane_uses_its_saved_layer_group_even_when_renamed() {
     assert_eq!(b.stackup[2].layer, Some(Layer::Copper(2)));
     assert_eq!(b.layers[1].name, "PLANE1");
     assert_eq!(b.layers[2].name, "Return");
+    // Mid-Layer 1 uses the record's middle face (AP12); the plane has no row of its own.
     assert_eq!(
         b.pads[0].copper_on(Layer::Copper(1)).unwrap().size,
-        Size::new(30 * MIL, 30 * MIL)
+        Size::new(32 * MIL, 22 * MIL)
+    );
+    assert_eq!(
+        b.pads[0].copper_on(Layer::Copper(2)).unwrap().size,
+        Size::new(32 * MIL, 22 * MIL)
     );
     assert_eq!(read_board(&[]).negative_planes, Vec::<Layer>::new());
 }
@@ -497,4 +502,166 @@ fn display_overrides_are_distinct_from_coating_and_copper_materials() {
     assert_eq!(color(Layer::Courtyard(Side::Top)), Color::rgb(255, 0, 0));
     assert_eq!(board.mask_color, Some(Color::rgb(12, 10, 8)));
     assert_eq!(board.stackup[1].color, Some(Color::rgb(0, 0, 0)));
+}
+
+/// Embedded STEP bodies for components given as `(component props, body props)`.
+fn step_bodies(parts: &[(&str, &str)]) -> ecad_model::board::Board {
+    let mut components = Vec::new();
+    let mut bodies = Vec::new();
+    for (index, (component, body)) in parts.iter().enumerate() {
+        block(&mut components, component.as_bytes());
+        let mut record = vec![0; 18];
+        record[7..9].copy_from_slice(&u16::try_from(index).unwrap().to_le_bytes());
+        block(
+            &mut record,
+            format!("|MODEL.MODELTYPE=1|MODEL.NAME=a.step|{body}\0").as_bytes(),
+        );
+        bodies.push(12);
+        block(&mut bodies, &record);
+    }
+    read_board(&[("Components6", &components), ("ComponentBodies6", &bodies)])
+}
+
+#[test]
+fn bottom_model_rotation_does_not_depend_on_the_component_angle() {
+    // AP5 / S3-1 / CONTRACT D1: Altium stores ROTZ = −R for bottom bodies (absolute angles), so
+    // the model's rotation inside the flipped frame Rz(R)·Rx(180°) is the same for every R.
+    let parts: Vec<(String, String)> = [0.0_f64, 45.0, 90.0, 180.0, 270.0]
+        .iter()
+        .map(|r| {
+            (
+                format!("|X=100mil|Y=100mil|ROTATION={r}|LAYER=BOTTOM|"),
+                format!(
+                    "|MODEL.3D.ROTX=90|MODEL.3D.ROTZ={}|MODEL.2D.ROTATION=0|BODYPROJECTION=1|",
+                    (360.0 - r) % 360.0
+                ),
+            )
+        })
+        .chain([(
+            "|X=0mil|Y=0mil|ROTATION=30|LAYER=TOP|".to_owned(),
+            "|MODEL.3D.ROTX=90|MODEL.3D.ROTZ=30|MODEL.2D.ROTATION=0|BODYPROJECTION=0|".to_owned(),
+        )])
+        .collect();
+    let refs: Vec<_> = parts
+        .iter()
+        .map(|(c, b)| (c.as_str(), b.as_str()))
+        .collect();
+    let board = step_bodies(&refs);
+    for component in &board.components {
+        let r = component.models[0].rotation;
+        assert!((r[0] - 90.0).abs() < 1e-9 && r[1].abs() < 1e-9, "{r:?}");
+        assert!(
+            r[2].abs() < 1e-9 || (r[2] - 360.0).abs() < 1e-9,
+            "{r:?} at {}",
+            component.rotation
+        );
+    }
+}
+
+#[test]
+fn bottom_model_offsets_use_the_flipped_frame() {
+    // CONTRACT D1: on the bottom, local Y is negated (flip about the footprint's own X axis).
+    let board = step_bodies(&[
+        (
+            "|X=110mil|Y=120mil|ROTATION=90|LAYER=BOTTOM|",
+            "|MODEL.2D.X=110mil|MODEL.2D.Y=130mil|MODEL.3D.ROTZ=270|MODEL.2D.ROTATION=0|BODYPROJECTION=1|",
+        ),
+        (
+            "|X=110mil|Y=120mil|ROTATION=90|LAYER=TOP|",
+            "|MODEL.2D.X=110mil|MODEL.2D.Y=130mil|MODEL.3D.ROTZ=90|MODEL.2D.ROTATION=0|",
+        ),
+    ]);
+    let bottom = &board.components[0];
+    let top = &board.components[1];
+    // The body is 10 mil "north" of the part, which is turned by 90°.
+    assert_eq!(
+        (top.models[0].offset.x, top.models[0].offset.y),
+        (10 * MIL, 0)
+    );
+    assert_eq!(
+        (bottom.models[0].offset.x, bottom.models[0].offset.y),
+        (10 * MIL, 0)
+    );
+    let local = Point::new(bottom.models[0].offset.x, bottom.models[0].offset.y);
+    assert_eq!(
+        bottom.local_to_board(local),
+        bottom.position + Point::new(0, 10 * MIL)
+    );
+}
+
+#[test]
+fn a_body_projected_on_the_other_side_hangs_through_the_board() {
+    let board = step_bodies(&[(
+        "|X=0mil|Y=0mil|ROTATION=0|LAYER=TOP|",
+        "|MODEL.3D.DZ=10mil|MODEL.3D.ROTZ=0|MODEL.2D.ROTATION=0|BODYPROJECTION=1|",
+    )]);
+    let model = &board.components[0].models[0];
+    assert_eq!(model.offset.z, -(board.thickness + 10 * MIL));
+    assert!(
+        (model.rotation[0] - 180.0).abs() < 1e-9,
+        "{:?}",
+        model.rotation
+    );
+}
+
+#[test]
+fn pads_on_non_copper_layers_become_filled_artwork() {
+    // AP6: Altium allows pads on any layer; off copper they are plain filled shapes.
+    use ecad_model::layer::Side;
+    let pads = [stack(33, 0), stack(35, 0), stack(10, 0), stack(1, 0)].concat();
+    let board = read_board(&[("Pads6", &pads)]);
+    assert_eq!(board.pads.len(), 1, "only the top-copper pad stays a pad");
+    assert_eq!(board.pads[0].copper.from, Layer::TOP_COPPER);
+    let layers: Vec<_> = board.graphics.iter().map(|g| (g.layer, g.filled)).collect();
+    assert_eq!(
+        layers,
+        [
+            (Layer::Silkscreen(Side::Top), true),
+            (Layer::SolderPaste(Side::Top), true)
+        ]
+    );
+    // 40 × 20 mil rectangle turned by 90°, centred on the copper centre.
+    let bb = board.graphics[0].shape.bbox();
+    assert_eq!((bb.width(), bb.height()), (20 * MIL, 40 * MIL));
+    assert_eq!(bb.center(), board.pads[0].position);
+}
+
+#[test]
+fn full_stack_rows_follow_altium_mid_layer_numbers_not_stack_positions() {
+    // AP12: Top, Mid 1, Plane 1, Mid 2, Mid 3, Bottom. Inner rows are Mid-Layers 2..30 and the
+    // 32-entry arrays are indexed by Altium layer number; planes have no entry.
+    let mut pad = stack(74, 2);
+    {
+        // Pad record type, four short blocks (6 + 4 + 4 + 4 bytes), main block of 4 + 110.
+        let extra = &mut pad[1 + 6 + 4 + 4 + 4 + 4 + 110 + 4..];
+        for (row, (x, y)) in [(0_usize, (30_i32, 30_i32)), (1, (26, 24))] {
+            extra[row * 4..row * 4 + 4].copy_from_slice(&(x * 10_000).to_le_bytes());
+            extra[116 + row * 4..120 + row * 4].copy_from_slice(&(y * 10_000).to_le_bytes());
+        }
+        // Mid 3 copper sits 5 mil along the pad's X axis from the hole.
+        extra[275 + 3 * 4..279 + 3 * 4].copy_from_slice(&50_000_i32.to_le_bytes());
+    }
+    let props = concat!(
+        "|V9_STACK_LAYER0_LAYERID=16777217|V9_STACK_LAYER1_LAYERID=16777218",
+        "|V9_STACK_LAYER2_LAYERID=16842753|V9_STACK_LAYER3_LAYERID=16777219",
+        "|V9_STACK_LAYER4_LAYERID=16777220|V9_STACK_LAYER5_LAYERID=16842751|",
+    );
+    let b = read_stack(&[("Pads6", &pad)], props.as_bytes());
+    assert_eq!(b.negative_planes, [Layer::Copper(2)]);
+    let p = &b.pads[0];
+    let size = |layer| p.copper_on(layer).unwrap().size;
+    assert_eq!(size(Layer::Copper(1)), Size::new(32 * MIL, 22 * MIL));
+    assert_eq!(size(Layer::Copper(2)), Size::new(32 * MIL, 22 * MIL));
+    assert_eq!(size(Layer::Copper(3)), Size::new(30 * MIL, 30 * MIL));
+    assert_eq!(size(Layer::Copper(4)), Size::new(26 * MIL, 24 * MIL));
+    // This stack has no origin, so the hole stays at its file position.
+    let hole = Point::new(110 * MIL, 220 * MIL);
+    let center = |layer| {
+        let offset = p.copper_on(layer).unwrap().offset;
+        p.position + offset.rotated(Point::ZERO, p.rotation)
+    };
+    // Pad turned by 90°: the 5 mil X offset of Mid 3 points along board Y.
+    assert_eq!(center(Layer::Copper(4)), hole + Point::new(0, 5 * MIL));
+    assert_eq!(center(Layer::Copper(3)), hole);
+    assert_eq!(center(Layer::Copper(2)), hole);
 }

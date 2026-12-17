@@ -3,18 +3,63 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ecad_model::schematic::Schematic;
+use ecad_model::schematic::{LabelKind, Schematic};
 use ecad_model::{Design, Diagnostic, SourceFormat, Variant};
 
 use crate::Error;
 
-/// A parsed `.PrjPcb`: its documents and variants.
+/// A parsed `.PrjPcb`: its documents, variants and the design options the readers use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectFile {
     /// Document paths as written (relative to the project, backslashes kept).
     pub documents: Vec<String>,
     /// Assembly variants.
     pub variants: Vec<Variant>,
+    /// `[Design] HierarchyMode`: how far net labels and ports reach.
+    pub net_scope: NetScope,
+    /// `[Design] ChannelDesignatorFormatString`: how components of a sheet placed more than
+    /// once are named per channel, such as `$Component_$RoomName`.
+    pub channel_designator_format: Option<String>,
+    /// `[Design] ChannelRoomLevelSeperator` (sic): joins room names of nested channels.
+    pub channel_room_separator: Option<String>,
+    /// Project parameters (`[ParameterN]` `Name` and `Value`), by name as written.
+    pub parameters: BTreeMap<String, String>,
+    /// Variant entries that fit an alternate part, as (variant name, designator). The model's
+    /// [`Variant`] cannot express them; the project reader reports them.
+    pub alternate_parts: Vec<(String, String)>,
+}
+
+/// Altium's net identifier scope (`[Design] HierarchyMode`).
+///
+/// The values are Altium's: 0 automatic, 1 flat, 2 hierarchical, 3 global and 4 strict
+/// hierarchical; anything else reads as automatic, Altium's default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetScope {
+    /// Hierarchical when the design has sheet entries, else flat when it has ports, else
+    /// global.
+    #[default]
+    Automatic,
+    /// Ports join across all sheets; net labels stay on their sheet.
+    Flat,
+    /// Ports connect to the sheet entry of the same name in the parent sheet; net labels stay
+    /// on their sheet.
+    Hierarchical,
+    /// Net labels and ports join across all sheets.
+    Global,
+    /// Like hierarchical, and power ports stay on their sheet too.
+    StrictHierarchical,
+}
+
+impl NetScope {
+    fn from_mode(mode: Option<i64>) -> Self {
+        match mode {
+            Some(1) => Self::Flat,
+            Some(2) => Self::Hierarchical,
+            Some(3) => Self::Global,
+            Some(4) => Self::StrictHierarchical,
+            _ => Self::Automatic,
+        }
+    }
 }
 
 /// Parses the text of a `.PrjPcb` file.
@@ -31,7 +76,19 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
     let mut out = ProjectFile::default();
     for (name, keys) in &sections {
         let upper = name.to_ascii_uppercase();
-        if ["DOCUMENT", "DEVICESHEET"].iter().any(|prefix| {
+        if upper == "DESIGN" {
+            out.net_scope = NetScope::from_mode(
+                keys.get("HIERARCHYMODE")
+                    .and_then(|v| v.trim().parse().ok()),
+            );
+            let text = |key: &str| {
+                keys.get(key)
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            };
+            out.channel_designator_format = text("CHANNELDESIGNATORFORMATSTRING");
+            out.channel_room_separator = text("CHANNELROOMLEVELSEPERATOR");
+        } else if ["DOCUMENT", "DEVICESHEET"].iter().any(|prefix| {
             upper
                 .strip_prefix(prefix)
                 .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
@@ -47,6 +104,13 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
             {
                 out.documents.push(path.to_owned());
             }
+        } else if numbered(&upper, "PARAMETER").is_some() {
+            if let Some(name) = keys.get("NAME").map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                out.parameters.insert(
+                    name.to_owned(),
+                    keys.get("VALUE").cloned().unwrap_or_default(),
+                );
+            }
         } else if upper.starts_with("PROJECTVARIANT") {
             let mut v = Variant {
                 name: keys
@@ -55,21 +119,37 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                     .unwrap_or_else(|| name.clone()),
                 ..Variant::default()
             };
+            // Parameter variations name their part in a separate `ParamDesignatorN` key in
+            // the files Altium writes; an inline `Designator=` is accepted too.
+            let mut params: BTreeMap<&str, (BTreeMap<String, String>, Option<String>)> =
+                BTreeMap::new();
             for (k, val) in keys {
-                let fields = pipe_fields(val);
-                let des = fields.get("DESIGNATOR").cloned().unwrap_or_default();
+                if numbered(k, "VARIATION").is_some() {
+                    let variation = parse_variation(val);
+                    if variation.designator.is_empty() {
+                        continue;
+                    }
+                    if variation.kind == 1 {
+                        v.not_fitted.insert(variation.designator);
+                    } else if variation.alternate {
+                        out.alternate_parts
+                            .push((v.name.clone(), variation.designator));
+                    }
+                } else if let Some(n) = numbered(k, "PARAMVARIATION") {
+                    params.entry(n).or_default().0 = pipe_fields(val);
+                } else if let Some(n) = numbered(k, "PARAMDESIGNATOR") {
+                    params.entry(n).or_default().1 = Some(val.trim().to_owned());
+                }
+            }
+            for (fields, designator) in params.into_values() {
+                let des = designator
+                    .or_else(|| fields.get("DESIGNATOR").cloned())
+                    .unwrap_or_default();
                 if des.is_empty() {
                     continue;
                 }
-                if k.starts_with("VARIATION") && !k.ends_with("COUNT") {
-                    // Kind 1 leaves the part off the board; other kinds swap the part.
-                    if fields.get("KIND").map(String::as_str) == Some("1") {
-                        v.not_fitted.insert(des);
-                    }
-                } else if k.starts_with("PARAMVARIATION")
-                    && !k.ends_with("COUNT")
-                    && let (Some(param), Some(value)) =
-                        (fields.get("PARAMETERNAME"), fields.get("VARIANTVALUE"))
+                if let (Some(param), Some(value)) =
+                    (fields.get("PARAMETERNAME"), fields.get("VARIANTVALUE"))
                 {
                     v.overrides
                         .entry(des)
@@ -82,7 +162,6 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
     }
     out
 }
-
 /// Reads a project manifest in UTF-16 (with byte order mark), UTF-8 or Windows-1252.
 pub fn parse_prjpcb_bytes(bytes: &[u8]) -> ProjectFile {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
@@ -163,9 +242,49 @@ pub(super) fn sheet_target<'a>(
     }
     let mut options = files
         .iter()
-        .filter(|d| base_name(d).eq_ignore_ascii_case(base));
+        .filter(|d| file_part(d).eq_ignore_ascii_case(base));
     let only = options.next()?;
     options.next().is_none().then_some(only.as_str())
+}
+
+/// The number after `prefix` in `key`, when the rest is all digits.
+fn numbered<'k>(key: &'k str, prefix: &str) -> Option<&'k str> {
+    key.strip_prefix(prefix)
+        .filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// One `VariationN` entry of a project variant.
+struct Variation {
+    designator: String,
+    /// 1 = not fitted; 0 (and 2 in some files) = fitted, possibly as an alternate part.
+    kind: i64,
+    /// Whether the entry swaps in an alternate part (any value from `AlternatePart` on).
+    alternate: bool,
+}
+
+/// Parses `Designator=C2|UniqueId=..|Kind=0|AlternatePart=X|Comment=..`: every field from
+/// `AlternatePart` on describes the alternate part, not the placed one.
+fn parse_variation(v: &str) -> Variation {
+    let mut out = Variation {
+        designator: String::new(),
+        kind: 0,
+        alternate: false,
+    };
+    let mut in_alternate = false;
+    for (k, val) in v.split('|').filter_map(|f| f.split_once('=')) {
+        let (k, val) = (k.trim(), val.trim());
+        if k.eq_ignore_ascii_case("ALTERNATEPART") {
+            in_alternate = true;
+            out.alternate |= !val.is_empty();
+        } else if in_alternate {
+            out.alternate |= !val.is_empty();
+        } else if k.eq_ignore_ascii_case("DESIGNATOR") {
+            out.designator = val.to_owned();
+        } else if k.eq_ignore_ascii_case("KIND") {
+            out.kind = val.parse().unwrap_or(0);
+        }
+    }
+    out
 }
 
 /// Splits `Key=Value|Key=Value` into upper-cased keys and values.
@@ -191,9 +310,36 @@ pub fn read_project(path: &Path) -> Result<Design, Error> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     Ok(read_project_with(&name, &bytes, |rel| {
-        let rel: PathBuf = rel.split('/').collect();
-        std::fs::read(dir.join(rel)).map_err(|e| e.to_string())
+        let exact: PathBuf = rel.split('/').collect();
+        std::fs::read(dir.join(exact)).or_else(|e| {
+            // Projects come from Windows, where names differ from the files in case only.
+            find_ignoring_case(&dir, rel)
+                .ok_or(e)
+                .and_then(std::fs::read)
+                .map_err(|e| e.to_string())
+        })
     }))
+}
+
+/// The file at `rel` (`/` separators) under `dir`, matching every name ASCII
+/// case-insensitively where no exact match exists.
+fn find_ignoring_case(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let mut path = dir.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        let exact = path.join(part);
+        if part == ".." || exact.exists() {
+            path = exact;
+            continue;
+        }
+        let found = std::fs::read_dir(&path).ok()?.flatten().find(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(part))
+        })?;
+        path = found.path();
+    }
+    Some(path)
 }
 
 /// Reads an Altium project from any file source, such as files held in memory on the web.
@@ -208,11 +354,39 @@ pub fn read_project_with(
 ) -> Design {
     let project = parse_prjpcb_bytes(bytes);
     let mut design = Design::new(SourceFormat::Altium, name);
-    design.variants = project.variants;
+    design.variants = project.variants.clone();
+    if !project.alternate_parts.is_empty() {
+        let list: Vec<String> = project
+            .alternate_parts
+            .iter()
+            .take(10)
+            .map(|(variant, des)| format!("{des} ({variant})"))
+            .collect();
+        design.diagnostics.push(Diagnostic::warning(
+            "altium.project.variant-alternate-part",
+            format!(
+                "{} variant entr{} fit an alternate part, which is not read: {}{}",
+                project.alternate_parts.len(),
+                if project.alternate_parts.len() == 1 {
+                    "y"
+                } else {
+                    "ies"
+                },
+                list.join(", "),
+                if project.alternate_parts.len() > 10 {
+                    ", …"
+                } else {
+                    ""
+                }
+            ),
+        ));
+    }
     let mut sheets = Vec::new();
+    let mut ports: Vec<Vec<usize>> = Vec::new();
     for doc in &project.documents {
         let lower = doc.to_ascii_lowercase();
-        let is_sch = lower.ends_with(".schdoc");
+        // Sheet templates (`.SchDot`) are schematic documents of the same format.
+        let is_sch = lower.ends_with(".schdoc") || lower.ends_with(".schdot");
         let is_pcb = lower.ends_with(".pcbdoc");
         if !is_sch && !is_pcb {
             continue;
@@ -230,14 +404,18 @@ pub fn read_project_with(
         };
         let result = if is_sch {
             crate::sch::read_project_schdoc(doc, &data, &project.documents)
+                .map(|(d, facts)| (d, Some(facts)))
         } else {
-            crate::read_pcbdoc(doc, &data)
+            crate::read_pcbdoc(doc, &data).map(|d| (d, None))
         };
         match result {
-            Ok(mut d) => {
+            Ok((mut d, facts)) => {
                 design.diagnostics.append(&mut d.diagnostics);
                 if let Some(s) = d.schematic {
-                    sheets.extend(s.sheets);
+                    for sheet in s.sheets {
+                        sheets.push(sheet);
+                        ports.push(facts.as_ref().map(|f| f.ports.clone()).unwrap_or_default());
+                    }
                 } else if let Some(b) = d.board {
                     if design.board.is_none() {
                         design.board = Some(b);
@@ -271,27 +449,257 @@ pub fn read_project_with(
         {
             let t = sheets.remove(top);
             sheets.insert(0, t);
+            let p = ports.remove(top);
+            ports.insert(0, p);
+        }
+        // Project parameters answer special strings that the sheet itself does not define.
+        for sheet in &mut sheets {
+            for (name, value) in &project.parameters {
+                if !sheet
+                    .title_block
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(name))
+                {
+                    sheet.title_block.insert(name.clone(), value.clone());
+                }
+            }
+            let file_name = sheet.file_name.clone();
+            crate::sch::canonical_title_block(&mut sheet.title_block, &file_name);
         }
         let mut schematic = Schematic {
             sheets,
             instances: Vec::new(),
         };
         schematic.build_instances();
+        let scope = apply_net_scope(&mut schematic, &ports, project.net_scope);
+        channel_designators(
+            &mut schematic,
+            project
+                .channel_designator_format
+                .as_deref()
+                .unwrap_or("$Component_$RoomName"),
+            project.channel_room_separator.as_deref().unwrap_or("_"),
+        );
+        design.diagnostics.push(Diagnostic::info(
+            "altium.project.net-scope",
+            format!(
+                "net identifier scope {:?}, used as {scope:?}",
+                project.net_scope
+            ),
+        ));
         design.schematic = Some(schematic);
     }
     design
 }
 
-fn base_name(f: &str) -> String {
-    f.rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(f)
-        .to_ascii_lowercase()
+/// Gives ports, net labels and power ports the reach the project's net identifier scope gives
+/// them, and returns the scope used (automatic resolved). `ports[i]` lists the port labels of
+/// sheet `i`.
+fn apply_net_scope(schematic: &mut Schematic, ports: &[Vec<usize>], scope: NetScope) -> NetScope {
+    let has_entries = schematic
+        .sheets
+        .iter()
+        .any(|s| s.sheet_symbols.iter().any(|x| !x.pins.is_empty()));
+    let has_ports = ports.iter().any(|p| !p.is_empty());
+    let scope = match scope {
+        NetScope::Automatic if has_entries => NetScope::Hierarchical,
+        NetScope::Automatic if has_ports => NetScope::Flat,
+        NetScope::Automatic => NetScope::Global,
+        other => other,
+    };
+    let hierarchical = matches!(scope, NetScope::Hierarchical | NetScope::StrictHierarchical);
+    // A sheet that no sheet symbol places has no parent to connect to: its ports stay global.
+    let mut placed = vec![false; schematic.sheets.len()];
+    for inst in &schematic.instances {
+        if inst.parent.is_some() {
+            placed[inst.sheet] = true;
+        }
+    }
+    for (i, sheet) in schematic.sheets.iter_mut().enumerate() {
+        if hierarchical && placed[i] {
+            for &l in ports.get(i).map_or(&[][..], Vec::as_slice) {
+                if let Some(label) = sheet.labels.get_mut(l) {
+                    label.kind = LabelKind::Hierarchical;
+                }
+            }
+        }
+        for label in &mut sheet.labels {
+            match (scope, label.kind) {
+                (NetScope::Global, LabelKind::Local) => label.kind = LabelKind::Global,
+                (NetScope::StrictHierarchical, LabelKind::Power) => label.kind = LabelKind::Local,
+                _ => {}
+            }
+        }
+    }
+    scope
+}
+
+/// Names the components of every sheet placed more than once per channel, in
+/// `SchSymbol::instance_designators`, after the project's channel designator format.
+///
+/// The room name of a channel is the name of the sheet symbol that places it, prefixed by the
+/// room names of enclosing channels (sheets that are themselves placed more than once) joined
+/// by `separator`. The channel index counts the sheet's instances from 1 in instance order, and
+/// the channel prefix is the sheet symbol's name.
+fn channel_designators(schematic: &mut Schematic, format: &str, separator: &str) {
+    let mut count = vec![0usize; schematic.sheets.len()];
+    for inst in &schematic.instances {
+        count[inst.sheet] += 1;
+    }
+    let mut ordinal = vec![0usize; schematic.sheets.len()];
+    for i in 0..schematic.instances.len() {
+        let inst = &schematic.instances[i];
+        if inst.parent.is_none() || count[inst.sheet] < 2 {
+            continue;
+        }
+        ordinal[inst.sheet] += 1;
+        let mut rooms = Vec::new();
+        let mut cur = Some(i);
+        while let Some(c) = cur {
+            let x = &schematic.instances[c];
+            if x.parent.is_some() && count[x.sheet] > 1 {
+                rooms.push(x.name.as_str());
+            }
+            cur = x.parent;
+        }
+        rooms.reverse();
+        let channel = Channel {
+            room: rooms.join(separator),
+            prefix: inst.name.clone(),
+            index: ordinal[inst.sheet],
+        };
+        let path = inst.path.clone();
+        for sym in &mut schematic.sheets[inst.sheet].symbols {
+            if sym.designator.is_empty() {
+                continue;
+            }
+            let name = channel.designator(format, &sym.designator);
+            sym.instance_designators.insert(path.clone(), name);
+        }
+    }
+}
+
+/// One channel of a sheet placed more than once.
+struct Channel {
+    room: String,
+    prefix: String,
+    index: usize,
+}
+
+impl Channel {
+    /// Expands `$Component`, `$ComponentPrefix`, `$ComponentIndex`, `$RoomName`,
+    /// `$ChannelPrefix`, `$ChannelIndex` and `$ChannelAlpha` (ASCII case-insensitive) in
+    /// `format`; other text is copied.
+    fn designator(&self, format: &str, component: &str) -> String {
+        let digits = component.len()
+            - component
+                .bytes()
+                .rev()
+                .take_while(u8::is_ascii_digit)
+                .count();
+        let (prefix, index) = component.split_at(digits);
+        let alpha = alpha(self.index);
+        let index_text = self.index.to_string();
+        // Longer names first, so that `$Component` does not eat `$ComponentPrefix`.
+        let tokens: [(&str, &str); 7] = [
+            ("$componentprefix", prefix),
+            ("$componentindex", index),
+            ("$component", component),
+            ("$roomname", &self.room),
+            ("$channelprefix", &self.prefix),
+            ("$channelindex", &index_text),
+            ("$channelalpha", &alpha),
+        ];
+        let mut out = String::new();
+        let mut rest = format;
+        while let Some(at) = rest.find('$') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let hit = tokens.iter().find(|(name, _)| {
+                rest.get(..name.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(name))
+            });
+            if let Some((name, value)) = hit {
+                out.push_str(value);
+                rest = &rest[name.len()..];
+            } else {
+                out.push('$');
+                rest = &rest[1..];
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// 1 → `A`, 26 → `Z`, 27 → `AA`.
+fn alpha(mut n: usize) -> String {
+    let mut out = Vec::new();
+    while n > 0 {
+        n -= 1;
+        out.push(b'A' + (n % 26) as u8);
+        n /= 26;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// The file name of a path, after the last `/` or `\\`.
+pub(crate) fn file_part(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_designator_tokens() {
+        let ch = Channel {
+            room: "CH2".to_owned(),
+            prefix: "CH2".to_owned(),
+            index: 28,
+        };
+        assert_eq!(ch.designator("$Component_$RoomName", "R12"), "R12_CH2");
+        assert_eq!(
+            ch.designator("$ComponentPrefix$ChannelAlpha$ComponentIndex", "R12"),
+            "RAB12"
+        );
+        assert_eq!(
+            ch.designator("$COMPONENT.$channelindex$ChannelPrefix$x", "U1"),
+            "U1.28CH2$x"
+        );
+        assert_eq!(alpha(1), "A");
+        assert_eq!(alpha(26), "Z");
+        assert_eq!(alpha(27), "AA");
+    }
+
+    #[test]
+    fn variants_as_altium_writes_them() {
+        let p = parse_prjpcb(
+            "[ProjectVariant1]\nDescription=Pilot\nVariationCount=3\n\
+             Variation1=Designator=C1|Kind=1\n\
+             Variation2=Designator=C2|Kind=2|AlternatePart=X|AlternateComment=22uF\n\
+             Variation3=Designator=R1|UniqueId=\\A\\|Kind=1|AlternatePart=\n\
+             ParamVariationCount=2\n\
+             ParamVariation1=ParameterName=Manufacturer Part Number|VariantValue=PN-ALT\n\
+             ParamDesignator1=C2\n\
+             ParamVariation2=ParameterName=Comment|VariantValue=1k\nParamDesignator2=R5\n\
+             [Parameter1]\nName=PRJ_DrawnBy\nValue=Ada\n[ParameterEngine]\nName=No\n",
+        );
+        let v = &p.variants[0];
+        assert_eq!(v.name, "Pilot");
+        assert_eq!(
+            v.not_fitted.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["C1", "R1"]
+        );
+        assert_eq!(v.overrides["C2"]["Manufacturer Part Number"], "PN-ALT");
+        assert_eq!(v.overrides["R5"]["Comment"], "1k");
+        assert_eq!(v.overrides.len(), 2);
+        assert_eq!(p.alternate_parts, [("Pilot".to_owned(), "C2".to_owned())]);
+        assert_eq!(p.parameters.len(), 1);
+        assert_eq!(p.parameters["PRJ_DrawnBy"], "Ada");
+    }
 
     #[test]
     fn parses_documents_and_variants() {

@@ -69,9 +69,10 @@ impl<'a> Cursor<'a> {
         i32::from_le_bytes(self.array())
     }
 
-    /// Reads an `f64`.
+    /// Reads an `f64`. `NaN` and infinities read as `0.0`, like bytes past the end.
     pub fn f64(&mut self) -> f64 {
-        f64::from_le_bytes(self.array())
+        let v = f64::from_le_bytes(self.array());
+        if v.is_finite() { v } else { 0.0 }
     }
 
     /// Reads a `u32` length followed by that many bytes.
@@ -102,4 +103,20 @@ pub fn utf16_z(b: &[u8]) -> String {
         .take_while(|&u| u != 0)
         .collect();
     String::from_utf16_lossy(&units)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cursor;
+
+    #[test]
+    fn non_finite_doubles_read_as_zero() {
+        let mut bytes = Vec::new();
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 2.5] {
+            bytes.extend(v.to_le_bytes());
+        }
+        let mut c = Cursor::new(&bytes);
+        let got: Vec<f64> = (0..4).map(|_| c.f64()).collect();
+        assert_eq!(got, [0.0, 0.0, 0.0, 2.5]);
+    }
 }

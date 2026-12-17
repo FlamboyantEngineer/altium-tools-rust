@@ -6,10 +6,11 @@
 //! binary records. Lengths are stored in units of 1/10 000 mil.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ecad_model::board::{
     Board, BoardText, Component, ComponentId, Drill, Graphic, Model3d, ModelFormat, ModelSource,
-    NetId, Pad, PadCopper, PadKind, PadShape, TextRole, Track, Via, Zone,
+    NetId, NetInterner, Pad, PadCopper, PadKind, PadShape, TextRole, Track, Via, Zone,
 };
 use ecad_model::geometry::{
     Contour, Coord, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke, Text,
@@ -23,7 +24,7 @@ use ecad_model::{Design, Diagnostic, SourceFormat};
 use crate::Error;
 use crate::binary::{Cursor, utf16_z};
 use crate::compound::Compound;
-use crate::props::{Props, parse_length, records};
+use crate::props::{Props, records};
 
 mod appearance;
 mod palette;
@@ -94,23 +95,27 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     r.read_outline(&board_props);
 
     let read = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
-    r.wide_strings = wide_strings(&read("WideStrings6"));
+    r.wide_strings = wide_string_table(&read("WideStrings6"));
+    r.expansions = expansions(&read("ExtendedPrimitiveInformation"));
     for (i, p) in records(&read("Models")).into_iter().enumerate() {
-        let data = cf.stream(&format!("/Models/{i}")).and_then(|z| inflate(&z));
-        r.models.insert(p.str("ID").to_owned(), (p, data));
+        let compressed = cf.stream(&format!("/Models/{i}"));
+        r.models
+            .insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
     }
+    // Primitives name nets by their index in Nets6; a net without a name is "no net".
+    let mut interner = NetInterner::new(&r.board);
     for p in records(&read("Nets6")) {
-        r.board.nets.push(ecad_model::board::Net {
-            name: p.str("NAME").to_owned(),
-            class: None,
-        });
+        let id = interner.intern(&mut r.board, p.str("NAME"));
+        r.net_map.push(id);
     }
+    read_net_classes(&mut r.board, &interner, &read("Classes6"));
     for p in records(&read("Components6")) {
         r.add_component(&p);
     }
     for p in records(&read("Polygons6")) {
         r.add_polygon(&p);
     }
+    r.invert_pour_order();
     let regions = {
         let shape_based = read("ShapeBasedRegions6");
         if shape_based.is_empty() {
@@ -130,8 +135,10 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     } else {
         r.read_primitives(&bodies, None, true);
     }
-    r.finish_texts();
+    r.finish_texts(file_name);
     r.read_stack_regions(&board_props, &read("BoardRegions"));
+    r.finish_through_bodies();
+    r.report_dropped();
     design.board = Some(r.board);
     Ok(design)
 }
@@ -152,10 +159,8 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let mut models = HashMap::new();
     let model_list = cf.stream("/Library/Models/Data").unwrap_or_default();
     for (i, p) in records(&model_list).into_iter().enumerate() {
-        let data = cf
-            .stream(&format!("/Library/Models/{i}"))
-            .and_then(|z| inflate(&z));
-        models.insert(p.str("ID").to_owned(), (p, data));
+        let compressed = cf.stream(&format!("/Library/Models/{i}"));
+        models.insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
     }
     let storages: Vec<String> = cf
         .root_storages()
@@ -176,7 +181,12 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         let mut r = PcbReader::new(&library_props, &mut design.diagnostics);
         r.origin = Point::ZERO;
         r.wide_strings = wide_strings(&wide);
-        r.models = models.clone();
+        r.expansions = expansions(
+            &cf.stream(&format!("/{name}/ExtendedPrimitiveInformation/Data"))
+                .unwrap_or_default(),
+        );
+        // Lend the shared model table to this footprint's reader; bytes are inflated once.
+        r.models = std::mem::take(&mut models);
         let pattern = params
             .get("PATTERN")
             .map_or_else(|| name.clone(), str::to_owned);
@@ -186,8 +196,13 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             properties: params
                 .get("DESCRIPTION")
                 .filter(|d| !d.is_empty())
-                .map(|d| ("Description".to_owned(), d.to_owned()))
                 .into_iter()
+                .flat_map(|d| {
+                    [
+                        ("Description".to_owned(), d.to_owned()),
+                        ("description".to_owned(), d.to_owned()),
+                    ]
+                })
                 .collect(),
             ..Component::default()
         });
@@ -195,19 +210,49 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         let mut c = Cursor::new(&data);
         let header = c.block();
         let skip = header.len() + 4;
-        r.read_primitives(&data[skip.min(data.len())..], Some(0), true);
-        r.finish_texts();
+        // Library footprints store region and body vertices as plain coordinate pairs.
+        r.read_primitives(&data[skip.min(data.len())..], Some(0), false);
+        r.finish_texts(file_name);
+        r.finish_through_bodies();
+        r.report_dropped();
+        models = std::mem::take(&mut r.models);
         design.footprints.push(r.board);
     }
     Ok(design)
 }
 
-/// Inflates a zlib stream, as used for embedded 3D models and images.
+/// Largest inflated size accepted for one embedded file (256 MiB).
+const MAX_INFLATED: usize = 256 << 20;
+
+/// Inflates a zlib stream, as used for embedded 3D models and images. Streams that would inflate
+/// past 256 MiB are refused.
 pub fn inflate(data: &[u8]) -> Option<Vec<u8>> {
-    miniz_oxide::inflate::decompress_to_vec_zlib(data).ok()
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, MAX_INFLATED).ok()
 }
 
-/// Reads `WideStrings6`: `|ENCODEDTEXT<n>=<utf-16 code units, comma separated>|`.
+/// Reads a PcbDoc `WideStrings6` stream: entries of `u32` index, `u32` byte length and that many
+/// bytes of UTF-16LE text ending in a NUL. An empty string has a length of 2 but no bytes at all.
+/// Reading stops at the first entry that does not fit.
+fn wide_string_table(data: &[u8]) -> HashMap<u32, String> {
+    let mut out = HashMap::new();
+    let mut c = Cursor::new(data);
+    while c.remaining() >= 8 {
+        let index = c.u32();
+        let len = c.u32() as usize;
+        if len <= 2 {
+            out.insert(index, String::new());
+            continue;
+        }
+        if len > c.remaining() {
+            break;
+        }
+        out.insert(index, utf16_z(c.bytes(len)));
+    }
+    out
+}
+
+/// Reads a PcbLib footprint's `WideStrings` stream:
+/// `|ENCODEDTEXT<n>=<utf-16 code units, comma separated>|`.
 fn wide_strings(data: &[u8]) -> HashMap<u32, String> {
     let mut out = HashMap::new();
     for p in records(data) {
@@ -225,9 +270,170 @@ fn wide_strings(data: &[u8]) -> HashMap<u32, String> {
     out
 }
 
+/// The head shared by every binary primitive record: layer byte, two flag bytes, net, polygon
+/// and component indices (9 bytes).
+struct Head {
+    layer: u8,
+    flags1: u8,
+    flags2: u8,
+    net: Option<NetId>,
+    polygon: u16,
+    component: Option<ComponentId>,
+}
+
+impl Head {
+    /// Altium marks keep-out primitives with `flags2 == 2`.
+    fn keepout(&self) -> bool {
+        self.flags2 == 2
+    }
+}
+
+/// Where a primitive goes once its layer is resolved.
+enum Placement {
+    /// One model layer.
+    One(Layer),
+    /// Altium's Multi-Layer: every copper layer.
+    AllCopper,
+}
+
+/// An entry of the `Models` table. The zlib stream is inflated on first use, and every body that
+/// uses the model shares the same bytes.
+struct EmbeddedModel {
+    props: Props,
+    /// The zlib stream until it is first inflated.
+    compressed: Option<Vec<u8>>,
+    data: Option<Arc<[u8]>>,
+}
+
+impl EmbeddedModel {
+    fn new(props: Props, compressed: Option<Vec<u8>>) -> Self {
+        Self {
+            props,
+            compressed,
+            data: None,
+        }
+    }
+
+    /// The model's file name and its inflated bytes, if they inflate.
+    fn get(&mut self) -> (String, Option<Arc<[u8]>>) {
+        if let Some(z) = self.compressed.take() {
+            self.data = inflate(&z).map(Arc::from);
+        }
+        (self.props.str("NAME").to_owned(), self.data.clone())
+    }
+}
+
+/// Solder mask and paste expansions stored for one primitive.
+#[derive(Debug, Clone, Copy, Default)]
+struct Expansion {
+    mask: Option<Coord>,
+    paste: Option<Coord>,
+}
+
+/// Reads `ExtendedPrimitiveInformation`: property records naming a primitive by type and index
+/// in its stream, with `TYPE=Mask` and the solder and paste expansion modes. Like KiCad's
+/// importer, the `_MANUAL` value is used when the mode is `Manual` or `Rule`.
+fn expansions(data: &[u8]) -> HashMap<(u8, usize), Expansion> {
+    let mut out: HashMap<(u8, usize), Expansion> = HashMap::new();
+    for p in records(data) {
+        if !p.str("TYPE").trim().eq_ignore_ascii_case("Mask") {
+            continue;
+        }
+        let record = match p.str("PRIMITIVEOBJECTID").trim() {
+            "Arc" => kind::ARC,
+            "Track" => kind::TRACK,
+            "Fill" => kind::FILL,
+            "Region" => kind::REGION,
+            _ => continue,
+        };
+        let Some(index) = p
+            .int("PRIMITIVEINDEX")
+            .and_then(|i| usize::try_from(i).ok())
+        else {
+            continue;
+        };
+        let value = |mode: &str, manual: &str| {
+            matches!(p.str(mode).trim(), "Manual" | "Rule").then(|| p.length(manual).unwrap_or(0))
+        };
+        let e = out.entry((record, index)).or_default();
+        if let Some(m) = value("SOLDERMASKEXPANSIONMODE", "SOLDERMASKEXPANSION_MANUAL") {
+            e.mask = Some(m);
+        }
+        if let Some(m) = value("PASTEMASKEXPANSIONMODE", "PASTEMASKEXPANSION_MANUAL") {
+            e.paste = Some(m);
+        }
+    }
+    out
+}
+
+/// The id linking a placed part to its schematic symbol: the last segment of `SOURCEUNIQUEID`
+/// (`\SHEET\SYMBOL` paths name the symbol last), else the part's own `UNIQUEID`.
+fn component_uid(p: &Props) -> Option<String> {
+    p.get("SOURCEUNIQUEID")
+        .and_then(|s| s.rsplit('\\').find(|seg| !seg.trim().is_empty()))
+        .or_else(|| p.get("UNIQUEID").filter(|s| !s.trim().is_empty()))
+        .map(|s| s.trim().to_owned())
+}
+
+/// A text value, preferring its `UNICODE__<KEY>` twin (comma-separated code points) over the
+/// Windows-1252 copy.
+fn unicode_value(p: &Props, key: &str) -> Option<String> {
+    p.get(&format!("UNICODE__{key}"))
+        .and_then(|v| {
+            v.split(',')
+                .map(|c| c.trim().parse::<u32>().ok().and_then(char::from_u32))
+                .collect::<Option<String>>()
+        })
+        .or_else(|| p.get(key).map(str::to_owned))
+}
+
+/// Substitutes the special string `key` (ASCII case-insensitive) in `text`: the whole text, or
+/// a quoted `'key'` inside a longer one.
+fn special_string(text: &str, key: &str, value: &str) -> String {
+    if text.trim().eq_ignore_ascii_case(key) {
+        return value.to_owned();
+    }
+    let quoted = format!("'{}'", key.to_ascii_lowercase());
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = 0;
+    while let Some(i) = lower[rest..].find(&quoted) {
+        out.push_str(&text[rest..rest + i]);
+        out.push_str(value);
+        rest += i + quoted.len();
+    }
+    out.push_str(&text[rest..]);
+    out
+}
+
+/// Reads net classes from `Classes6`: records with `KIND=0` that are not the built-in super
+/// class list their member nets as `M0`, `M1`, … A net in several classes keeps the first.
+fn read_net_classes(board: &mut Board, nets: &NetInterner, data: &[u8]) {
+    for p in records(data) {
+        if p.int("KIND") != Some(0) || p.bool("SUPERCLASS") {
+            continue;
+        }
+        let class = p.str("NAME").trim();
+        if class.is_empty() {
+            continue;
+        }
+        for i in 0.. {
+            let Some(member) = p.get(&format!("M{i}")) else {
+                break;
+            };
+            if let Some(id) = nets.get(member)
+                && board.nets[id].class.is_none()
+            {
+                board.nets[id].class = Some(class.to_owned());
+            }
+        }
+    }
+}
+
 struct PolygonInfo {
     layer: Option<Layer>,
     zone: usize,
+    pour_index: i32,
 }
 
 struct PcbReader<'d> {
@@ -239,10 +445,24 @@ struct PcbReader<'d> {
     legacy_copper: HashMap<u8, Layer>,
     mech: HashMap<u8, Layer>,
     wide_strings: HashMap<u32, String>,
-    models: HashMap<String, (Props, Option<Vec<u8>>)>,
+    models: HashMap<String, EmbeddedModel>,
     component_props: Vec<Props>,
     polygons: Vec<PolygonInfo>,
     texts_by_component: Vec<(usize, ComponentId, TextRole)>,
+    /// Model net of each `Nets6` record (`None` for a net without a name).
+    net_map: Vec<Option<NetId>>,
+    /// Manual or rule mask and paste expansions of tracks, arcs, fills and regions from
+    /// `ExtendedPrimitiveInformation`, by (record type, index of the record in its stream).
+    expansions: HashMap<(u8, usize), Expansion>,
+    /// Index of the record being read in its stream.
+    primitive_index: usize,
+    /// Mask or paste openings whose negative expansion the model cannot express.
+    shrunk_openings: usize,
+    /// Models projected on the side opposite their component, whose height still lacks the
+    /// board thickness: (component, model index).
+    through_bodies: Vec<(ComponentId, usize)>,
+    /// Primitives skipped because their layer has no model layer: kind → (count, layer ids).
+    dropped: std::collections::BTreeMap<&'static str, (usize, std::collections::BTreeSet<u32>)>,
     diagnostics: &'d mut Vec<Diagnostic>,
 }
 
@@ -281,6 +501,12 @@ impl<'d> PcbReader<'d> {
             component_props: Vec::new(),
             polygons: Vec::new(),
             texts_by_component: Vec::new(),
+            dropped: std::collections::BTreeMap::new(),
+            through_bodies: Vec::new(),
+            expansions: HashMap::new(),
+            net_map: Vec::new(),
+            primitive_index: 0,
+            shrunk_openings: 0,
             diagnostics,
         };
         r.read_stack(p);
@@ -296,8 +522,19 @@ impl<'d> PcbReader<'d> {
         let mut stack: Vec<(StackMaterial, Option<u8>, String, Coord)> = Vec::new();
         let mut coating_colors = HashMap::new();
         let mut indices = Vec::new();
+        // AD 19+ stores the physical stack under `V9_STACK_LAYER<i>_`; older documents keep the
+        // same ids under `LAYER_V8_<i>` (no underscore after the index).
+        let family = if (0..3).any(|i| p.has(&format!("V9_STACK_LAYER{i}_LAYERID"))) {
+            "V9_STACK_LAYER"
+        } else {
+            "LAYER_V8_"
+        };
         for i in 0.. {
-            let pre = format!("V9_STACK_LAYER{i}_");
+            let pre = if family == "V9_STACK_LAYER" {
+                format!("V9_STACK_LAYER{i}_")
+            } else {
+                format!("LAYER_V8_{i}")
+            };
             let Some(id) = p.int(&format!("{pre}LAYERID")) else {
                 if i > 2 {
                     break;
@@ -368,6 +605,9 @@ impl<'d> PcbReader<'d> {
             }
             indices.push((i, id, substance.to_owned()));
         }
+        if copper.len() < 2 {
+            Self::legacy_chain(p, &mut copper, &mut stack, &mut indices);
+        }
         if copper.len() >= 2 {
             let n = copper.len();
             self.board.copper_layer_count = n.min(254) as u8;
@@ -413,7 +653,11 @@ impl<'d> PcbReader<'d> {
                 color: legacy.and_then(|id| coating_colors.get(&id).copied()),
             };
             self.source_stack.push(stack_regions::Row {
-                index,
+                context: if family == "V9_STACK_LAYER" {
+                    format!("V9_STACK_LAYER{index}_")
+                } else {
+                    format!("LAYER_V8_{index}_")
+                },
                 id,
                 substance,
                 entry: entry.clone(),
@@ -480,6 +724,51 @@ impl<'d> PcbReader<'d> {
         }
     }
 
+    /// Rebuilds the copper order from the legacy `LAYER<n>NEXT` chain of documents that store no
+    /// physical stack ids, starting at the top layer. Each copper layer is followed by the
+    /// dielectric recorded on it (`DIELHEIGHT`), except the last.
+    #[allow(clippy::type_complexity)]
+    fn legacy_chain(
+        p: &Props,
+        copper: &mut Vec<(u8, bool)>,
+        stack: &mut Vec<(StackMaterial, Option<u8>, String, Coord)>,
+        indices: &mut Vec<(usize, i64, String)>,
+    ) {
+        let mut chain = Vec::new();
+        let mut n = i64::from(legacy::TOP);
+        while let Ok(b) = u8::try_from(n) {
+            let signal = (legacy::TOP..=legacy::BOTTOM).contains(&b);
+            let plane = (legacy::PLANE1..=legacy::PLANE16).contains(&b);
+            if !(signal || plane) || chain.iter().any(|&(c, _)| c == b) {
+                break;
+            }
+            chain.push((b, plane));
+            if b == legacy::BOTTOM {
+                break;
+            }
+            n = p.int(&format!("LAYER{b}NEXT")).unwrap_or(0);
+        }
+        if chain.last().map(|c| c.0) != Some(legacy::BOTTOM) || chain.len() < 2 {
+            return;
+        }
+        copper.clear();
+        stack.clear();
+        indices.clear();
+        for (i, &(b, plane)) in chain.iter().enumerate() {
+            let name = p.str(&format!("LAYER{b}NAME")).to_owned();
+            let t = p.length(&format!("LAYER{b}COPTHICK")).unwrap_or(0);
+            copper.push((b, plane));
+            stack.push((StackMaterial::Copper, Some(b), name, t));
+            indices.push((usize::MAX, -1, String::new()));
+            if i + 1 < chain.len() {
+                let h = p.length(&format!("LAYER{b}DIELHEIGHT")).unwrap_or(0);
+                let material = p.str(&format!("LAYER{b}DIELMATERIAL")).to_owned();
+                stack.push((StackMaterial::Dielectric, None, String::new(), h));
+                indices.push((usize::MAX, -1, material));
+            }
+        }
+    }
+
     /// Maps a legacy layer byte. Multi-layer has no single model layer.
     fn layer(&self, b: u8) -> Option<Layer> {
         Some(match b {
@@ -521,11 +810,11 @@ impl<'d> PcbReader<'d> {
             "MULTILAYER" => legacy::MULTI_LAYER,
             _ => {
                 if let Some(k) = num("MID") {
-                    k + 1
+                    (1..=30).contains(&k).then(|| k + 1)?
                 } else if let Some(k) = num("PLANE") {
-                    legacy::PLANE1 + k - 1
+                    (1..=16).contains(&k).then(|| legacy::PLANE1 + k - 1)?
                 } else {
-                    let k = num("MECHANICAL")?;
+                    let k = num("MECHANICAL").filter(|&k| k > 0)?;
                     if k <= 16 {
                         legacy::MECH1 + k - 1
                     } else {
@@ -566,9 +855,17 @@ impl<'d> PcbReader<'d> {
             "FOOTPRINTDESCRIPTION",
             "SOURCEHIERARCHICALPATH",
         ] {
-            if let Some(v) = p.get(key).filter(|v| !v.is_empty()) {
-                properties.insert(key.to_ascii_lowercase(), v.to_owned());
+            if let Some(v) = unicode_value(p, key).filter(|v| !v.is_empty()) {
+                properties.insert(key.to_ascii_lowercase(), v);
             }
+        }
+        // Canonical key (CX18): the part's description, else the footprint's.
+        if let Some(d) = properties
+            .get("sourcedescription")
+            .or_else(|| properties.get("footprintdescription"))
+            .cloned()
+        {
+            properties.insert("description".to_owned(), d);
         }
         self.board.components.push(Component {
             designator: p.str("SOURCEDESIGNATOR").to_owned(),
@@ -576,14 +873,11 @@ impl<'d> PcbReader<'d> {
             footprint: p.str("PATTERN").to_owned(),
             library: p.get("SOURCEFOOTPRINTLIBRARY").map(str::to_owned),
             position: self.mil_pt(p, "X", "Y"),
-            rotation: p.float("ROTATION").unwrap_or(0.0),
+            rotation: normalize_degrees(p.float("ROTATION").unwrap_or(0.0)),
             side,
             properties,
             height: p.length("HEIGHT"),
-            uid: p
-                .get("SOURCEUNIQUEID")
-                .or_else(|| p.get("UNIQUEID"))
-                .map(str::to_owned),
+            uid: component_uid(p),
             ..Component::default()
         });
         self.component_props.push(p.clone());
@@ -593,8 +887,8 @@ impl<'d> PcbReader<'d> {
         let layer = self.layer_by_name(p.str("LAYER"));
         let net = p
             .int("NET")
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n < self.board.nets.len());
+            .and_then(|n| u16::try_from(n).ok())
+            .and_then(|n| self.net(n));
         let outline = vertex_contour(p, &|p, x, y| self.mil_pt(p, x, y));
         let name: String = p
             .str("NAME")
@@ -602,13 +896,17 @@ impl<'d> PcbReader<'d> {
             .filter_map(|c| c.trim().parse::<u32>().ok().and_then(char::from_u32))
             .collect();
         let zone = self.board.zones.len();
+        let priority = p
+            .int("POURINDEX")
+            .and_then(|i| i32::try_from(i).ok())
+            .unwrap_or(0);
         if let Some(layer) = layer {
             self.board.zones.push(Zone {
                 layer,
                 net,
                 outline,
                 fill: Vec::new(),
-                priority: p.int("POURINDEX").unwrap_or(0) as i32,
+                priority,
                 keepout: false,
                 component: None,
                 name: (!name.is_empty()).then_some(name),
@@ -617,11 +915,113 @@ impl<'d> PcbReader<'d> {
         self.polygons.push(PolygonInfo {
             layer,
             zone: if layer.is_some() { zone } else { usize::MAX },
+            pour_index: priority,
         });
     }
 
+    /// Reads the 9-byte primitive head at the cursor.
+    fn head(&self, c: &mut Cursor<'_>, fixed: Option<ComponentId>) -> Head {
+        let (layer, flags1, flags2) = (c.u8(), c.u8(), c.u8());
+        let net = self.net(c.u16());
+        let polygon = c.u16();
+        let component = self.component(c.u16(), fixed);
+        Head {
+            layer,
+            flags1,
+            flags2,
+            net,
+            polygon,
+            component,
+        }
+    }
+
+    /// Maps a primitive's layer: the V7 id when it names a mechanical layer above 16 (the legacy
+    /// byte saturates at Mechanical 16 for those), otherwise the legacy byte. `None` records the
+    /// primitive as dropped under `kind`.
+    fn place(&mut self, kind: &'static str, byte: u8, v7: Option<u32>) -> Option<Placement> {
+        const V7_MECHANICAL: u32 = 0x0102_0000;
+        if let Some(v7) = v7.filter(|v| (V7_MECHANICAL + 17..=V7_MECHANICAL + 0xFFFF).contains(v)) {
+            let placed = u8::try_from(v7 - V7_MECHANICAL).ok().map(|n| {
+                Placement::One(self.mech.get(&n).copied().unwrap_or(Layer::Mechanical(n)))
+            });
+            if placed.is_none() {
+                self.drop_on(kind, v7);
+            }
+            return placed;
+        }
+        if byte == legacy::MULTI_LAYER {
+            return Some(Placement::AllCopper);
+        }
+        let placed = self.layer(byte).map(Placement::One);
+        if placed.is_none() {
+            self.drop_on(kind, u32::from(byte));
+        }
+        placed
+    }
+
+    /// Altium pours the lowest pour index first and later pours give way to it; the model's
+    /// `Zone.priority` runs the other way (higher fills first and wins).
+    fn invert_pour_order(&mut self) {
+        let Some(max) = self.polygons.iter().map(|p| p.pour_index).max() else {
+            return;
+        };
+        for info in &self.polygons {
+            if let Some(zone) = self.board.zones.get_mut(info.zone) {
+                zone.priority = max.saturating_sub(info.pour_index);
+            }
+        }
+    }
+
+    /// Lowers bodies projected through the board by its thickness.
+    fn finish_through_bodies(&mut self) {
+        let thickness = self.board.thickness;
+        for (component, index) in std::mem::take(&mut self.through_bodies) {
+            if let Some(model) = self.board.components[component].models.get_mut(index) {
+                model.offset.z -= thickness;
+            }
+        }
+    }
+
+    /// Counts a primitive skipped because its layer cannot be mapped.
+    fn drop_on(&mut self, kind: &'static str, layer: u32) {
+        let entry = self.dropped.entry(kind).or_default();
+        entry.0 += 1;
+        entry.1.insert(layer);
+    }
+
+    /// Emits one diagnostic per kind of skipped primitive.
+    fn report_dropped(&mut self) {
+        if self.shrunk_openings > 0 {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.pcb.negative-opening",
+                format!(
+                    "{} mask or paste opening(s) with a negative expansion skipped",
+                    std::mem::take(&mut self.shrunk_openings)
+                ),
+            ));
+        }
+        for (kind, (count, layers)) in std::mem::take(&mut self.dropped) {
+            let layers: Vec<String> = layers.iter().map(u32::to_string).collect();
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.pcb.unmapped-layer",
+                format!(
+                    "{count} {kind}(s) skipped: layer {} not in the board's layer stack",
+                    layers.join(", ")
+                ),
+            ));
+        }
+    }
+
+    /// The model layers a placement covers.
+    fn layers_of(&self, placement: &Placement) -> Vec<Layer> {
+        match placement {
+            Placement::One(layer) => vec![*layer],
+            Placement::AllCopper => self.board.copper_layers(),
+        }
+    }
+
     fn net(&self, n: u16) -> Option<NetId> {
-        (n != 0xFFFF && usize::from(n) < self.board.nets.len()).then_some(usize::from(n))
+        self.net_map.get(usize::from(n)).copied().flatten()
     }
 
     fn component(&self, c: u16, fixed: Option<ComponentId>) -> Option<ComponentId> {
@@ -639,8 +1039,11 @@ impl<'d> PcbReader<'d> {
         shape_based: bool,
     ) {
         let mut c = Cursor::new(data);
+        let mut index = 0;
         while !c.at_end() {
             let t = c.u8();
+            self.primitive_index = index;
+            index += 1;
             let result = match t {
                 kind::ARC => {
                     let b = c.block();
@@ -700,15 +1103,16 @@ impl<'d> PcbReader<'d> {
 
     fn arc(&mut self, b: &[u8], fixed: Option<ComponentId>) {
         let mut c = Cursor::new(b);
-        let (layer_b, _flags1, flags2) = (c.u8(), c.u8(), c.u8());
-        let net = self.net(c.u16());
-        c.skip(2);
-        let component = self.component(c.u16(), fixed);
+        let head = self.head(&mut c, fixed);
         c.skip(4);
         let (x, y) = (c.i32(), c.i32());
         let radius = units(i64::from(c.i32()));
         let (sa, ea) = (c.f64(), c.f64());
         let width = units(i64::from(c.i32()));
+        let v7 = (b.len() >= 56).then(|| {
+            c.seek(52);
+            c.u32()
+        });
         let center = self.pt(x, y);
         let mut sweep = normalize_degrees(ea - sa);
         if sweep == 0.0 {
@@ -724,75 +1128,79 @@ impl<'d> PcbReader<'d> {
                 sweep,
             }
         };
-        self.line_like(layer_b, flags2, shape, width, net, component);
+        self.line_like("arc", &head, v7, &shape, width);
     }
 
     fn track(&mut self, b: &[u8], fixed: Option<ComponentId>) {
         let mut c = Cursor::new(b);
-        let (layer_b, _flags1, flags2) = (c.u8(), c.u8(), c.u8());
-        let net = self.net(c.u16());
-        c.skip(2);
-        let component = self.component(c.u16(), fixed);
+        let head = self.head(&mut c, fixed);
         c.skip(4);
         let start = self.pt(c.i32(), c.i32());
         let end = self.pt(c.i32(), c.i32());
         let width = units(i64::from(c.i32()));
-        self.line_like(
-            layer_b,
-            flags2,
-            Shape::Line { start, end },
-            width,
-            net,
-            component,
-        );
+        let v7 = (b.len() >= 45).then(|| {
+            c.seek(41);
+            c.u32()
+        });
+        self.line_like("track", &head, v7, &Shape::Line { start, end }, width);
     }
 
+    /// Stores a track or arc. Keep-out lines have no model equivalent on their own layer (a
+    /// keep-out zone needs a closed area), so they stay artwork on [`Layer::KeepOut`].
     fn line_like(
         &mut self,
-        layer_b: u8,
-        flags2: u8,
-        shape: Shape,
+        kind: &'static str,
+        head: &Head,
+        v7: Option<u32>,
+        shape: &Shape,
         width: Coord,
-        net: Option<NetId>,
-        component: Option<ComponentId>,
     ) {
-        let keepout = flags2 == 2;
-        let Some(layer) = (if keepout {
-            Some(Layer::KeepOut)
+        if !head.keepout() {
+            let record = if kind == "arc" {
+                kind::ARC
+            } else {
+                kind::TRACK
+            };
+            self.openings(record, head.layer, shape, width, false);
+        }
+        let layers = if head.keepout() {
+            vec![Layer::KeepOut]
         } else {
-            self.layer(layer_b)
-        }) else {
-            return;
+            let Some(placement) = self.place(kind, head.layer, v7) else {
+                return;
+            };
+            self.layers_of(&placement)
         };
-        if layer.is_copper() && !matches!(shape, Shape::Circle { .. }) {
-            self.board.tracks.push(Track {
-                layer,
-                width,
-                shape,
-                net,
-                component,
-            });
-        } else {
-            self.board.graphics.push(Graphic {
-                clear: false,
-                layer,
-                shape,
-                stroke: Stroke {
+        for layer in layers {
+            if layer.is_copper() && !matches!(shape, Shape::Circle { .. }) {
+                self.board.tracks.push(Track {
+                    layer,
                     width,
-                    ..Stroke::default()
-                },
-                filled: false,
-                component,
-                net,
-            });
+                    shape: shape.clone(),
+                    net: head.net,
+                    component: head.component,
+                });
+            } else {
+                self.board.graphics.push(Graphic {
+                    clear: false,
+                    layer,
+                    shape: shape.clone(),
+                    stroke: Stroke {
+                        width,
+                        ..Stroke::default()
+                    },
+                    filled: false,
+                    component: head.component,
+                    net: head.net,
+                });
+            }
         }
     }
 
     fn via(&mut self, b: &[u8]) {
         let mut c = Cursor::new(b);
-        let (_layer_b, flags1, _flags2) = (c.u8(), c.u8(), c.u8());
-        let net = self.net(c.u16());
-        c.skip(8);
+        let Head { flags1, net, .. } = self.head(&mut c, None);
+        c.skip(4);
         let position = self.pt(c.i32(), c.i32());
         let diameter = units(i64::from(c.i32()));
         let drill = units(i64::from(c.i32()));
@@ -801,31 +1209,34 @@ impl<'d> PcbReader<'d> {
             (Some(from), Some(to)) => LayerSpan { from, to },
             _ => LayerSpan::THROUGH,
         };
+        let tented = via_tenting(b, flags1, drill, diameter);
         self.board.vias.push(Via {
             position,
             diameter,
             drill,
             span,
             net,
-            tented: [flags1 & 0x20 != 0, flags1 & 0x40 != 0],
+            tented,
         });
     }
 
     fn pad(&mut self, blocks: &[&[u8]], fixed: Option<ComponentId>) {
         let number = Cursor::new(blocks[0]).pascal_string();
         let mut c = Cursor::new(blocks[4]);
-        let layer_b = c.u8();
-        let (flags1, _flags2) = (c.u8(), c.u8());
-        let net = self.net(c.u16());
-        c.skip(2);
-        let component = self.component(c.u16(), fixed);
+        let Head {
+            layer: layer_b,
+            flags1,
+            net,
+            component,
+            ..
+        } = self.head(&mut c, fixed);
         c.skip(4);
         let position = self.pt(c.i32(), c.i32());
         let mut size_of = || Size::new(units(i64::from(c.i32())), units(i64::from(c.i32())));
         let (top, mid, bottom) = (size_of(), size_of(), size_of());
         let hole = units(i64::from(c.i32()));
         let (top_shape, mid_shape, bottom_shape) = (c.u8(), c.u8(), c.u8());
-        let rotation = c.f64();
+        let rotation = normalize_degrees(c.f64());
         let plated = c.u8() != 0;
         c.skip(1);
         let mode = c.u8();
@@ -916,7 +1327,9 @@ impl<'d> PcbReader<'d> {
         let copper = if through {
             LayerSpan::THROUGH
         } else {
-            let l = self.layer(layer_b).unwrap_or(Layer::TOP_COPPER);
+            let Some(Placement::One(l)) = self.place("pad", layer_b, None) else {
+                return;
+            };
             LayerSpan { from: l, to: l }
         };
         let side = match copper.from {
@@ -925,40 +1338,53 @@ impl<'d> PcbReader<'d> {
         };
         // Simple pads repeat the top face. Other stacks keep an offset for
         // each face in the unrotated pad frame, relative to the same hole.
-        let face = |index: usize| {
+        // `index` is Altium's pad-stack layer: 0 top, N for Mid-Layer N, 31 bottom. The record
+        // holds Mid-Layer 1 itself; the 29 inner sizes are Mid-Layers 2 to 30. Internal planes
+        // (`None`) have no entry and use the middle face.
+        let face = |index: Option<usize>| {
             let (size, code) = match index {
-                0 => (top, top_shape),
-                31 => (bottom, bottom_shape),
-                i if mode == 2
-                    && inner_sizes
-                        .get(i - 1)
-                        .is_some_and(|s| s.width > 0 && s.height > 0) =>
+                Some(0) => (top, top_shape),
+                Some(31) => (bottom, bottom_shape),
+                Some(m @ 2..=30)
+                    if mode == 2
+                        && inner_sizes
+                            .get(m - 2)
+                            .is_some_and(|s| s.width > 0 && s.height > 0) =>
                 {
-                    (inner_sizes[i - 1], inner_shapes[i - 1])
+                    (inner_sizes[m - 2], inner_shapes[m - 2])
                 }
                 _ => (mid, mid_shape),
             };
+            let at = |values: &[u8; 32]| index.and_then(|i| values.get(i)).copied().unwrap_or(0);
             PadCopper {
-                shape: shape_for(
-                    code,
-                    alt_shapes.get(index).copied().unwrap_or(0),
-                    radius_pct.get(index).copied().unwrap_or(0),
-                    size,
-                ),
+                shape: shape_for(code, at(&alt_shapes), at(&radius_pct), size),
                 size,
-                offset: offsets.get(index).copied().unwrap_or(offsets[0]),
+                offset: index.map_or(Point::ZERO, |i| {
+                    offsets.get(i).copied().unwrap_or(offsets[0])
+                }),
             }
         };
-        let base = face(if !through && mode != 0 && side == Side::Bottom {
+        let base = face(Some(if !through && mode != 0 && side == Side::Bottom {
             31
         } else {
             0
-        });
+        }));
         let hole_offset = base.offset;
         let mut layer_overrides = Vec::new();
         if through && mode != 0 {
-            for (i, layer) in self.board.copper_layers().into_iter().enumerate().skip(1) {
-                let mut copper = face(if layer == Layer::BOTTOM_COPPER { 31 } else { i });
+            for layer in self.board.copper_layers().into_iter().skip(1) {
+                let index = if layer == Layer::BOTTOM_COPPER {
+                    Some(31)
+                } else if mode == 1 {
+                    Some(1)
+                } else {
+                    // Mid-Layer N is legacy byte N + 1.
+                    self.legacy_copper
+                        .iter()
+                        .find(|&(&b, &l)| l == layer && (2..=31).contains(&b))
+                        .map(|(&b, _)| usize::from(b - 1))
+                };
+                let mut copper = face(index);
                 if copper != base {
                     // PadCopper offsets are relative to the model's pad origin.
                     copper.offset = copper.offset - hole_offset;
@@ -997,7 +1423,7 @@ impl<'d> PcbReader<'d> {
             mask[i] = flags1 & (0x20 << i) == 0 && opening(mask_margin);
             paste[i] = !through && opening(paste_margin);
         }
-        self.board.pads.push(Pad {
+        let pad = Pad {
             component,
             number,
             kind,
@@ -1013,15 +1439,38 @@ impl<'d> PcbReader<'d> {
             paste_margin,
             drill,
             net,
-        });
+        };
+        if through || copper.from.is_copper() {
+            self.board.pads.push(pad);
+            return;
+        }
+        // A pad on a silkscreen, paste, mask or mechanical layer is a plain filled shape there;
+        // `Pad.copper` holds copper layers only.
+        let face = PadCopper {
+            shape: pad.shape.clone(),
+            size: pad.size,
+            offset: Point::ZERO,
+        };
+        for polygon in pad.placed_polygons(&face, 0) {
+            self.board.graphics.push(Graphic {
+                clear: false,
+                layer: copper.from,
+                shape: Shape::Polygon(polygon),
+                stroke: Stroke::default(),
+                filled: true,
+                component,
+                net,
+            });
+        }
     }
 
     fn text(&mut self, b: &[u8], s: &[u8], fixed: Option<ComponentId>) {
         let mut c = Cursor::new(b);
-        let layer_b = c.u8();
-        let (_flags1, _flags2) = (c.u8(), c.u8());
-        c.skip(4);
-        let component = self.component(c.u16(), fixed);
+        let Head {
+            layer: layer_b,
+            component,
+            ..
+        } = self.head(&mut c, fixed);
         c.skip(4);
         let position = self.pt(c.i32(), c.i32());
         let height = units(i64::from(c.i32()));
@@ -1037,34 +1486,26 @@ impl<'d> PcbReader<'d> {
         let italic = c.u8() != 0;
         let font_name = utf16_z(c.bytes(64));
         c.seek(110);
-        let inverted = c.u8() != 0;
+        // Altium inverts TrueType text only.
+        let inverted = c.u8() != 0 && font_kind == 1;
         let inverted_border = units(i64::from(c.i32()));
         let wide_index = c.u32();
+        let frame = text_frame(b, inverted, inverted_border);
         // Since AD 19 each text also stores its autosized box; the glyphs are stretched to
-        // fill it, less the pen and any inverted border on both sides.
-        let box_width = if b.len() >= 128 {
+        // fill it, less the pen and any inverted border on both sides. A text frame is drawn by
+        // the user instead and holds the text at its justification, unstretched.
+        let box_width = if b.len() >= 128 && frame.is_none() {
             c.seek(124);
             units(i64::from(c.i32()))
         } else {
             0
         };
-        let frame = if inverted && b.len() >= 133 && b[123] != 0 && box_width > 0 {
-            c.seek(128);
-            let box_height = units(i64::from(c.i32()));
-            // Altium uses the numeric keypad alignment layout (5 is centred).
-            let justification = c.u8().saturating_sub(1).min(8);
-            (box_height > 0).then_some(ecad_model::board::TextFrame {
-                size: ecad_model::geometry::Size::new(box_width, box_height),
-                border: inverted_border.max(0),
-                horizontal: [HAlign::Left, HAlign::Center, HAlign::Right]
-                    [usize::from(justification % 3)],
-                vertical: [VAlign::Bottom, VAlign::Middle, VAlign::Top]
-                    [usize::from(justification / 3)],
-            })
-        } else {
-            None
-        };
-        let Some(layer) = self.layer(layer_b) else {
+        let v7 = (b.len() >= 230).then(|| {
+            c.seek(226);
+            c.u32()
+        });
+        // Multi-Layer text has no single layer to draw on.
+        let Some(Placement::One(layer)) = self.place("text", layer_b, v7) else {
             return;
         };
         let mut content = self
@@ -1163,8 +1604,10 @@ impl<'d> PcbReader<'d> {
         }
     }
 
-    /// Replaces `.Designator` / `.Comment` placeholders once all components are known.
-    fn finish_texts(&mut self) {
+    /// Replaces `.Designator` / `.Comment` placeholders once all components are known, and the
+    /// special strings the reader can know: `.Layer_Name` (the text's own layer) and
+    /// `.Pcb_File_Name` / `.Pcb_File_Name_No_Path`. Others (board parameters, `.Legend`) stay.
+    fn finish_texts(&mut self, file_name: &str) {
         for (idx, ci, role) in std::mem::take(&mut self.texts_by_component) {
             let comp = &self.board.components[ci];
             let replacement = match role {
@@ -1187,24 +1630,42 @@ impl<'d> PcbReader<'d> {
                     .replace(".Comment", &comp.value);
             }
         }
+        let no_path = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+        for t in &mut self.board.texts {
+            if !t.text.text.contains('.') {
+                continue;
+            }
+            let layer_name = self
+                .board
+                .layers
+                .iter()
+                .find(|l| l.layer == t.layer)
+                .map(|l| l.name.as_str())
+                .filter(|n| !n.is_empty());
+            let mut text = std::mem::take(&mut t.text.text);
+            if let Some(name) = layer_name {
+                text = special_string(&text, ".Layer_Name", name);
+            }
+            text = special_string(&text, ".Pcb_File_Name_No_Path", no_path);
+            text = special_string(&text, ".Pcb_File_Name", file_name);
+            t.text.text = text;
+        }
     }
 
     fn fill(&mut self, b: &[u8], fixed: Option<ComponentId>) {
         let mut c = Cursor::new(b);
-        let (layer_b, _flags1, flags2) = (c.u8(), c.u8(), c.u8());
-        let net = self.net(c.u16());
-        c.skip(2);
-        let component = self.component(c.u16(), fixed);
+        let head = self.head(&mut c, fixed);
         c.skip(4);
         let a = self.pt(c.i32(), c.i32());
         let b2 = self.pt(c.i32(), c.i32());
         let rotation = c.f64();
-        let layer = if flags2 == 2 {
-            Some(Layer::KeepOut)
-        } else {
-            self.layer(layer_b)
+        let v7 = (b.len() >= 46).then(|| {
+            c.seek(42);
+            c.u32()
+        });
+        let Some(placement) = self.place("fill", head.layer, v7) else {
+            return;
         };
-        let Some(layer) = layer else { return };
         let center = Point::new(i64::midpoint(a.x, b2.x), i64::midpoint(a.y, b2.y));
         let corners: Vec<Point> = [
             Point::new(a.x.min(b2.x), a.y.min(b2.y)),
@@ -1215,15 +1676,94 @@ impl<'d> PcbReader<'d> {
         .iter()
         .map(|p| p.rotated(center, rotation))
         .collect();
-        self.board.graphics.push(Graphic {
-            clear: false,
-            layer,
-            shape: Shape::Polygon(Polygon::simple(Contour::from_points(&corners))),
-            stroke: Stroke::default(),
-            filled: true,
-            component,
-            net,
-        });
+        let polygon = Polygon::simple(Contour::from_points(&corners));
+        if head.keepout() {
+            self.keepout_zones(&head, &placement, &polygon.outline);
+            return;
+        }
+        self.openings(
+            kind::FILL,
+            head.layer,
+            &Shape::Polygon(polygon.clone()),
+            0,
+            true,
+        );
+        for layer in self.layers_of(&placement) {
+            self.board.graphics.push(Graphic {
+                clear: false,
+                layer,
+                shape: Shape::Polygon(polygon.clone()),
+                stroke: Stroke::default(),
+                filled: true,
+                component: head.component,
+                net: head.net,
+            });
+        }
+    }
+
+    /// Adds the solder mask and paste openings `ExtendedPrimitiveInformation` stores for the
+    /// current record: the primitive's own shape grown by the expansion, on the mask or paste
+    /// layer of each outer copper side it is on. A line grows its width; a filled shape is
+    /// stroked with twice the expansion, which grows it with round corners.
+    fn openings(&mut self, record: u8, layer: u8, shape: &Shape, width: Coord, filled: bool) {
+        let Some(e) = self
+            .expansions
+            .get(&(record, self.primitive_index))
+            .copied()
+        else {
+            return;
+        };
+        let sides: &[Side] = match layer {
+            legacy::TOP => &[Side::Top],
+            legacy::BOTTOM => &[Side::Bottom],
+            legacy::MULTI_LAYER => &[Side::Top, Side::Bottom],
+            _ => return,
+        };
+        for &side in sides {
+            for (target, expansion) in [
+                (Layer::SolderMask(side), e.mask),
+                (Layer::SolderPaste(side), e.paste),
+            ] {
+                let Some(expansion) = expansion else { continue };
+                let stroke = if filled {
+                    2 * expansion
+                } else {
+                    width + 2 * expansion
+                };
+                if stroke < 0 || (!filled && stroke == 0) {
+                    self.shrunk_openings += 1;
+                    continue;
+                }
+                self.board.graphics.push(Graphic {
+                    clear: false,
+                    layer: target,
+                    shape: shape.clone(),
+                    stroke: Stroke {
+                        width: stroke,
+                        ..Stroke::default()
+                    },
+                    filled,
+                    component: None,
+                    net: None,
+                });
+            }
+        }
+    }
+
+    /// A closed keep-out area becomes a keep-out zone on each layer it restricts.
+    fn keepout_zones(&mut self, head: &Head, placement: &Placement, outline: &Contour) {
+        for layer in self.layers_of(placement) {
+            self.board.zones.push(Zone {
+                layer,
+                net: None,
+                outline: outline.clone(),
+                fill: Vec::new(),
+                priority: 0,
+                keepout: true,
+                component: head.component,
+                name: None,
+            });
+        }
     }
 
     /// Reads the common head of region and body records: layer, net, polygon, component, holes
@@ -1231,23 +1771,19 @@ impl<'d> PcbReader<'d> {
     fn region_head<'b>(
         &self,
         b: &'b [u8],
-    ) -> (u8, u8, Option<NetId>, u16, u16, u16, Props, Cursor<'b>) {
+        fixed: Option<ComponentId>,
+    ) -> (Head, u16, Props, Cursor<'b>) {
         let mut c = Cursor::new(b);
-        let layer_b = c.u8();
-        let (_flags1, flags2) = (c.u8(), c.u8());
-        let net = self.net(c.u16());
-        let polygon = c.u16();
-        let component = c.u16();
-        c.skip(4);
+        let head = self.head(&mut c, fixed);
+        c.skip(5);
         let holes = c.u16();
-        c.skip(3);
+        c.skip(2);
         let props = Props::parse(c.block());
-        (layer_b, flags2, net, polygon, component, holes, props, c)
+        (head, holes, props, c)
     }
 
     fn region(&mut self, b: &[u8], fixed: Option<ComponentId>, shape_based: bool) {
-        let (layer_b, flags2, net, polygon, component, holes, props, mut c) = self.region_head(b);
-        let component = self.component(component, fixed);
+        let (head, holes, props, mut c) = self.region_head(b, fixed);
         let outline = if shape_based {
             shape_vertices(&mut c, &|x, y| self.pt(x, y))
         } else {
@@ -1255,6 +1791,7 @@ impl<'d> PcbReader<'d> {
         };
         let holes: Vec<Contour> = (0..holes)
             .map(|_| float_vertices(&mut c, &|x, y| self.pt(x, y)))
+            .filter(|h| h.segments.len() >= 3)
             .collect();
         let poly = Polygon { outline, holes };
         let kind = props.int("KIND").unwrap_or(0);
@@ -1266,49 +1803,63 @@ impl<'d> PcbReader<'d> {
             // Polygon cut-outs, dashed outlines and cavities are design aids, not copper.
             return;
         }
-        let keepout = flags2 == 2;
-        let layer = if keepout {
-            Some(Layer::KeepOut)
-        } else {
-            self.layer(layer_b)
+        let placement = match props
+            .get("V7_LAYER")
+            .and_then(|name| self.layer_by_name(name))
+        {
+            Some(layer @ Layer::Mechanical(n)) if n > 16 => Some(Placement::One(layer)),
+            _ => self.place("region", head.layer, None),
         };
-        let Some(layer) = layer else { return };
-        if polygon != 0xFFFF
-            && let Some(info) = self.polygons.get(usize::from(polygon))
+        let Some(placement) = placement else { return };
+        if head.keepout() {
+            self.keepout_zones(&head, &placement, &poly.outline);
+            return;
+        }
+        self.openings(
+            kind::REGION,
+            head.layer,
+            &Shape::Polygon(poly.clone()),
+            0,
+            true,
+        );
+        if let Placement::One(layer) = placement
+            && head.polygon != 0xFFFF
+            && let Some(info) = self.polygons.get(usize::from(head.polygon))
             && info.zone != usize::MAX
             && info.layer == Some(layer)
         {
             self.board.zones[info.zone].fill.push(poly);
             return;
         }
-        if layer.is_copper() {
-            self.board.zones.push(Zone {
-                layer,
-                net,
-                outline: poly.outline.clone(),
-                fill: vec![poly],
-                priority: 0,
-                keepout: false,
-                component,
-                name: None,
-            });
-        } else {
-            self.board.graphics.push(Graphic {
-                clear: false,
-                layer,
-                shape: Shape::Polygon(poly),
-                stroke: Stroke::default(),
-                filled: true,
-                component,
-                net,
-            });
+        for layer in self.layers_of(&placement) {
+            if layer.is_copper() {
+                self.board.zones.push(Zone {
+                    layer,
+                    net: head.net,
+                    outline: poly.outline.clone(),
+                    fill: vec![poly.clone()],
+                    priority: 0,
+                    keepout: false,
+                    component: head.component,
+                    name: None,
+                });
+            } else {
+                self.board.graphics.push(Graphic {
+                    clear: false,
+                    layer,
+                    shape: Shape::Polygon(poly.clone()),
+                    stroke: Stroke::default(),
+                    filled: true,
+                    component: head.component,
+                    net: head.net,
+                });
+            }
         }
     }
 
     fn body(&mut self, b: &[u8], fixed: Option<ComponentId>, shape_based: bool) {
-        let (_layer_b, _flags2, _net, _polygon, component, _holes, props, mut c) =
-            self.region_head(b);
-        let Some(component) = self.component(component, fixed) else {
+        let (head, _holes, props, mut c) = self.region_head(b, fixed);
+        let Some(component) = head.component else {
             return;
         };
         let outline = if shape_based {
@@ -1316,16 +1867,20 @@ impl<'d> PcbReader<'d> {
         } else {
             float_vertices(&mut c, &|x, y| self.pt(x, y))
         };
+        let model_type = props.int("MODEL.MODELTYPE").unwrap_or(0);
+        let embedded = (model_type == 1)
+            .then(|| {
+                self.models
+                    .get_mut(props.str("MODELID"))
+                    .map(EmbeddedModel::get)
+            })
+            .flatten();
         let comp = &self.board.components[component];
         let opacity = props.float("BODYOPACITY3D").unwrap_or(1.0);
         let color = props.color("BODYCOLOR3D");
-        let model_type = props.int("MODEL.MODELTYPE").unwrap_or(0);
         let model = if model_type == 1 {
-            let id = props.str("MODELID");
-            let (name, data) = match self.models.get(id) {
-                Some((mp, data)) => (mp.str("NAME").to_owned(), data.clone()),
-                None => (props.str("MODEL.NAME").to_owned(), None),
-            };
+            let (name, data) =
+                embedded.unwrap_or_else(|| (props.str("MODEL.NAME").to_owned(), None));
             // MODEL.2D coordinates are absolute. Omitted axes inherit the
             // owner's placement instead of moving every model to file zero.
             let owner = comp.position + self.origin;
@@ -1333,13 +1888,20 @@ impl<'d> PcbReader<'d> {
                 props.length("MODEL.2D.X").unwrap_or(owner.x),
                 props.length("MODEL.2D.Y").unwrap_or(owner.y),
             );
+            // CONTRACT D1: the frame is Rz(rotation) on top and Rz(rotation)·Rx(180°) on the
+            // bottom, so a bottom offset has its local Y negated.
             let local = (at - owner).rotated(Point::ZERO, -comp.rotation);
             let local = if comp.side == Side::Bottom {
-                Point::new(-local.x, local.y)
+                Point::new(local.x, -local.y)
             } else {
                 local
             };
             let dz = props.length("MODEL.3D.DZ").unwrap_or(0);
+            let (rotation, z, through) = body_rotation(&props, comp.rotation, comp.side, dz);
+            if through {
+                let index = comp.models.len();
+                self.through_bodies.push((component, index));
+            }
             let source = match data {
                 Some(data) => ModelSource::Embedded {
                     name: name.clone(),
@@ -1353,15 +1915,9 @@ impl<'d> PcbReader<'d> {
                 offset: Point3 {
                     x: local.x,
                     y: local.y,
-                    z: dz,
+                    z,
                 },
-                rotation: [
-                    props.float("MODEL.3D.ROTX").unwrap_or(0.0),
-                    props.float("MODEL.3D.ROTY").unwrap_or(0.0),
-                    props.float("MODEL.3D.ROTZ").unwrap_or(0.0)
-                        + props.float("MODEL.2D.ROTATION").unwrap_or(comp.rotation)
-                        - comp.rotation,
-                ],
+                rotation,
                 scale: [1.0; 3],
                 opacity,
                 visible: true,
@@ -1392,6 +1948,125 @@ impl<'d> PcbReader<'d> {
         };
         self.board.components[component].models.push(model);
     }
+}
+
+/// The rectangle of an inverted-rectangle text or a text frame (multi-line text box).
+///
+/// Layout after the wide-string index: byte 123 inverted rectangle, `i32` 124/128 rectangle width
+/// and height, byte 132 justification (`ALTIUM_TEXT_POSITION`: 1 left-top, 2 left-centre,
+/// 3 left-bottom, 4 centre-top … 9 right-bottom), `i32` 133 text offset. Records of 240 bytes or
+/// more carry the frame flag at 230 and "border from the offset" at 231; older ones are frames
+/// when the rectangle has a size. From 252 bytes, byte 240 says whether the justification is
+/// valid; otherwise the text sits left-bottom.
+fn text_frame(b: &[u8], inverted: bool, margin: Coord) -> Option<ecad_model::board::TextFrame> {
+    if b.len() < 137 {
+        return None;
+    }
+    let mut c = Cursor::new(b);
+    c.seek(123);
+    let inverted_rect = c.u8() != 0 && inverted;
+    let width = units(i64::from(c.i32()));
+    let height = units(i64::from(c.i32()));
+    let justification = c.u8();
+    let offset = units(i64::from(c.i32()));
+    let (is_frame, offset_border) = if b.len() >= 240 {
+        (b[230] != 0, b[231] != 0)
+    } else {
+        (width != 0 && height != 0, false)
+    };
+    if !(inverted_rect || is_frame) || width <= 0 || height <= 0 {
+        return None;
+    }
+    let valid = b.len() >= 252 && b[240] != 0;
+    let j = if valid && (1..=9).contains(&justification) {
+        usize::from(justification - 1)
+    } else {
+        2 // left-bottom
+    };
+    Some(ecad_model::board::TextFrame {
+        size: Size::new(width, height),
+        border: if offset_border { offset } else { margin }.max(0),
+        horizontal: [HAlign::Left, HAlign::Center, HAlign::Right][j / 3],
+        vertical: [VAlign::Top, VAlign::Middle, VAlign::Bottom][j % 3],
+    })
+}
+
+/// Whether each side of a via is covered by solder mask.
+///
+/// A side is tented when its tent flag (`0x20` top, `0x40` bottom) is set, or when the via has a
+/// manual mask expansion measured from the hole edge (byte 66 bit `0x02`, byte 67 bit `0x01`)
+/// whose opening, `drill + 2 · expansion`, does not exceed the land: the mask then covers the
+/// land (the model cannot express the smaller opening over the hole). The front expansion is the
+/// `i32` at 54; records of 246 bytes or more carry a back expansion at 242 unless byte 241 links
+/// it to the front. Expansions from the hole edge are only honoured when set manually: other
+/// records carry that byte with stale values.
+fn via_tenting(b: &[u8], flags1: u8, drill: Coord, diameter: Coord) -> [bool; 2] {
+    let flags = [flags1 & 0x20 != 0, flags1 & 0x40 != 0];
+    if b.len() <= 74 {
+        return flags;
+    }
+    let mut c = Cursor::new(b);
+    c.seek(54);
+    let front = units(i64::from(c.i32()));
+    c.seek(66);
+    let manual = c.u8() & 0x02 != 0;
+    let from_hole = c.u8() & 0x01 != 0;
+    let back = if b.len() >= 246 {
+        c.seek(241);
+        let linked = c.u8() & 0x01 != 0;
+        let back = units(i64::from(c.i32()));
+        if linked { front } else { back }
+    } else {
+        front
+    };
+    let covered = |expansion: Coord| {
+        manual && from_hole && drill.saturating_add(expansion.saturating_mul(2)) <= diameter
+    };
+    [flags[0] || covered(front), flags[1] || covered(back)]
+}
+
+/// The rotation of an embedded model body in its component's frame (CONTRACT D1), and its
+/// height above the component's own surface.
+///
+/// Altium stores absolute angles: the body's world orientation is
+/// `Rz(ROTZ − MODEL.2D.ROTATION)·Ry(ROTY)·Rx(ROTX)` for a body projected on the top side and
+/// `Rz(MODEL.2D.ROTATION − ROTZ)·Rx(180°)·Ry(ROTY)·Rx(ROTX)` for one projected on the bottom
+/// (`BODYPROJECTION=1`), whatever the component's angle. This returns the local rotation that
+/// gives that world orientation inside `Rz(angle)` (top) or `Rz(angle)·Rx(180°)` (bottom). A body
+/// projected on the side opposite its component hangs through the board: its height becomes
+/// `−(thickness + DZ)`; this returns `−DZ` and `true`, and the caller subtracts the thickness
+/// once it is known.
+///
+/// Older records without any angle keep the model aligned with its footprint.
+fn body_rotation(props: &Props, angle: f64, side: Side, dz: Coord) -> ([f64; 3], Coord, bool) {
+    let rotz = props.float("MODEL.3D.ROTZ");
+    let rot2d = props.float("MODEL.2D.ROTATION");
+    let (rotx, roty) = (
+        props.float("MODEL.3D.ROTX").unwrap_or(0.0),
+        props.float("MODEL.3D.ROTY").unwrap_or(0.0),
+    );
+    if rotz.is_none() && rot2d.is_none() {
+        return ([rotx, roty, 0.0], dz, false);
+    }
+    let spin = rotz.unwrap_or(0.0) - rot2d.unwrap_or(0.0);
+    let flipped = side == Side::Bottom;
+    // Without the key the body sits on its component's side.
+    let projected_bottom = props.int("BODYPROJECTION").map_or(flipped, |p| p == 1);
+    let (rotation, z) = match (flipped, projected_bottom) {
+        // Rz(θ)·Rz(r2) = Rz(spin).
+        (false, false) => ([rotx, roty, spin - angle], dz),
+        // Rz(θ)·Rx(180)·Rz(r2) = Rz(θ − r2)·Rx(180) = Rz(−spin)·Rx(180).
+        (true, true) => ([rotx, roty, angle + spin], dz),
+        // Rz(θ)·L = Rz(−spin)·Rx(180)·Ry(a)·Rx(b) and Rx(180)·Ry(a) = Ry(−a)·Rx(180).
+        (false, true) => ([rotx + 180.0, -roty, -spin - angle], -dz),
+        // Rz(θ)·Rx(180)·L = Rz(spin)·Ry(a)·Rx(b), so L = Rz(θ − spin)·Rx(180)·Ry(a)·Rx(b).
+        (true, false) => ([rotx + 180.0, -roty, angle - spin], -dz),
+    };
+    (
+        rotation.map(normalize_degrees),
+        z,
+        flipped != projected_bottom,
+    )
 }
 
 /// Reads `KIND<n>`, `VX<n>`, `VY<n>`, `CX<n>`, `CY<n>`, `R<n>`, `SA<n>`, `EA<n>` vertex lists
@@ -1470,12 +2145,9 @@ pub fn build_contour(verts: &[(Point, Option<VertexArc>)]) -> Contour {
     let Some(start) = start else {
         return Contour::default();
     };
-    if let Some(PathSegment::Line { to }) = points.last()
-        && *to == start
-    {
-        points.pop();
-    }
-    if cursor != start || points.is_empty() {
+    // The model's contour ends with a segment back to `start`. A vertex list that repeats its
+    // first vertex already does; any other gets the closing edge.
+    if points.last().map(PathSegment::end) != Some(start) {
         points.push(PathSegment::Line { to: start });
     }
     Contour {
@@ -1507,11 +2179,6 @@ fn shape_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Contour
         verts.push((v, round.then_some((center, radius, sa, ea))));
     }
     build_contour(&verts)
-}
-
-#[allow(dead_code)]
-fn length_or(p: &Props, key: &str, default: Coord) -> Coord {
-    p.get(key).and_then(parse_length).unwrap_or(default)
 }
 
 #[cfg(test)]
