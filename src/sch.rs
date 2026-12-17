@@ -557,14 +557,63 @@ const SHEET_SIZES: [(i64, i64); 18] = [
     (4280, 3280),
 ];
 
-/// Cap height over em of the usual schematic fonts: Times-like serif or Arial-like sans.
-fn cap_ratio(font: &str) -> f64 {
-    let f = font.to_ascii_lowercase();
-    if f.contains("times") || f.contains("roman") || (f.contains("serif") && !f.contains("sans")) {
-        0.662
-    } else {
-        0.716
+/// The outline typeface family a font name stands for. Keep in step with
+/// `ecad_draw::TextFont::family`, which draws the text: the reader stores cap heights scaled by
+/// the drawer's cap ratio, so both must classify a name alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Stroke,
+    Sans,
+    Serif,
+    Mono,
+}
+
+impl Family {
+    fn of(name: &str) -> Self {
+        let n = name.to_ascii_lowercase();
+        if ["kicad font", "newstroke"].iter().any(|k| n == *k) {
+            Self::Stroke
+        } else if ["mono", "courier", "consol", "fixed", "lucida console"]
+            .iter()
+            .any(|k| n.contains(k))
+        {
+            Self::Mono
+        } else if [
+            "times", "serif", "roman", "georgia", "garamond", "cambria", "book",
+        ]
+        .iter()
+        .any(|k| n.contains(k))
+            && !n.contains("sans")
+        {
+            Self::Serif
+        } else {
+            Self::Sans
+        }
     }
+
+    /// Cap height over em (`ecad_draw::TextFont::cap_ratio`).
+    fn cap_ratio(self) -> f64 {
+        match self {
+            Self::Stroke => 1.0,
+            Self::Sans => 0.716,
+            Self::Serif => 0.662,
+            Self::Mono => 0.66,
+        }
+    }
+
+    /// Average advance per character over em, as the drawer estimates it.
+    fn advance_ratio(self) -> f64 {
+        match self {
+            Self::Stroke | Self::Mono => 0.6,
+            Self::Sans => 0.55,
+            Self::Serif => 0.5,
+        }
+    }
+}
+
+/// Cap height over em of a schematic font.
+fn cap_ratio(font: &str) -> f64 {
+    Family::of(font).cap_ratio()
 }
 
 #[derive(Clone)]
@@ -1681,6 +1730,16 @@ mod tests {
     fn fraction_units() {
         assert_eq!(units(10, 0), mil(100.0));
         assert_eq!(units(0, 50_000), mil(5.0));
+    }
+
+    #[test]
+    fn font_families_match_the_drawer() {
+        assert_eq!(cap_ratio("Times New Roman"), 0.662);
+        assert_eq!(cap_ratio("Courier New"), 0.66);
+        assert_eq!(cap_ratio("Arial"), 0.716);
+        assert_eq!(cap_ratio("Microsoft Sans Serif"), 0.716);
+        assert_eq!(cap_ratio("Georgia"), 0.662);
+        assert_eq!(cap_ratio("KiCad Font"), 1.0);
     }
 
     #[test]
