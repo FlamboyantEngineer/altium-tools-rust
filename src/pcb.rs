@@ -398,6 +398,23 @@ fn via_mask_from_hole(data: &[u8]) -> bool {
     best.is_some_and(|(_, from_hole)| from_hole)
 }
 
+/// A filled polygon shrunk by `distance` (> 0): the outline inset with the model's polygon
+/// helper (arcs flattened within the default tolerance), the holes grown by the same amount.
+/// `None` when the outline collapses.
+fn inset_shape(shape: &Shape, distance: Coord) -> Option<Shape> {
+    let Shape::Polygon(polygon) = shape else {
+        return None;
+    };
+    let tolerance = ecad_model::outline::DEFAULT_TOLERANCE as f64;
+    let outline = polygon.outline.inset(distance, tolerance)?;
+    let holes = polygon
+        .holes
+        .iter()
+        .filter_map(|hole| hole.inset(-distance, tolerance))
+        .collect();
+    Some(Shape::Polygon(Polygon { outline, holes }))
+}
+
 /// The id linking a placed part to its schematic symbol: the last segment of `SOURCEUNIQUEID`
 /// (`\SHEET\SYMBOL` paths name the symbol last), else the part's own `UNIQUEID`.
 fn component_uid(p: &Props) -> Option<String> {
@@ -490,8 +507,8 @@ struct PcbReader<'d> {
     expansions: HashMap<(u8, usize), Expansion>,
     /// Index of the record being read in its stream.
     primitive_index: usize,
-    /// Mask or paste openings whose negative expansion the model cannot express.
-    shrunk_openings: usize,
+    /// Mask or paste openings that a negative expansion shrinks to nothing.
+    collapsed_openings: usize,
     /// Models projected on the side opposite their component, whose height still lacks the
     /// board thickness: (component, model index).
     through_bodies: Vec<(ComponentId, usize)>,
@@ -541,7 +558,7 @@ impl<'d> PcbReader<'d> {
             expansions: HashMap::new(),
             net_map: Vec::new(),
             primitive_index: 0,
-            shrunk_openings: 0,
+            collapsed_openings: 0,
             diagnostics,
         };
         r.read_stack(p);
@@ -1036,12 +1053,12 @@ impl<'d> PcbReader<'d> {
 
     /// Emits one diagnostic per kind of skipped primitive.
     fn report_dropped(&mut self) {
-        if self.shrunk_openings > 0 {
+        if self.collapsed_openings > 0 {
             self.diagnostics.push(Diagnostic::warning(
-                "altium.pcb.negative-opening",
+                "altium.pcb.collapsed-opening",
                 format!(
-                    "{} mask or paste opening(s) with a negative expansion skipped",
-                    std::mem::take(&mut self.shrunk_openings)
+                    "{} mask or paste opening(s) skipped: the negative expansion leaves nothing",
+                    std::mem::take(&mut self.collapsed_openings)
                 ),
             ));
         }
@@ -1758,8 +1775,10 @@ impl<'d> PcbReader<'d> {
 
     /// Adds the solder mask and paste openings `ExtendedPrimitiveInformation` stores for the
     /// current record: the primitive's own shape grown by the expansion, on the mask or paste
-    /// layer of each outer copper side it is on. A line grows its width; a filled shape is
-    /// stroked with twice the expansion, which grows it with round corners.
+    /// layer of each outer copper side it is on. A line grows or shrinks its width; a filled
+    /// shape is stroked with twice a positive expansion, which grows it with round corners, and
+    /// inset by a negative one (its holes grow). An opening that collapses to nothing is
+    /// dropped and counted.
     fn openings(&mut self, record: u8, layer: u8, shape: &Shape, width: Coord, filled: bool) {
         let Some(e) = self
             .expansions
@@ -1780,24 +1799,34 @@ impl<'d> PcbReader<'d> {
                 (Layer::SolderPaste(side), e.paste),
             ] {
                 let Some(expansion) = expansion else { continue };
-                let stroke = if filled {
-                    2 * expansion
+                let opening = if filled && expansion < 0 {
+                    inset_shape(shape, -expansion).map(|shape| (shape, Stroke::default()))
                 } else {
-                    width + 2 * expansion
+                    let stroke = if filled {
+                        2 * expansion
+                    } else {
+                        width + 2 * expansion
+                    };
+                    (stroke > 0 || (filled && stroke == 0)).then(|| {
+                        (
+                            shape.clone(),
+                            Stroke {
+                                width: stroke,
+                                ..Stroke::default()
+                            },
+                        )
+                    })
                 };
-                if stroke < 0 || (!filled && stroke == 0) {
-                    self.shrunk_openings += 1;
+                let Some((shape, stroke)) = opening else {
+                    self.collapsed_openings += 1;
                     continue;
-                }
+                };
                 self.board.graphics.push(Graphic {
                     clear: false,
                     keepout: None,
                     layer: target,
-                    shape: shape.clone(),
-                    stroke: Stroke {
-                        width: stroke,
-                        ..Stroke::default()
-                    },
+                    shape,
+                    stroke,
                     filled,
                     component: None,
                     net: None,

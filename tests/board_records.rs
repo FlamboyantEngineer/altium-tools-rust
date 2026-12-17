@@ -844,22 +844,31 @@ fn empty_wide_strings_carry_no_bytes() {
 
 #[test]
 fn extended_primitive_information_opens_mask_and_paste_over_copper() {
-    // AP13: index 1 of the region stream and index 0 of the track stream carry expansions.
+    // AP13 / R3: expansions by stream index; negative ones shrink the opening.
     let mut info = Vec::new();
     for record in [
         "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Region|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=2mil|PASTEMASKEXPANSIONMODE=None|",
+        "|PRIMITIVEINDEX=2|PRIMITIVEOBJECTID=Region|TYPE=Mask|SOLDERMASKEXPANSIONMODE=None|PASTEMASKEXPANSIONMODE=Manual|PASTEMASKEXPANSION_MANUAL=-1mil|",
         "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Track|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=1mil|PASTEMASKEXPANSIONMODE=Manual|PASTEMASKEXPANSION_MANUAL=-1mil|",
+        "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Track|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=-5mil|",
         "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Fill|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=-1mil|",
+        "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Fill|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=-3mil|",
     ] {
         block(&mut info, record.as_bytes());
     }
     let regions = [
         plain_region(1, "|KIND=0|", &square(0.0, 0.0, 10.0), &[]),
         plain_region(32, "|KIND=0|", &square(20.0, 0.0, 10.0), &[]),
+        plain_region(
+            1,
+            "|KIND=0|",
+            &square(40.0, 0.0, 20.0),
+            &[square(46.0, 6.0, 8.0)],
+        ),
     ]
     .concat();
-    let tracks = track(1, (0, 50), (100, 50));
-    let fills = fill(1, 0, (0, 0), (5, 5));
+    let tracks = [track(1, (0, 50), (100, 50)), track(1, (0, 80), (100, 80))].concat();
+    let fills = [fill(1, 0, (0, 0), (5, 5)), fill(1, 0, (10, 0), (15, 5))].concat();
     let design = read_doc(
         &[
             ("ExtendedPrimitiveInformation", &info),
@@ -874,35 +883,48 @@ fn extended_primitive_information_opens_mask_and_paste_over_copper() {
         .graphics
         .iter()
         .filter(|g| !g.layer.is_copper())
-        .map(|g| (g.layer, g.filled, g.stroke.width))
+        .map(|g| {
+            let size = g.shape.bbox();
+            (
+                g.layer,
+                g.filled,
+                g.stroke.width,
+                size.width() / MIL,
+                size.height() / MIL,
+            )
+        })
         .collect();
+    let (mask, paste) = (Layer::SolderMask(Side::Top), Layer::SolderPaste(Side::Top));
     assert_eq!(
         openings,
         [
-            // Track: 10 mil wide, 1 mil each side on the mask; paste 10 − 2 mil.
-            (Layer::SolderMask(Side::Top), false, 12 * MIL),
-            (Layer::SolderPaste(Side::Top), false, 8 * MIL),
-            // Second region (bottom copper), grown by 2 mil.
-            (Layer::SolderMask(Side::Bottom), true, 4 * MIL),
+            // Track: 10 mil wide, 1 mil each side on the mask; paste 10 − 2 mil. The second
+            // track's −5 mil leaves nothing.
+            (mask, false, 12 * MIL, 100, 0),
+            (paste, false, 8 * MIL, 100, 0),
+            // Fill 5 × 5 mil inset by 1 mil; the second fill (−3 mil) collapses.
+            (mask, true, 0, 3, 3),
+            // Second region (bottom copper), grown by 2 mil with a 4 mil stroke.
+            (Layer::SolderMask(Side::Bottom), true, 4 * MIL, 10, 10),
+            // Third region inset by 1 mil, its hole grown by 1 mil.
+            (paste, true, 0, 18, 18),
         ]
     );
-    let Shape::Polygon(p) = &board
-        .graphics
-        .iter()
-        .find(|g| g.layer == Layer::SolderMask(Side::Bottom))
-        .unwrap()
-        .shape
-    else {
+    let Shape::Polygon(p) = &board.graphics.last().unwrap().shape else {
         panic!("polygon expected")
     };
-    assert_eq!(p.outline.bbox().width(), 10 * MIL);
-    // The fill's negative mask expansion cannot be drawn; it is reported once.
-    assert!(
-        design
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "altium.pcb.negative-opening" && d.message.starts_with("1 "))
-    );
+    assert_eq!(p.holes.len(), 1);
+    assert_eq!(p.holes[0].bbox().width(), 10 * MIL);
+    assert_eq!(p.outline.bbox().min, Point::new(41 * MIL, MIL));
+    // The openings that collapse are reported once, with their count.
+    let collapsed: Vec<_> = design
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "altium.pcb.collapsed-opening")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(collapsed.len(), 1, "{:?}", design.diagnostics);
+    assert!(collapsed[0].starts_with("2 "), "{collapsed:?}");
 }
 
 fn polygon_record(layer: &str, net: i64, pour: i64) -> String {
