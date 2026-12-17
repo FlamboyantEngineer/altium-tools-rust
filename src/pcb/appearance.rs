@@ -5,7 +5,7 @@ use ecad_model::board::Board;
 use ecad_model::geometry::Color;
 use ecad_model::layer::{Layer, Side, StackEntry, StackMaterial};
 
-fn color(text: &str) -> Option<Color> {
+pub(super) fn color(text: &str) -> Option<Color> {
     let text = text.trim();
     if let Some(hex) = text.strip_prefix('#') {
         if hex.len() != 6 {
