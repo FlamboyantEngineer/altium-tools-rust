@@ -313,3 +313,103 @@ fn via_tenting_flags_are_independent_of_pad_settings() {
         [[false, false], [true, false], [false, true], [true, true]]
     );
 }
+
+#[test]
+fn rigid_flex_regions_share_a_foil_without_extending_the_rigid_coatings() {
+    use ecad_model::layer::{Side, StackMaterial};
+    let mut properties = String::from(
+        "|V9_SUBSTACK0_ID={R}|V9_SUBSTACK0_NAME=Rigid|V9_SUBSTACK0_ISFLEX=FALSE|V9_SUBSTACK1_ID={F}|V9_SUBSTACK1_NAME=Tail|V9_SUBSTACK1_ISFLEX=TRUE|",
+    );
+    for (i, (id, name, t, absent)) in [
+        (196_616, "Top Paste", "", true),
+        (196_618, "Top Solder", "", true),
+        (1, "Top Layer", "COPTHICK=1mil", true),
+        (262_145, "Laminate", "DIELHEIGHT=18mil", true),
+        (2, "Signal B", "COPTHICK=1mil", false),
+        (
+            262_146,
+            "Film",
+            "DIELHEIGHT=2mil|V9_STACK_LAYER5_DIELMATERIAL=Polyimide",
+            false,
+        ),
+        (65535, "Back", "COPTHICK=1mil", false),
+        (196_619, "Bottom Solder", "", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        use std::fmt::Write;
+        let key = format!("V9_STACK_LAYER{i}_");
+        write!(
+            properties,
+            "{key}LAYERID={id}|{key}NAME={name}|{key}{t}|{key}{{R}}CONTEXT=0|{key}{{F}}CONTEXT={}|",
+            u8::from(absent)
+        )
+        .unwrap();
+    }
+    let mut regions = Vec::new();
+    for (id, x0, x1) in [("R", 0., 10.), ("f", 10.0003, 28.), ("R", 28., 40.)] {
+        let mut bytes = vec![0; 18];
+        bytes[0] = 56;
+        block(
+            &mut bytes,
+            format!("|ISBOARDCUTOUT=TRUE|OBJECTKIND=BoardRegion|LAYERSTACKID={{{id}}}|").as_bytes(),
+        );
+        bytes.extend(4u32.to_le_bytes());
+        for (x, y) in [(x0, 0.), (x1, 0.), (x1, 8.), (x0, 8.)] {
+            bytes.extend((x * 10_000.0_f64).to_le_bytes());
+            bytes.extend((y * 10_000.0_f64).to_le_bytes());
+        }
+        regions.push(11);
+        block(&mut regions, &bytes);
+    }
+    let board = read_stack(&[("BoardRegions", &regions)], properties.as_bytes());
+    assert_eq!(board.outlines.len(), 1);
+    assert_eq!(board.bbox().width(), 40 * MIL);
+    assert_eq!(board.bbox().height(), 8 * MIL);
+    assert_eq!(board.cutouts, [] as [ecad_model::geometry::Contour; 0]);
+    assert_eq!(board.stack_regions.len(), 3);
+    assert_eq!(board.thickness, 23 * MIL);
+    assert_eq!(board.stackup[0].material, StackMaterial::SolderPaste);
+    let rigid = &board.stack_regions[0];
+    assert!(rigid.contains_layer(Layer::SolderMask(Side::Top)));
+    let flex = &board.stack_regions[1];
+    assert!(flex.is_flex);
+    assert_eq!(flex.stack_name, "Tail");
+    assert_eq!(flex.bottom, rigid.bottom);
+    assert_eq!(flex.top - flex.bottom, 4 * MIL);
+    assert_eq!(flex.layers.len(), 3);
+    assert_eq!(flex.layers[0].layer, Some(Layer::Copper(1)));
+    assert_eq!(flex.materials[1], "Polyimide");
+    assert!(!flex.contains_layer(Layer::SolderMask(Side::Bottom)));
+
+    // An explicit substack list encodes the same stack without context flags.
+    let mut listed = properties
+        .split('|')
+        .filter(|value| !value.contains("CONTEXT"))
+        .collect::<Vec<_>>()
+        .join("|");
+    listed.push_str("V9_SUBSTACK0_LAYERIDS=196616,196618,1,262145,2,262146,65535,196619|V9_SUBSTACK1_LAYERS=2;262146;65535|");
+    let explicit = read_stack(&[("BoardRegions", &regions)], listed.as_bytes());
+    assert_eq!(explicit.stack_regions, board.stack_regions);
+}
+
+#[test]
+fn a_single_flexible_profile_uses_the_routed_outline() {
+    use ecad_model::layer::StackMaterial;
+    let props = concat!(
+        "|VX0=0mil|VY0=0mil|VX1=50mil|VY1=0mil|VX2=50mil|VY2=10mil|VX3=0mil|VY3=10mil|",
+        "V9_SUBSTACK0_ID={F}|V9_SUBSTACK0_ISFLEX=TRUE|",
+        "V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER0_COPTHICK=1mil|",
+        "V9_STACK_LAYER1_LAYERID=262145|V9_STACK_LAYER1_DIELHEIGHT=1mil|V9_STACK_LAYER1_IS_ADHESIVE=TRUE|",
+        "V9_STACK_LAYER2_LAYERID=262146|V9_STACK_LAYER2_DIELHEIGHT=2mil|",
+        "V9_STACK_LAYER3_LAYERID=65535|V9_STACK_LAYER3_COPTHICK=1mil|",
+    );
+    let board = read_stack(&[], props.as_bytes());
+    assert_eq!(board.stack_regions.len(), 1);
+    let flex = &board.stack_regions[0];
+    assert!(flex.is_flex);
+    assert_eq!(flex.polygon.outline, board.outlines[0]);
+    assert_eq!(flex.layers[1].material, StackMaterial::Adhesive);
+    assert_eq!(flex.top - flex.bottom, 5 * MIL);
+}

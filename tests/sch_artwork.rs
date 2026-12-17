@@ -1,0 +1,199 @@
+//! Authored sheet coordinates, terminal artwork and additional-list ownership.
+
+use std::io::{Cursor, Write};
+
+use ecad_model::geometry::{Color, Fill, HAlign, Point, Shape, VAlign, mil};
+use ecad_model::schematic::{LabelKind, Sheet};
+
+fn read(main: &[&str], extra: &[&str]) -> Sheet {
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    for (name, rows) in [("FileHeader", main), ("Additional", extra)] {
+        let mut stream = file.create_stream(name).unwrap();
+        for record in std::iter::once("|HEADER=Test").chain(rows.iter().copied()) {
+            stream
+                .write_all(&u32::try_from(record.len() + 1).unwrap().to_le_bytes())
+                .unwrap();
+            stream.write_all(record.as_bytes()).unwrap();
+            stream.write_all(&[0]).unwrap();
+        }
+    }
+    altium_tools::read_schdoc("example.SchDoc", &file.into_inner().into_inner())
+        .unwrap()
+        .schematic
+        .unwrap()
+        .sheets
+        .remove(0)
+}
+
+fn at(x: f64, y: f64) -> Point {
+    Point::new(mil(x * 10.0), mil(y * 10.0))
+}
+
+const PAPER: &str = "|RECORD=31|FONTIDCOUNT=2|FONTNAME1=Times New Roman|SIZE1=10|FONTNAME2=Times New Roman|SIZE2=10|BOLD2=T|AREACOLOR=16317695|VISIBLEGRIDON=T|VISIBLEGRIDSIZE=10";
+
+#[test]
+fn terminal_flags_extend_inward_and_reserve_space_for_the_name() {
+    let s = read(
+        &[
+            PAPER,
+            "|RECORD=15|LOCATION.X=20|LOCATION.Y=100|XSIZE=130|YSIZE=90|ISSOLID=T|AREACOLOR=8454016|COLOR=128",
+            "|RECORD=32|OWNERINDEX=1|LOCATION.X=20|LOCATION.Y=110|TEXT=Processor|FONTID=2",
+            "|RECORD=33|OWNERINDEX=1|LOCATION.X=20|LOCATION.Y=100|TEXT=logic.SchDoc|FONTID=1",
+            "|RECORD=16|OWNERINDEX=1|NAME=Supply|DISTANCEFROMTOP=2|AREACOLOR=8454143",
+            "|RECORD=16|OWNERINDEX=1|NAME=SPI|DISTANCEFROMTOP=3|SIDE=1|HARNESSTYPE=Serial|TEXTFONTID=2",
+            "|RECORD=16|OWNERINDEX=1|NAME=Top|DISTANCEFROMTOP=6|DISTANCEFROMTOP_FRAC1=500000|SIDE=2",
+            "|RECORD=16|OWNERINDEX=1|NAME=Bottom|DISTANCEFROMTOP=6|SIDE=3",
+        ],
+        &[],
+    );
+    assert_eq!(s.visible_grid, Some(mil(100.0)));
+    assert_eq!(s.background, Some(Color::rgb(255, 252, 248)));
+    let sym = &s.sheet_symbols[0];
+    assert_eq!(sym.stroke.color, Some(Color::rgb(128, 0, 0)));
+    assert_eq!(sym.fill, Fill::Color(Color::rgb(128, 255, 128)));
+    let name = sym.name_text.as_ref().unwrap();
+    let file = sym.file_text.as_ref().unwrap();
+    assert!(name.style.bold && !file.style.bold);
+    assert_eq!(name.style.color, Some(Color::rgb(0, 0, 0)));
+    assert!(name.position.y > file.position.y);
+    assert_eq!(file.position.y, sym.position.y);
+    let expected = [
+        (at(20.0, 80.0), at(37.5, 80.0), HAlign::Left),
+        (at(150.0, 70.0), at(132.5, 70.0), HAlign::Right),
+        (at(85.0, 100.0), at(85.0, 82.5), HAlign::Right),
+        (at(80.0, 10.0), at(80.0, 27.5), HAlign::Left),
+    ];
+    assert_eq!(sym.pins.len(), expected.len());
+    for (pin, (contact, label, h)) in sym.pins.iter().zip(expected) {
+        assert_eq!(pin.text.position, contact);
+        let placed = pin.artwork_text().unwrap();
+        assert_eq!(placed.position, label);
+        assert_eq!(placed.style.h_align, h);
+        assert_eq!(placed.style.v_align, VAlign::Middle);
+        assert_eq!(placed.style.color, Some(Color::rgb(0, 0, 0)));
+    }
+    let rect = &sym.pins[0].graphics[0];
+    assert_eq!(rect.shape.bbox().min, at(20.0, 76.0));
+    assert_eq!(rect.shape.bbox().max, at(35.0, 84.0));
+    assert_eq!(rect.fill, Fill::Color(Color::rgb(255, 255, 128)));
+    let harness = &sym.pins[1].graphics[0];
+    assert_eq!(harness.fill, Fill::Color(Color::rgb(227, 235, 250)));
+    assert!(matches!(&harness.shape, Shape::Polygon(poly) if poly.outline.segments.len() == 6));
+    assert!(sym.pins[1].text.style.bold);
+}
+
+#[test]
+fn power_circle_and_text_share_the_contact_owner_and_face_outward() {
+    let s = read(
+        &[
+            PAPER,
+            "|RECORD=17|TEXT=Return|LOCATION.X=20|LOCATION.Y=40|ORIENTATION=2|SHOWNETNAME=T",
+            "|RECORD=17|TEXT=Supply|LOCATION.X=60|LOCATION.Y=40|SHOWNETNAME=T",
+            "|RECORD=17|TEXT=Hidden|LOCATION.X=80|LOCATION.Y=40",
+        ],
+        &[],
+    );
+    assert_eq!(s.texts.len(), 0);
+    let left = &s.labels[0];
+    assert_eq!(left.kind, LabelKind::Power);
+    assert_eq!(left.text.position, at(20.0, 40.0));
+    let circle = &left.graphics[1];
+    assert_eq!(circle.fill, Fill::None);
+    assert_eq!(
+        circle.shape,
+        Shape::Circle {
+            center: at(12.5, 40.0),
+            radius: mil(25.0)
+        }
+    );
+    let name = left.artwork_text().unwrap();
+    assert_eq!(name.position, at(7.5, 40.0));
+    assert_eq!(name.style.h_align, HAlign::Right);
+    assert_eq!(name.style.v_align, VAlign::Middle);
+    assert!(name.rotation.abs() < 1e-9);
+    let right = s.labels[1].artwork_text().unwrap();
+    assert_eq!(right.position, at(72.5, 40.0));
+    assert_eq!(right.style.h_align, HAlign::Left);
+    assert!(!s.labels[2].text.visible);
+}
+
+#[test]
+fn additional_list_harness_owns_entries_and_trunk_connects_to_port() {
+    let s = read(
+        &[
+            PAPER,
+            "|RECORD=18|NAME=Group|LOCATION.X=80|LOCATION.Y=490|STYLE=3|HARNESSTYPE=Bus|WIDTH=60|HEIGHT=10",
+            "|RECORD=28|TEXT=Top~1Bottom~~1|LOCATION.X=30|LOCATION.Y=70|CORNER.X=100|CORNER.Y=100",
+        ],
+        &[
+            "|RECORD=218|LOCATIONCOUNT=2|X1=140|Y1=490|X2=340|Y2=490|LINEWIDTH=2",
+            "|RECORD=215|LOCATION.X=340|LOCATION.Y=540|XSIZE=60|YSIZE=100|PRIMARYCONNECTIONPOSITION=50",
+            "|RECORD=216|OWNERINDEXADDITIONALLIST=T|OWNERINDEX=1|NAME=Clock|SIDE=1|DISTANCEFROMTOP=1",
+            "|RECORD=217|OWNERINDEXADDITIONALLIST=T|OWNERINDEX=1|TEXT=Invisible|ISHIDDEN=T",
+        ],
+    );
+    assert_eq!(s.harnesses[0].points, [at(140.0, 490.0), at(340.0, 490.0)]);
+    assert!(
+        s.graphics.iter().any(
+            |g| matches!(&g.shape,Shape::Polyline{points} if points.contains(&at(340.0,490.0)))
+        )
+    );
+    assert!(
+        s.graphics
+            .iter()
+            .any(|g| matches!(g.shape,Shape::Circle{center,..} if center==at(400.0,530.0)))
+    );
+    assert!(s.texts.iter().any(|t| t.text == "Clock"));
+    assert!(s.texts.iter().all(|t| t.text != "Invisible"));
+    assert!(s.texts.iter().any(|t| t.text == "Top\nBottom~1"));
+    let port = &s.labels[0];
+    assert_eq!(port.text.position, at(140.0, 490.0));
+    assert_eq!(port.artwork_text().unwrap().position, at(110.0, 490.0));
+    assert_eq!(
+        port.graphics[0].fill,
+        Fill::Color(Color::rgb(227, 235, 250))
+    );
+}
+
+#[test]
+fn managed_sheet_revision_beats_duplicate_basename_and_repeated_placements_are_distinct() {
+    const ID: &str = "01234567-abcd-4567-8901-012345678901";
+    let managed = format!("Managed/Sheets/{ID}/Leaf.SchDoc");
+    let manifest = format!(
+        "[Document1]\nDocumentPath=Nested/Root.SchDoc\n[Document2]\nDocumentPath=Leaf.SchDoc\n[DeviceSheet1]\nDocumentPath={managed}\n"
+    );
+    let header = "|HEADER=Protel for Windows - Schematic Capture Ascii File Version 5.0";
+    let leaf = format!(
+        "|RECORD=15|SYMBOLTYPE=Design Item|NAME=Block|FILENAME=Leaf.SchDoc|REVISIONGUID={ID}|XSIZE=80|YSIZE=60"
+    );
+    let root = format!("{header}\n{leaf}\n{leaf}\n|RECORD=15|NAME=Other|FILENAME=Leaf.SchDoc");
+    let utf16 = format!("\u{feff}{manifest}")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    let design = altium_tools::read_project_with("Test.PrjPcb", &utf16, |path| {
+        Ok(if path == "Nested/Root.SchDoc" {
+            root.as_bytes()
+        } else {
+            header.as_bytes()
+        }
+        .to_vec())
+    });
+    let sch = design.schematic.unwrap();
+    assert_eq!(sch.sheets.len(), 3);
+    assert_eq!(sch.instances.len(), 4);
+    assert!(sch.sheets[0].sheet_symbols[0].device_sheet);
+    assert!(!sch.sheets[0].sheet_symbols[2].device_sheet);
+    assert_eq!(sch.sheets[sch.instances[1].sheet].file_name, managed);
+    assert_eq!(sch.instances[1].sheet, sch.instances[2].sheet);
+    assert_ne!(sch.instances[1].path, sch.instances[2].path);
+    assert_eq!(sch.sheets[sch.instances[3].sheet].file_name, "Leaf.SchDoc");
+    assert_eq!(
+        sch.sheets[0].sheet_symbols[0]
+            .file_text
+            .as_ref()
+            .unwrap()
+            .text,
+        "Leaf.SchDoc"
+    );
+}

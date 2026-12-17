@@ -26,6 +26,7 @@ use crate::compound::Compound;
 use crate::props::{Props, parse_length, records};
 
 mod appearance;
+mod stack_regions;
 
 /// Converts Altium internal units (1/10 000 mil) to nanometres.
 pub fn units(v: i64) -> Coord {
@@ -128,6 +129,7 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         r.read_primitives(&bodies, None, true);
     }
     r.finish_texts();
+    r.read_stack_regions(&board_props, &read("BoardRegions"));
     design.board = Some(r.board);
     Ok(design)
 }
@@ -229,6 +231,7 @@ struct PolygonInfo {
 struct PcbReader<'d> {
     board: Board,
     origin: Point,
+    source_stack: Vec<stack_regions::Row>,
     default_mask: Option<Coord>,
     default_paste: Option<Coord>,
     legacy_copper: HashMap<u8, Layer>,
@@ -254,6 +257,7 @@ impl<'d> PcbReader<'d> {
                 ..Board::default()
             },
             origin,
+            source_stack: Vec::new(),
             default_mask: [
                 "SOLDERMASKEXPANSION",
                 "SOLDERMASKEXPANSION_DEFAULT",
@@ -288,6 +292,7 @@ impl<'d> PcbReader<'d> {
         let mut copper: Vec<(u8, String, bool)> = Vec::new();
         let mut stack: Vec<(StackMaterial, Option<u8>, String, Coord)> = Vec::new();
         let mut coating_colors = HashMap::new();
+        let mut indices = Vec::new();
         for i in 0.. {
             let pre = format!("V9_STACK_LAYER{i}_");
             let Some(id) = p.int(&format!("{pre}LAYERID")) else {
@@ -298,6 +303,7 @@ impl<'d> PcbReader<'d> {
             };
             let name = p.str(&format!("{pre}NAME")).to_owned();
             let (group, index) = ((id >> 16) & 0xFF, id & 0xFFFF);
+            let substance = p.str(&format!("{pre}DIELMATERIAL"));
             match group {
                 0 => {
                     let legacy = match index {
@@ -318,6 +324,8 @@ impl<'d> PcbReader<'d> {
                 3 => {
                     let t = p.length(&format!("{pre}DIELHEIGHT")).unwrap_or(0);
                     let (material, layer) = match index {
+                        8 => (StackMaterial::SolderPaste, legacy::TOP_PASTE),
+                        9 => (StackMaterial::SolderPaste, legacy::BOTTOM_PASTE),
                         0xA => (StackMaterial::SolderMask, legacy::TOP_SOLDER),
                         0xB => (StackMaterial::SolderMask, legacy::BOTTOM_SOLDER),
                         6 => (StackMaterial::Silkscreen, legacy::TOP_OVERLAY),
@@ -327,14 +335,35 @@ impl<'d> PcbReader<'d> {
                     if let Some(color) = appearance::material_color(p, &pre) {
                         coating_colors.insert(layer, color);
                     }
+                    let material = if material == StackMaterial::SolderMask
+                        && [name.as_str(), substance]
+                            .iter()
+                            .any(|s| s.to_ascii_lowercase().contains("coverlay"))
+                    {
+                        StackMaterial::Coverlay
+                    } else {
+                        material
+                    };
                     stack.push((material, Some(layer), name, t));
                 }
                 4 => {
                     let t = p.length(&format!("{pre}DIELHEIGHT")).unwrap_or(0);
-                    stack.push((StackMaterial::Dielectric, None, name, t));
+                    let material = if p.bool(&format!("{pre}ISADHESIVE"))
+                        || p.bool(&format!("{pre}IS_ADHESIVE"))
+                    {
+                        StackMaterial::Adhesive
+                    } else if p.bool(&format!("{pre}ISSTIFFENER"))
+                        || p.bool(&format!("{pre}IS_STIFFENER"))
+                    {
+                        StackMaterial::Stiffener
+                    } else {
+                        StackMaterial::Dielectric
+                    };
+                    stack.push((material, None, name, t));
                 }
-                _ => {}
+                _ => continue,
             }
+            indices.push((i, id, substance.to_owned()));
         }
         if copper.len() >= 2 {
             let n = copper.len();
@@ -363,18 +392,33 @@ impl<'d> PcbReader<'d> {
                 .insert(legacy::BOTTOM, Layer::BOTTOM_COPPER);
         }
         let mut total = 0;
-        for (material, legacy, name, t) in stack {
-            if matches!(material, StackMaterial::Copper | StackMaterial::Dielectric) {
+        for ((material, legacy, name, t), (index, id, substance)) in stack.into_iter().zip(indices)
+        {
+            if material.structural() {
                 total += t;
             }
             let layer = legacy.and_then(|l| self.layer(l));
-            self.board.stackup.push(StackEntry {
+            if let Some(layer) = layer.filter(|l| !l.is_copper()) {
+                self.board.layers.push(LayerInfo {
+                    layer,
+                    name: name.clone(),
+                    color: None,
+                });
+            }
+            let entry = StackEntry {
                 layer,
                 material,
                 thickness: t,
                 name,
                 color: legacy.and_then(|id| coating_colors.get(&id).copied()),
+            };
+            self.source_stack.push(stack_regions::Row {
+                index,
+                id,
+                substance,
+                entry: entry.clone(),
             });
+            self.board.stackup.push(entry);
         }
         if total > 0 {
             self.board.thickness = total;
@@ -980,6 +1024,22 @@ impl<'d> PcbReader<'d> {
         } else {
             0
         };
+        let frame = if inverted && b.len() >= 133 && b[123] != 0 && box_width > 0 {
+            c.seek(128);
+            let box_height = units(i64::from(c.i32()));
+            // Altium uses the numeric keypad alignment layout (5 is centred).
+            let justification = c.u8().saturating_sub(1).min(8);
+            (box_height > 0).then_some(ecad_model::board::TextFrame {
+                size: ecad_model::geometry::Size::new(box_width, box_height),
+                border: inverted_border.max(0),
+                horizontal: [HAlign::Left, HAlign::Center, HAlign::Right]
+                    [usize::from(justification % 3)],
+                vertical: [VAlign::Bottom, VAlign::Middle, VAlign::Top]
+                    [usize::from(justification / 3)],
+            })
+        } else {
+            None
+        };
         let Some(layer) = self.layer(layer_b) else {
             return;
         };
@@ -1070,6 +1130,7 @@ impl<'d> PcbReader<'d> {
             role,
             component,
             knockout: inverted,
+            frame,
         });
         if let Some(ci) = component
             && role != TextRole::Plain
@@ -1401,7 +1462,7 @@ pub fn build_contour(verts: &[(Point, Option<VertexArc>)]) -> Contour {
 
 fn float_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Contour {
     let n = c.u32() as usize;
-    let pts: Vec<Point> = (0..n.min(1_000_000))
+    let pts: Vec<Point> = (0..n.min(1_000_000).min(c.remaining() / 16))
         .map(|_| pt(c.f64().round() as i32, c.f64().round() as i32))
         .collect();
     Contour::from_points(&pts)
@@ -1409,7 +1470,7 @@ fn float_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Contour
 
 fn shape_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Contour {
     let n = c.u32() as usize;
-    let mut verts = Vec::with_capacity(n);
+    let mut verts = Vec::with_capacity(n.min(c.remaining() / 37).min(1_000_000));
     for _ in 0..=n.min(1_000_000) {
         if c.remaining() < 37 {
             break;
