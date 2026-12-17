@@ -554,33 +554,97 @@ fn via(flags1: u8, front_mil: i32, manual: bool, from_hole: bool, back: Option<i
     out
 }
 
+fn mask(board: &Board) -> Vec<[Option<i64>; 2]> {
+    board
+        .vias
+        .iter()
+        .map(|v| [Side::Top, Side::Bottom].map(|side| v.mask_opening(side).map(|d| d / MIL)))
+        .collect()
+}
+
 #[test]
-fn via_tenting_follows_manual_expansions_from_the_hole_edge() {
-    // AP8: an opening measured from the hole that fits on the land leaves the land covered.
+fn via_mask_openings_follow_manual_expansions_from_the_hole_edge() {
+    // AP8 / R2: land 20 mil, hole 10 mil; the opening is exact, from the hole or the land.
     let vias = [
         via(0x0c, 0, true, true, None), // eDP: 0 from the hole edge → covered
-        via(0x0c, 2, true, true, Some(6)), // 14 mil top opening ≤ 20 mil land; back 22 mil
-        via(0x0c, 2, false, true, None), // not manual: the byte is stale
-        via(0x0c, 2, true, false, None), // from the land edge: opening
+        via(0x0c, 2, true, true, Some(6)), // 14 mil top opening over the land; back 22 mil
+        via(0x0c, 2, false, true, None), // rule value; the stale hole byte is ignored
+        via(0x0c, 2, true, false, None), // from the land edge: 24 mil
         via(0x2c, 6, true, true, Some(6)), // the top flag tents whatever the expansion
+        via(0x0c, -6, true, false, None), // shrinks the opening below the hole: covered
     ]
     .concat();
     let board = read_board(&[("Vias6", &vias)]);
-    let tented: Vec<_> = board
-        .vias
-        .iter()
-        .map(|v| [v.tented(Side::Top), v.tented(Side::Bottom)])
-        .collect();
     assert_eq!(
-        tented,
+        mask(&board),
         [
-            [true, true],
-            [true, false],
-            [false, false],
-            [false, false],
-            [true, false]
+            [None, None],
+            [Some(14), Some(22)],
+            [Some(24), Some(24)],
+            [Some(24), Some(24)],
+            [None, Some(22)],
+            [None, None],
         ]
     );
+}
+
+/// A `Rules6` record: a `u16` kind and a sized property text.
+fn rule(text: &str) -> Vec<u8> {
+    let mut out = 1_u16.to_le_bytes().to_vec();
+    block(&mut out, text.as_bytes());
+    out
+}
+
+#[test]
+fn rule_expansions_of_vias_are_measured_where_the_via_rule_says() {
+    // AP8 / R2: a non-manual via holds the rule's value; the rule says hole or land edge.
+    let vias = via(0x0c, 2, false, false, None);
+    let rules = [
+        rule("|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=All|PRIORITY=2|EXPANSION=2mil|"),
+        rule(
+            "|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=IsVia|PRIORITY=1|ENABLED=TRUE\
+             |EXPANSION=2mil|SOLDERMASKFROMHOLE=TRUE|",
+        ),
+        rule("|RULEKIND=Clearance|SCOPE1EXPRESSION=All|PRIORITY=1|SOLDERMASKFROMHOLE=FALSE|"),
+    ]
+    .concat();
+    let board = read_board(&[("Vias6", &vias), ("Rules6", &rules)]);
+    assert_eq!(mask(&board), [[Some(14), Some(14)]]);
+    // A disabled hole-edge rule leaves the land-edge rule in charge.
+    let rules = [
+        rule("|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=All|PRIORITY=2|"),
+        rule(
+            "|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=IsVia|PRIORITY=1|ENABLED=FALSE\
+             |SOLDERMASKFROMHOLE=TRUE|",
+        ),
+    ]
+    .concat();
+    let board = read_board(&[("Vias6", &vias), ("Rules6", &rules)]);
+    assert_eq!(mask(&board), [[Some(24), Some(24)]]);
+}
+
+#[test]
+fn via_stacks_give_per_layer_lands_and_land_edge_openings() {
+    // R5 via stacks / AP8: mode 1 (top-middle-bottom) with 25 mil on top and 30 mil at the
+    // bottom; the openings measured from the land use each side's land.
+    let mut v = via(0x0c, 2, true, false, None);
+    let rec = &mut v[5..];
+    rec[74] = 1;
+    for (index, mil) in [(0, 25), (1, 20), (31, 30)] {
+        let at = 75 + 4 * index;
+        rec[at..at + 4].copy_from_slice(&(mil * 10_000_i32).to_le_bytes());
+    }
+    let board = read_board(&[("Vias6", &v)]);
+    let via = &board.vias[0];
+    assert_eq!(
+        via.layer_diameters,
+        [
+            (Layer::TOP_COPPER, 25 * MIL),
+            (Layer::BOTTOM_COPPER, 30 * MIL)
+        ]
+    );
+    assert_eq!(via.diameter, 20 * MIL);
+    assert_eq!(mask(&board), [[Some(29), Some(34)]]);
 }
 
 /// Options of a synthetic 252-byte text record.
