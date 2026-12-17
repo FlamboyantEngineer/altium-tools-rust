@@ -643,7 +643,9 @@ fn dash(p: &Props) -> Dash {
 }
 
 /// Altium does not write properties whose value is zero, and colour 0 is black: an absent
-/// `COLOR` or `AREACOLOR` is explicit black, not the viewer's theme colour.
+/// `COLOR`, `AREACOLOR` or `TEXTCOLOR` is explicit black, not the viewer's theme colour. This
+/// holds for strokes, solid fills, texts, junctions and the sheet border (KiCad's importer
+/// also reads every colour with default 0).
 const ABSENT_COLOR: Color = Color::rgb(0, 0, 0);
 
 fn stroke(p: &Props) -> Stroke {
@@ -834,7 +836,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 // moves, which the stored position already holds), and the model's flag means
                 // "draw mirror-imaged" (CONTRACT D5): `ISMIRRORED` is not copied.
                 mirrored: false,
-                color: p.color("COLOR"),
+                color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
                 metrics: TextMetrics::Altium,
                 fit_width: 0,
             },
@@ -915,7 +917,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 zones_x: zones("CUSTOMXZONES", w),
                 zones_y: zones("CUSTOMYZONES", h),
                 margin: custom_len("CUSTOMMARGINWIDTH", 20),
-                color: p.color("COLOR"),
+                color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
             });
         }
         // Collect owners before attaching children, even for out-of-order records.
@@ -948,6 +950,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             }
         }
         let mut ports = Vec::new();
+        // Shown sheet parameters with SHOWNAME: (index in `sheet.texts`, parameter name).
+        let mut named = Vec::new();
         for i in 0..self.records.len() {
             let p = &self.records[i];
             let kind = self.kind(i);
@@ -1005,7 +1009,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 rec::JUNCTION => sheet.junctions.push(Junction {
                     position: pt(p, "LOCATION"),
                     diameter: mil(40.0),
-                    color: p.color("COLOR"),
+                    color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
                 }),
                 // Only an active generic No-ERC (suppress all) marks an intended open pin; a
                 // specific one suppresses chosen checks only. Both keys default to true.
@@ -1063,6 +1067,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                             .insert(p.str("NAME").to_owned(), p.str("TEXT").to_owned());
                         if !p.bool("ISHIDDEN") && p.has("LOCATION.X") {
                             let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
+                            if p.bool("SHOWNAME") {
+                                named.push((sheet.texts.len(), p.str("NAME")));
+                            }
                             sheet.texts.push(t);
                         }
                     }
@@ -1071,6 +1078,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 _ if rec::QUIET.contains(&kind) => {}
                 _ => *self.dropped.entry(kind).or_default() += 1,
             }
+        }
+        for (t, name) in named {
+            show_name(&mut sheet.texts[t].text, name, &sheet.title_block);
         }
         // Ports last: they connect at whichever end a wire or bus touches.
         for i in ports {
@@ -1282,8 +1292,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     s.file_name.clone_from(&value);
                 }
                 let mut t = self.text(p, value, pt(p, "LOCATION"));
-                // Zero (black) and bottom-left placement are often omitted from the record.
-                t.style.color = Some(t.style.color.unwrap_or(artwork::BLACK));
+                // Bottom-left placement is often omitted from the record.
                 if !p.has("LOCATION.X") && !p.has("LOCATION.Y") {
                     t.position = s.position;
                     if kind == rec::SHEET_NAME {
@@ -1562,13 +1571,13 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         t.rotation = 0.0;
         t.style.h_align = h_align;
         t.style.v_align = VAlign::Top;
-        t.style.color = p.color("TEXTCOLOR").or(t.style.color);
+        t.style.color = Some(p.color("TEXTCOLOR").unwrap_or(ABSENT_COLOR));
         (frame, t)
     }
 
     /// A parameter-set directive (record 43): a [`LabelKind::Directive`] label named by `NAME`,
     /// with the parameters it owns, by name, and its flag. Parameters it shows (not hidden)
-    /// are returned as sheet texts, `Name=Value` when `SHOWNAME` is set.
+    /// are returned as sheet texts, see [`show_name`] for `SHOWNAME`.
     fn parameter_set(&self, i: usize, p: &Props) -> (NetLabel, Vec<Text>) {
         let mut parameters = BTreeMap::new();
         let mut shown = Vec::new();
@@ -1580,12 +1589,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             let (name, value) = (child.str("NAME"), child.str("TEXT"));
             parameters.insert(name.to_owned(), value.to_owned());
             if !child.bool("ISHIDDEN") && !value.is_empty() {
-                let content = if child.bool("SHOWNAME") {
-                    format!("{name}={value}")
-                } else {
-                    value.to_owned()
-                };
-                shown.push(self.text(child, content, pt(child, "LOCATION")));
+                let mut t = self.text(child, value.to_owned(), pt(child, "LOCATION"));
+                if child.bool("SHOWNAME") {
+                    show_name(&mut t.text, name, &parameters);
+                }
+                shown.push(t);
             }
         }
         let mut text = self.text(p, p.str("NAME").to_owned(), pt(p, "LOCATION"));
@@ -1760,6 +1768,29 @@ fn implementation(sym: &mut SchSymbol, p: &Props) {
     {
         sym.footprint = Some(p.str("MODELNAME").to_owned());
     }
+}
+
+/// Writes a parameter shown with its name (`SHOWNAME=T`) the way Altium draws it,
+/// `Name: Value` (Altium knowledge base, "Component Parameter Name Appears with Value").
+///
+/// A value that is a special string (`=Other`) is first looked up among `parameters`, by
+/// name in any case; one that is not found there is left as it is, without the name, so the
+/// drawer can still resolve it later against project parameters.
+fn show_name(text: &mut String, name: &str, parameters: &BTreeMap<String, String>) {
+    let value = match text.strip_prefix('=') {
+        Some(other) => {
+            let other = other.trim();
+            match parameters
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(other))
+            {
+                Some((_, v)) => v.as_str(),
+                None => return,
+            }
+        }
+        None => text.as_str(),
+    };
+    *text = format!("{name}: {value}");
 }
 
 /// Fills the designator and value from fields, resolving `=Name` parameter references.

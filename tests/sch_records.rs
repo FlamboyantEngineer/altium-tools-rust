@@ -636,7 +636,7 @@ fn sheet_objects_go_to_their_model_places_and_unknown_records_are_counted() {
     assert_eq!(set.graphics.len(), 2);
     // The flag points left (orientation 2) from its location.
     assert_eq!(set.graphics[0].shape.bbox().min, at(0.0, 10.0));
-    assert!(s.texts.iter().any(|t| t.text == "Net Class Name=FAST"));
+    assert!(s.texts.iter().any(|t| t.text == "Net Class Name: FAST"));
     // Hyperlink.
     assert_eq!(s.hyperlinks.len(), 1);
     assert_eq!(s.hyperlinks[0].url, "https://example.com/a.pdf");
@@ -833,6 +833,36 @@ fn omitted_values_mean_zero() {
             ("Q", PinDecoration::OutputLow)
         ]
     );
+}
+
+#[test]
+fn shown_names_and_absent_text_colours_follow_altium() {
+    // AS17 / R17: a parameter shown with its name reads `Name: Value` (Altium knowledge base
+    // "Component Parameter Name Appears with Value"); absent text, junction and border colours
+    // are black, as zero is omitted from records.
+    use ecad_model::geometry::Color;
+    let s = sheet(&[
+        "|RECORD=31|BORDERON=T|CUSTOMX=1000|CUSTOMY=800|USECUSTOMSHEET=T",
+        "|RECORD=41|NAME=Revision|TEXT=B|SHOWNAME=T|LOCATION.X=10|LOCATION.Y=10",
+        "|RECORD=41|NAME=Version|TEXT==Revision|SHOWNAME=T|LOCATION.X=10|LOCATION.Y=20",
+        "|RECORD=41|NAME=Owner|TEXT==ProjectOwner|SHOWNAME=T|LOCATION.X=10|LOCATION.Y=30",
+        "|RECORD=41|NAME=Plain|TEXT=only|LOCATION.X=10|LOCATION.Y=40",
+        "|RECORD=4|TEXT=note|LOCATION.X=50|LOCATION.Y=50",
+        "|RECORD=29|LOCATION.X=60|LOCATION.Y=60",
+        "|RECORD=28|LOCATION.X=0|LOCATION.Y=0|CORNER.X=40|CORNER.Y=20|COLOR=255|TEXT=boxed",
+    ]);
+    let texts: Vec<&str> = s.texts.iter().map(|t| t.text.as_str()).collect();
+    for expected in ["Revision: B", "Version: B", "=ProjectOwner", "only", "note"] {
+        assert!(texts.contains(&expected), "{expected} in {texts:?}");
+    }
+    let black = Some(Color::rgb(0, 0, 0));
+    let note = s.texts.iter().find(|t| t.text == "note").unwrap();
+    assert_eq!(note.style.color, black);
+    // The frame's COLOR is its border; its text colour is TEXTCOLOR, absent here.
+    let boxed = s.texts.iter().find(|t| t.text == "boxed").unwrap();
+    assert_eq!(boxed.style.color, black);
+    assert_eq!(s.junctions[0].color, black);
+    assert_eq!(s.frame.as_ref().unwrap().color, black);
 }
 
 #[test]

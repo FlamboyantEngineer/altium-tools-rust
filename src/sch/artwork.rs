@@ -222,7 +222,8 @@ impl SheetReader<'_, '_> {
                 rec::HARNESS_TYPE => {
                     let mut text =
                         self.text(child, child.str("TEXT").to_owned(), pt(child, "LOCATION"));
-                    text.style.color = Some(text.style.color.unwrap_or(HARNESS_INK));
+                    // `self.text` reads an absent COLOR as black; harness types default to ink.
+                    text.style.color = Some(child.color("COLOR").unwrap_or(HARNESS_INK));
                     sheet.texts.push(text);
                 }
                 _ => {}
