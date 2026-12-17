@@ -657,3 +657,16 @@ fn canonical_title_block_and_property_keys() {
     assert_eq!(props["COMPONENTDESCRIPTION"], "Bridge IC");
     assert_eq!(props["datasheet"], "https://example.com/ds.pdf");
 }
+
+#[test]
+fn text_of_mirrored_parts_stays_readable() {
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=U|ISMIRRORED=T|ORIENTATION=2",
+        "|RECORD=34|OWNERINDEX=1|LOCATION.X=10|LOCATION.Y=10|TEXT=U1|NAME=Designator|ISMIRRORED=T",
+        "|RECORD=4|LOCATION.X=10|LOCATION.Y=10|TEXT=note|ISMIRRORED=T",
+    ]);
+    assert!(s.symbols[0].mirror_x);
+    assert!(!s.symbols[0].fields[0].text.style.mirrored);
+    assert!(!s.texts[0].style.mirrored);
+}

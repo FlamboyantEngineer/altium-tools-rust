@@ -809,7 +809,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 italic: font.italic,
                 h_align,
                 v_align,
-                mirrored: p.bool("ISMIRRORED"),
+                // Altium draws sheet text readable even on mirrored parts (only the anchor
+                // moves, which the stored position already holds), and the model's flag means
+                // "draw mirror-imaged" (CONTRACT D5): `ISMIRRORED` is not copied.
+                mirrored: false,
                 color: p.color("COLOR"),
                 metrics: TextMetrics::Altium,
                 fit_width: 0,
