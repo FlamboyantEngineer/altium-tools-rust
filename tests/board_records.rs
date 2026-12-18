@@ -1319,3 +1319,68 @@ fn keep_outs_on_a_negative_plane_keep_their_own_restrictions() {
     );
     assert!(board.tracks.is_empty(), "{:?}", board.tracks);
 }
+
+#[test]
+fn diff_pairs_xsignals_length_rules_and_permittivity() {
+    let mut nets = Vec::new();
+    for n in ["D_P", "D_N", "QSPI_CLK"] {
+        block(&mut nets, format!("|NAME={n}|").as_bytes());
+    }
+    let mut pairs = Vec::new();
+    block(
+        &mut pairs,
+        b"|NAME=D|POSITIVENETNAME=D_P|NEGATIVENETNAME=D_N|",
+    );
+    let mut classes = Vec::new();
+    block(
+        &mut classes,
+        b"|NAME=HS|KIND=0|SUPERCLASS=FALSE|M0=QSPI_CLK|",
+    );
+    block(&mut classes, b"|NAME=DP|KIND=6|SUPERCLASS=FALSE|M0=D|");
+    let mut signal_classes = Vec::new();
+    block(
+        &mut signal_classes,
+        b"|NAME=USB|KIND=10|SUPERCLASS=FALSE|M0=X1|",
+    );
+    let mut rules = Vec::new();
+    for r in [
+        "|RULEKIND=Length|NAME=L|ENABLED=TRUE|PRIORITY=1|SCOPE1EXPRESSION=InNetClass('HS')|MINLIMIT=100mil|MAXLIMIT=2000mil|",
+        "|RULEKIND=MatchedLengths|NAME=M|ENABLED=TRUE|PRIORITY=2|SCOPE1EXPRESSION=InDifferentialPairClass('DP')|TOLERANCE=10mil|CHECKNETSINDIFFPAIR=TRUE|CHECKDIFFPAIRVSDIFFPAIR=FALSE|CHECKXSIGNALS=FALSE|CHECKOTHERS=FALSE|",
+        "|RULEKIND=MatchedLengths|NAME=X|ENABLED=FALSE|SCOPE1EXPRESSION=InxSignalClass('USB')|TOLERANCE=5mil|CHECKXSIGNALS=TRUE|",
+    ] {
+        rules.extend(2u16.to_le_bytes());
+        block(&mut rules, r.as_bytes());
+    }
+    let board = read_doc(
+        &[
+            ("Nets6", &nets),
+            ("DifferentialPairs6", &pairs),
+            ("Classes6", &classes),
+            ("SignalClasses", &signal_classes),
+            ("Rules6", &rules),
+        ],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER0_COPTHICK=1mil\
+         |V9_STACK_LAYER1_LAYERID=262145|V9_STACK_LAYER1_DIELHEIGHT=10mil|V9_STACK_LAYER1_DIELCONST=4.100|V9_STACK_LAYER1_DIELLOSSTANGENT=0.015\
+         |V9_STACK_LAYER2_LAYERID=65535|V9_STACK_LAYER2_COPTHICK=1mil\
+         |PINPAIRCOUNT=1|PINPAIRNAME0=X1|PINPAIRPINS0=U3-5,R6-2,R6-1,J5-3|",
+    )
+    .board
+    .unwrap();
+    let dielectric = &board.stackup[1];
+    assert_eq!(dielectric.dielectric_constant, Some(4.1));
+    assert_eq!(dielectric.loss_tangent, Some(0.015));
+    assert_eq!(board.diff_pairs.len(), 1);
+    assert_eq!(board.diff_pairs[0].classes, vec!["DP".to_owned()]);
+    assert_eq!(board.xsignals[0].pins.len(), 4);
+    assert_eq!(board.xsignals[0].pins[0].designator, "U3");
+    assert_eq!(board.xsignals[0].classes, vec!["USB".to_owned()]);
+    let r = &board.length_rules;
+    assert_eq!(r.len(), 3);
+    assert_eq!(r[0].nets, vec![board.net_by_name("QSPI_CLK").unwrap()]);
+    assert_eq!((r[0].min, r[0].max), (Some(100 * MIL), Some(2000 * MIL)));
+    assert_eq!(r[1].kind, ecad_model::board::LengthRuleKind::Skew);
+    assert_eq!(r[1].nets.len(), 2);
+    assert_eq!(r[1].tolerance, Some(10 * MIL));
+    assert!(!r[2].enabled);
+    assert_eq!(r[2].xsignals, vec!["X1".to_owned()]);
+}
