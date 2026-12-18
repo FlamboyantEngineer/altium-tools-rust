@@ -500,7 +500,11 @@ pub fn read_project_with(
             sheets,
             instances: Vec::new(),
         };
-        schematic.build_instances();
+        if let Err(message) = schematic.try_build_instances() {
+            design
+                .diagnostics
+                .push(Diagnostic::error("altium.sch.instance-limit", message));
+        }
         let scope = apply_net_scope(&mut schematic, &ports, project.net_scope);
         channel_designators(
             &mut schematic,

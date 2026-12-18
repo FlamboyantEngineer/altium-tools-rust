@@ -1292,3 +1292,34 @@ fn a_port_whose_high_end_touches_a_pin_or_a_wire_middle_connects_there() {
         .collect();
     assert_eq!(ends, [(at(250.0, 100.0), true), (at(290.0, 100.0), false)]);
 }
+
+#[test]
+fn nested_channel_repeats_report_hierarchy_limits() {
+    let parent = |child: &str| {
+        schdoc(
+            &[
+                PAPER,
+                "|RECORD=15|LOCATION.X=600|LOCATION.Y=500|XSIZE=100|YSIZE=60|UNIQUEID=SYM",
+                "|RECORD=32|OWNERINDEX=1|TEXT=Repeat(CH,1,256)",
+                &format!("|RECORD=33|OWNERINDEX=1|TEXT={child}"),
+            ],
+            &[],
+        )
+    };
+    let d = project(
+        &manifest("", &["Top.SchDoc", "Mid.SchDoc", "Child.SchDoc"]),
+        &[
+            ("Top.SchDoc", parent("Mid.SchDoc")),
+            ("Mid.SchDoc", parent("Child.SchDoc")),
+            ("Child.SchDoc", schdoc(&[PAPER], &[])),
+        ],
+    );
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|d| d.code == "altium.sch.instance-limit")
+    );
+    let sch = d.schematic.unwrap();
+    assert_eq!(sch.instances.len(), 3);
+    assert!(sch.instances.iter().all(|i| i.parent.is_none()));
+}
