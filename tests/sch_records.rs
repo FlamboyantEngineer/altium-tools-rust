@@ -1191,3 +1191,48 @@ fn a_word_wrapped_frame_in_a_symbol_is_a_symbol_text_box() {
     assert_eq!(sym.text_boxes[0].text.text, "inside the part");
     assert!(sym.fields.iter().all(|f| f.text.text != "inside the part"));
 }
+
+#[test]
+fn a_port_whose_high_end_touches_a_pin_or_a_wire_middle_connects_there() {
+    // A4-2: a port connects at the end where a pin, sheet entry, power port or any point of
+    // a wire is, not only at a wire end.
+    let pin_at_high = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=RES|LOCATION.X=300|LOCATION.Y=100|CURRENTPARTID=1",
+        // Pointing left (180 degrees): its hot end is at (290, 100).
+        "|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|LOCATION.X=300|LOCATION.Y=100|PINLENGTH=10|PINCONGLOMERATE=2|NAME=2|DESIGNATOR=2",
+        "|RECORD=18|NAME=SIG|LOCATION.X=250|LOCATION.Y=100|WIDTH=40",
+    ]);
+    assert_eq!(pin_at_high.symbols[0].pins[0].position, at(290.0, 100.0));
+    let ends: Vec<_> = pin_at_high
+        .labels
+        .iter()
+        .map(|l| (l.text.position, l.text.visible))
+        .collect();
+    assert_eq!(ends, [(at(290.0, 100.0), true)]);
+    let wire_through_high = sheet(&[
+        PAPER,
+        "|RECORD=27|LOCATIONCOUNT=2|X1=290|Y1=150|X2=290|Y2=250",
+        "|RECORD=18|NAME=SIG|LOCATION.X=250|LOCATION.Y=200|WIDTH=40",
+    ]);
+    let ends: Vec<_> = wire_through_high
+        .labels
+        .iter()
+        .map(|l| (l.text.position, l.text.visible))
+        .collect();
+    assert_eq!(ends, [(at(290.0, 200.0), true)]);
+    // A wire at the low end and a pin at the high end: both ends are joined.
+    let both = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=RES|LOCATION.X=300|LOCATION.Y=100|CURRENTPARTID=1",
+        "|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|LOCATION.X=300|LOCATION.Y=100|PINLENGTH=10|PINCONGLOMERATE=2|NAME=2|DESIGNATOR=2",
+        "|RECORD=27|LOCATIONCOUNT=2|X1=200|Y1=100|X2=250|Y2=100",
+        "|RECORD=18|NAME=SIG|LOCATION.X=250|LOCATION.Y=100|WIDTH=40",
+    ]);
+    let ends: Vec<_> = both
+        .labels
+        .iter()
+        .map(|l| (l.text.position, l.text.visible))
+        .collect();
+    assert_eq!(ends, [(at(250.0, 100.0), true), (at(290.0, 100.0), false)]);
+}
