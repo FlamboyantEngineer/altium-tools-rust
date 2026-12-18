@@ -24,7 +24,10 @@ struct Profile {
     flex: bool,
     layers: Vec<StackEntry>,
     materials: Vec<String>,
+    /// Structural thickness (copper, dielectric, adhesive, stiffener): the region's faces.
     thickness: Coord,
+    /// Finished thickness: the structural layers plus the solder masks, `Board.thickness`.
+    finished: Coord,
 }
 
 fn profiles(props: &Props, rows: &[Row]) -> Vec<Profile> {
@@ -69,6 +72,7 @@ fn profiles(props: &Props, rows: &[Row]) -> Vec<Profile> {
         let mut layers = Vec::new();
         let mut materials = Vec::new();
         let mut thickness = 0_i64;
+        let mut masks = 0_i64;
         for (row, context) in rows.iter().zip(contexts) {
             let omitted = if has_context {
                 context.is_some_and(|value| value.trim() == "1")
@@ -80,6 +84,8 @@ fn profiles(props: &Props, rows: &[Row]) -> Vec<Profile> {
             }
             if row.entry.material.structural() {
                 thickness = thickness.saturating_add(row.entry.thickness.max(0));
+            } else if row.entry.material == StackMaterial::SolderMask {
+                masks = masks.saturating_add(row.entry.thickness.max(0));
             }
             layers.push(row.entry.clone());
             materials.push(row.substance.clone());
@@ -100,6 +106,7 @@ fn profiles(props: &Props, rows: &[Row]) -> Vec<Profile> {
                 layers,
                 materials,
                 thickness,
+                finished: thickness.saturating_add(masks),
             });
         }
     }
@@ -143,7 +150,7 @@ impl PcbReader<'_> {
         let Some(primary) = stacks.iter().find(|s| !s.flex).or_else(|| stacks.first()) else {
             return;
         };
-        self.board.thickness = primary.thickness;
+        self.board.thickness = primary.finished;
         if stacks.len() == 1 && !primary.flex {
             return;
         }

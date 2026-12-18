@@ -690,7 +690,9 @@ impl<'d> PcbReader<'d> {
         let mut total = 0;
         for ((material, legacy, name, t), (index, id, substance)) in stack.into_iter().zip(indices)
         {
-            if material.structural() {
+            // `Board.thickness` is the whole finished stack as KiCad counts it: copper,
+            // dielectric, adhesive, stiffener and the solder masks (S3-13).
+            if material.structural() || material == StackMaterial::SolderMask {
                 total += t;
             }
             let layer = legacy.and_then(|l| self.layer(l));
