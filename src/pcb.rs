@@ -1148,11 +1148,13 @@ impl<'d> PcbReader<'d> {
         shape_based: bool,
     ) {
         let mut c = Cursor::new(data);
-        let mut index = 0;
+        // `ExtendedPrimitiveInformation` numbers each record type on its own: a PcbDoc stream
+        // holds one type, but a footprint's `Data` mixes them, and "Track 0" is its first track.
+        let mut seen = [0usize; 256];
         while !c.at_end() {
             let t = c.u8();
-            self.primitive_index = index;
-            index += 1;
+            self.primitive_index = seen[usize::from(t)];
+            seen[usize::from(t)] += 1;
             let result = match t {
                 kind::ARC => {
                     let b = c.block();
