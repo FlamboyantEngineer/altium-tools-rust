@@ -112,18 +112,27 @@ fn fnv(text: &str) -> u64 {
     })
 }
 
+// The sample title block displays =CurrentDate. Freeze the input clock,
+// including for the same sheet loaded through its project.
+fn export_time() -> altium_tools::DocumentTime {
+    altium_tools::DocumentTime {
+        date: "12/18/2026".into(),
+        time: "12:00:00 PM".into(),
+    }
+}
+
 #[test]
 fn sample_models_are_unchanged() {
     let expected: [(&str, u64); 4] = [
         ("simple.PcbDoc", 0x26d5_f433_bc82_8802),
         ("Simple.PcbLib", 0x2d36_7f76_e5f4_815e),
-        ("simple.SchDoc", 0xbde6_3126_1f14_6c54),
-        ("simple.SchLib", 0x3c72_8c7f_5e6c_9630),
+        ("simple.SchDoc", 0x1078_f1fa_7d37_df5a),
+        ("simple.SchLib", 0x26d0_3d4f_5d6c_40b9),
     ];
     let mut wrong = Vec::new();
     for (name, hash) in expected {
         let bytes = std::fs::read(format!("tests/samples/{name}")).unwrap();
-        let design = altium_tools::read_any(name, &bytes).expect("readable");
+        let design = altium_tools::read_any_at(name, &bytes, &export_time()).expect("readable");
         let got = fnv(&format!("{design:?}"));
         if got != hash {
             wrong.push(format!("{name}: {got:#018x}"));
@@ -135,16 +144,17 @@ fn sample_models_are_unchanged() {
 #[test]
 fn project_model_is_unchanged() {
     let prj = std::fs::read("tests/samples/simple-proj.PrjPcb").unwrap();
-    let design = altium_tools::read_project_with("simple-proj.PrjPcb", &prj, |rel| {
-        let sample = match rel {
-            "First Doc.SchDoc" => "simple.SchDoc",
-            "First PCB.PcbDoc" => "simple.PcbDoc",
-            other => return Err(format!("{other} is not a sample")),
-        };
-        std::fs::read(format!("tests/samples/{sample}")).map_err(|e| e.to_string())
-    });
+    let design =
+        altium_tools::read_project_with_time("simple-proj.PrjPcb", &prj, &export_time(), |rel| {
+            let sample = match rel {
+                "First Doc.SchDoc" => "simple.SchDoc",
+                "First PCB.PcbDoc" => "simple.PcbDoc",
+                other => return Err(format!("{other} is not a sample")),
+            };
+            std::fs::read(format!("tests/samples/{sample}")).map_err(|e| e.to_string())
+        });
     let got = fnv(&format!("{design:?}"));
-    assert_eq!(got, 0xf742_a8f9_c841_b826, "model changed: {got:#018x}");
+    assert_eq!(got, 0x6820_3cf0_709c_7fe2, "model changed: {got:#018x}");
 }
 
 #[test]

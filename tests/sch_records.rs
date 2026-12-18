@@ -40,6 +40,29 @@ fn at(x: f64, y: f64) -> Point {
 const PAPER: &str = "|RECORD=31|FONTIDCOUNT=1|FONTNAME1=Times New Roman|SIZE1=10";
 
 #[test]
+fn hidden_net_is_a_parameter_of_one_pin() {
+    // In AD23 the pin's Connect To field becomes a separate, pin-owned parameter.
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=TestPower",
+        "|RECORD=2|OWNERINDEX=1|OWNERPARTID=-1|ELECTRICAL=7|PINCONGLOMERATE=28|NAME=VCC|DESIGNATOR=1",
+        "|RECORD=41|OWNERINDEX=2|TEXT=ALTERNATE_SUPPLY|NAME=HiddenNetName",
+        "|RECORD=2|OWNERINDEX=1|OWNERPARTID=-1|ELECTRICAL=7|PINCONGLOMERATE=28|NAME=GND|DESIGNATOR=2",
+        "|RECORD=41|OWNERINDEX=4|TEXT=XYZ|NAME=PinUniqueId",
+        "|RECORD=41|OWNERINDEX=1|TEXT=OTHER|NAME=HiddenNetName",
+    ]);
+    let symbol = &s.symbols[0];
+    assert!(symbol.pins[0].hidden);
+    assert_eq!(symbol.pins[0].name, "VCC");
+    assert_eq!(
+        symbol.pins[0].hidden_net.as_deref(),
+        Some("ALTERNATE_SUPPLY")
+    );
+    assert_eq!(symbol.pins[1].hidden_net, None);
+    assert_eq!(symbol.properties["HiddenNetName"], "OTHER");
+}
+
+#[test]
 fn only_parameters_owned_by_the_component_are_its_fields() {
     let s = sheet(&[
         PAPER,
@@ -784,7 +807,7 @@ fn word_wrapped_frames_become_text_boxes_the_viewer_wraps() {
         format!(
             "|RECORD=28|LOCATION.X=100|LOCATION.Y=200|CORNER.X=200|CORNER.Y=230|FONTID=1|TEXT={sentence}"
         ),
-        "|RECORD=209|LOCATION.X=300|LOCATION.Y=300|CORNER.X=400|CORNER.Y=350|WORDWRAP=T|SHOWBORDER=T|ISSOLID=T|AREACOLOR=255|TEXT=a note".to_owned(),
+        "|RECORD=209|LOCATION.X=300|LOCATION.Y=300|CORNER.X=400|CORNER.Y=350|WORDWRAP=T|ALIGNMENT=1|SHOWBORDER=T|ISSOLID=T|AREACOLOR=255|TEXT=a note".to_owned(),
     ];
     let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
     let s = sheet(&rows);
@@ -804,11 +827,16 @@ fn word_wrapped_frames_become_text_boxes_the_viewer_wraps() {
     assert_eq!(tb.fill, Fill::None);
     let note = &s.text_boxes[1];
     assert_eq!(note.text.text, "a note");
+    assert_eq!(note.text.style.h_align, HAlign::Left);
+    assert_eq!(note.text.position, at(302.0, 348.0));
     assert!(!note.stroke.is_none());
     assert!(matches!(note.fill, Fill::Color(_)));
     // The frame that does not wrap stays a plain text with its lines as written.
     assert_eq!(s.texts.len(), 1);
     assert_eq!(s.texts[0].text, sentence);
+    // AD23 omits ALIGNMENT for eHorizontalCentreAlign.
+    assert_eq!(s.texts[0].style.h_align, HAlign::Center);
+    assert_eq!(s.texts[0].position, at(150.0, 228.0));
 }
 
 #[test]
