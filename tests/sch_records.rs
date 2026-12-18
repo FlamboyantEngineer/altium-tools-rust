@@ -257,9 +257,10 @@ fn net_label_reach_follows_ports_and_the_explicit_scope() {
 }
 
 #[test]
-fn global_scope_promotes_only_names_that_join_something() {
-    // AS2 / R17 (KiCad's ApplyNetIdentifierScope): under the global scope a net label becomes
-    // global only when its name is on more than one sheet or names a power port.
+fn global_scope_makes_named_net_labels_global() {
+    // AS2: under the global scope every named net label is global, so each net keeps the name
+    // Altium (and its board) gives it, also when the name is on one sheet only (KiCad's
+    // importer would name that one `/ONLY_A`). Blank names and bus groups stay local.
     let a = schdoc(
         &[
             PAPER,
@@ -288,7 +289,7 @@ fn global_scope_promotes_only_names_that_join_something() {
         sch.sheets.iter().flat_map(label_kinds).collect::<Vec<_>>(),
         kinds(&[
             ("SHARED", LabelKind::Global),
-            ("ONLY_A", LabelKind::Local),
+            ("ONLY_A", LabelKind::Global),
             ("VCC", LabelKind::Global),
             ("{BUS}", LabelKind::Local),
             ("SHARED", LabelKind::Global),
