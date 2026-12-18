@@ -233,14 +233,43 @@ pub(super) fn sheet_target<'a>(
     if let Some(root) = find(&path) {
         return Some(root);
     }
-    if path.contains('/') {
-        return None;
-    }
+    // A folder that matches nothing (`Lib\Child.SchDoc`, an absolute path from another
+    // machine) falls back to a base name that is unique in the project, as
+    // `Schematic::build_instances` does.
     let mut options = files
         .iter()
         .filter(|d| file_part(d).eq_ignore_ascii_case(base));
     let only = options.next()?;
     options.next().is_none().then_some(only.as_str())
+}
+
+/// Which sheets a sheet symbol of any sheet places. File names match as in
+/// `Schematic::build_instances`: `\` as `/`, without ASCII case, then by a base name that is
+/// unique among the sheets.
+fn placed_sheets(sheets: &[Sheet]) -> Vec<bool> {
+    let norm = |f: &str| f.replace('\\', "/").to_ascii_lowercase();
+    let files: Vec<String> = sheets.iter().map(|s| norm(&s.file_name)).collect();
+    let base = |f: &str| f.rsplit('/').next().unwrap_or(f).to_owned();
+    let find = |file: &str| {
+        let f = norm(file);
+        files.iter().position(|k| *k == f).or_else(|| {
+            let b = base(&f);
+            let mut hits = files.iter().enumerate().filter(|(_, k)| base(k) == b);
+            match (hits.next(), hits.next()) {
+                (Some((i, _)), None) => Some(i),
+                _ => None,
+            }
+        })
+    };
+    let mut placed = vec![false; sheets.len()];
+    for sheet in sheets {
+        for sym in &sheet.sheet_symbols {
+            if let Some(child) = find(&sym.file_name) {
+                placed[child] = true;
+            }
+        }
+    }
+    placed
 }
 
 /// The number after `prefix` in `key`, when the rest is all digits.
@@ -437,19 +466,10 @@ pub fn read_project_with(
         }
     }
     if !sheets.is_empty() {
-        // The top sheet is one that no sheet symbol places.
-        let placed: Vec<String> = sheets
-            .iter()
-            .flat_map(|s| {
-                s.sheet_symbols
-                    .iter()
-                    .map(|x| x.file_name.to_ascii_lowercase())
-            })
-            .collect();
-        if let Some(top) = sheets
-            .iter()
-            .position(|s| !placed.contains(&s.file_name.to_ascii_lowercase()))
-        {
+        // The top sheet is one that no sheet symbol places, matched the way
+        // `Schematic::build_instances` matches, so the two agree on the root.
+        let placed = placed_sheets(&sheets);
+        if let Some(top) = placed.iter().position(|&p| !p) {
             let t = sheets.remove(top);
             sheets.insert(0, t);
             let p = ports.remove(top);
@@ -773,6 +793,30 @@ pub(crate) fn file_part(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placed_sheets_match_like_build_instances() {
+        // AL3: folders that differ, `\\` separators and case still find a unique base name;
+        // an ambiguous base name places nothing.
+        let sheet = |file: &str, places: &[&str]| Sheet {
+            file_name: file.to_owned(),
+            sheet_symbols: places
+                .iter()
+                .map(|f| ecad_model::schematic::SheetSymbol {
+                    file_name: (*f).to_owned(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let sheets = [
+            sheet("Child.SchDoc", &[]),
+            sheet("Top.SchDoc", &["C:\\Old\\CHILD.schdoc", "x/Dup.SchDoc"]),
+            sheet("a/Dup.SchDoc", &[]),
+            sheet("b/Dup.SchDoc", &[]),
+        ];
+        assert_eq!(placed_sheets(&sheets), [true, false, false, false]);
+    }
 
     #[test]
     fn channel_designator_tokens() {

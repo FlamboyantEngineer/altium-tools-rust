@@ -770,30 +770,45 @@ fn only_active_generic_no_erc_marks_are_no_connects() {
 }
 
 #[test]
-fn word_wrapped_frames_break_inside_their_width() {
+fn word_wrapped_frames_become_text_boxes_the_viewer_wraps() {
+    // A word-wrapping frame is a text box: the reader keeps its text whole and the consumer
+    // breaks it inside the box with its own font metrics. One that does not wrap keeps its
+    // lines as a plain text, because a text box always wraps.
+    use ecad_model::geometry::{Fill, HAlign, VAlign};
     let sentence = "This sentence is long enough that it cannot fit on one line of the frame.";
     let rows = [
         PAPER.to_owned(),
         format!(
-            "|RECORD=28|LOCATION.X=100|LOCATION.Y=100|CORNER.X=200|CORNER.Y=130|WORDWRAP=T|FONTID=1|TEXT={sentence}"
+            "|RECORD=28|LOCATION.X=100|LOCATION.Y=130|CORNER.X=200|CORNER.Y=100|WORDWRAP=T|FONTID=1|ALIGNMENT=2|TEXTMARGIN=3|TEXT={sentence}"
         ),
         format!(
             "|RECORD=28|LOCATION.X=100|LOCATION.Y=200|CORNER.X=200|CORNER.Y=230|FONTID=1|TEXT={sentence}"
         ),
+        "|RECORD=209|LOCATION.X=300|LOCATION.Y=300|CORNER.X=400|CORNER.Y=350|WORDWRAP=T|SHOWBORDER=T|ISSOLID=T|AREACOLOR=255|TEXT=a note".to_owned(),
     ];
     let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
     let s = sheet(&rows);
-    let wrapped = &s.texts[0];
-    let lines: Vec<&str> = wrapped.text.lines().collect();
-    assert!(lines.len() > 1, "{lines:?}");
-    assert_eq!(lines.join(" "), sentence);
-    // A 10 point Times em is 90 mil, about 45 mil per character; the frame is 1000 mil wide
-    // with 20 mil margins.
-    assert!(
-        lines.iter().all(|l| l.chars().count() * 45 <= 960),
-        "{lines:?}"
+    assert_eq!(s.text_boxes.len(), 2);
+    let tb = &s.text_boxes[0];
+    assert_eq!((tb.min, tb.max), (at(100.0, 100.0), at(200.0, 130.0)));
+    assert_eq!(tb.text.text, sentence);
+    assert_eq!(tb.margins.left, mil(30.0));
+    assert_eq!(tb.wrap_width(), mil(1000.0 - 60.0));
+    assert_eq!(tb.text.position, at(197.0, 127.0));
+    assert_eq!(
+        (tb.text.style.h_align, tb.text.style.v_align),
+        (HAlign::Right, VAlign::Top)
     );
-    assert_eq!(s.texts[1].text, sentence);
+    // No border, no fill.
+    assert!(tb.stroke.is_none());
+    assert_eq!(tb.fill, Fill::None);
+    let note = &s.text_boxes[1];
+    assert_eq!(note.text.text, "a note");
+    assert!(!note.stroke.is_none());
+    assert!(matches!(note.fill, Fill::Color(_)));
+    // The frame that does not wrap stays a plain text with its lines as written.
+    assert_eq!(s.texts.len(), 1);
+    assert_eq!(s.texts[0].text, sentence);
 }
 
 #[test]
@@ -1074,4 +1089,105 @@ fn binary_storage_records_of_a_text_document_hold_its_images() {
         "{:?}",
         d.diagnostics
     );
+}
+
+#[test]
+fn a_port_wired_at_both_ends_connects_both() {
+    // AL1: Altium connects both ends of a port. The visible label sits at the low end; a
+    // hidden copy at the high end joins the second wire to the same net.
+    let wire = |a: (i32, i32), b: (i32, i32)| {
+        format!(
+            "|RECORD=27|LOCATIONCOUNT=2|X1={}|Y1={}|X2={}|Y2={}",
+            a.0, a.1, b.0, b.1
+        )
+    };
+    let port = "|RECORD=18|NAME=SIG|LOCATION.X=100|LOCATION.Y=100|WIDTH=100|STYLE=3|IOTYPE=3";
+    let both = [
+        PAPER.to_owned(),
+        wire((50, 100), (100, 100)),
+        wire((200, 100), (250, 100)),
+        port.to_owned(),
+    ];
+    let s = sheet(&both.iter().map(String::as_str).collect::<Vec<_>>());
+    let got: Vec<_> = s
+        .labels
+        .iter()
+        .map(|l| {
+            (
+                l.text.text.as_str(),
+                l.kind,
+                l.text.position,
+                l.text.visible,
+                l.graphics.is_empty(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("SIG", LabelKind::Global, at(100.0, 100.0), true, false),
+            ("SIG", LabelKind::Global, at(200.0, 100.0), false, true),
+        ]
+    );
+    // One wired end: one label, at that end.
+    let one = [
+        PAPER.to_owned(),
+        wire((200, 100), (250, 100)),
+        port.to_owned(),
+    ];
+    let s = sheet(&one.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(s.labels.len(), 1);
+    assert_eq!(s.labels[0].text.position, at(200.0, 100.0));
+}
+
+#[test]
+fn a_sheet_symbol_naming_a_foreign_folder_still_finds_its_child() {
+    // AL3: the child is listed first and its sheet symbol names `Lib\Child.SchDoc`, a folder
+    // the project does not have. The unique base name still finds it, so the top sheet is the
+    // root and the child is placed once, under it.
+    let top = schdoc(
+        &[
+            PAPER,
+            "|RECORD=15|LOCATION.X=100|LOCATION.Y=500|XSIZE=100|YSIZE=100|UNIQUEID=AAAA",
+            "|RECORD=32|OWNERINDEX=1|TEXT=U_Child",
+            "|RECORD=33|OWNERINDEX=1|TEXT=Lib\\Child.SchDoc",
+        ],
+        &[],
+    );
+    let child = schdoc(
+        &[
+            PAPER,
+            "|RECORD=1|LIBREFERENCE=RES|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1|UNIQUEID=BBBB",
+            "|RECORD=34|OWNERINDEX=1|TEXT=R1|LOCATION.X=100|LOCATION.Y=120|NAME=Designator",
+        ],
+        &[],
+    );
+    let d = project(
+        &manifest("", &["Child.SchDoc", "Top.SchDoc"]),
+        &[("Child.SchDoc", child), ("Top.SchDoc", top)],
+    );
+    let sch = d.schematic.unwrap();
+    assert_eq!(sch.sheets[0].file_name, "Top.SchDoc");
+    assert_eq!(sch.sheets[0].sheet_symbols[0].file_name, "Child.SchDoc");
+    let instances: Vec<_> = sch
+        .instances
+        .iter()
+        .map(|i| (i.path.as_str(), i.sheet))
+        .collect();
+    assert_eq!(instances.len(), 2, "{instances:?}");
+    assert_eq!(instances[0], ("/", 0));
+    assert_eq!(instances[1].1, 1);
+}
+
+#[test]
+fn a_word_wrapped_frame_in_a_symbol_is_a_symbol_text_box() {
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=RES|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1|UNIQUEID=AAAA",
+        "|RECORD=28|OWNERINDEX=1|OWNERPARTID=1|LOCATION.X=100|LOCATION.Y=100|CORNER.X=150|CORNER.Y=120|WORDWRAP=T|TEXT=inside the part",
+    ]);
+    let sym = &s.symbols[0];
+    assert_eq!(sym.text_boxes.len(), 1, "{:?}", sym.fields);
+    assert_eq!(sym.text_boxes[0].text.text, "inside the part");
+    assert!(sym.fields.iter().all(|f| f.text.text != "inside the part"));
 }

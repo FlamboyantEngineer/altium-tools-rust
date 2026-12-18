@@ -5,6 +5,7 @@
 //! covers just that: the header, the sector allocation table (FAT), the mini stream and the
 //! directory. Version 3 (512-byte sectors) and version 4 (4096-byte sectors) files are read.
 
+use std::collections::HashMap;
 use std::io;
 
 const SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
@@ -40,6 +41,11 @@ pub struct Compound<'a> {
     mini_stream: Vec<u8>,
     mini_cutoff: u64,
     entries: Vec<Entry>,
+    /// The root's children in directory order.
+    root_children: Vec<usize>,
+    /// Each entry under its parent storage, by upper-cased name: lookups are by name without
+    /// case, and a library holds thousands of storages, so a scan per lookup is quadratic.
+    index: HashMap<(usize, String), usize>,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -78,6 +84,8 @@ impl<'a> Compound<'a> {
             mini_stream: Vec::new(),
             mini_cutoff: u64::from(u32_at(data, 0x38)),
             entries: Vec::new(),
+            root_children: Vec::new(),
+            index: HashMap::new(),
         };
         // The FAT's sectors are listed in the header (109 ids) and then in a chain of DIFAT
         // sectors, each ending with the id of the next.
@@ -148,16 +156,19 @@ impl<'a> Compound<'a> {
             .map(|b| u32::from_le_bytes(*b))
             .collect();
         c.mini_stream = c.chain(mini_start, Some(mini_size))?;
+        c.build_index();
         Ok(c)
     }
 
     fn sector(&self, id: u32) -> io::Result<&'a [u8]> {
-        let start = (id as usize + 1) * self.sector_size;
+        // Checked: on 32-bit targets a large id overflows `usize`.
+        let start = (id <= MAX_SECTOR)
+            .then(|| (id as usize).checked_add(1)?.checked_mul(self.sector_size))
+            .flatten()
+            .filter(|&start| start < self.data.len())
+            .ok_or_else(|| invalid("compound file sector out of range"))?;
         // A file's last sector may be cut short; read what is there.
-        if id > MAX_SECTOR || start >= self.data.len() {
-            return Err(invalid("compound file sector out of range"));
-        }
-        Ok(&self.data[start..(start + self.sector_size).min(self.data.len())])
+        Ok(&self.data[start..start.saturating_add(self.sector_size).min(self.data.len())])
     }
 
     /// Reads a chain of regular sectors, up to `size` bytes when given.
@@ -172,7 +183,9 @@ impl<'a> Compound<'a> {
                 .get(id as usize)
                 .ok_or_else(|| invalid("compound file chain leaves the FAT"))?;
             steps += 1;
-            if steps > self.fat.len() {
+            // A valid chain visits each sector of the file at most once; bounding by the FAT's
+            // length instead would let a loop collect ~1000× the file before it is noticed.
+            if steps > self.data.len() / self.sector_size + 1 {
                 return Err(invalid("compound file chain loops"));
             }
         }
@@ -197,7 +210,7 @@ impl<'a> Compound<'a> {
                 .get(id as usize)
                 .ok_or_else(|| invalid("compound file chain leaves the mini FAT"))?;
             steps += 1;
-            if steps > self.mini_fat.len() {
+            if steps > self.mini_stream.len() / 64 + 1 {
                 return Err(invalid("compound file mini chain loops"));
             }
         }
@@ -206,34 +219,58 @@ impl<'a> Compound<'a> {
     }
 
     /// The children of storage `parent`, in directory order (the in-order walk of its
-    /// red-black tree).
-    fn children(&self, parent: usize) -> Vec<usize> {
+    /// red-black tree). An entry already in `seen` ends that branch: in a valid file each
+    /// entry has one parent, and in a broken one this keeps all walks together linear.
+    fn children(&self, parent: usize, seen: &mut [bool]) -> Vec<usize> {
         let mut out = Vec::new();
         let mut stack = Vec::new();
         let mut id = self.entries.get(parent).map_or(NO_ENTRY, |e| e.child);
         loop {
-            while id != NO_ENTRY && (id as usize) < self.entries.len() {
-                if stack.len() > self.entries.len() {
-                    return out; // A loop in a broken tree.
-                }
+            while id != NO_ENTRY
+                && let Some(entry) = self.entries.get(id as usize)
+                && !seen[id as usize]
+            {
+                seen[id as usize] = true;
                 stack.push(id as usize);
-                id = self.entries[id as usize].left;
+                id = entry.left;
             }
             let Some(i) = stack.pop() else {
                 return out;
             };
             out.push(i);
-            if out.len() > self.entries.len() {
-                return out;
-            }
             id = self.entries[i].right;
         }
     }
 
+    /// Indexes every entry reachable from the root under its parent and name.
+    fn build_index(&mut self) {
+        let mut seen = vec![false; self.entries.len()];
+        seen[0] = true;
+        let mut index = HashMap::new();
+        let mut storages = vec![0];
+        while let Some(parent) = storages.pop() {
+            let children = self.children(parent, &mut seen);
+            for &i in &children {
+                // The first entry of a name in directory order wins.
+                index
+                    .entry((parent, fold(&self.entries[i].name)))
+                    .or_insert(i);
+                if self.entries[i].kind == STORAGE {
+                    storages.push(i);
+                }
+            }
+            if parent == 0 {
+                self.root_children = children;
+            }
+        }
+        self.index = index;
+    }
+
     /// Names of the storages directly under the root, in directory order.
     pub fn root_storages(&self) -> Vec<String> {
-        self.children(0)
-            .into_iter()
+        self.root_children
+            .iter()
+            .copied()
             .filter(|&i| self.entries[i].kind == STORAGE)
             .map(|i| self.entries[i].name.clone())
             .collect()
@@ -244,10 +281,7 @@ impl<'a> Compound<'a> {
     pub fn stream(&self, path: &str) -> Option<Vec<u8>> {
         let mut at = 0;
         for name in path.split('/').filter(|n| !n.is_empty()) {
-            at = self
-                .children(at)
-                .into_iter()
-                .find(|&i| same_name(&self.entries[i].name, name))?;
+            at = *self.index.get(&(at, fold(name)))?;
         }
         let e = &self.entries[at];
         if e.kind != STREAM {
@@ -261,11 +295,19 @@ impl<'a> Compound<'a> {
     }
 }
 
+/// The case-free form of an entry name: ASCII upper case, or Unicode upper case for other
+/// names.
+fn fold(name: &str) -> String {
+    if name.is_ascii() {
+        name.to_ascii_uppercase()
+    } else {
+        name.to_uppercase()
+    }
+}
+
+#[cfg(test)]
 fn same_name(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.eq_ignore_ascii_case(b)
-        || a.chars()
-            .flat_map(char::to_uppercase)
-            .eq(b.chars().flat_map(char::to_uppercase))
+    fold(a) == fold(b)
 }
 
 #[cfg(test)]
@@ -298,6 +340,43 @@ mod tests {
         // Huge stream sizes in directory entries are bounded by the data actually present.
         let c = Compound::open(&original).unwrap();
         let _ = c.mini_chain(0, u64::MAX);
+    }
+
+    /// AL5: a looping chain stops once it has visited more sectors than the file holds, not
+    /// after as many steps as the FAT has entries (which can be ~1000× the file).
+    #[test]
+    fn looping_chains_stop_at_the_file_size() {
+        let data = vec![0u8; 4 * 512];
+        let c = Compound {
+            data: &data,
+            sector_size: 512,
+            // Every sector is followed by sector 0; this FAT claims far more sectors than the
+            // file has, so a FAT-length bound would collect 2 GiB.
+            fat: vec![0; 4 << 20],
+            mini_fat: vec![0; 4 << 20],
+            mini_stream: vec![0; 64 * 4],
+            mini_cutoff: 4096,
+            entries: Vec::new(),
+            root_children: Vec::new(),
+            index: HashMap::new(),
+        };
+        assert!(c.chain(0, None).is_err());
+        assert!(c.mini_chain(0, u64::MAX).is_err());
+        // Ids past the end, including ones that overflow a 32-bit `usize`, are refused.
+        assert!(c.sector(MAX_SECTOR).is_err());
+        assert!(c.sector(4).is_err());
+        assert_eq!(c.sector(2).unwrap().len(), 512);
+    }
+
+    #[test]
+    fn streams_are_found_by_nested_path_without_case() {
+        let bytes = std::fs::read("tests/samples/simple.PcbDoc").unwrap();
+        let c = Compound::open(&bytes).unwrap();
+        assert_eq!(c.stream("/board6/DATA"), c.stream("/Board6/Data"));
+        assert!(c.stream("/Board6/Data").is_some());
+        assert!(c.stream("/Board6").is_none());
+        assert!(c.stream("/Nope/Data").is_none());
+        assert!(c.root_storages().iter().any(|n| n == "Board6"));
     }
 
     #[test]

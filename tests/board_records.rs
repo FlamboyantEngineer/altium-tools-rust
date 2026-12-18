@@ -1169,3 +1169,153 @@ fn board_diagnostic_codes_follow_the_shared_grammar() {
         );
     }
 }
+
+#[test]
+fn truetype_cap_heights_use_the_model_font_families() {
+    // DR-5: the cap height stored for a TrueType text must be the one the drawing divides by
+    // (`FontFamily::cap_ratio`), so the em it rebuilds is Altium's 0.895 of the cell.
+    use ecad_model::geometry::FontFamily;
+    let with_font = |name: &str| {
+        let mut rec = text(
+            &TextRec {
+                truetype: true,
+                ..TextRec::default()
+            },
+            "x",
+        );
+        // Record id, block length, then the font name (UTF-16, 32 units) at offset 46.
+        let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        rec[5 + 46..5 + 46 + units.len()].copy_from_slice(&units);
+        rec
+    };
+    let names = ["Courier New", "Georgia", "Arial", "Times New Roman"];
+    let texts: Vec<u8> = names.iter().flat_map(|n| with_font(n)).collect();
+    let board = read_board(&[("Texts6", &texts)]);
+    let got: Vec<_> = board.texts.iter().map(|t| t.text.style.height).collect();
+    let want: Vec<_> = names
+        .iter()
+        .map(|n| (60.0 * MIL as f64 * 0.895 * FontFamily::from_name(n).cap_ratio()).round() as i64)
+        .collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn library_extended_primitive_information_counts_each_record_type() {
+    // AL2: in a footprint's mixed `Data` stream, `PRIMITIVEINDEX` counts records of its own
+    // type: "Track 0" is the first track even after a fill, and "Fill 0" is the first fill.
+    let mut data = Vec::new();
+    block(&mut data, b"FP");
+    data.extend(fill(1, 0, (0, 0), (5, 5)));
+    data.extend(track(1, (0, 50), (100, 50)));
+    data.extend(fill(1, 0, (10, 0), (20, 10)));
+    let mut info = Vec::new();
+    for record in [
+        "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Track|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=1mil|",
+        "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Fill|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=2mil|",
+    ] {
+        block(&mut info, record.as_bytes());
+    }
+    let bytes = compound(&[
+        ("FP", &data),
+        ("FP/ExtendedPrimitiveInformation/Data", &info),
+    ]);
+    let design = altium_tools::read_pcblib("lib.PcbLib", &bytes).unwrap();
+    let fp = &design.footprints[0];
+    let openings: Vec<_> = fp
+        .graphics
+        .iter()
+        .filter(|g| g.layer == Layer::SolderMask(Side::Top))
+        .map(|g| {
+            let size = g.shape.bbox();
+            (
+                g.filled,
+                g.stroke.width,
+                size.width() / MIL,
+                size.height() / MIL,
+            )
+        })
+        .collect();
+    assert_eq!(
+        openings,
+        [
+            // The track, 1 mil each side.
+            (false, 12 * MIL, 100, 0),
+            // The second fill (10 × 10 mil) grown by 2 mil with a 4 mil stroke.
+            (true, 4 * MIL, 10, 10),
+        ]
+    );
+}
+
+#[test]
+fn skipped_geometry_is_reported_once_per_kind() {
+    // AL7 (CONTRACT D9): input with geometry that the reader skips is counted, not dropped
+    // silently.
+    let mut multi = text(&TextRec::default(), "multi");
+    multi[5] = 74; // Multi-Layer
+    let texts = [multi, text(&TextRec::default(), "kept")].concat();
+    let bodies = [step_body(0xFFFF), step_body(0xFFFF)].concat();
+    let mut polygons = Vec::new();
+    block(&mut polygons, polygon_record("MID5", 0, 0).as_bytes());
+    let mut dimensions = Vec::new();
+    for _ in 0..2 {
+        block(&mut dimensions, b"|LAYER=MECHANICAL1|DIMENSIONKIND=1|\0");
+    }
+    let design = read_doc(
+        &[
+            ("Texts6", &texts),
+            ("ComponentBodies6", &bodies),
+            ("Polygons6", &polygons),
+            ("Dimensions6", &dimensions),
+            ("EmbeddedBoards6", &[]),
+        ],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let got: Vec<_> = design
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "altium.pcb.unsupported-record")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "1 Multi-Layer text(s) skipped: not supported",
+            "2 dimension(s) skipped: not supported",
+            "2 free 3D body(ies) without a component skipped: not supported",
+            "1 polygon(s) on a layer with no model layer skipped: not supported",
+        ]
+    );
+    assert_eq!(design.board.unwrap().texts.len(), 1);
+}
+
+#[test]
+fn keep_outs_on_a_negative_plane_keep_their_own_restrictions() {
+    // A keep-out on an internal plane is not plane-copper removal: it carries the restrictions
+    // it stores (here tracks only), like on any other copper layer, and is not plain artwork
+    // that would void the plane.
+    let props = concat!(
+        "|LAYER_V8_0NAME=Top Layer|LAYER_V8_0LAYERID=16777217|LAYER_V8_0COPTHICK=1.4mil",
+        "|LAYER_V8_1NAME=Internal Plane 1|LAYER_V8_1LAYERID=16842753|LAYER_V8_1COPTHICK=1.4mil",
+        "|LAYER_V8_2NAME=Bottom Layer|LAYER_V8_2LAYERID=16842751|LAYER_V8_2COPTHICK=1.4mil|",
+    );
+    let mut keepout = extend_record(&track(39, (0, 0), (10, 0)), 46, 45, &[0x02]);
+    keepout[5 + 2] = 2;
+    let board = read_doc(&[("Tracks6", &keepout)], props).board.unwrap();
+    assert_eq!(board.negative_planes, [Layer::Copper(1)]);
+    let got: Vec<_> = board
+        .graphics
+        .iter()
+        .map(|g| (g.layer, g.keepout))
+        .collect();
+    assert_eq!(
+        got,
+        [(
+            Layer::Copper(1),
+            Some(KeepOut {
+                tracks: true,
+                ..KeepOut::NONE
+            })
+        )]
+    );
+    assert!(board.tracks.is_empty(), "{:?}", board.tracks);
+}
