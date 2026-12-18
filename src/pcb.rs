@@ -75,6 +75,19 @@ mod legacy {
 ///
 /// Fails when the bytes are not a compound file or have no `Board6` stream.
 pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
+    let params = crate::parameters::Parameters::new(
+        &std::collections::BTreeMap::new(),
+        &crate::DocumentTime::now(),
+    );
+    read_document(file_name, bytes, &params, None)
+}
+
+pub(crate) fn read_document(
+    file_name: &str,
+    bytes: &[u8],
+    params: &crate::parameters::Parameters,
+    mut source_paths: Option<&mut Vec<String>>,
+) -> Result<Design, Error> {
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
     let board_props = cf
         .stream("/Board6/Data")
@@ -113,6 +126,11 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         r.net_map.push(id);
     }
     for p in records(&read("Components6")) {
+        // Component.uid keeps the leaf ID. Indexed channels need the full
+        // sheet-symbol path until the project has matched the physical names.
+        if let Some(paths) = &mut source_paths {
+            paths.push(p.str("SOURCEUNIQUEID").to_owned());
+        }
         r.add_component(&p);
     }
     for p in records(&read("Polygons6")) {
@@ -140,6 +158,7 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         r.read_primitives(&bodies, None, true);
     }
     r.finish_texts(file_name);
+    params.board(&mut r.board);
     r.read_stack_regions(&board_props, &read("BoardRegions"));
     r.finish_through_bodies();
     // Streams with geometry that is not read yet: report what is lost.
@@ -1797,10 +1816,12 @@ impl<'d> PcbReader<'d> {
         {
             self.board.components[ci].value.clone_from(&content);
         }
+        // Components6 stores the logical schematic name. On a multi-channel board
+        // the actual physical designator is the concrete Texts6 designator string.
         if role == TextRole::Designator
             && let Some(ci) = component
             && !content.is_empty()
-            && self.board.components[ci].designator.is_empty()
+            && !content.starts_with(['.', '='])
         {
             self.board.components[ci].designator.clone_from(&content);
         }

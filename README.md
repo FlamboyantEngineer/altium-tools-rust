@@ -14,6 +14,20 @@ let design = altium_tools::read_any("board.PcbDoc", &std::fs::read(path)?)?;
 let project = altium_tools::read_project(std::path::Path::new("design.PrjPcb"))?;
 ```
 
+Open the project to include project parameters, physical designators from
+`.Annotation`, and signal harness connections across sheets. A hidden connector
+type still identifies its bundle. A hidden pin's `HiddenNetName` parameter overrides
+the pin name for connectivity. For indexed channels the compiled instance
+name is the numeric net suffix. The parent sheet symbol retains its drawn caption.
+The reader uses PCB placement order only when the full component paths establish
+a complete, consistent set of indices for the repeated sheet.
+
+The reader resolves schematic expressions such as `=Title+', Schematic'` and
+PCB special strings such as `'.PartNumber'-'.Revision'` before drawing. Sheet
+parameters take precedence over project defaults. Unknown parameters stay visible.
+The reader captures the local date and time once per project. For repeatable exports,
+pass a fixed `DocumentTime` to `read_any_at` or `read_project_with_time`.
+
 Test samples in `tests/samples` come from the Apache-2.0 `altium` crate; see `NOTICE.md`.
 
 ## Building

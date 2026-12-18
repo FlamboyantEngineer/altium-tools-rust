@@ -8,13 +8,14 @@
 
 pub mod binary;
 mod compound;
+mod parameters;
 pub mod pcb;
 pub mod project;
 pub mod props;
 pub mod sch;
 
 pub use pcb::{read_pcbdoc, read_pcblib};
-pub use project::{parse_prjpcb, read_project, read_project_with};
+pub use project::{parse_prjpcb, read_project, read_project_with, read_project_with_time};
 pub use sch::{read_schdoc, read_schlib};
 
 use std::fmt;
@@ -27,13 +28,55 @@ use ecad_model::Design;
 ///
 /// Returns [`Error::Unsupported`] for unknown extensions, or the reader's error.
 pub fn read_any(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
+    read_any_at(file_name, bytes, &DocumentTime::now())
+}
+
+/// Local time displayed by document and print fields. A caller can supply
+/// fixed values for reproducible exports, or use the default local clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentTime {
+    /// Display text for `CurrentDate` and `.Print_Date`.
+    pub date: String,
+    /// Display text for `CurrentTime` and `.Print_Time`.
+    pub time: String,
+}
+
+impl DocumentTime {
+    /// Snapshot the local clock once for all documents in a project.
+    pub fn now() -> Self {
+        let now = jiff::ZonedDateTime::now();
+        let hour = now.hour();
+        Self {
+            date: format!("{}/{}/{}", now.month(), now.day(), now.year()),
+            time: format!(
+                "{}:{:02}:{:02} {}",
+                (hour + 11) % 12 + 1,
+                now.minute(),
+                now.second(),
+                if hour < 12 { "AM" } else { "PM" }
+            ),
+        }
+    }
+}
+
+/// Like [`read_any`], with a supplied document clock.
+///
+/// # Errors
+///
+/// Returns the same format and input errors as [`read_any`].
+pub fn read_any_at(file_name: &str, bytes: &[u8], at: &DocumentTime) -> Result<Design, Error> {
     let lower = file_name.to_ascii_lowercase();
     if lower.ends_with(".pcbdoc") {
-        read_pcbdoc(file_name, bytes)
+        pcb::read_document(
+            file_name,
+            bytes,
+            &parameters::Parameters::new(&std::collections::BTreeMap::new(), at),
+            None,
+        )
     } else if lower.ends_with(".pcblib") {
         read_pcblib(file_name, bytes)
     } else if lower.ends_with(".schdoc") || lower.ends_with(".schdot") {
-        read_schdoc(file_name, bytes)
+        sch::read_document(file_name, bytes, at)
     } else if lower.ends_with(".schlib") {
         read_schlib(file_name, bytes)
     } else {

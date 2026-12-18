@@ -1,6 +1,7 @@
 //! Altium projects (`.PrjPcb`): an INI file listing documents and assembly variants.
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ecad_model::geometry::Point;
@@ -166,6 +167,10 @@ fn normal_path(path: &str) -> String {
 
 /// Reads a project manifest in UTF-16 (with byte order mark), UTF-8 or Windows-1252.
 pub fn parse_prjpcb_bytes(bytes: &[u8]) -> ProjectFile {
+    parse_prjpcb(&project_text(bytes))
+}
+
+fn project_text(bytes: &[u8]) -> Cow<'_, str> {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         let words = bytes[2..]
             .as_chunks::<2>()
@@ -179,11 +184,108 @@ pub fn parse_prjpcb_bytes(bytes: &[u8]) -> ProjectFile {
                 }
             })
             .collect::<Vec<_>>();
-        return parse_prjpcb(&String::from_utf16_lossy(&words));
+        return Cow::Owned(String::from_utf16_lossy(&words));
     }
     match std::str::from_utf8(bytes) {
-        Ok(text) => parse_prjpcb(text),
-        Err(_) => parse_prjpcb(&crate::props::windows_1252(bytes)),
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => Cow::Owned(crate::props::windows_1252(bytes)),
+    }
+}
+
+/// AD23's `DesignatorManager` stores numbered rows keyed by a path of sheet
+/// symbol UIDs followed by the component UID, separated by backslashes.
+#[derive(Default)]
+struct Annotation {
+    uid: String,
+    logical: String,
+    physical: String,
+    document: String,
+    channel: String,
+}
+
+fn annotations(bytes: &[u8]) -> impl Iterator<Item = Annotation> + use<> {
+    let mut rows: BTreeMap<String, Annotation> = BTreeMap::new();
+    let mut active = false;
+    for line in project_text(bytes).lines().map(str::trim) {
+        if line.starts_with('[') {
+            active = line.eq_ignore_ascii_case("[DesignatorManager]");
+        } else if active && let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            let field = key.trim_end_matches(|c: char| c.is_ascii_digit());
+            if key.len() == field.len() {
+                continue;
+            }
+            let row = rows.entry(key[field.len()..].to_owned()).or_default();
+            let value = value.trim();
+            match field.to_ascii_uppercase().as_str() {
+                "UNIQUEID" => row.uid = normal_path(value),
+                "LOGICALDESIGNATOR" => row.logical = value.to_owned(),
+                "PHYSICALDESIGNATOR" => row.physical = value.to_owned(),
+                "DOCUMENTNAME" => row.document = file_part(value).to_owned(),
+                "CHANNELNAME" => row.channel = value.to_owned(),
+                _ => {}
+            }
+        }
+    }
+    rows.into_values()
+        .filter(|r| !r.physical.is_empty() && !r.uid.is_empty())
+}
+
+fn apply_annotations(schematic: &mut Schematic, rows: &[Annotation]) {
+    if rows.is_empty() {
+        return;
+    }
+    let mut by_path = HashMap::new();
+    let mut by_part: HashMap<&str, Vec<&Annotation>> = HashMap::new();
+    for row in rows {
+        by_path.insert(row.uid.as_str(), row);
+        by_part.entry(file_part(&row.uid)).or_default().push(row);
+    }
+    let mut counts = vec![0; schematic.sheets.len()];
+    for inst in &schematic.instances {
+        counts[inst.sheet] += 1;
+    }
+    for inst in &mut schematic.instances {
+        let sheet = &mut schematic.sheets[inst.sheet];
+        let file = file_part(&sheet.file_name);
+        let path = inst.path.trim_end_matches('/');
+        let mut channels = HashSet::new();
+        for sym in &mut sheet.symbols {
+            let Some(uid) = sym.uid.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let full = format!("{path}/{uid}").to_ascii_lowercase();
+            let row = by_path.get(full.as_str()).copied().or_else(|| {
+                // Bluetooth Sentinel retains old parent UIDs on a re-linked sheet. Match
+                // only a single placement with matching file, channel, logical name and UID.
+                if counts[inst.sheet] != 1 {
+                    return None;
+                }
+                let mut matches = by_part.get(file_part(&full))?.iter().copied().filter(|r| {
+                    r.document.eq_ignore_ascii_case(file)
+                        && r.channel.eq_ignore_ascii_case(&inst.name)
+                        && r.logical.eq_ignore_ascii_case(&sym.designator)
+                });
+                let row = matches.next()?;
+                matches.next().is_none().then_some(row)
+            });
+            if let Some(row) = row {
+                sym.instance_designators
+                    .insert(inst.path.clone(), row.physical.clone());
+                if counts[inst.sheet] > 1 && !row.channel.is_empty() {
+                    channels.insert(row.channel.as_str());
+                }
+            }
+        }
+        // Equal sheet-symbol names can denote different physical rooms (e.g.
+        // Red_LED1 through Red_LED6 in Bluetooth Sentinel). Keep the drawing
+        // unchanged and trust the instance name only when all rows agree.
+        if channels.len() == 1
+            && let Some(name) = channels.into_iter().next()
+            && name != inst.name
+        {
+            name.clone_into(&mut inst.name);
+        }
     }
 }
 
@@ -412,19 +514,39 @@ fn find_ignoring_case(dir: &Path, rel: &str) -> Option<PathBuf> {
 pub fn read_project_with(
     name: &str,
     bytes: &[u8],
+    load: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Design {
+    read_project_with_time(name, bytes, &crate::DocumentTime::now(), load)
+}
+
+/// Like [`read_project_with`], using the same supplied date and time across
+/// schematic sheets and the board. Useful for reproducible design exports.
+pub fn read_project_with_time(
+    name: &str,
+    bytes: &[u8],
+    at: &crate::DocumentTime,
     mut load: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Design {
     let project = parse_prjpcb_bytes(bytes);
+    let params = crate::parameters::Parameters::new(&project.parameters, at);
+    let format = project
+        .channel_designator_format
+        .as_deref()
+        .unwrap_or("$Component_$RoomName");
+    let indexed = format.eq_ignore_ascii_case("$Component_$ChannelIndex");
+    let mut source_paths = Vec::new();
     let mut design = Design::new(SourceFormat::Altium, name);
     design.variants = project.variants.clone();
     let mut sheets = Vec::new();
     let mut ports: Vec<Vec<usize>> = Vec::new();
+    let mut physical_names = Vec::new();
     for doc in &project.documents {
         let lower = doc.to_ascii_lowercase();
         // Sheet templates (`.SchDot`) are schematic documents of the same format.
         let is_sch = lower.ends_with(".schdoc") || lower.ends_with(".schdot");
         let is_pcb = lower.ends_with(".pcbdoc");
-        if !is_sch && !is_pcb {
+        let is_annotation = lower.ends_with(".annotation");
+        if !is_sch && !is_pcb && !is_annotation {
             continue;
         }
         let rel = doc.replace('\\', "/");
@@ -438,11 +560,16 @@ pub fn read_project_with(
                 continue;
             }
         };
+        if is_annotation {
+            physical_names.extend(annotations(&data));
+            continue;
+        }
         let result = if is_sch {
             crate::sch::read_project_schdoc(doc, &data, &project.documents)
                 .map(|(d, facts)| (d, Some(facts)))
         } else {
-            crate::read_pcbdoc(doc, &data).map(|d| (d, None))
+            let paths = (indexed && design.board.is_none()).then_some(&mut source_paths);
+            crate::pcb::read_document(doc, &data, &params, paths).map(|d| (d, None))
         };
         match result {
             Ok((mut d, facts)) => {
@@ -492,6 +619,7 @@ pub fn read_project_with(
             }
             let file_name = sheet.file_name.clone();
             crate::sch::canonical_title_block(&mut sheet.title_block, &file_name);
+            params.sheet(sheet);
         }
         for sheet in &mut sheets {
             expand_repeated_sheet_symbols(sheet);
@@ -506,14 +634,27 @@ pub fn read_project_with(
                 .push(Diagnostic::error("altium.sch.instance-limit", message));
         }
         let scope = apply_net_scope(&mut schematic, &ports, project.net_scope);
+        let mut placements = HashMap::new();
+        for (c, path) in design
+            .board
+            .iter()
+            .flat_map(|b| &b.components)
+            .zip(source_paths)
+        {
+            if !path.is_empty() {
+                placements
+                    .entry(normal_path(&path))
+                    .and_modify(|v| *v = "")
+                    .or_insert(c.designator.as_str());
+            }
+        }
         channel_designators(
             &mut schematic,
-            project
-                .channel_designator_format
-                .as_deref()
-                .unwrap_or("$Component_$RoomName"),
+            format,
             project.channel_room_separator.as_deref().unwrap_or("_"),
+            &placements,
         );
+        apply_annotations(&mut schematic, &physical_names);
         design.diagnostics.push(Diagnostic::info(
             "altium.project.net-scope",
             format!(
@@ -688,13 +829,20 @@ fn promote_net_labels(schematic: &mut Schematic) {
 ///
 /// The room name of a channel is the name of the sheet symbol that places it, prefixed by the
 /// room names of enclosing channels (sheets that are themselves placed more than once) joined
-/// by `separator`. The channel index counts the sheet's instances from 1 in instance order, and
-/// the channel prefix is the sheet symbol's name.
-fn channel_designators(schematic: &mut Schematic, format: &str, separator: &str) {
+/// by `separator`. An indexed channel uses its placement number when known, otherwise
+/// the sheet's one-based instance order. The prefix is the sheet symbol's name.
+fn channel_designators(
+    schematic: &mut Schematic,
+    format: &str,
+    separator: &str,
+    placements: &HashMap<String, &str>,
+) {
     let mut count = vec![0usize; schematic.sheets.len()];
     for inst in &schematic.instances {
         count[inst.sheet] += 1;
     }
+    let indexed = format.eq_ignore_ascii_case("$Component_$ChannelIndex");
+    let placed = placed_indices(schematic, &count, placements);
     let mut ordinal = vec![0usize; schematic.sheets.len()];
     for i in 0..schematic.instances.len() {
         let inst = &schematic.instances[i];
@@ -715,7 +863,7 @@ fn channel_designators(schematic: &mut Schematic, format: &str, separator: &str)
         let channel = Channel {
             room: rooms.join(separator),
             prefix: inst.name.clone(),
-            index: ordinal[inst.sheet],
+            index: placed[i].unwrap_or(ordinal[inst.sheet]),
         };
         let path = inst.path.clone();
         for sym in &mut schematic.sheets[inst.sheet].symbols {
@@ -725,7 +873,62 @@ fn channel_designators(schematic: &mut Schematic, format: &str, separator: &str)
             let name = channel.designator(format, &sym.designator);
             sym.instance_designators.insert(path.clone(), name);
         }
+        if indexed {
+            // Use the compiled channel suffix for local net names. The parent
+            // sheet symbol still holds the authored name and its drawing.
+            schematic.instances[i].name = channel.index.to_string();
+        }
     }
+}
+
+// The order of repeated sheet symbols can change after the board was placed.
+// Accept a saved order only if every placement identifies one index and the
+// set for that sheet is a permutation of 1..=count. A stale or partial board
+// must not give two instances the same physical components.
+fn placed_indices(
+    schematic: &Schematic,
+    counts: &[usize],
+    placements: &HashMap<String, &str>,
+) -> Vec<Option<usize>> {
+    let mut indices = vec![None; schematic.instances.len()];
+    if placements.is_empty() {
+        return indices;
+    }
+    let mut used = HashSet::new();
+    let mut invalid = HashSet::new();
+    for (i, inst) in schematic.instances.iter().enumerate() {
+        if counts[inst.sheet] < 2 {
+            continue;
+        }
+        let mut matches = schematic.sheets[inst.sheet]
+            .symbols
+            .iter()
+            .filter_map(|sym| {
+                let path = format!("{}/{}", inst.path.trim_end_matches('/'), sym.uid.as_ref()?)
+                    .to_ascii_lowercase();
+                let physical = placements.get(&path)?;
+                let (logical, suffix) = physical.rsplit_once('_')?;
+                if !logical.eq_ignore_ascii_case(&sym.designator) {
+                    return None;
+                }
+                suffix.parse::<usize>().ok()
+            });
+        if let Some(index) = matches.next()
+            && (1..=counts[inst.sheet]).contains(&index)
+            && matches.all(|n| n == index)
+            && used.insert((inst.sheet, index))
+        {
+            indices[i] = Some(index);
+        } else {
+            invalid.insert(inst.sheet);
+        }
+    }
+    for (i, inst) in schematic.instances.iter().enumerate() {
+        if invalid.contains(&inst.sheet) {
+            indices[i] = None;
+        }
+    }
+    indices
 }
 
 /// One channel of a sheet placed more than once.
