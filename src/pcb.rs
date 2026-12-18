@@ -29,6 +29,7 @@ use crate::props::{Props, records};
 
 mod appearance;
 mod palette;
+mod signals;
 mod stack_regions;
 
 /// Converts Altium internal units (1/10 000 mil) to nanometres.
@@ -153,6 +154,19 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         r.skip_unsupported(what, if data.is_empty() { 0 } else { count.max(1) });
     }
     r.report_dropped();
+    // Differential pairs, xSignals and length rules, then the routed lengths.
+    let mut classes = signals::Classes::default();
+    classes.read(&read("Classes6"));
+    classes.read(&read("SignalClasses"));
+    signals::read_diff_pairs(
+        &mut r.board,
+        &interner,
+        &read("DifferentialPairs6"),
+        &classes,
+    );
+    signals::read_xsignals(&mut r.board, &board_props, &classes);
+    signals::read_length_rules(&mut r.board, &read("Rules6"), &classes);
+    r.board.update_lengths();
     design.board = Some(r.board);
     Ok(design)
 }
@@ -488,6 +502,27 @@ fn special_string(text: &str, key: &str, value: &str) -> String {
     out
 }
 
+/// The pin package (pad-to-die) length and delay of a pad: Altium 20+ pad records of 202 bytes
+/// or more store the length at byte 158 (internal units) and the delay at byte 194 (seconds,
+/// `f64`), as KiCad's importer reads them. `None` when both are zero or absent.
+fn pin_package(block: &[u8]) -> Option<ecad_model::board::PinLength> {
+    if block.len() < 202 {
+        return None;
+    }
+    let mut c = Cursor::new(block);
+    c.seek(158);
+    let length = units(i64::from(c.i32()));
+    c.seek(194);
+    let seconds = c.f64();
+    let delay_ps = (seconds.is_finite() && seconds != 0.0).then_some(seconds * 1e12);
+    (length != 0 || delay_ps.is_some()).then(|| ecad_model::board::PinLength {
+        length,
+        delay_ps,
+        source: ecad_model::board::ValueSource::File,
+        note: String::new(),
+    })
+}
+
 /// Reads net classes from `Classes6`: records with `KIND=0` that are not the built-in super
 /// class list their member nets as `M0`, `M1`, … A net in several classes keeps the first.
 fn read_net_classes(board: &mut Board, nets: &NetInterner, data: &[u8]) {
@@ -762,12 +797,27 @@ impl<'d> PcbReader<'d> {
                     color: palette.layer(native, Some((index, id))),
                 });
             }
+            // Permittivity and loss tangent of dielectrics and coatings (`DIELCONST`,
+            // `DIELLOSSTANGENT`); legacy chains carry none.
+            let dielectric = |key: &str| {
+                if index == usize::MAX || material == StackMaterial::Copper {
+                    return None;
+                }
+                let key = if family == "V9_STACK_LAYER" {
+                    format!("V9_STACK_LAYER{index}_{key}")
+                } else {
+                    format!("LAYER_V8_{index}{key}")
+                };
+                p.float(&key).filter(|v| v.is_finite() && *v > 0.0)
+            };
             let entry = StackEntry {
                 layer,
                 material,
                 thickness: t,
                 name,
                 color: legacy.and_then(|id| coating_colors.get(&id).copied()),
+                dielectric_constant: dielectric("DIELCONST"),
+                loss_tangent: dielectric("DIELLOSSTANGENT"),
             };
             self.source_stack.push(stack_regions::Row {
                 context: if family == "V9_STACK_LAYER" {
@@ -1700,6 +1750,7 @@ impl<'d> PcbReader<'d> {
             paste_margin,
             drill,
             net,
+            die: pin_package(blocks[4]),
         };
         if through || copper.from.is_copper() {
             self.board.pads.push(pad);
