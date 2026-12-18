@@ -1508,7 +1508,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         .any(|e| e.distance(at) < 1_000.0)
                 })
         };
-        let at_high = !touches(low) && touches(high);
+        let (low_wired, high_wired) = (touches(low), touches(high));
+        let at_high = !low_wired && high_wired;
         let mut text = self.text(
             p,
             p.str("NAME").to_owned(),
@@ -1536,6 +1537,22 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 arrow_shape(lo, hi)
             }
         };
+        // Altium connects a port at both ends. The label is anchored at one end, so when wires
+        // reach both, a hidden copy at the high end joins that wire to the same net (and gets
+        // the same scope through `port_labels`).
+        let far_end = (low_wired && high_wired).then(|| {
+            let mut hidden = text.clone();
+            hidden.position = high;
+            hidden.visible = false;
+            NetLabel {
+                kind: LabelKind::Global,
+                shape,
+                graphics: Vec::new(),
+                text: hidden,
+                length: Some(width),
+                parameters: BTreeMap::new(),
+            }
+        });
         self.port_labels.push(sheet.labels.len());
         sheet.labels.push(NetLabel {
             kind: LabelKind::Global,
@@ -1547,6 +1564,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             length: Some(width),
             parameters: BTreeMap::new(),
         });
+        if let Some(label) = far_end {
+            self.port_labels.push(sheet.labels.len());
+            sheet.labels.push(label);
+        }
     }
 
     /// A text frame or note: its box (when drawn) and its text.
