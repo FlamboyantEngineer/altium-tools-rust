@@ -680,6 +680,9 @@ enum Frame {
 
 const ABSENT_COLOR: Color = Color::rgb(0, 0, 0);
 
+/// The most sheet frame zones read per side; ecad-draw draws at most this many.
+const MAX_FRAME_ZONES: u32 = 512;
+
 fn stroke(p: &Props) -> Stroke {
     Stroke {
         width: line_width(p),
@@ -942,6 +945,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     .filter(|&v| v > 0)
                     // Altium's standard sheets divide every 3500 mil or so of paper into a zone.
                     .unwrap_or_else(|| u32::try_from((size / units(350, 0)).max(4)).unwrap_or(4))
+                    // A hostile count or a huge sheet must not ask for millions of zones;
+                    // ecad-draw lays out at most this many per side (D4-13).
+                    .min(MAX_FRAME_ZONES)
             };
             sheet.frame = Some(PageFrame {
                 border: !p.has("BORDERON") || p.bool("BORDERON"),

@@ -829,6 +829,28 @@ fn a_second_header_in_a_text_document_starts_an_additional_section() {
 }
 
 #[test]
+fn sheet_frame_zone_counts_are_bounded() {
+    // D4-13: a hostile zone count, or a huge custom sheet that derives one, stays within
+    // 512 zones per side, the most the drawing lays out.
+    for record in [
+        "|RECORD=31|USECUSTOMSHEET=T|CUSTOMX=1000|CUSTOMY=800|CUSTOMXZONES=4000000000|CUSTOMYZONES=2147483647",
+        "|RECORD=31|USECUSTOMSHEET=T|CUSTOMX=2000000000|CUSTOMY=2000000000",
+    ] {
+        let frame = sheet(&[record]).frame.unwrap();
+        assert!(
+            (1..=512).contains(&frame.zones_x) && (1..=512).contains(&frame.zones_y),
+            "{record}: {frame:?}"
+        );
+    }
+    let frame = sheet(&[
+        "|RECORD=31|USECUSTOMSHEET=T|CUSTOMX=1000|CUSTOMY=800|CUSTOMXZONES=6|CUSTOMYZONES=4",
+    ])
+    .frame
+    .unwrap();
+    assert_eq!((frame.zones_x, frame.zones_y), (6, 4));
+}
+
+#[test]
 fn custom_sheet_size_and_margin_keep_their_fractions() {
     let s = sheet(&[
         "|RECORD=31|USECUSTOMSHEET=T|CUSTOMX=1181|CUSTOMX_FRAC=10240|CUSTOMY=787|CUSTOMY_FRAC=40160|CUSTOMMARGINWIDTH=19|CUSTOMMARGINWIDTH_FRAC=68504",
