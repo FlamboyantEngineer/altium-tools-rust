@@ -8,12 +8,13 @@
 use std::collections::{BTreeMap, HashMap};
 
 use ecad_model::geometry::{
-    Color, Contour, Coord, Dash, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text,
-    TextMetrics, TextStyle, VAlign, mil, normalize_degrees,
+    Color, Contour, Coord, Dash, Fill, FontFamily, HAlign, Point, Polygon, Shape, Size, Stroke,
+    Text, TextMetrics, TextStyle, VAlign, mil, normalize_degrees,
 };
 use ecad_model::schematic::{
     Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, PageFrame, Pin, PinDecoration,
-    PinElectrical, SchGraphic, SchImage, SchSymbol, Schematic, Sheet, SheetSymbol, Wire,
+    PinElectrical, SchArea, SchAreaKind, SchGraphic, SchHyperlink, SchImage, SchSymbol, Schematic,
+    Sheet, SheetSymbol, Wire,
 };
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
@@ -23,6 +24,7 @@ use crate::compound::Compound;
 use crate::props::{Props, snap_nm};
 
 mod artwork;
+mod directives;
 
 /// Nanometres in one schematic unit (10 mil).
 const NM_PER_UNIT: f64 = 254_000.0;
@@ -68,10 +70,13 @@ mod rec {
     pub const MAP_DEFINER: i64 = 47;
     pub const IMPL_PARAMS: i64 = 48;
     pub const NOTE: i64 = 209;
+    pub const COMPILE_MASK: i64 = 211;
     pub const HARNESS_CONNECTOR: i64 = 215;
     pub const HARNESS_ENTRY: i64 = 216;
     pub const HARNESS_TYPE: i64 = 217;
     pub const SIGNAL_HARNESS: i64 = 218;
+    pub const BLANKET: i64 = 225;
+    pub const HYPERLINK: i64 = 226;
 
     /// Drawing primitives that [`super::graphic`] converts.
     pub const DRAWINGS: [i64; 10] = [
@@ -107,12 +112,7 @@ mod rec {
     /// A readable name for a record kind the reader does not draw.
     pub fn name(kind: i64) -> &'static str {
         match kind {
-            IEEE_SYMBOL => "IEEE symbol",
-            NO_ERC => "specific No-ERC directive",
-            PARAMETER_SET => "parameter set directive",
-            211 => "compile mask",
-            225 => "blanket",
-            226 => "hyperlink",
+            IEEE_SYMBOL => "IEEE symbol without a drawn shape",
             PIN => "pin without a component",
             DESIGNATOR => "designator without a component",
             SHEET_ENTRY | SHEET_NAME | SHEET_FILE_NAME => {
@@ -155,6 +155,8 @@ pub(super) fn read_project_schdoc(
         // A text document: one record per line. Every later `HEADER` line starts a section
         // whose records count their indices afresh, like the binary `Additional` stream.
         let mut sections: Vec<Vec<Props>> = vec![Vec::new()];
+        let mut images = HashMap::new();
+        let mut budget = MAX_IMAGES;
         let mut lines = data.split(|&c| c == b'\n');
         if let Some(first) = lines.next() {
             header_text = Props::parse(first.trim_ascii()).str("HEADER").to_owned();
@@ -165,7 +167,16 @@ pub(super) fn read_project_schdoc(
                 continue;
             }
             let record = Props::parse(line);
-            if record.has("HEADER") {
+            if record.has("BINARY") {
+                // Embedded files of a text document (the binary `Storage` stream's content).
+                match binary_storage(&record, budget) {
+                    Some((name, bytes)) => {
+                        budget -= bytes.len();
+                        images.insert(name, bytes);
+                    }
+                    None => unreadable_images += 1,
+                }
+            } else if record.has("HEADER") {
                 sections.push(Vec::new());
             } else if let Some(last) = sections.last_mut() {
                 last.push(record);
@@ -176,7 +187,7 @@ pub(super) fn read_project_schdoc(
         for more in sections {
             append_additional(&mut records, more);
         }
-        (records, HashMap::new())
+        (records, images)
     } else {
         let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
         let header = cf
@@ -309,7 +320,6 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         .stream("/Storage")
         .map(|s| storage(&s))
         .unwrap_or_default();
-    let mut library_images = 0;
     let storages = cf.root_storages();
     for name in storages {
         let Some(data) = cf.stream(&format!("/{name}/Data")) else {
@@ -336,6 +346,24 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
                 }
             }
         }
+        // Long pin texts (UTF-16) and pin symbol line widths live in side streams too; their
+        // properties replace those of the binary pin record.
+        for stream in ["PinWideText", "PinSymbolLineWidth"] {
+            let Some(props) = cf
+                .stream(&format!("/{name}/{stream}"))
+                .map(|d| pin_wide_props(&d))
+            else {
+                continue;
+            };
+            let pins = records
+                .iter_mut()
+                .filter(|r| r.int("RECORD") == Some(rec::PIN));
+            for (k, pin) in pins.enumerate() {
+                for (key, value) in props.get(&k).into_iter().flat_map(Props::iter) {
+                    pin.set(key, value);
+                }
+            }
+        }
         // In a library every record after the component belongs to it.
         let records: Vec<Props> = records
             .into_iter()
@@ -351,22 +379,14 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         reader.part_override = Some(1);
         reader.read_fonts(&header);
         let mut sheet = reader.read_sheet();
-        library_images += sheet.images.len();
         if let Some(mut sym) = sheet.symbols.pop() {
             if sym.lib_id.is_empty() {
                 sym.lib_id.clone_from(&name);
             }
             sym.graphics.append(&mut sheet.graphics);
+            sym.images.append(&mut sheet.images);
             design.symbols.push(sym);
         }
-    }
-    if library_images > 0 {
-        design.diagnostics.push(Diagnostic::warning(
-            "altium.sch.unsupported-record",
-            format!(
-                "{library_images} image(s) in library symbols not shown (a model symbol has no images)"
-            ),
-        ));
     }
     Ok(design)
 }
@@ -418,9 +438,10 @@ fn binary_pin(b: &[u8]) -> Props {
     p
 }
 
-/// A symbol's `PinFrac` stream: records of `0xD0`, the pin ordinal as a short text, and a
-/// `u32`-sized zlib block of three `i32` fractions (x, y, length) in 1/100 000 unit.
-fn pin_fracs(data: &[u8]) -> HashMap<usize, [i32; 3]> {
+/// The entries of a symbol's pin side stream (`PinFrac`, `PinWideText`,
+/// `PinSymbolLineWidth`, …) by pin ordinal: after a text header, records of `0xD0`, the pin
+/// ordinal as a short text, and a `u32`-sized zlib block, inflated up to `limit` bytes.
+fn pin_side_entries(data: &[u8], limit: usize) -> HashMap<usize, Vec<u8>> {
     let mut out = HashMap::new();
     let mut c = Cursor::new(data);
     while c.remaining() >= 4 {
@@ -433,15 +454,47 @@ fn pin_fracs(data: &[u8]) -> HashMap<usize, [i32; 3]> {
             continue;
         };
         let z = r.block();
-        let Ok(bytes) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, 64) else {
-            continue;
-        };
-        let mut v = Cursor::new(&bytes);
-        if v.remaining() >= 12 {
-            out.insert(index, [v.i32(), v.i32(), v.i32()]);
+        if let Ok(bytes) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, limit) {
+            out.insert(index, bytes);
         }
     }
     out
+}
+
+/// A symbol's `PinFrac` stream: per pin three `i32` fractions (x, y, length) in 1/100 000
+/// unit.
+fn pin_fracs(data: &[u8]) -> HashMap<usize, [i32; 3]> {
+    pin_side_entries(data, 64)
+        .into_iter()
+        .filter_map(|(index, bytes)| {
+            let mut v = Cursor::new(&bytes);
+            (v.remaining() >= 12).then(|| (index, [v.i32(), v.i32(), v.i32()]))
+        })
+        .collect()
+}
+
+/// A symbol's `PinWideText` or `PinSymbolLineWidth` stream: per pin a `u32` byte length and
+/// that much UTF-16LE property text (`|NAME=…` with the full pin name that the binary pin
+/// record cuts at 255 bytes, `|SYMBOL_LINEWIDTH=1`, …).
+fn pin_wide_props(data: &[u8]) -> HashMap<usize, Props> {
+    pin_side_entries(data, 1 << 20)
+        .into_iter()
+        .map(|(index, bytes)| {
+            let mut v = Cursor::new(&bytes);
+            let len = (v.u32() as usize).min(v.remaining());
+            let (pairs, _) = v.bytes(len).as_chunks::<2>();
+            let units: Vec<u16> = pairs.iter().map(|&u| u16::from_le_bytes(u)).collect();
+            let text = String::from_utf16_lossy(&units);
+            // Split here rather than through `Props::parse`, which reads Windows-1252 bytes.
+            let mut props = Props::default();
+            for field in text.trim_end_matches('\0').split('|') {
+                if let Some((key, value)) = field.split_once('=') {
+                    props.set(key, value);
+                }
+            }
+            (index, props)
+        })
+        .collect()
 }
 
 /// Largest embedded image the reader inflates, and the most it inflates for one document.
@@ -481,6 +534,28 @@ fn storage(data: &[u8]) -> (HashMap<String, Vec<u8>>, usize) {
         }
     }
     (out, failed)
+}
+
+/// A `BINARY` storage record of a text document (KiCad's `ASCH_STORAGE_FILE`): `NAME` the
+/// file name, `DATA_LEN` the byte count and `DATA` the bytes in hexadecimal, a zlib stream like
+/// the binary `Storage` entries. Returns the lower-case name and the inflated bytes, or `None`
+/// when the hex does not match its length or the stream does not inflate within the limits.
+fn binary_storage(p: &Props, budget: usize) -> Option<(String, Vec<u8>)> {
+    let hex = p.str("DATA").trim().as_bytes();
+    let len = usize::try_from(p.int("DATA_LEN")?).ok()?;
+    if hex.len() != len.checked_mul(2)? {
+        return None;
+    }
+    let digit = |c: u8| char::from(c).to_digit(16);
+    let (pairs, _) = hex.as_chunks::<2>();
+    let raw: Vec<u8> = pairs
+        .iter()
+        .map(|&[hi, lo]| Some((digit(hi)? * 16 + digit(lo)?) as u8))
+        .collect::<Option<_>>()?;
+    let bytes =
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw, MAX_IMAGE.min(budget))
+            .ok()?;
+    Some((p.str("NAME").to_ascii_lowercase(), bytes))
 }
 
 /// Converts a length in schematic units with its fraction. Altium keeps coordinates in 32 bits;
@@ -546,7 +621,18 @@ fn points(p: &Props) -> Vec<Point> {
 
 /// Altium's four line widths: smallest, small, medium and large.
 fn line_width(p: &Props) -> Coord {
-    match p.int("LINEWIDTH").unwrap_or(0) {
+    width_of(p.int("LINEWIDTH").unwrap_or(0))
+}
+
+/// The width of a pin's decoration marks (`SYMBOL_LINEWIDTH`, AS6), on the same scale as
+/// [`line_width`].
+fn symbol_line_width(p: &Props) -> Coord {
+    width_of(p.int("SYMBOL_LINEWIDTH").unwrap_or(0))
+}
+
+/// Altium's line width code: 0 smallest, 1 small, 2 medium, 3 large.
+fn width_of(code: i64) -> Coord {
+    match code {
         0 => mil(2.0),
         1 => mil(10.0),
         2 => mil(30.0),
@@ -568,7 +654,9 @@ fn dash(p: &Props) -> Dash {
 }
 
 /// Altium does not write properties whose value is zero, and colour 0 is black: an absent
-/// `COLOR` or `AREACOLOR` is explicit black, not the viewer's theme colour.
+/// `COLOR`, `AREACOLOR` or `TEXTCOLOR` is explicit black, not the viewer's theme colour. This
+/// holds for strokes, solid fills, texts, junctions and the sheet border (KiCad's importer
+/// also reads every colour with default 0).
 const ABSENT_COLOR: Color = Color::rgb(0, 0, 0);
 
 fn stroke(p: &Props) -> Stroke {
@@ -609,63 +697,9 @@ const SHEET_SIZES: [(i64, i64); 18] = [
     (4280, 3280),
 ];
 
-/// The outline typeface family a font name stands for. Keep in step with
-/// `ecad_draw::TextFont::family`, which draws the text: the reader stores cap heights scaled by
-/// the drawer's cap ratio, so both must classify a name alike.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Family {
-    Stroke,
-    Sans,
-    Serif,
-    Mono,
-}
-
-impl Family {
-    fn of(name: &str) -> Self {
-        let n = name.to_ascii_lowercase();
-        if ["kicad font", "newstroke"].iter().any(|k| n == *k) {
-            Self::Stroke
-        } else if ["mono", "courier", "consol", "fixed", "lucida console"]
-            .iter()
-            .any(|k| n.contains(k))
-        {
-            Self::Mono
-        } else if [
-            "times", "serif", "roman", "georgia", "garamond", "cambria", "book",
-        ]
-        .iter()
-        .any(|k| n.contains(k))
-            && !n.contains("sans")
-        {
-            Self::Serif
-        } else {
-            Self::Sans
-        }
-    }
-
-    /// Cap height over em (`ecad_draw::TextFont::cap_ratio`).
-    fn cap_ratio(self) -> f64 {
-        match self {
-            Self::Stroke => 1.0,
-            Self::Sans => 0.716,
-            Self::Serif => 0.662,
-            Self::Mono => 0.66,
-        }
-    }
-
-    /// Average advance per character over em, as the drawer estimates it.
-    fn advance_ratio(self) -> f64 {
-        match self {
-            Self::Stroke | Self::Mono => 0.6,
-            Self::Sans => 0.55,
-            Self::Serif => 0.5,
-        }
-    }
-}
-
-/// Cap height over em of a schematic font.
+/// Cap height over em of a schematic font: the model's one table, which the drawer uses too.
 fn cap_ratio(font: &str) -> f64 {
-    Family::of(font).cap_ratio()
+    FontFamily::from_name(font).cap_ratio()
 }
 
 #[derive(Clone)]
@@ -813,7 +847,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 // moves, which the stored position already holds), and the model's flag means
                 // "draw mirror-imaged" (CONTRACT D5): `ISMIRRORED` is not copied.
                 mirrored: false,
-                color: p.color("COLOR"),
+                color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
                 metrics: TextMetrics::Altium,
                 fit_width: 0,
             },
@@ -894,7 +928,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 zones_x: zones("CUSTOMXZONES", w),
                 zones_y: zones("CUSTOMYZONES", h),
                 margin: custom_len("CUSTOMMARGINWIDTH", 20),
-                color: p.color("COLOR"),
+                color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
             });
         }
         // Collect owners before attaching children, even for out-of-order records.
@@ -927,6 +961,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             }
         }
         let mut ports = Vec::new();
+        // Shown sheet parameters with SHOWNAME: (index in `sheet.texts`, parameter name).
+        let mut named = Vec::new();
         for i in 0..self.records.len() {
             let p = &self.records[i];
             let kind = self.kind(i);
@@ -935,13 +971,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     if let Some(&slot) = component_slot.get(&ci)
                         && self.visible_in_part(p, &self.records[ci])
                     {
-                        // Images and frames are in sheet coordinates like all symbol content;
-                        // the model has no symbol image, so images join the sheet's.
-                        if kind == rec::IMAGE {
-                            self.image(&mut sheet, p);
-                        } else {
-                            self.add_symbol_child(&mut sheet.symbols[slot], kind, p);
-                        }
+                        self.add_symbol_child(&mut sheet.symbols[slot], kind, p);
                     }
                     continue;
                 }
@@ -990,7 +1020,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 rec::JUNCTION => sheet.junctions.push(Junction {
                     position: pt(p, "LOCATION"),
                     diameter: mil(40.0),
-                    color: p.color("COLOR"),
+                    color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
                 }),
                 // Only an active generic No-ERC (suppress all) marks an intended open pin; a
                 // specific one suppresses chosen checks only. Both keys default to true.
@@ -999,7 +1029,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     if on("ISACTIVE") && on("SUPPRESSALL") {
                         sheet.no_connects.push(pt(p, "LOCATION"));
                     } else {
-                        *self.dropped.entry(kind).or_default() += 1;
+                        sheet.labels.push(self.no_erc_directive(p));
                     }
                 }
                 rec::NET_LABEL => {
@@ -1010,6 +1040,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         text,
                         graphics: Vec::new(),
                         length: None,
+                        parameters: BTreeMap::new(),
                     });
                 }
                 rec::POWER_PORT => self.power_port(&mut sheet, p),
@@ -1025,7 +1056,21 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     sheet.graphics.extend(frame);
                     sheet.texts.push(text);
                 }
-                rec::IMAGE => self.image(&mut sheet, p),
+                rec::IMAGE => sheet.images.extend(self.image(p)),
+                rec::PARAMETER_SET => {
+                    let (label, shown) = self.parameter_set(i, p);
+                    sheet.labels.push(label);
+                    sheet.texts.extend(shown);
+                }
+                rec::COMPILE_MASK | rec::BLANKET => sheet.areas.push(self.area(i, kind, p)),
+                rec::HYPERLINK => sheet.hyperlinks.push(SchHyperlink {
+                    text: self.text(p, artwork::multiline(p.str("TEXT")), pt(p, "LOCATION")),
+                    url: p.str("URL").to_owned(),
+                }),
+                rec::IEEE_SYMBOL => match directives::ieee_symbol(p) {
+                    Some(g) => sheet.graphics.extend(g),
+                    None => *self.dropped.entry(kind).or_default() += 1,
+                },
                 rec::PARAMETER => {
                     if self.owner(i).is_none() {
                         sheet
@@ -1033,6 +1078,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                             .insert(p.str("NAME").to_owned(), p.str("TEXT").to_owned());
                         if !p.bool("ISHIDDEN") && p.has("LOCATION.X") {
                             let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
+                            if p.bool("SHOWNAME") {
+                                named.push((sheet.texts.len(), p.str("NAME")));
+                            }
                             sheet.texts.push(t);
                         }
                     }
@@ -1041,6 +1089,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 _ if rec::QUIET.contains(&kind) => {}
                 _ => *self.dropped.entry(kind).or_default() += 1,
             }
+        }
+        for (t, name) in named {
+            show_name(&mut sheet.texts[t].text, name, &sheet.title_block);
         }
         // Ports last: they connect at whichever end a wire or bus touches.
         for i in ports {
@@ -1102,8 +1153,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         }
         // Kinds old versions cannot represent are stored in newer keys. 0 standard,
         // 1 mechanical, 2 graphical, 3 net tie (in BOM), 4 net tie (no BOM), 5 standard (no
-        // BOM), 6 jumper. Mechanical parts are in the BOM; graphical ones are neither in the
-        // BOM nor on the board.
+        // BOM), 6 jumper. Altium's part properties page: mechanical and graphical parts are
+        // not synchronized with the PCB (placed by hand in both editors, so the board need not
+        // hold them); mechanical parts are in the BOM, graphical ones are not.
         let kind = p
             .int("COMPONENTKINDVERSION3")
             .or_else(|| p.int("COMPONENTKINDVERSION2"))
@@ -1127,7 +1179,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 .unwrap_or(0),
             properties,
             exclude_from_bom,
-            exclude_from_board: kind == 2,
+            exclude_from_board: matches!(kind, 1 | 2),
             do_not_populate: p.bool("DISABLED") || p.bool("NOTFITTED"),
             uid: p.get("UNIQUEID").map(str::to_owned),
             ..SchSymbol::default()
@@ -1144,6 +1196,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     name: "Designator".to_owned(),
                     text,
                     role: FieldRole::Reference,
+                    show_name: p.bool("SHOWNAME"),
                 });
             }
             rec::PARAMETER => {
@@ -1151,9 +1204,21 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 let text = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
                 sym.properties.insert(name.clone(), text.text.clone());
                 let role = FieldRole::from_name(&name);
-                sym.fields.push(Field { name, text, role });
+                // SHOWNAME draws `Name: Value`; the text keeps the value (AS17).
+                sym.fields.push(Field {
+                    name,
+                    text,
+                    role,
+                    show_name: p.bool("SHOWNAME"),
+                });
             }
             rec::IMPLEMENTATION => implementation(sym, p),
+            // Images inside a symbol are in sheet coordinates like all symbol content.
+            rec::IMAGE => sym.images.extend(self.image(p)),
+            rec::IEEE_SYMBOL => match directives::ieee_symbol(p) {
+                Some(g) => sym.graphics.extend(g),
+                None => *self.dropped.entry(kind).or_default() += 1,
+            },
             rec::LABEL => {
                 let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
                 if t.visible {
@@ -1161,6 +1226,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         name: String::new(),
                         text: t,
                         role: FieldRole::Other,
+                        show_name: false,
                     });
                 }
             }
@@ -1171,6 +1237,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     name: String::new(),
                     text,
                     role: FieldRole::Other,
+                    show_name: false,
                 });
             }
             _ if rec::DRAWINGS.contains(&kind) => sym.graphics.extend(graphic(kind, p)),
@@ -1231,6 +1298,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             name_size: size,
             number_size: size,
             color: None,
+            // From the `PinSymbolLineWidth` side stream (AS6); absent: the pin's line.
+            decoration_width: p.has("SYMBOL_LINEWIDTH").then(|| symbol_line_width(p)),
         }
     }
 
@@ -1245,8 +1314,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     s.file_name.clone_from(&value);
                 }
                 let mut t = self.text(p, value, pt(p, "LOCATION"));
-                // Zero (black) and bottom-left placement are often omitted from the record.
-                t.style.color = Some(t.style.color.unwrap_or(artwork::BLACK));
+                // Bottom-left placement is often omitted from the record.
                 if !p.has("LOCATION.X") && !p.has("LOCATION.Y") {
                     t.position = s.position;
                     if kind == rec::SHEET_NAME {
@@ -1271,6 +1339,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     graphics: vec![artwork::entry_flag(&text, p, shape)],
                     text,
                     length: Some(mil(150.0)),
+                    parameters: BTreeMap::new(),
                 });
             }
             _ => {}
@@ -1412,6 +1481,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             text: label_text,
             graphics,
             length: Some(mil(reach)),
+            parameters: BTreeMap::new(),
         });
     }
 
@@ -1475,6 +1545,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 .collect(),
             text,
             length: Some(width),
+            parameters: BTreeMap::new(),
         });
     }
 
@@ -1506,7 +1577,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             // The model text has no box width: break the lines here, with the drawer's
             // estimate of the font's average advance.
             let font = self.font(p);
-            let family = Family::of(font.name.as_deref().unwrap_or(""));
+            let family = FontFamily::from_name(font.name.as_deref().unwrap_or(""));
             let advance = font.size as f64 / family.cap_ratio() * family.advance_ratio();
             let room = (max.x - min.x - 2 * margin) as f64;
             if advance > 0.0 && room > 0.0 {
@@ -1522,11 +1593,131 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         t.rotation = 0.0;
         t.style.h_align = h_align;
         t.style.v_align = VAlign::Top;
-        t.style.color = p.color("TEXTCOLOR").or(t.style.color);
+        t.style.color = Some(p.color("TEXTCOLOR").unwrap_or(ABSENT_COLOR));
         (frame, t)
     }
 
-    fn image(&mut self, sheet: &mut Sheet, p: &Props) {
+    /// A parameter-set directive (record 43): a [`LabelKind::Directive`] label named by `NAME`,
+    /// with the parameters it owns, by name, and its flag. Parameters it shows (not hidden)
+    /// are returned as sheet texts, see [`show_name`] for `SHOWNAME`.
+    fn parameter_set(&self, i: usize, p: &Props) -> (NetLabel, Vec<Text>) {
+        let mut parameters = BTreeMap::new();
+        let mut shown = Vec::new();
+        for &c in &self.children[i] {
+            let child = &self.records[c];
+            if self.kind(c) != rec::PARAMETER {
+                continue;
+            }
+            let (name, value) = (child.str("NAME"), child.str("TEXT"));
+            parameters.insert(name.to_owned(), value.to_owned());
+            if !child.bool("ISHIDDEN") && !value.is_empty() {
+                let mut t = self.text(child, value.to_owned(), pt(child, "LOCATION"));
+                if child.bool("SHOWNAME") {
+                    show_name(&mut t.text, name, &parameters);
+                }
+                shown.push(t);
+            }
+        }
+        let mut text = self.text(p, p.str("NAME").to_owned(), pt(p, "LOCATION"));
+        text.visible = false;
+        let label = NetLabel {
+            kind: LabelKind::Directive,
+            shape: LabelShape::None,
+            text,
+            graphics: directives::parameter_set_flag(p),
+            length: None,
+            parameters,
+        };
+        (label, shown)
+    }
+
+    /// A specific (or inactive) No-ERC mark: a [`LabelKind::Directive`] whose `NoErc`
+    /// parameter holds the suppressed error kinds as written (`ErrorKindSetToSuppress`; `All`
+    /// when it suppresses everything), with `ConnectionPairsToSuppress` when present and
+    /// `IsActive` = `F` when the mark is switched off.
+    fn no_erc_directive(&self, p: &Props) -> NetLabel {
+        let mut parameters = BTreeMap::new();
+        let suppress_all = !p.has("SUPPRESSALL") || p.bool("SUPPRESSALL");
+        parameters.insert(
+            "NoErc".to_owned(),
+            if suppress_all {
+                "All".to_owned()
+            } else {
+                p.str("ERRORKINDSETTOSUPPRESS").to_owned()
+            },
+        );
+        if let Some(pairs) = p.get("CONNECTIONPAIRSTOSUPPRESS").filter(|v| !v.is_empty()) {
+            parameters.insert("ConnectionPairsToSuppress".to_owned(), pairs.to_owned());
+        }
+        if p.has("ISACTIVE") && !p.bool("ISACTIVE") {
+            parameters.insert("IsActive".to_owned(), "F".to_owned());
+        }
+        let mut text = self.text(p, "No ERC".to_owned(), pt(p, "LOCATION"));
+        text.visible = false;
+        NetLabel {
+            kind: LabelKind::Directive,
+            shape: LabelShape::None,
+            text,
+            graphics: directives::no_erc_mark(p),
+            length: None,
+            parameters,
+        }
+    }
+
+    /// A compile mask (211) or blanket (225). The outline is the record's vertices
+    /// (`LOCATIONCOUNT`, `X<n>`, `Y<n>`, as polygons store them) or, without vertices, the
+    /// rectangle `LOCATION`..`CORNER` that every rectangular Altium object uses. Parameters the
+    /// area owns become its parameters. A collapsed mask is read from `ISCOLLAPSED` (or
+    /// `COLLAPSED`); no sample shows which key Altium writes.
+    fn area(&self, i: usize, kind: i64, p: &Props) -> SchArea {
+        let vertices = points(p);
+        let (shape, outline) = if vertices.len() >= 3 {
+            let polygon = Polygon::simple(Contour::from_points(&vertices));
+            (Shape::Polygon(polygon.clone()), polygon)
+        } else {
+            let (a, b) = (pt(p, "LOCATION"), pt(p, "CORNER"));
+            let (min, max) = (
+                Point::new(a.x.min(b.x), a.y.min(b.y)),
+                Point::new(a.x.max(b.x), a.y.max(b.y)),
+            );
+            let corners = [min, Point::new(max.x, min.y), max, Point::new(min.x, max.y)];
+            (
+                Shape::Rect {
+                    min,
+                    max,
+                    corner_radius: 0,
+                },
+                Polygon::simple(Contour::from_points(&corners)),
+            )
+        };
+        let parameters = self.children[i]
+            .iter()
+            .filter(|&&c| self.kind(c) == rec::PARAMETER)
+            .map(|&c| {
+                let child = &self.records[c];
+                (child.str("NAME").to_owned(), child.str("TEXT").to_owned())
+            })
+            .collect();
+        SchArea {
+            kind: if kind == rec::BLANKET {
+                SchAreaKind::Blanket
+            } else {
+                SchAreaKind::CompileMask
+            },
+            graphic: SchGraphic {
+                shape,
+                stroke: stroke(p),
+                fill: fill(p),
+            },
+            region: outline,
+            parameters,
+            collapsed: p.bool("ISCOLLAPSED") || p.bool("COLLAPSED"),
+        }
+    }
+
+    /// An embedded image record; a linked image that the document does not embed is listed
+    /// for one diagnostic.
+    fn image(&mut self, p: &Props) -> Option<SchImage> {
         let a = pt(p, "LOCATION");
         let b = pt(p, "CORNER");
         let file = p.str("FILENAME");
@@ -1541,14 +1732,14 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         });
         let Some(data) = data else {
             self.missing_images.push(file.to_owned());
-            return;
+            return None;
         };
-        sheet.images.push(SchImage {
+        Some(SchImage {
             min: Point::new(a.x.min(b.x), a.y.min(b.y)),
             max: Point::new(a.x.max(b.x), a.y.max(b.y)),
             mime: sniff_mime(&data).to_owned(),
             data,
-        });
+        })
     }
 }
 
@@ -1599,6 +1790,29 @@ fn implementation(sym: &mut SchSymbol, p: &Props) {
     {
         sym.footprint = Some(p.str("MODELNAME").to_owned());
     }
+}
+
+/// Writes a parameter shown with its name (`SHOWNAME=T`) the way Altium draws it,
+/// `Name: Value` (Altium knowledge base, "Component Parameter Name Appears with Value").
+///
+/// A value that is a special string (`=Other`) is first looked up among `parameters`, by
+/// name in any case; one that is not found there is left as it is, without the name, so the
+/// drawer can still resolve it later against project parameters.
+fn show_name(text: &mut String, name: &str, parameters: &BTreeMap<String, String>) {
+    let value = match text.strip_prefix('=') {
+        Some(other) => {
+            let other = other.trim();
+            match parameters
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(other))
+            {
+                Some((_, v)) => v.as_str(),
+                None => return,
+            }
+        }
+        None => text.as_str(),
+    };
+    *text = format!("{name}: {value}");
 }
 
 /// Fills the designator and value from fields, resolving `=Name` parameter references.
@@ -1898,14 +2112,14 @@ mod tests {
     #[test]
     fn font_families_match_the_drawer() {
         for (name, family) in [
-            ("Times New Roman", Family::Serif),
-            ("Courier New", Family::Mono),
-            ("Arial", Family::Sans),
-            ("Microsoft Sans Serif", Family::Sans),
-            ("Georgia", Family::Serif),
-            ("KiCad Font", Family::Stroke),
+            ("Times New Roman", FontFamily::Serif),
+            ("Courier New", FontFamily::Mono),
+            ("Arial", FontFamily::Sans),
+            ("Microsoft Sans Serif", FontFamily::Sans),
+            ("Georgia", FontFamily::Serif),
+            ("KiCad Font", FontFamily::Stroke),
         ] {
-            assert_eq!(Family::of(name), family, "{name}");
+            assert_eq!(FontFamily::from_name(name), family, "{name}");
         }
         assert!((cap_ratio("Courier New") - 0.66).abs() < 1e-12);
         assert!((cap_ratio("Times New Roman") - 0.662).abs() < 1e-12);

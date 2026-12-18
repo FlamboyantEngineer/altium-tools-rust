@@ -3,9 +3,9 @@
 use std::io::{Cursor, Write as _};
 
 use ecad_model::Design;
-use ecad_model::board::Board;
+use ecad_model::board::{Board, KeepOut};
 use ecad_model::geometry::{Point, Shape};
-use ecad_model::layer::Layer;
+use ecad_model::layer::{Layer, Side};
 
 const MIL: i64 = 25_400;
 
@@ -236,9 +236,10 @@ fn v8_layer_keys_describe_the_stack_when_v9_keys_are_absent() {
     assert_eq!(board.negative_planes, [Layer::Copper(1), Layer::Copper(2)]);
     let layers: Vec<_> = board.tracks.iter().map(|t| t.layer).collect();
     assert_eq!(layers, [Layer::Copper(1), Layer::Copper(2)]);
-    // 4 × 1.4 + 12.6 + 35 + 12.6 mil (solder mask is not structural).
+    // 4 × 1.4 + 12.6 + 35 + 12.6 mil plus both 0.4 mil solder masks: the whole finished
+    // stack, as KiCad counts its board thickness (S3-13).
     let mil10 = |tenths: i64| tenths * MIL / 10;
-    assert!((board.thickness - mil10(56 + 126 + 350 + 126)).abs() <= 10);
+    assert!((board.thickness - mil10(56 + 126 + 350 + 126 + 8)).abs() <= 10);
     assert_eq!(
         board
             .layers
@@ -319,28 +320,53 @@ fn mechanical_layers_above_16_use_the_v7_layer_id() {
 
 #[test]
 fn keep_out_areas_become_keep_out_zones_on_their_own_layer() {
-    // AP16 / CONTRACT D9: closed keep-out areas are zones on the restricted layer(s).
+    // AP16 / CONTRACT D9 / R4: keep-outs restrict the layer they are drawn on (Multi-Layer:
+    // every copper layer, `Layer::KeepOut`) with the restrictions the record stores.
     let fills = [
         fill(1, 2, (0, 0), (10, 10)),
         fill(74, 2, (20, 0), (30, 10)),
         fill(56, 0, (40, 0), (50, 10)),
+        // Vias and tracks only (restriction byte at 46).
+        extend_record(&fill(1, 2, (60, 0), (70, 10)), 47, 46, &[0x03]),
+        // No restriction at all: skipped and reported.
+        extend_record(&fill(1, 2, (80, 0), (90, 10)), 47, 46, &[0]),
     ]
     .concat();
     let regions = {
-        let mut r = plain_region(32, "|KIND=0|", &square(0.0, 20.0, 10.0), &[]);
+        let mut r = plain_region(
+            32,
+            "|KIND=0|KEEPOUTRESTRICTIONS=28|",
+            &square(0.0, 20.0, 10.0),
+            &[],
+        );
         r[5 + 2] = 2;
         r
     };
-    let tracks = {
-        let mut t = track(1, (0, 0), (10, 0));
+    let flagged = |t: &[u8]| {
+        let mut t = t.to_vec();
         t[5 + 2] = 2;
         t
     };
-    let board = read_board(&[
-        ("Fills6", &fills),
-        ("Regions6", &regions),
-        ("Tracks6", &tracks),
-    ]);
+    let tracks = [
+        flagged(&track(1, (0, 0), (10, 0))),
+        // Tracks only (restriction byte at 45).
+        flagged(&extend_record(&track(32, (0, 0), (10, 0)), 46, 45, &[0x02])),
+        flagged(&track(74, (0, 0), (10, 0))),
+    ]
+    .concat();
+    let design = read_doc(
+        &[
+            ("Fills6", &fills),
+            ("Regions6", &regions),
+            ("Tracks6", &tracks),
+        ],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let board = design.board.unwrap();
+    let all = KeepOut {
+        footprints: false,
+        ..KeepOut::ALL
+    };
     let zones: Vec<_> = board
         .zones
         .iter()
@@ -349,16 +375,62 @@ fn keep_out_areas_become_keep_out_zones_on_their_own_layer() {
     assert_eq!(
         zones,
         [
-            (Layer::TOP_COPPER, true, 0),
-            (Layer::TOP_COPPER, true, 0),
-            (Layer::BOTTOM_COPPER, true, 0),
-            (Layer::BOTTOM_COPPER, true, 0),
+            (Layer::TOP_COPPER, Some(all), 0),
+            (Layer::KeepOut, Some(all), 0),
+            (
+                Layer::TOP_COPPER,
+                Some(KeepOut {
+                    vias: true,
+                    tracks: true,
+                    ..KeepOut::NONE
+                }),
+                0
+            ),
+            // 28 = copper pours and both pad kinds.
+            (
+                Layer::BOTTOM_COPPER,
+                Some(KeepOut {
+                    pours: true,
+                    pads: true,
+                    ..KeepOut::NONE
+                }),
+                0
+            ),
         ]
     );
     assert_eq!(board.zones[0].outline.bbox().width(), 10 * MIL);
-    // Artwork drawn on the Keep-Out layer and keep-out lines stay artwork there.
-    let art: Vec<_> = board.graphics.iter().map(|g| (g.layer, g.filled)).collect();
-    assert_eq!(art, [(Layer::KeepOut, false), (Layer::KeepOut, true)]);
+    // Keep-out lines (read first: tracks come before fills) are graphics on the layer they
+    // restrict, carrying their restrictions; artwork drawn on the Keep-Out layer stays plain.
+    let art: Vec<_> = board
+        .graphics
+        .iter()
+        .map(|g| (g.layer, g.filled, g.keepout))
+        .collect();
+    assert_eq!(
+        art,
+        [
+            (Layer::TOP_COPPER, false, Some(all)),
+            (
+                Layer::BOTTOM_COPPER,
+                false,
+                Some(KeepOut {
+                    tracks: true,
+                    ..KeepOut::NONE
+                })
+            ),
+            (Layer::KeepOut, false, Some(all)),
+            (Layer::KeepOut, true, None),
+        ]
+    );
+    assert!(board.tracks.is_empty(), "{:?}", board.tracks);
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "altium.pcb.empty-keepout" && d.message.starts_with("1 ")),
+        "{:?}",
+        design.diagnostics
+    );
 }
 
 #[test]
@@ -554,29 +626,97 @@ fn via(flags1: u8, front_mil: i32, manual: bool, from_hole: bool, back: Option<i
     out
 }
 
+fn mask(board: &Board) -> Vec<[Option<i64>; 2]> {
+    board
+        .vias
+        .iter()
+        .map(|v| [Side::Top, Side::Bottom].map(|side| v.mask_opening(side).map(|d| d / MIL)))
+        .collect()
+}
+
 #[test]
-fn via_tenting_follows_manual_expansions_from_the_hole_edge() {
-    // AP8: an opening measured from the hole that fits on the land leaves the land covered.
+fn via_mask_openings_follow_manual_expansions_from_the_hole_edge() {
+    // AP8 / R2: land 20 mil, hole 10 mil; the opening is exact, from the hole or the land.
     let vias = [
         via(0x0c, 0, true, true, None), // eDP: 0 from the hole edge → covered
-        via(0x0c, 2, true, true, Some(6)), // 14 mil top opening ≤ 20 mil land; back 22 mil
-        via(0x0c, 2, false, true, None), // not manual: the byte is stale
-        via(0x0c, 2, true, false, None), // from the land edge: opening
+        via(0x0c, 2, true, true, Some(6)), // 14 mil top opening over the land; back 22 mil
+        via(0x0c, 2, false, true, None), // rule value; the stale hole byte is ignored
+        via(0x0c, 2, true, false, None), // from the land edge: 24 mil
         via(0x2c, 6, true, true, Some(6)), // the top flag tents whatever the expansion
+        via(0x0c, -6, true, false, None), // shrinks the opening below the hole: covered
     ]
     .concat();
     let board = read_board(&[("Vias6", &vias)]);
-    let tented: Vec<_> = board.vias.iter().map(|v| v.tented).collect();
     assert_eq!(
-        tented,
+        mask(&board),
         [
-            [true, true],
-            [true, false],
-            [false, false],
-            [false, false],
-            [true, false]
+            [None, None],
+            [Some(14), Some(22)],
+            [Some(24), Some(24)],
+            [Some(24), Some(24)],
+            [None, Some(22)],
+            [None, None],
         ]
     );
+}
+
+/// A `Rules6` record: a `u16` kind and a sized property text.
+fn rule(text: &str) -> Vec<u8> {
+    let mut out = 1_u16.to_le_bytes().to_vec();
+    block(&mut out, text.as_bytes());
+    out
+}
+
+#[test]
+fn rule_expansions_of_vias_are_measured_where_the_via_rule_says() {
+    // AP8 / R2: a non-manual via holds the rule's value; the rule says hole or land edge.
+    let vias = via(0x0c, 2, false, false, None);
+    let rules = [
+        rule("|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=All|PRIORITY=2|EXPANSION=2mil|"),
+        rule(
+            "|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=IsVia|PRIORITY=1|ENABLED=TRUE\
+             |EXPANSION=2mil|SOLDERMASKFROMHOLE=TRUE|",
+        ),
+        rule("|RULEKIND=Clearance|SCOPE1EXPRESSION=All|PRIORITY=1|SOLDERMASKFROMHOLE=FALSE|"),
+    ]
+    .concat();
+    let board = read_board(&[("Vias6", &vias), ("Rules6", &rules)]);
+    assert_eq!(mask(&board), [[Some(14), Some(14)]]);
+    // A disabled hole-edge rule leaves the land-edge rule in charge.
+    let rules = [
+        rule("|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=All|PRIORITY=2|"),
+        rule(
+            "|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=IsVia|PRIORITY=1|ENABLED=FALSE\
+             |SOLDERMASKFROMHOLE=TRUE|",
+        ),
+    ]
+    .concat();
+    let board = read_board(&[("Vias6", &vias), ("Rules6", &rules)]);
+    assert_eq!(mask(&board), [[Some(24), Some(24)]]);
+}
+
+#[test]
+fn via_stacks_give_per_layer_lands_and_land_edge_openings() {
+    // R5 via stacks / AP8: mode 1 (top-middle-bottom) with 25 mil on top and 30 mil at the
+    // bottom; the openings measured from the land use each side's land.
+    let mut v = via(0x0c, 2, true, false, None);
+    let rec = &mut v[5..];
+    rec[74] = 1;
+    for (index, mil) in [(0, 25), (1, 20), (31, 30)] {
+        let at = 75 + 4 * index;
+        rec[at..at + 4].copy_from_slice(&(mil * 10_000_i32).to_le_bytes());
+    }
+    let board = read_board(&[("Vias6", &v)]);
+    let via = &board.vias[0];
+    assert_eq!(
+        via.layer_diameters,
+        [
+            (Layer::TOP_COPPER, 25 * MIL),
+            (Layer::BOTTOM_COPPER, 30 * MIL)
+        ]
+    );
+    assert_eq!(via.diameter, 20 * MIL);
+    assert_eq!(mask(&board), [[Some(29), Some(34)]]);
 }
 
 /// Options of a synthetic 252-byte text record.
@@ -776,23 +916,31 @@ fn empty_wide_strings_carry_no_bytes() {
 
 #[test]
 fn extended_primitive_information_opens_mask_and_paste_over_copper() {
-    use ecad_model::layer::Side;
-    // AP13: index 1 of the region stream and index 0 of the track stream carry expansions.
+    // AP13 / R3: expansions by stream index; negative ones shrink the opening.
     let mut info = Vec::new();
     for record in [
         "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Region|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=2mil|PASTEMASKEXPANSIONMODE=None|",
+        "|PRIMITIVEINDEX=2|PRIMITIVEOBJECTID=Region|TYPE=Mask|SOLDERMASKEXPANSIONMODE=None|PASTEMASKEXPANSIONMODE=Manual|PASTEMASKEXPANSION_MANUAL=-1mil|",
         "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Track|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=1mil|PASTEMASKEXPANSIONMODE=Manual|PASTEMASKEXPANSION_MANUAL=-1mil|",
+        "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Track|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=-5mil|",
         "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Fill|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=-1mil|",
+        "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Fill|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=-3mil|",
     ] {
         block(&mut info, record.as_bytes());
     }
     let regions = [
         plain_region(1, "|KIND=0|", &square(0.0, 0.0, 10.0), &[]),
         plain_region(32, "|KIND=0|", &square(20.0, 0.0, 10.0), &[]),
+        plain_region(
+            1,
+            "|KIND=0|",
+            &square(40.0, 0.0, 20.0),
+            &[square(46.0, 6.0, 8.0)],
+        ),
     ]
     .concat();
-    let tracks = track(1, (0, 50), (100, 50));
-    let fills = fill(1, 0, (0, 0), (5, 5));
+    let tracks = [track(1, (0, 50), (100, 50)), track(1, (0, 80), (100, 80))].concat();
+    let fills = [fill(1, 0, (0, 0), (5, 5)), fill(1, 0, (10, 0), (15, 5))].concat();
     let design = read_doc(
         &[
             ("ExtendedPrimitiveInformation", &info),
@@ -807,35 +955,48 @@ fn extended_primitive_information_opens_mask_and_paste_over_copper() {
         .graphics
         .iter()
         .filter(|g| !g.layer.is_copper())
-        .map(|g| (g.layer, g.filled, g.stroke.width))
+        .map(|g| {
+            let size = g.shape.bbox();
+            (
+                g.layer,
+                g.filled,
+                g.stroke.width,
+                size.width() / MIL,
+                size.height() / MIL,
+            )
+        })
         .collect();
+    let (mask, paste) = (Layer::SolderMask(Side::Top), Layer::SolderPaste(Side::Top));
     assert_eq!(
         openings,
         [
-            // Track: 10 mil wide, 1 mil each side on the mask; paste 10 − 2 mil.
-            (Layer::SolderMask(Side::Top), false, 12 * MIL),
-            (Layer::SolderPaste(Side::Top), false, 8 * MIL),
-            // Second region (bottom copper), grown by 2 mil.
-            (Layer::SolderMask(Side::Bottom), true, 4 * MIL),
+            // Track: 10 mil wide, 1 mil each side on the mask; paste 10 − 2 mil. The second
+            // track's −5 mil leaves nothing.
+            (mask, false, 12 * MIL, 100, 0),
+            (paste, false, 8 * MIL, 100, 0),
+            // Fill 5 × 5 mil inset by 1 mil; the second fill (−3 mil) collapses.
+            (mask, true, 0, 3, 3),
+            // Second region (bottom copper), grown by 2 mil with a 4 mil stroke.
+            (Layer::SolderMask(Side::Bottom), true, 4 * MIL, 10, 10),
+            // Third region inset by 1 mil, its hole grown by 1 mil.
+            (paste, true, 0, 18, 18),
         ]
     );
-    let Shape::Polygon(p) = &board
-        .graphics
-        .iter()
-        .find(|g| g.layer == Layer::SolderMask(Side::Bottom))
-        .unwrap()
-        .shape
-    else {
+    let Shape::Polygon(p) = &board.graphics.last().unwrap().shape else {
         panic!("polygon expected")
     };
-    assert_eq!(p.outline.bbox().width(), 10 * MIL);
-    // The fill's negative mask expansion cannot be drawn; it is reported once.
-    assert!(
-        design
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "altium.pcb.negative-opening" && d.message.starts_with("1 "))
-    );
+    assert_eq!(p.holes.len(), 1);
+    assert_eq!(p.holes[0].bbox().width(), 10 * MIL);
+    assert_eq!(p.outline.bbox().min, Point::new(41 * MIL, MIL));
+    // The openings that collapse are reported once, with their count.
+    let collapsed: Vec<_> = design
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "altium.pcb.collapsed-opening")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(collapsed.len(), 1, "{:?}", design.diagnostics);
+    assert!(collapsed[0].starts_with("2 "), "{collapsed:?}");
 }
 
 fn polygon_record(layer: &str, net: i64, pour: i64) -> String {

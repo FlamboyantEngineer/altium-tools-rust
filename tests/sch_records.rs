@@ -5,7 +5,7 @@ use std::io::{Cursor, Write};
 
 use ecad_model::Design;
 use ecad_model::geometry::{Point, mil};
-use ecad_model::schematic::{LabelKind, Sheet};
+use ecad_model::schematic::{LabelKind, SchAreaKind, Sheet};
 
 /// A binary schematic with these `FileHeader` and `Additional` records (after their headers).
 fn schdoc(main: &[&str], extra: &[&str]) -> Vec<u8> {
@@ -257,6 +257,142 @@ fn net_label_reach_follows_ports_and_the_explicit_scope() {
 }
 
 #[test]
+fn global_scope_makes_named_net_labels_global() {
+    // AS2: under the global scope every named net label is global, so each net keeps the name
+    // Altium (and its board) gives it, also when the name is on one sheet only (KiCad's
+    // importer would name that one `/ONLY_A`). Blank names and bus groups stay local.
+    let a = schdoc(
+        &[
+            PAPER,
+            "|RECORD=25|TEXT=SHARED|LOCATION.X=100|LOCATION.Y=100",
+            "|RECORD=25|TEXT=ONLY_A|LOCATION.X=100|LOCATION.Y=200",
+            "|RECORD=25|TEXT=VCC|LOCATION.X=100|LOCATION.Y=300",
+            "|RECORD=25|TEXT={BUS}|LOCATION.X=100|LOCATION.Y=400",
+        ],
+        &[],
+    );
+    let b = schdoc(
+        &[
+            PAPER,
+            "|RECORD=25|TEXT=SHARED|LOCATION.X=100|LOCATION.Y=100",
+            "|RECORD=25|TEXT={BUS}|LOCATION.X=100|LOCATION.Y=400",
+            "|RECORD=17|TEXT=VCC|LOCATION.X=300|LOCATION.Y=300",
+        ],
+        &[],
+    );
+    let d = project(
+        &manifest("HierarchyMode=3", &["A.SchDoc", "B.SchDoc"]),
+        &[("A.SchDoc", a), ("B.SchDoc", b)],
+    );
+    let sch = d.schematic.unwrap();
+    assert_eq!(
+        sch.sheets.iter().flat_map(label_kinds).collect::<Vec<_>>(),
+        kinds(&[
+            ("SHARED", LabelKind::Global),
+            ("ONLY_A", LabelKind::Global),
+            ("VCC", LabelKind::Global),
+            ("{BUS}", LabelKind::Local),
+            ("SHARED", LabelKind::Global),
+            ("{BUS}", LabelKind::Local),
+            ("VCC", LabelKind::Power),
+        ])
+    );
+}
+
+#[test]
+fn strict_hierarchy_keeps_power_ports_on_their_sheet() {
+    // AS2 / R17 (Altium project options: "power ports are kept local to each sheet").
+    let a = schdoc(
+        &[PAPER, "|RECORD=17|TEXT=VCC|LOCATION.X=300|LOCATION.Y=300"],
+        &[],
+    );
+    let d = project(
+        &manifest("HierarchyMode=4", &["A.SchDoc"]),
+        &[("A.SchDoc", a)],
+    );
+    let sch = d.schematic.unwrap();
+    assert_eq!(
+        label_kinds(&sch.sheets[0]),
+        kinds(&[("VCC", LabelKind::Local)])
+    );
+}
+
+#[test]
+fn a_repeat_sheet_symbol_creates_one_channel_per_index() {
+    // AS5 / CX3 / R17 (Altium "Creating a Multi-channel Design"): Repeat(CH,1,3) makes
+    // channels CH1..CH3; Repeat(Input) joins net Input<i> to channel i's port Input, and a
+    // plain entry is shared by every channel.
+    let top = schdoc(
+        &[
+            PAPER,
+            "|RECORD=15|LOCATION.X=600|LOCATION.Y=500|XSIZE=100|YSIZE=60|UNIQUEID=SYM",
+            "|RECORD=16|OWNERINDEX=1|NAME=Repeat(Input)|DISTANCEFROMTOP=2|IOTYPE=2",
+            "|RECORD=16|OWNERINDEX=1|NAME=Shared|DISTANCEFROMTOP=4|IOTYPE=2",
+            "|RECORD=32|OWNERINDEX=1|TEXT=Repeat(CH, 1, 3)",
+            "|RECORD=33|OWNERINDEX=1|TEXT=Channel.SchDoc",
+        ],
+        &[],
+    );
+    let d = project(
+        &manifest(
+            "ChannelDesignatorFormatString=$Component_$RoomName",
+            &["Top.SchDoc", "Channel.SchDoc"],
+        ),
+        &[("Top.SchDoc", top), ("Channel.SchDoc", channel())],
+    );
+    let sch = d.schematic.unwrap();
+    let names: Vec<&str> = sch.sheets[0]
+        .sheet_symbols
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names, ["CH1", "CH2", "CH3"]);
+    assert_eq!(sch.instances.len(), 4);
+    let r1 = &sch.sheets[1].symbols[0];
+    let got: Vec<&str> = sch.instances[1..]
+        .iter()
+        .map(|inst| r1.designator_in(&inst.path))
+        .collect();
+    assert_eq!(got, ["R1_CH1", "R1_CH2", "R1_CH3"]);
+    // Each channel's Repeat entry sits on its own point, named Input<i> there by a hidden
+    // local label; the shared entry stays on the original point for all three.
+    let hidden: Vec<_> = sch.sheets[0]
+        .labels
+        .iter()
+        .map(|l| {
+            (
+                l.text.text.as_str(),
+                l.kind,
+                l.text.visible,
+                l.text.position,
+            )
+        })
+        .collect();
+    let mut repeat_points = Vec::new();
+    for (i, s) in sch.sheets[0].sheet_symbols.iter().enumerate() {
+        let input = &s.pins[0];
+        assert_eq!(input.text.text, "Input");
+        assert_eq!(input.text.visible, i == 0);
+        repeat_points.push(input.text.position);
+        assert_eq!(
+            hidden[i],
+            (
+                ["Input1", "Input2", "Input3"][i],
+                LabelKind::Local,
+                false,
+                input.text.position
+            )
+        );
+        assert_eq!(
+            s.pins[1].text.position,
+            sch.sheets[0].sheet_symbols[0].pins[1].text.position
+        );
+    }
+    repeat_points.dedup();
+    assert_eq!(repeat_points.len(), 3);
+}
+
+#[test]
 fn components_of_a_sheet_placed_three_times_get_channel_designators() {
     let docs = [("Top.SchDoc", channel_top()), ("Channel.SchDoc", channel())];
     let d = project(
@@ -295,7 +431,7 @@ fn components_of_a_sheet_placed_three_times_get_channel_designators() {
 }
 
 #[test]
-fn project_parameters_answer_sheet_special_strings_and_alternates_are_reported() {
+fn project_parameters_answer_sheet_special_strings_and_variants_keep_alternates() {
     let sheet = schdoc(
         &[
             PAPER,
@@ -312,13 +448,17 @@ fn project_parameters_answer_sheet_special_strings_and_alternates_are_reported()
     assert_eq!(tb["PRJ_DrawnBy"], "Ada");
     assert_eq!(tb["ProjectTitle"], "Own");
     assert!(!tb.contains_key("projecttitle"));
-    let alt: Vec<_> = d
-        .diagnostics
-        .iter()
-        .filter(|g| g.code == "altium.project.variant-alternate-part")
-        .collect();
-    assert_eq!(alt.len(), 1);
-    assert!(alt[0].message.contains("U1 (Lite)"), "{}", alt[0].message);
+    // AS7 / R1: the alternate part is stored in the variant, not reported.
+    let lite = &d.variants[0];
+    assert_eq!(lite.name, "Lite");
+    assert_eq!(lite.description.as_deref(), Some("Lite"));
+    let alternate = lite.parts["U1"].alternate.as_ref().unwrap();
+    assert_eq!(alternate.lib_id, "U1-ALT");
+    assert!(
+        d.diagnostics.iter().all(|g| !g.code.contains("alternate")),
+        "{:?}",
+        d.diagnostics
+    );
 }
 
 #[test]
@@ -333,6 +473,40 @@ fn a_pin_without_an_electrical_type_is_an_input() {
     let pins = &s.symbols[0].pins;
     assert_eq!(pins[0].electrical, PinElectrical::Input);
     assert_eq!(pins[1].electrical, PinElectrical::Passive);
+}
+
+/// AS17: a component parameter shown with its name keeps the value as its text and says so
+/// on the field (the drawing writes `Name: Value`). AS6: a pin's symbol line width sizes its
+/// decoration marks.
+#[test]
+fn shown_field_names_and_pin_symbol_line_widths_reach_the_model() {
+    use ecad_model::geometry::mm;
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=U|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=100|PINLENGTH=10|NAME=A|DESIGNATOR=1|SYMBOL_OUTEREDGE=1|SYMBOL_LINEWIDTH=1",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=110|PINLENGTH=10|NAME=B|DESIGNATOR=2|SYMBOL_OUTEREDGE=1",
+        "|RECORD=34|OWNERINDEX=1|LOCATION.X=110|LOCATION.Y=110|TEXT=U1|NAME=Designator",
+        "|RECORD=41|OWNERINDEX=1|LOCATION.X=110|LOCATION.Y=90|TEXT=100nF|NAME=Comment|SHOWNAME=T",
+        "|RECORD=41|OWNERINDEX=1|LOCATION.X=110|LOCATION.Y=80|TEXT=X7R|NAME=Dielectric",
+    ]);
+    let c = &s.symbols[0];
+    let fields: Vec<(&str, &str, bool)> = c
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.text.text.as_str(), f.show_name))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("Designator", "U1", false),
+            ("Comment", "100nF", true),
+            ("Dielectric", "X7R", false),
+        ]
+    );
+    assert_eq!(c.value, "100nF");
+    assert_eq!(c.pins[0].decoration_width, Some(mm(0.254)));
+    assert_eq!(c.pins[1].decoration_width, None);
 }
 
 #[test]
@@ -379,7 +553,8 @@ fn component_kind_comes_from_the_newest_key() {
         .collect();
     assert_eq!(
         flags,
-        [(true, false), (true, true), (false, false), (false, false)]
+        // AS8 / R17: a mechanical part is in the BOM but not synchronized to the board.
+        [(true, false), (true, true), (false, true), (false, false)]
     );
 }
 
@@ -456,31 +631,73 @@ fn an_embedded_image_bomb_is_refused_with_a_diagnostic() {
 }
 
 #[test]
-fn unsupported_records_are_counted_and_component_frames_kept() {
+fn sheet_objects_go_to_their_model_places_and_unknown_records_are_counted() {
+    // AS11 / R12: directives, areas, hyperlinks and IEEE symbols have model places now.
     let d = design(&[
         PAPER,
+        // 1
         "|RECORD=9|LOCATION.X=100|LOCATION.Y=100|RADIUS=10|STARTANGLE=0|ENDANGLE=90|ISSOLID=T|AREACOLOR=255",
-        "|RECORD=43|LOCATION.X=10|LOCATION.Y=10|NAME=DIFFPAIR",
-        "|RECORD=41|OWNERINDEX=2|NAME=Rule|TEXT=x",
-        "|RECORD=43|LOCATION.X=20|LOCATION.Y=10|NAME=DIFFPAIR",
-        "|RECORD=226|LOCATION.X=20|LOCATION.Y=20|URL=x",
+        // 2, 3: a parameter set with a hidden and a shown parameter.
+        "|RECORD=43|LOCATION.X=10|LOCATION.Y=10|NAME=DIFFPAIR|ORIENTATION=2",
+        "|RECORD=41|OWNERINDEX=2|NAME=DifferentialPair|TEXT=True|ISHIDDEN=T",
+        // 4
+        "|RECORD=41|OWNERINDEX=2|NAME=Net Class Name|TEXT=FAST|SHOWNAME=T|LOCATION.X=12|LOCATION.Y=12",
+        // 5
+        "|RECORD=226|LOCATION.X=20|LOCATION.Y=20|TEXT=Datasheet|URL=https://example.com/a.pdf",
+        // 6: component with a frame, an IEEE clock and an IEEE "And" (no drawn shape).
         "|RECORD=1|LIBREFERENCE=MPCIE|LOCATION.X=300|LOCATION.Y=300|CURRENTPARTID=1",
         "|RECORD=28|OWNERINDEX=6|LOCATION.X=300|LOCATION.Y=300|CORNER.X=400|CORNER.Y=330|SHOWBORDER=T|TEXT=Nomenclature: ~1mPCIe",
-        "|RECORD=3|OWNERINDEX=6|LOCATION.X=310|LOCATION.Y=310",
+        "|RECORD=3|OWNERINDEX=6|LOCATION.X=310|LOCATION.Y=310|SYMBOL=3",
+        "|RECORD=3|OWNERINDEX=6|LOCATION.X=310|LOCATION.Y=310|SYMBOL=26",
+        // 10, 11: a compile mask (rectangle) and a blanket (polygon) with a parameter.
+        "|RECORD=211|LOCATION.X=500|LOCATION.Y=500|CORNER.X=600|CORNER.Y=550|ISCOLLAPSED=T",
+        "|RECORD=225|LOCATIONCOUNT=3|X1=0|Y1=0|X2=100|Y2=0|X3=0|Y3=100|LINESTYLE=1",
+        "|RECORD=41|OWNERINDEX=11|NAME=Scope|TEXT=All",
         "|RECORD=30|LOCATION.X=10|LOCATION.Y=10|CORNER.X=50|CORNER.Y=50|FILENAME=c:\\logo.bmp",
         "|RECORD=30|LOCATION.X=10|LOCATION.Y=10|CORNER.X=50|CORNER.Y=50|FILENAME=c:\\logo2.bmp",
+        "|RECORD=99|LOCATION.X=10|LOCATION.Y=10",
     ]);
     let s = &d.schematic.as_ref().unwrap().sheets[0];
     let pie = &s.graphics[0];
     assert!(matches!(pie.shape, ecad_model::geometry::Shape::Polygon(_)));
     assert_eq!(pie.shape.bbox().max, at(110.0, 110.0));
+    // Parameter set.
+    let set = &s.labels[0];
+    assert_eq!(set.kind, LabelKind::Directive);
+    assert_eq!(set.text.text, "DIFFPAIR");
+    assert!(!set.text.visible);
+    assert_eq!(set.parameters["DifferentialPair"], "True");
+    assert_eq!(set.parameters["Net Class Name"], "FAST");
+    assert_eq!(set.graphics.len(), 2);
+    // The flag points left (orientation 2) from its location.
+    assert_eq!(set.graphics[0].shape.bbox().min, at(0.0, 10.0));
+    assert!(s.texts.iter().any(|t| t.text == "Net Class Name: FAST"));
+    // Hyperlink.
+    assert_eq!(s.hyperlinks.len(), 1);
+    assert_eq!(s.hyperlinks[0].url, "https://example.com/a.pdf");
+    assert_eq!(s.hyperlinks[0].text.text, "Datasheet");
+    // Symbol: frame text, frame outline and the clock wedge (10 units wide by default).
     let sym = &s.symbols[0];
     assert!(
         sym.fields
             .iter()
             .any(|f| f.text.text == "Nomenclature: \nmPCIe")
     );
-    assert_eq!(sym.graphics.len(), 1);
+    assert_eq!(sym.graphics.len(), 2);
+    assert_eq!(sym.graphics[1].shape.bbox().min, at(310.0, 310.0));
+    assert_eq!(sym.graphics[1].shape.bbox().max, at(320.0, 320.0));
+    // Areas.
+    assert_eq!(s.areas.len(), 2);
+    assert_eq!(s.areas[0].kind, SchAreaKind::CompileMask);
+    assert!(s.areas[0].collapsed);
+    assert_eq!(s.areas[0].region.outline.bbox().min, at(500.0, 500.0));
+    assert_eq!(s.areas[0].region.outline.bbox().max, at(600.0, 550.0));
+    assert_eq!(s.areas[1].kind, SchAreaKind::Blanket);
+    assert_eq!(s.areas[1].parameters["Scope"], "All");
+    assert_eq!(
+        s.areas[1].graphic.stroke.dash,
+        ecad_model::geometry::Dash::Dash
+    );
     let mut codes: Vec<(&str, &str)> = d
         .diagnostics
         .iter()
@@ -496,15 +713,11 @@ fn unsupported_records_are_counted_and_component_frames_kept() {
             ),
             (
                 "altium.sch.unsupported-record",
-                "1 record(s) of kind 226 (hyperlink) not shown"
+                "1 record(s) of kind 3 (IEEE symbol without a drawn shape) not shown"
             ),
             (
                 "altium.sch.unsupported-record",
-                "1 record(s) of kind 3 (IEEE symbol) not shown"
-            ),
-            (
-                "altium.sch.unsupported-record",
-                "2 record(s) of kind 43 (parameter set directive) not shown"
+                "1 record(s) of kind 99 (unknown) not shown"
             ),
         ]
     );
@@ -512,20 +725,47 @@ fn unsupported_records_are_counted_and_component_frames_kept() {
 
 #[test]
 fn only_active_generic_no_erc_marks_are_no_connects() {
+    // AS10 / AS11: specific or inactive marks are directives with what they suppress.
     let d = design(&[
         PAPER,
         "|RECORD=22|LOCATION.X=10|LOCATION.Y=10|SYMBOL=Thin Cross|ISACTIVE=T|SUPPRESSALL=T",
         "|RECORD=22|LOCATION.X=20|LOCATION.Y=10",
-        "|RECORD=22|LOCATION.X=30|LOCATION.Y=10|SYMBOL=Checkbox|ISACTIVE=T|SUPPRESSALL=F",
+        "|RECORD=22|LOCATION.X=30|LOCATION.Y=10|SYMBOL=Checkbox|ISACTIVE=T|SUPPRESSALL=F|ERRORKINDSETTOSUPPRESS=Nets with no driving source|CONNECTIONPAIRSTOSUPPRESS=PNB_PNR",
         "|RECORD=22|LOCATION.X=40|LOCATION.Y=10|ISACTIVE=F",
     ]);
     let s = &d.schematic.as_ref().unwrap().sheets[0];
     assert_eq!(s.no_connects, [at(10.0, 10.0), at(20.0, 10.0)]);
-    assert_eq!(d.diagnostics.len(), 1);
-    assert!(
-        d.diagnostics[0]
-            .message
-            .starts_with("2 record(s) of kind 22")
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    let marks: Vec<_> = s
+        .labels
+        .iter()
+        .map(|l| (l.kind, l.text.position, &l.parameters, l.graphics.len()))
+        .collect();
+    let params = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        marks,
+        [
+            (
+                LabelKind::Directive,
+                at(30.0, 10.0),
+                &params(&[
+                    ("NoErc", "Nets with no driving source"),
+                    ("ConnectionPairsToSuppress", "PNB_PNR")
+                ]),
+                2
+            ),
+            (
+                LabelKind::Directive,
+                at(40.0, 10.0),
+                &params(&[("NoErc", "All"), ("IsActive", "F")]),
+                2
+            ),
+        ]
     );
 }
 
@@ -631,6 +871,36 @@ fn omitted_values_mean_zero() {
 }
 
 #[test]
+fn shown_names_and_absent_text_colours_follow_altium() {
+    // AS17 / R17: a parameter shown with its name reads `Name: Value` (Altium knowledge base
+    // "Component Parameter Name Appears with Value"); absent text, junction and border colours
+    // are black, as zero is omitted from records.
+    use ecad_model::geometry::Color;
+    let s = sheet(&[
+        "|RECORD=31|BORDERON=T|CUSTOMX=1000|CUSTOMY=800|USECUSTOMSHEET=T",
+        "|RECORD=41|NAME=Revision|TEXT=B|SHOWNAME=T|LOCATION.X=10|LOCATION.Y=10",
+        "|RECORD=41|NAME=Version|TEXT==Revision|SHOWNAME=T|LOCATION.X=10|LOCATION.Y=20",
+        "|RECORD=41|NAME=Owner|TEXT==ProjectOwner|SHOWNAME=T|LOCATION.X=10|LOCATION.Y=30",
+        "|RECORD=41|NAME=Plain|TEXT=only|LOCATION.X=10|LOCATION.Y=40",
+        "|RECORD=4|TEXT=note|LOCATION.X=50|LOCATION.Y=50",
+        "|RECORD=29|LOCATION.X=60|LOCATION.Y=60",
+        "|RECORD=28|LOCATION.X=0|LOCATION.Y=0|CORNER.X=40|CORNER.Y=20|COLOR=255|TEXT=boxed",
+    ]);
+    let texts: Vec<&str> = s.texts.iter().map(|t| t.text.as_str()).collect();
+    for expected in ["Revision: B", "Version: B", "=ProjectOwner", "only", "note"] {
+        assert!(texts.contains(&expected), "{expected} in {texts:?}");
+    }
+    let black = Some(Color::rgb(0, 0, 0));
+    let note = s.texts.iter().find(|t| t.text == "note").unwrap();
+    assert_eq!(note.style.color, black);
+    // The frame's COLOR is its border; its text colour is TEXTCOLOR, absent here.
+    let boxed = s.texts.iter().find(|t| t.text == "boxed").unwrap();
+    assert_eq!(boxed.style.color, black);
+    assert_eq!(s.junctions[0].color, black);
+    assert_eq!(s.frame.as_ref().unwrap().color, black);
+}
+
+#[test]
 fn canonical_title_block_and_property_keys() {
     let s = sheet(&[
         PAPER,
@@ -702,4 +972,106 @@ fn project_documents_match_files_in_any_case_and_templates_read_as_sheets() {
     );
     assert_eq!(d.schematic.unwrap().sheets.len(), 2);
     assert!(altium_tools::read_any("Frame.SchDot", &sheet_bytes).is_ok());
+}
+
+/// One record of a pin side stream: `0xD0`, the pin ordinal as a short text, a zlib block.
+fn pin_side_record(ordinal: usize, payload: &[u8]) -> Vec<u8> {
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(payload, 6);
+    let index = ordinal.to_string();
+    let mut body = vec![0xD0, u8::try_from(index.len()).unwrap()];
+    body.extend(index.as_bytes());
+    body.extend(u32::try_from(z.len()).unwrap().to_le_bytes());
+    body.extend(z);
+    let mut out = (u32::try_from(body.len()).unwrap() | 0x0100_0000)
+        .to_le_bytes()
+        .to_vec();
+    out.extend(body);
+    out
+}
+
+fn text_records(rows: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for record in rows {
+        out.extend(u32::try_from(record.len() + 1).unwrap().to_le_bytes());
+        out.extend(record.as_bytes());
+        out.push(0);
+    }
+    out
+}
+
+#[test]
+fn schlib_pins_take_long_names_from_the_wide_text_stream() {
+    // AS6 / R17: `PinWideText` holds, per pin ordinal, a u32 byte length and UTF-16LE property
+    // text with the full name the binary pin record cuts (layout read from the pluots
+    // `long-pindata.SchLib` and `simple.SchLib` samples).
+    let long = format!("Ünïcode {}", "x".repeat(300));
+    let wide: Vec<u8> = format!("|NAME={long}")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut entry = u32::try_from(wide.len()).unwrap().to_le_bytes().to_vec();
+    entry.extend(&wide);
+    let mut side = text_records(&["|HEADER=PinWideText|Weight=1"]);
+    side.extend(pin_side_record(1, &entry));
+    let data = text_records(&[
+        "|RECORD=1|LIBREFERENCE=U|PARTCOUNT=2",
+        "|RECORD=2|OWNERPARTID=1|LOCATION.X=0|LOCATION.Y=0|PINLENGTH=10|NAME=A|DESIGNATOR=1",
+        "|RECORD=2|OWNERPARTID=1|LOCATION.X=0|LOCATION.Y=10|PINLENGTH=10|NAME=cut|DESIGNATOR=2",
+    ]);
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    file.create_stream("/FileHeader")
+        .unwrap()
+        .write_all(&text_records(&[
+            "|HEADER=Protel for Windows - Schematic Library Editor Binary File Version 5.0",
+        ]))
+        .unwrap();
+    file.create_storage("/U").unwrap();
+    file.create_stream("/U/Data")
+        .unwrap()
+        .write_all(&data)
+        .unwrap();
+    file.create_stream("/U/PinWideText")
+        .unwrap()
+        .write_all(&side)
+        .unwrap();
+    let bytes = file.into_inner().into_inner();
+    let d = altium_tools::read_schlib("lib.SchLib", &bytes).unwrap();
+    let names: Vec<&str> = d.symbols[0].pins.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["A", long.as_str()]);
+}
+
+#[test]
+fn binary_storage_records_of_a_text_document_hold_its_images() {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    // AS13 / R17 (KiCad's ASCH_STORAGE_FILE): `|BINARY` records carry NAME, DATA_LEN and the
+    // zlib bytes in hexadecimal; images name them by file name.
+    let png = b"\x89PNG\r\n\x1a\nfake";
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(png, 6);
+    let hex: String = z
+        .iter()
+        .flat_map(|b| [HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]])
+        .map(char::from)
+        .collect();
+    let text = format!(
+        "|HEADER=Protel for Windows - Schematic Capture Ascii File Version 5.0\r\n\
+         |RECORD=31|FONTIDCOUNT=1|FONTNAME1=Arial|SIZE1=10\r\n\
+         |RECORD=30|LOCATION.X=10|LOCATION.Y=10|CORNER.X=50|CORNER.Y=50|EMBEDIMAGE=T|FILENAME=C:\\logo.png\r\n\
+         |RECORD=30|LOCATION.X=60|LOCATION.Y=10|CORNER.X=90|CORNER.Y=50|EMBEDIMAGE=T|FILENAME=C:\\other.png\r\n\
+         |HEADER=Icon storage\r\n\
+         |BINARY=1|NAME=C:\\logo.png|DATA_LEN={}|DATA={hex}\r\n\
+         |BINARY=1|NAME=C:\\other.png|DATA_LEN=99|DATA=00\r\n",
+        z.len()
+    );
+    let d = altium_tools::read_schdoc("ascii.SchDoc", text.as_bytes()).unwrap();
+    let s = &d.schematic.as_ref().unwrap().sheets[0];
+    assert_eq!(s.images.len(), 1);
+    assert_eq!(s.images[0].mime, "image/png");
+    assert_eq!(s.images[0].data, png);
+    let codes: Vec<&str> = d.diagnostics.iter().map(|g| g.code.as_str()).collect();
+    assert_eq!(
+        codes,
+        ["altium.sch.image-unreadable", "altium.sch.image-missing"],
+        "{:?}",
+        d.diagnostics
+    );
 }

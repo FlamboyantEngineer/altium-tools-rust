@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ecad_model::board::{
-    Board, BoardText, Component, ComponentId, Drill, Graphic, Model3d, ModelFormat, ModelSource,
-    NetId, NetInterner, Pad, PadCopper, PadKind, PadShape, TextRole, Track, Via, Zone,
+    Board, BoardText, Component, ComponentId, Drill, Graphic, KeepOut, Model3d, ModelFormat,
+    ModelSource, NetId, NetInterner, Pad, PadCopper, PadKind, PadShape, TextRole, Track, Via,
+    ViaMask, Zone,
 };
 use ecad_model::geometry::{
     Contour, Coord, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke, Text,
@@ -97,6 +98,7 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let read = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
     r.wide_strings = wide_string_table(&read("WideStrings6"));
     r.expansions = expansions(&read("ExtendedPrimitiveInformation"));
+    r.via_mask_from_hole = via_mask_from_hole(&read("Rules6"));
     for (i, p) in records(&read("Models")).into_iter().enumerate() {
         let compressed = cf.stream(&format!("/Models/{i}"));
         r.models
@@ -366,6 +368,62 @@ fn expansions(data: &[u8]) -> HashMap<(u8, usize), Expansion> {
     out
 }
 
+/// Whether the solder mask expansion rule that applies to vias measures from the hole edge
+/// (`SOLDERMASKFROMHOLE=TRUE`). `Rules6` records are a `u16` kind and a `u32`-sized property
+/// text. Of the enabled `SolderMaskExpansion` rules whose first scope is `All` or `IsVia`, the
+/// one with the lowest `PRIORITY` number wins, as in Altium; rules with other scopes are not
+/// evaluated.
+fn via_mask_from_hole(data: &[u8]) -> bool {
+    let mut c = Cursor::new(data);
+    let mut best: Option<(i64, bool)> = None;
+    while c.remaining() >= 6 {
+        c.skip(2);
+        let p = Props::parse(c.block());
+        let scope = p.str("SCOPE1EXPRESSION").trim();
+        if !p
+            .str("RULEKIND")
+            .trim()
+            .eq_ignore_ascii_case("SolderMaskExpansion")
+            || p.get("ENABLED")
+                .is_some_and(|e| !e.trim().eq_ignore_ascii_case("TRUE"))
+            || !(scope.eq_ignore_ascii_case("All") || scope.eq_ignore_ascii_case("IsVia"))
+        {
+            continue;
+        }
+        let priority = p.int("PRIORITY").unwrap_or(i64::MAX);
+        if best.is_none_or(|(b, _)| priority < b) {
+            best = Some((priority, p.bool("SOLDERMASKFROMHOLE")));
+        }
+    }
+    best.is_some_and(|(_, from_hole)| from_hole)
+}
+
+/// The layers a keep-out restricts: its own, or [`Layer::KeepOut`] (every copper layer) for
+/// Multi-Layer.
+fn keepout_layers(placement: &Placement) -> Vec<Layer> {
+    match placement {
+        Placement::One(layer) => vec![*layer],
+        Placement::AllCopper => vec![Layer::KeepOut],
+    }
+}
+
+/// A filled polygon shrunk by `distance` (> 0): the outline inset with the model's polygon
+/// helper (arcs flattened within the default tolerance), the holes grown by the same amount.
+/// `None` when the outline collapses.
+fn inset_shape(shape: &Shape, distance: Coord) -> Option<Shape> {
+    let Shape::Polygon(polygon) = shape else {
+        return None;
+    };
+    let tolerance = ecad_model::outline::DEFAULT_TOLERANCE as f64;
+    let outline = polygon.outline.inset(distance, tolerance)?;
+    let holes = polygon
+        .holes
+        .iter()
+        .filter_map(|hole| hole.inset(-distance, tolerance))
+        .collect();
+    Some(Shape::Polygon(Polygon { outline, holes }))
+}
+
 /// The id linking a placed part to its schematic symbol: the last segment of `SOURCEUNIQUEID`
 /// (`\SHEET\SYMBOL` paths name the symbol last), else the part's own `UNIQUEID`.
 fn component_uid(p: &Props) -> Option<String> {
@@ -442,6 +500,8 @@ struct PcbReader<'d> {
     source_stack: Vec<stack_regions::Row>,
     default_mask: Option<Coord>,
     default_paste: Option<Coord>,
+    /// Whether the board's via solder mask rule measures the expansion from the hole edge.
+    via_mask_from_hole: bool,
     legacy_copper: HashMap<u8, Layer>,
     mech: HashMap<u8, Layer>,
     wide_strings: HashMap<u32, String>,
@@ -456,8 +516,10 @@ struct PcbReader<'d> {
     expansions: HashMap<(u8, usize), Expansion>,
     /// Index of the record being read in its stream.
     primitive_index: usize,
-    /// Mask or paste openings whose negative expansion the model cannot express.
-    shrunk_openings: usize,
+    /// Mask or paste openings that a negative expansion shrinks to nothing.
+    collapsed_openings: usize,
+    /// Keep-out primitives that restrict nothing.
+    empty_keepouts: usize,
     /// Models projected on the side opposite their component, whose height still lacks the
     /// board thickness: (component, model index).
     through_bodies: Vec<(ComponentId, usize)>,
@@ -494,6 +556,7 @@ impl<'d> PcbReader<'d> {
             ]
             .iter()
             .find_map(|key| p.length(key)),
+            via_mask_from_hole: false,
             legacy_copper: HashMap::new(),
             mech: HashMap::new(),
             wide_strings: HashMap::new(),
@@ -506,7 +569,8 @@ impl<'d> PcbReader<'d> {
             expansions: HashMap::new(),
             net_map: Vec::new(),
             primitive_index: 0,
-            shrunk_openings: 0,
+            collapsed_openings: 0,
+            empty_keepouts: 0,
             diagnostics,
         };
         r.read_stack(p);
@@ -529,21 +593,18 @@ impl<'d> PcbReader<'d> {
         } else {
             "LAYER_V8_"
         };
+        let mut k = Keys::default();
         for i in 0.. {
-            let pre = if family == "V9_STACK_LAYER" {
-                format!("V9_STACK_LAYER{i}_")
-            } else {
-                format!("LAYER_V8_{i}")
-            };
-            let Some(id) = p.int(&format!("{pre}LAYERID")) else {
+            k.at(family, i, if family == "V9_STACK_LAYER" { "_" } else { "" });
+            let Some(id) = p.int(k.key("LAYERID")) else {
                 if i > 2 {
                     break;
                 }
                 continue;
             };
-            let name = p.str(&format!("{pre}NAME")).to_owned();
+            let name = p.str(k.key("NAME")).to_owned();
             let (group, index) = ((id >> 16) & 0xFF, id & 0xFFFF);
-            let substance = p.str(&format!("{pre}DIELMATERIAL"));
+            let substance = p.str(k.key("DIELMATERIAL"));
             match group {
                 0 => {
                     let legacy = match index {
@@ -551,18 +612,18 @@ impl<'d> PcbReader<'d> {
                         0xFFFF => legacy::BOTTOM,
                         n => (n as u8).saturating_add(legacy::TOP - 1),
                     };
-                    let t = p.length(&format!("{pre}COPTHICK")).unwrap_or(0);
+                    let t = p.length(k.key("COPTHICK")).unwrap_or(0);
                     copper.push((legacy, false));
                     stack.push((StackMaterial::Copper, Some(legacy), name, t));
                 }
                 1 => {
                     let legacy = (index as u8).saturating_add(legacy::PLANE1 - 1);
-                    let t = p.length(&format!("{pre}COPTHICK")).unwrap_or(0);
+                    let t = p.length(k.key("COPTHICK")).unwrap_or(0);
                     copper.push((legacy, true));
                     stack.push((StackMaterial::Copper, Some(legacy), name, t));
                 }
                 3 => {
-                    let t = p.length(&format!("{pre}DIELHEIGHT")).unwrap_or(0);
+                    let t = p.length(k.key("DIELHEIGHT")).unwrap_or(0);
                     let (material, layer) = match index {
                         8 => (StackMaterial::SolderPaste, legacy::TOP_PASTE),
                         9 => (StackMaterial::SolderPaste, legacy::BOTTOM_PASTE),
@@ -572,7 +633,7 @@ impl<'d> PcbReader<'d> {
                         7 => (StackMaterial::Silkscreen, legacy::BOTTOM_OVERLAY),
                         _ => continue,
                     };
-                    if let Some(color) = appearance::material_color(p, &pre) {
+                    if let Some(color) = appearance::material_color(p, k.key("")) {
                         coating_colors.insert(layer, color);
                     }
                     let material = if material == StackMaterial::SolderMask
@@ -587,14 +648,11 @@ impl<'d> PcbReader<'d> {
                     stack.push((material, Some(layer), name, t));
                 }
                 4 => {
-                    let t = p.length(&format!("{pre}DIELHEIGHT")).unwrap_or(0);
-                    let material = if p.bool(&format!("{pre}ISADHESIVE"))
-                        || p.bool(&format!("{pre}IS_ADHESIVE"))
-                    {
+                    let t = p.length(k.key("DIELHEIGHT")).unwrap_or(0);
+                    let mut flag = |a: &str, b: &str| p.bool(k.key(a)) || p.bool(k.key(b));
+                    let material = if flag("ISADHESIVE", "IS_ADHESIVE") {
                         StackMaterial::Adhesive
-                    } else if p.bool(&format!("{pre}ISSTIFFENER"))
-                        || p.bool(&format!("{pre}IS_STIFFENER"))
-                    {
+                    } else if flag("ISSTIFFENER", "IS_STIFFENER") {
                         StackMaterial::Stiffener
                     } else {
                         StackMaterial::Dielectric
@@ -632,7 +690,9 @@ impl<'d> PcbReader<'d> {
         let mut total = 0;
         for ((material, legacy, name, t), (index, id, substance)) in stack.into_iter().zip(indices)
         {
-            if material.structural() {
+            // `Board.thickness` is the whole finished stack as KiCad counts it: copper,
+            // dielectric, adhesive, stiffener and the solder masks (S3-13).
+            if material.structural() || material == StackMaterial::SolderMask {
                 total += t;
             }
             let layer = legacy.and_then(|l| self.layer(l));
@@ -669,8 +729,8 @@ impl<'d> PcbReader<'d> {
         }
         // Mechanical layer roles (assembly, courtyard, …) from the layer cache.
         for i in 0..512 {
-            let pre = format!("V9_CACHE_LAYER{i}_");
-            let Some(id) = p.int(&format!("{pre}LAYERID")) else {
+            k.at("V9_CACHE_LAYER", i, "_");
+            let Some(id) = p.int(k.key("LAYERID")) else {
                 if i > 200 {
                     break;
                 }
@@ -680,7 +740,7 @@ impl<'d> PcbReader<'d> {
                 continue;
             }
             let n = (id & 0xFFFF) as u8;
-            let layer = match p.str(&format!("{pre}MECHKIND")) {
+            let layer = match p.str(k.key("MECHKIND")) {
                 "AssemblyTop" => Layer::Fabrication(Side::Top),
                 "AssemblyBottom" => Layer::Fabrication(Side::Bottom),
                 "CourtyardTop" => Layer::Courtyard(Side::Top),
@@ -689,7 +749,7 @@ impl<'d> PcbReader<'d> {
                 _ => Layer::Mechanical(n),
             };
             self.mech.insert(n, layer);
-            let name = p.str(&format!("{pre}NAME"));
+            let name = p.str(k.key("NAME"));
             if !name.is_empty() && !self.board.layers.iter().any(|l| l.layer == layer) {
                 self.board.layers.push(LayerInfo {
                     layer,
@@ -734,6 +794,7 @@ impl<'d> PcbReader<'d> {
         stack: &mut Vec<(StackMaterial, Option<u8>, String, Coord)>,
         indices: &mut Vec<(usize, i64, String)>,
     ) {
+        let mut k = Keys::default();
         let mut chain = Vec::new();
         let mut n = i64::from(legacy::TOP);
         while let Ok(b) = u8::try_from(n) {
@@ -746,7 +807,7 @@ impl<'d> PcbReader<'d> {
             if b == legacy::BOTTOM {
                 break;
             }
-            n = p.int(&format!("LAYER{b}NEXT")).unwrap_or(0);
+            n = p.int(k.at("LAYER", b, "").key("NEXT")).unwrap_or(0);
         }
         if chain.last().map(|c| c.0) != Some(legacy::BOTTOM) || chain.len() < 2 {
             return;
@@ -755,14 +816,15 @@ impl<'d> PcbReader<'d> {
         stack.clear();
         indices.clear();
         for (i, &(b, plane)) in chain.iter().enumerate() {
-            let name = p.str(&format!("LAYER{b}NAME")).to_owned();
-            let t = p.length(&format!("LAYER{b}COPTHICK")).unwrap_or(0);
+            k.at("LAYER", b, "");
+            let name = p.str(k.key("NAME")).to_owned();
+            let t = p.length(k.key("COPTHICK")).unwrap_or(0);
             copper.push((b, plane));
             stack.push((StackMaterial::Copper, Some(b), name, t));
             indices.push((usize::MAX, -1, String::new()));
             if i + 1 < chain.len() {
-                let h = p.length(&format!("LAYER{b}DIELHEIGHT")).unwrap_or(0);
-                let material = p.str(&format!("LAYER{b}DIELMATERIAL")).to_owned();
+                let h = p.length(k.key("DIELHEIGHT")).unwrap_or(0);
+                let material = p.str(k.key("DIELMATERIAL")).to_owned();
                 stack.push((StackMaterial::Dielectric, None, String::new(), h));
                 indices.push((usize::MAX, -1, material));
             }
@@ -907,9 +969,10 @@ impl<'d> PcbReader<'d> {
                 outline,
                 fill: Vec::new(),
                 priority,
-                keepout: false,
+                keepout: None,
                 component: None,
                 name: (!name.is_empty()).then_some(name),
+                holes: Vec::new(),
             });
         }
         self.polygons.push(PolygonInfo {
@@ -917,6 +980,43 @@ impl<'d> PcbReader<'d> {
             zone: if layer.is_some() { zone } else { usize::MAX },
             pour_index: priority,
         });
+    }
+
+    /// Altium's pad-stack index of a signal mid layer (N for Mid-Layer N, legacy byte N + 1);
+    /// `None` for an internal plane or a layer that is no mid layer.
+    fn mid_layer_index(&self, layer: Layer) -> Option<usize> {
+        self.legacy_copper
+            .iter()
+            .find(|&(&b, &l)| l == layer && (2..=31).contains(&b))
+            .map(|(&b, _)| usize::from(b - 1))
+    }
+
+    /// What a keep-out primitive restricts, from Altium's restriction bits (KiCad's importer:
+    /// 0x01 vias, 0x02 tracks, 0x04 copper pours, 0x08 SMD pads, 0x10 through pads; records
+    /// too short to hold them restrict everything, 0x1F). Pads are kept out only when both pad
+    /// bits are set; Altium keep-outs never restrict footprint placement. On an internal plane
+    /// every primitive also cuts the plane copper. A keep-out with no restriction restricts
+    /// nothing on a signal layer: it is skipped and counted, except on the Keep-Out layer, where
+    /// it restricts everything.
+    fn keepout_rule(&mut self, head: &Head, restrictions: Option<u8>) -> Option<KeepOut> {
+        let mut bits = restrictions.unwrap_or(0x1F);
+        if (legacy::PLANE1..=legacy::PLANE16).contains(&head.layer) {
+            bits |= 0x04;
+        }
+        if bits.trailing_zeros() >= 5 {
+            if head.layer != legacy::KEEP_OUT {
+                self.empty_keepouts += 1;
+                return None;
+            }
+            bits = 0x1F;
+        }
+        Some(KeepOut {
+            vias: bits & 0x01 != 0,
+            tracks: bits & 0x02 != 0,
+            pours: bits & 0x04 != 0,
+            pads: bits & 0x18 == 0x18,
+            footprints: false,
+        })
     }
 
     /// Reads the 9-byte primitive head at the cursor.
@@ -991,12 +1091,21 @@ impl<'d> PcbReader<'d> {
 
     /// Emits one diagnostic per kind of skipped primitive.
     fn report_dropped(&mut self) {
-        if self.shrunk_openings > 0 {
-            self.diagnostics.push(Diagnostic::warning(
-                "altium.pcb.negative-opening",
+        if self.empty_keepouts > 0 {
+            self.diagnostics.push(Diagnostic::info(
+                "altium.pcb.empty-keepout",
                 format!(
-                    "{} mask or paste opening(s) with a negative expansion skipped",
-                    std::mem::take(&mut self.shrunk_openings)
+                    "{} keep-out primitive(s) without restrictions skipped",
+                    std::mem::take(&mut self.empty_keepouts)
+                ),
+            ));
+        }
+        if self.collapsed_openings > 0 {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.pcb.collapsed-opening",
+                format!(
+                    "{} mask or paste opening(s) skipped: the negative expansion leaves nothing",
+                    std::mem::take(&mut self.collapsed_openings)
                 ),
             ));
         }
@@ -1113,6 +1222,7 @@ impl<'d> PcbReader<'d> {
             c.seek(52);
             c.u32()
         });
+        let restrictions = b.get(56).copied();
         let center = self.pt(x, y);
         let mut sweep = normalize_degrees(ea - sa);
         if sweep == 0.0 {
@@ -1128,7 +1238,7 @@ impl<'d> PcbReader<'d> {
                 sweep,
             }
         };
-        self.line_like("arc", &head, v7, &shape, width);
+        self.line_like("arc", &head, (v7, restrictions), &shape, width);
     }
 
     fn track(&mut self, b: &[u8], fixed: Option<ComponentId>) {
@@ -1142,36 +1252,59 @@ impl<'d> PcbReader<'d> {
             c.seek(41);
             c.u32()
         });
-        self.line_like("track", &head, v7, &Shape::Line { start, end }, width);
+        let restrictions = b.get(45).copied();
+        self.line_like(
+            "track",
+            &head,
+            (v7, restrictions),
+            &Shape::Line { start, end },
+            width,
+        );
     }
 
-    /// Stores a track or arc. Keep-out lines have no model equivalent on their own layer (a
-    /// keep-out zone needs a closed area), so they stay artwork on [`Layer::KeepOut`].
+    /// Stores a track or arc. `layer_info` holds the V7 layer id and the keep-out restriction
+    /// byte when the record has them. A keep-out line is a [`Graphic`] with its restrictions on
+    /// the layer it restricts ([`Layer::KeepOut`] for Multi-Layer: every copper layer).
     fn line_like(
         &mut self,
         kind: &'static str,
         head: &Head,
-        v7: Option<u32>,
+        layer_info: (Option<u32>, Option<u8>),
         shape: &Shape,
         width: Coord,
     ) {
-        if !head.keepout() {
-            let record = if kind == "arc" {
-                kind::ARC
-            } else {
-                kind::TRACK
-            };
-            self.openings(record, head.layer, shape, width, false);
-        }
-        let layers = if head.keepout() {
-            vec![Layer::KeepOut]
-        } else {
-            let Some(placement) = self.place(kind, head.layer, v7) else {
+        let (v7, restrictions) = layer_info;
+        let Some(placement) = self.place(kind, head.layer, v7) else {
+            return;
+        };
+        if head.keepout() {
+            let Some(keepout) = self.keepout_rule(head, restrictions) else {
                 return;
             };
-            self.layers_of(&placement)
+            for layer in keepout_layers(&placement) {
+                self.board.graphics.push(Graphic {
+                    clear: false,
+                    keepout: Some(keepout),
+                    layer,
+                    shape: shape.clone(),
+                    stroke: Stroke {
+                        width,
+                        ..Stroke::default()
+                    },
+                    filled: false,
+                    component: head.component,
+                    net: None,
+                });
+            }
+            return;
+        }
+        let record = if kind == "arc" {
+            kind::ARC
+        } else {
+            kind::TRACK
         };
-        for layer in layers {
+        self.openings(record, head.layer, shape, width, false);
+        for layer in self.layers_of(&placement) {
             if layer.is_copper() && !matches!(shape, Shape::Circle { .. }) {
                 self.board.tracks.push(Track {
                     layer,
@@ -1183,6 +1316,7 @@ impl<'d> PcbReader<'d> {
             } else {
                 self.board.graphics.push(Graphic {
                     clear: false,
+                    keepout: None,
                     layer,
                     shape: shape.clone(),
                     stroke: Stroke {
@@ -1209,15 +1343,25 @@ impl<'d> PcbReader<'d> {
             (Some(from), Some(to)) => LayerSpan { from, to },
             _ => LayerSpan::THROUGH,
         };
-        let tented = via_tenting(b, flags1, drill, diameter);
-        self.board.vias.push(Via {
+        let layers: Vec<(Layer, Option<usize>)> = self
+            .board
+            .copper_layers()
+            .into_iter()
+            .map(|layer| (layer, self.mid_layer_index(layer)))
+            .collect();
+        let mut via = Via {
             position,
             diameter,
             drill,
             span,
             net,
-            tented,
-        });
+            mask: [ViaMask::Covered; 2],
+            layer_diameters: via_layer_diameters(b, diameter, span, &layers),
+        };
+        let land = |layer| via.diameter_on(layer).unwrap_or(diameter);
+        let lands = [land(Layer::TOP_COPPER), land(Layer::BOTTOM_COPPER)];
+        via.mask = via_mask(b, flags1, drill, lands, self.via_mask_from_hole);
+        self.board.vias.push(via);
     }
 
     fn pad(&mut self, blocks: &[&[u8]], fixed: Option<ComponentId>) {
@@ -1378,11 +1522,7 @@ impl<'d> PcbReader<'d> {
                 } else if mode == 1 {
                     Some(1)
                 } else {
-                    // Mid-Layer N is legacy byte N + 1.
-                    self.legacy_copper
-                        .iter()
-                        .find(|&(&b, &l)| l == layer && (2..=31).contains(&b))
-                        .map(|(&b, _)| usize::from(b - 1))
+                    self.mid_layer_index(layer)
                 };
                 let mut copper = face(index);
                 if copper != base {
@@ -1432,10 +1572,11 @@ impl<'d> PcbReader<'d> {
             shape: base.shape,
             size: base.size,
             layer_overrides,
-            copper,
+            copper: Some(copper),
             mask,
             paste,
             mask_margin,
+            paste_margin_ratio: None,
             paste_margin,
             drill,
             net,
@@ -1454,6 +1595,7 @@ impl<'d> PcbReader<'d> {
         for polygon in pad.placed_polygons(&face, 0) {
             self.board.graphics.push(Graphic {
                 clear: false,
+                keepout: None,
                 layer: copper.from,
                 shape: Shape::Polygon(polygon),
                 stroke: Stroke::default(),
@@ -1663,6 +1805,7 @@ impl<'d> PcbReader<'d> {
             c.seek(42);
             c.u32()
         });
+        let restrictions = b.get(46).copied();
         let Some(placement) = self.place("fill", head.layer, v7) else {
             return;
         };
@@ -1678,7 +1821,7 @@ impl<'d> PcbReader<'d> {
         .collect();
         let polygon = Polygon::simple(Contour::from_points(&corners));
         if head.keepout() {
-            self.keepout_zones(&head, &placement, &polygon.outline);
+            self.keepout_zones(&head, restrictions, &placement, &polygon.outline);
             return;
         }
         self.openings(
@@ -1691,6 +1834,7 @@ impl<'d> PcbReader<'d> {
         for layer in self.layers_of(&placement) {
             self.board.graphics.push(Graphic {
                 clear: false,
+                keepout: None,
                 layer,
                 shape: Shape::Polygon(polygon.clone()),
                 stroke: Stroke::default(),
@@ -1703,8 +1847,10 @@ impl<'d> PcbReader<'d> {
 
     /// Adds the solder mask and paste openings `ExtendedPrimitiveInformation` stores for the
     /// current record: the primitive's own shape grown by the expansion, on the mask or paste
-    /// layer of each outer copper side it is on. A line grows its width; a filled shape is
-    /// stroked with twice the expansion, which grows it with round corners.
+    /// layer of each outer copper side it is on. A line grows or shrinks its width; a filled
+    /// shape is stroked with twice a positive expansion, which grows it with round corners, and
+    /// inset by a negative one (its holes grow). An opening that collapses to nothing is
+    /// dropped and counted.
     fn openings(&mut self, record: u8, layer: u8, shape: &Shape, width: Coord, filled: bool) {
         let Some(e) = self
             .expansions
@@ -1725,23 +1871,34 @@ impl<'d> PcbReader<'d> {
                 (Layer::SolderPaste(side), e.paste),
             ] {
                 let Some(expansion) = expansion else { continue };
-                let stroke = if filled {
-                    2 * expansion
+                let opening = if filled && expansion < 0 {
+                    inset_shape(shape, -expansion).map(|shape| (shape, Stroke::default()))
                 } else {
-                    width + 2 * expansion
+                    let stroke = if filled {
+                        2 * expansion
+                    } else {
+                        width + 2 * expansion
+                    };
+                    (stroke > 0 || (filled && stroke == 0)).then(|| {
+                        (
+                            shape.clone(),
+                            Stroke {
+                                width: stroke,
+                                ..Stroke::default()
+                            },
+                        )
+                    })
                 };
-                if stroke < 0 || (!filled && stroke == 0) {
-                    self.shrunk_openings += 1;
+                let Some((shape, stroke)) = opening else {
+                    self.collapsed_openings += 1;
                     continue;
-                }
+                };
                 self.board.graphics.push(Graphic {
                     clear: false,
+                    keepout: None,
                     layer: target,
-                    shape: shape.clone(),
-                    stroke: Stroke {
-                        width: stroke,
-                        ..Stroke::default()
-                    },
+                    shape,
+                    stroke,
                     filled,
                     component: None,
                     net: None,
@@ -1750,18 +1907,29 @@ impl<'d> PcbReader<'d> {
         }
     }
 
-    /// A closed keep-out area becomes a keep-out zone on each layer it restricts.
-    fn keepout_zones(&mut self, head: &Head, placement: &Placement, outline: &Contour) {
-        for layer in self.layers_of(placement) {
+    /// A closed keep-out area becomes a keep-out zone with its restrictions on the layer it
+    /// restricts ([`Layer::KeepOut`] for Multi-Layer: every copper layer).
+    fn keepout_zones(
+        &mut self,
+        head: &Head,
+        restrictions: Option<u8>,
+        placement: &Placement,
+        outline: &Contour,
+    ) {
+        let Some(keepout) = self.keepout_rule(head, restrictions) else {
+            return;
+        };
+        for layer in keepout_layers(placement) {
             self.board.zones.push(Zone {
                 layer,
                 net: None,
                 outline: outline.clone(),
                 fill: Vec::new(),
                 priority: 0,
-                keepout: true,
+                keepout: Some(keepout),
                 component: head.component,
                 name: None,
+                holes: Vec::new(),
             });
         }
     }
@@ -1812,7 +1980,10 @@ impl<'d> PcbReader<'d> {
         };
         let Some(placement) = placement else { return };
         if head.keepout() {
-            self.keepout_zones(&head, &placement, &poly.outline);
+            let restrictions = props
+                .int("KEEPOUTRESTRICTIONS")
+                .and_then(|r| u8::try_from(r).ok());
+            self.keepout_zones(&head, restrictions, &placement, &poly.outline);
             return;
         }
         self.openings(
@@ -1839,13 +2010,15 @@ impl<'d> PcbReader<'d> {
                     outline: poly.outline.clone(),
                     fill: vec![poly.clone()],
                     priority: 0,
-                    keepout: false,
+                    keepout: None,
                     component: head.component,
                     name: None,
+                    holes: Vec::new(),
                 });
             } else {
                 self.board.graphics.push(Graphic {
                     clear: false,
+                    keepout: None,
                     layer,
                     shape: Shape::Polygon(poly.clone()),
                     stroke: Stroke::default(),
@@ -1991,26 +2164,58 @@ fn text_frame(b: &[u8], inverted: bool, margin: Coord) -> Option<ecad_model::boa
     })
 }
 
-/// Whether each side of a via is covered by solder mask.
+/// The solder mask over each side of a via: covered, or open with the exact opening diameter.
 ///
-/// A side is tented when its tent flag (`0x20` top, `0x40` bottom) is set, or when the via has a
-/// manual mask expansion measured from the hole edge (byte 66 bit `0x02`, byte 67 bit `0x01`)
-/// whose opening, `drill + 2 · expansion`, does not exceed the land: the mask then covers the
-/// land (the model cannot express the smaller opening over the hole). The front expansion is the
-/// `i32` at 54; records of 246 bytes or more carry a back expansion at 242 unless byte 241 links
-/// it to the front. Expansions from the hole edge are only honoured when set manually: other
-/// records carry that byte with stale values.
-fn via_tenting(b: &[u8], flags1: u8, drill: Coord, diameter: Coord) -> [bool; 2] {
+/// The record (KiCad's `AVIA6` layout) holds the tenting flags (`flags1` 0x20 top, 0x40 bottom),
+/// the front expansion (i32 at 54), a manual flag (byte 66 & 2), "expansion from the hole edge"
+/// (byte 67 & 1) and, when it is at least 246 bytes long, a back expansion (i32 at 242) unless
+/// linked to the front (byte 241 & 1). The opening is the hole (from the hole edge) or the land
+/// of that side, plus twice the expansion. A manual expansion is the via's own; otherwise the
+/// record holds the value the board's rule gave it, and the hole-edge byte can be stale, so the
+/// board's via mask rule (`rule_from_hole`) decides where the expansion is measured from. A
+/// side is covered when its flag is set or when the opening is no wider than the hole: nothing
+/// of the land shows. Short records carry only the flags; their opening is the land.
+fn via_mask(
+    b: &[u8],
+    flags1: u8,
+    drill: Coord,
+    lands: [Coord; 2],
+    rule_from_hole: bool,
+) -> [ViaMask; 2] {
     let flags = [flags1 & 0x20 != 0, flags1 & 0x40 != 0];
+    let open = |side: usize, from_hole: bool, expansion: Coord| {
+        if flags[side] {
+            return ViaMask::Covered;
+        }
+        let base = if from_hole { drill } else { lands[side] };
+        let opening = base.saturating_add(expansion.saturating_mul(2));
+        if opening <= drill {
+            ViaMask::Covered
+        } else {
+            ViaMask::Open { diameter: opening }
+        }
+    };
     if b.len() <= 74 {
-        return flags;
+        return [0, 1].map(|side| {
+            if flags[side] {
+                ViaMask::Covered
+            } else {
+                ViaMask::Open {
+                    diameter: lands[side],
+                }
+            }
+        });
     }
     let mut c = Cursor::new(b);
     c.seek(54);
     let front = units(i64::from(c.i32()));
     c.seek(66);
     let manual = c.u8() & 0x02 != 0;
-    let from_hole = c.u8() & 0x01 != 0;
+    let from_hole = if manual {
+        c.u8() & 0x01 != 0
+    } else {
+        rule_from_hole
+    };
     let back = if b.len() >= 246 {
         c.seek(241);
         let linked = c.u8() & 0x01 != 0;
@@ -2019,10 +2224,50 @@ fn via_tenting(b: &[u8], flags1: u8, drill: Coord, diameter: Coord) -> [bool; 2]
     } else {
         front
     };
-    let covered = |expansion: Coord| {
-        manual && from_hole && drill.saturating_add(expansion.saturating_mul(2)) <= diameter
-    };
-    [flags[0] || covered(front), flags[1] || covered(back)]
+    [open(0, from_hole, front), open(1, from_hole, back)]
+}
+
+/// The land diameter of a via on each copper layer that differs from its nominal `diameter`
+/// (records over 74 bytes: pad mode at 74, 32 diameters from 75 indexed like pad stacks: 0 top,
+/// N for Mid-Layer N, 31 bottom). Mode 1 (top, middle, bottom) uses entry 1 for every inner
+/// layer; internal planes have no entry and keep the nominal land, as in KiCad's importer.
+fn via_layer_diameters(
+    b: &[u8],
+    diameter: Coord,
+    span: LayerSpan,
+    layers: &[(Layer, Option<usize>)],
+) -> Vec<(Layer, Coord)> {
+    if b.len() < 75 + 32 * 4 {
+        return Vec::new();
+    }
+    let mut c = Cursor::new(b);
+    c.seek(74);
+    let mode = c.u8();
+    if mode == 0 {
+        return Vec::new();
+    }
+    let by_index: Vec<Coord> = (0..32).map(|_| units(i64::from(c.i32()))).collect();
+    let mut out = Vec::new();
+    for &(layer, mid) in layers {
+        if !span.contains(layer) {
+            continue;
+        }
+        let index = if layer == Layer::TOP_COPPER {
+            Some(0)
+        } else if layer == Layer::BOTTOM_COPPER {
+            Some(31)
+        } else if mode == 1 {
+            Some(1)
+        } else {
+            mid
+        };
+        if let Some(d) = index.map(|i| by_index[i])
+            && d != diameter
+        {
+            out.push((layer, d));
+        }
+    }
+    out
 }
 
 /// The rotation of an embedded model body in its component's frame (CONTRACT D1), and its
@@ -2072,23 +2317,51 @@ fn body_rotation(props: &Props, angle: f64, side: Side, dz: Coord) -> ([f64; 3],
 /// Reads `KIND<n>`, `VX<n>`, `VY<n>`, `CX<n>`, `CY<n>`, `R<n>`, `SA<n>`, `EA<n>` vertex lists
 /// used by board outlines and polygon pours.
 fn vertex_contour(p: &Props, pt: &dyn Fn(&Props, &str, &str) -> Point) -> Contour {
+    let (mut kx, mut ky) = (Keys::default(), Keys::default());
     let mut verts = Vec::new();
     for i in 0.. {
-        if !p.has(&format!("VX{i}")) {
+        if !p.has(kx.at("VX", i, "").key("")) {
             break;
         }
-        let v = pt(p, &format!("VX{i}"), &format!("VY{i}"));
-        let arc = (p.int(&format!("KIND{i}")) == Some(1)).then(|| {
+        let v = pt(p, kx.key(""), ky.at("VY", i, "").key(""));
+        let arc = (p.int(kx.at("KIND", i, "").key("")) == Some(1)).then(|| {
             (
-                pt(p, &format!("CX{i}"), &format!("CY{i}")),
-                p.length(&format!("R{i}")).unwrap_or(0),
-                p.float(&format!("SA{i}")).unwrap_or(0.0),
-                p.float(&format!("EA{i}")).unwrap_or(0.0),
+                pt(p, kx.at("CX", i, "").key(""), ky.at("CY", i, "").key("")),
+                p.length(kx.at("R", i, "").key("")).unwrap_or(0),
+                p.float(kx.at("SA", i, "").key("")).unwrap_or(0.0),
+                p.float(kx.at("EA", i, "").key("")).unwrap_or(0.0),
             )
         });
         verts.push((v, arc));
     }
     build_contour(&verts)
+}
+
+/// Builds numbered property keys such as `V9_STACK_LAYER3_NAME` or `VX12` in one reused
+/// buffer instead of a new `String` per key.
+#[derive(Default)]
+struct Keys {
+    buf: String,
+    stem: usize,
+}
+
+impl Keys {
+    /// Starts a family of keys: `prefix`, the number, then `infix`.
+    fn at(&mut self, prefix: &str, index: impl std::fmt::Display, infix: &str) -> &mut Self {
+        use std::fmt::Write as _;
+        self.buf.clear();
+        // Writing into a `String` cannot fail.
+        let _ = write!(self.buf, "{prefix}{index}{infix}");
+        self.stem = self.buf.len();
+        self
+    }
+
+    /// The key of the current family ending in `suffix`.
+    fn key(&mut self, suffix: &str) -> &str {
+        self.buf.truncate(self.stem);
+        self.buf.push_str(suffix);
+        &self.buf
+    }
 }
 
 /// An arc that starts at a contour vertex: `(center, radius, start, end)`, angles in degrees.
