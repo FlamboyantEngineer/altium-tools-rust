@@ -129,7 +129,22 @@ mod rec {
 ///
 /// Fails when the data is neither a schematic text document nor a readable compound document.
 pub fn read_schdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    read_project_schdoc(file_name, bytes, &[]).map(|(design, _)| design)
+    read_document(file_name, bytes, &crate::DocumentTime::now())
+}
+
+pub(crate) fn read_document(
+    file_name: &str,
+    bytes: &[u8],
+    at: &crate::DocumentTime,
+) -> Result<Design, Error> {
+    let (mut design, _) = read_project_schdoc(file_name, bytes, &[])?;
+    if let Some(schematic) = &mut design.schematic {
+        let params = crate::parameters::Parameters::new(&BTreeMap::new(), at);
+        for sheet in &mut schematic.sheets {
+            params.sheet(sheet);
+        }
+    }
+    Ok(design)
 }
 
 /// What the project reader needs to know about a sheet beyond the model.
@@ -497,7 +512,7 @@ fn pin_side_entries(data: &[u8], limit: usize) -> HashMap<usize, Vec<u8>> {
 }
 
 /// `PinTextData` contains the pin name settings followed by the designator settings.
-/// The saved PinOverrides symbol isolates each option. Bit 0 adds an i32 margin in
+/// The saved `PinOverrides` symbol isolates each option. Bit 0 adds an i32 margin in
 /// 1/100000 sheet units, bits 1 and 2 select orientation, and bit 4 adds a u16
 /// font ID plus a four-byte colour. The model has separate sizes and a name offset.
 fn apply_pin_text(pin: &mut Props, bytes: &[u8]) {
