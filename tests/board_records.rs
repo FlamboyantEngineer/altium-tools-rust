@@ -236,9 +236,10 @@ fn v8_layer_keys_describe_the_stack_when_v9_keys_are_absent() {
     assert_eq!(board.negative_planes, [Layer::Copper(1), Layer::Copper(2)]);
     let layers: Vec<_> = board.tracks.iter().map(|t| t.layer).collect();
     assert_eq!(layers, [Layer::Copper(1), Layer::Copper(2)]);
-    // 4 × 1.4 + 12.6 + 35 + 12.6 mil (solder mask is not structural).
+    // 4 × 1.4 + 12.6 + 35 + 12.6 mil plus both 0.4 mil solder masks: the whole finished
+    // stack, as KiCad counts its board thickness (S3-13).
     let mil10 = |tenths: i64| tenths * MIL / 10;
-    assert!((board.thickness - mil10(56 + 126 + 350 + 126)).abs() <= 10);
+    assert!((board.thickness - mil10(56 + 126 + 350 + 126 + 8)).abs() <= 10);
     assert_eq!(
         board
             .layers
