@@ -1060,7 +1060,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     if let Some(&slot) = component_slot.get(&ci)
                         && self.visible_in_part(p, &self.records[ci])
                     {
-                        self.add_symbol_child(&mut sheet.symbols[slot], kind, p);
+                        self.add_symbol_child(&mut sheet.symbols[slot], i);
                     }
                     continue;
                 }
@@ -1284,9 +1284,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         }
     }
 
-    fn add_symbol_child(&mut self, sym: &mut SchSymbol, kind: i64, p: &Props) {
+    fn add_symbol_child(&mut self, sym: &mut SchSymbol, i: usize) {
+        let p = &self.records[i];
+        let kind = self.kind(i);
         match kind {
-            rec::PIN => sym.pins.push(self.pin(p)),
+            rec::PIN => sym.pins.push(self.pin(i)),
             rec::DESIGNATOR => {
                 let text = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
                 sym.designator.clone_from(&text.text);
@@ -1346,7 +1348,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         }
     }
 
-    fn pin(&self, p: &Props) -> Pin {
+    fn pin(&self, i: usize) -> Pin {
+        let p = &self.records[i];
         let conglomerate = p.int("PINCONGLOMERATE").unwrap_or(0);
         let outward = ((conglomerate & 3) * 90) as f64;
         let length = len(p, "PINLENGTH");
@@ -1402,6 +1405,16 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             electrical,
             decoration,
             hidden: conglomerate & 0x04 != 0,
+            // AD23 saves Connect To as a parameter owned by this pin, even when
+            // a component has several hidden pins with the same name.
+            hidden_net: self.children[i]
+                .iter()
+                .filter(|&&child| self.kind(child) == rec::PARAMETER)
+                .map(|&child| &self.records[child])
+                .find(|param| param.str("NAME").eq_ignore_ascii_case("HiddenNetName"))
+                .and_then(|param| param.get("TEXT"))
+                .filter(|net| !net.trim().is_empty())
+                .map(str::to_owned),
             show_name: conglomerate & 0x08 != 0,
             show_number: conglomerate & 0x10 != 0,
             name_offset,
@@ -1706,7 +1719,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let max = Point::new(a.x.max(b.x), a.y.max(b.y));
         let content = artwork::multiline(p.str("TEXT"));
         let margin = len(p, "TEXTMARGIN").max(mil(20.0));
-        let (h_align, x) = match p.int("ALIGNMENT").unwrap_or(1) {
+        // AD23 omits ALIGNMENT when saving eHorizontalCentreAlign (0).
+        let (h_align, x) = match p.int("ALIGNMENT").unwrap_or(0) {
             0 => (HAlign::Center, i64::midpoint(min.x, max.x)),
             2 => (HAlign::Right, max.x - margin),
             _ => (HAlign::Left, min.x + margin),
