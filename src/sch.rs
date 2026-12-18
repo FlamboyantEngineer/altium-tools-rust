@@ -387,6 +387,18 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
                 }
             }
         }
+        if let Some(data) = cf.stream(&format!("/{name}/PinTextData")) {
+            let settings = pin_side_entries(&data, 64);
+            for (index, pin) in records
+                .iter_mut()
+                .filter(|r| r.int("RECORD") == Some(rec::PIN))
+                .enumerate()
+            {
+                if let Some(bytes) = settings.get(&index) {
+                    apply_pin_text(pin, bytes);
+                }
+            }
+        }
         // In a library every record after the component belongs to it.
         let records: Vec<Props> = records
             .into_iter()
@@ -482,6 +494,46 @@ fn pin_side_entries(data: &[u8], limit: usize) -> HashMap<usize, Vec<u8>> {
         }
     }
     out
+}
+
+/// `PinTextData` contains the pin name settings followed by the designator settings.
+/// The saved PinOverrides symbol isolates each option. Bit 0 adds an i32 margin in
+/// 1/100000 sheet units, bits 1 and 2 select orientation, and bit 4 adds a u16
+/// font ID plus a four-byte colour. The model has separate sizes and a name offset.
+fn apply_pin_text(pin: &mut Props, bytes: &[u8]) {
+    let mut c = Cursor::new(bytes);
+    for (key, name) in [
+        ("NAME_CUSTOMFONTID", true),
+        ("DESIGNATOR_CUSTOMFONTID", false),
+    ] {
+        let flags = c.u8();
+        if flags & !0x17 != 0 {
+            return;
+        }
+        if flags & 1 != 0 {
+            if c.remaining() < 4 {
+                return;
+            }
+            let margin = c.i32();
+            if name {
+                pin.set(
+                    "NAME_CUSTOMPOSITION_MARGIN",
+                    &(margin / 100_000).to_string(),
+                );
+                pin.set(
+                    "NAME_CUSTOMPOSITION_MARGIN_FRAC",
+                    &(margin % 100_000).to_string(),
+                );
+            }
+        }
+        if flags & 0x10 != 0 {
+            if c.remaining() < 6 {
+                return;
+            }
+            pin.set(key, &c.u16().to_string());
+            c.skip(4);
+        }
+    }
 }
 
 /// A symbol's `PinFrac` stream: per pin three `i32` fractions (x, y, length) in 1/100 000
@@ -1327,12 +1379,22 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             7 => PinElectrical::PowerIn,
             _ => PinElectrical::Passive,
         };
-        let size = self
-            .fonts
-            .get(self.system_font.wrapping_sub(1))
-            .map_or(mil(48.0), |f| f.size);
+        let size = |key| {
+            p.int(key)
+                .and_then(|id| usize::try_from(id).ok()?.checked_sub(1))
+                .and_then(|idx| self.fonts.get(idx))
+                .or_else(|| self.fonts.get(self.system_font.wrapping_sub(1)))
+                .map_or(mil(48.0), |f| f.size)
+        };
+        let name_offset =
+            if p.has("NAME_CUSTOMPOSITION_MARGIN") || p.has("NAME_CUSTOMPOSITION_MARGIN_FRAC") {
+                len(p, "NAME_CUSTOMPOSITION_MARGIN")
+            } else {
+                mil(50.0)
+            };
         Pin {
             number: p.str("DESIGNATOR").to_owned(),
+            pad_numbers: Vec::new(),
             name: p.str("NAME").to_owned(),
             position,
             direction: normalize_degrees(outward + 180.0),
@@ -1342,9 +1404,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             hidden: conglomerate & 0x04 != 0,
             show_name: conglomerate & 0x08 != 0,
             show_number: conglomerate & 0x10 != 0,
-            name_offset: mil(50.0),
-            name_size: size,
-            number_size: size,
+            name_offset,
+            name_size: size("NAME_CUSTOMFONTID"),
+            number_size: size("DESIGNATOR_CUSTOMFONTID"),
             color: None,
             // From the `PinSymbolLineWidth` side stream (AS6); absent: the pin's line.
             decoration_width: p.has("SYMBOL_LINEWIDTH").then(|| symbol_line_width(p)),
@@ -1387,7 +1449,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     graphics: vec![artwork::entry_flag(&text, p, shape)],
                     text,
                     length: Some(mil(150.0)),
-                    parameters: BTreeMap::new(),
+                    parameters: harness_parameters(p),
                 });
             }
             _ => {}
@@ -1562,6 +1624,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     .iter()
                     .flat_map(|s| &s.pins)
                     .any(|p| near(&p.position))
+                || sheet.harness_connectors.iter().any(|c| near(&c.position))
                 || sheet
                     .sheet_symbols
                     .iter()
@@ -1613,7 +1676,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 graphics: Vec::new(),
                 text: hidden,
                 length: Some(width),
-                parameters: BTreeMap::new(),
+                parameters: harness_parameters(p),
             }
         });
         self.port_labels.push(sheet.labels.len());
@@ -1625,7 +1688,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 .collect(),
             text,
             length: Some(width),
-            parameters: BTreeMap::new(),
+            parameters: harness_parameters(p),
         });
         if let Some(label) = far_end {
             self.port_labels.push(sheet.labels.len());
@@ -1990,6 +2053,15 @@ fn arrow_shape(start: bool, end: bool) -> LabelShape {
         (false, true) => LabelShape::Output,
         (true, true) => LabelShape::Bidirectional,
         (false, false) => LabelShape::Passive,
+    }
+}
+
+fn harness_parameters(p: &Props) -> BTreeMap<String, String> {
+    let kind = p.str("HARNESSTYPE").trim();
+    if kind.is_empty() {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([("HarnessType".to_owned(), kind.to_owned())])
     }
 }
 
