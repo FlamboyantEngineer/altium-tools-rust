@@ -152,7 +152,7 @@ impl Frame {
         Self {
             origin: pt(p, "LOCATION"),
             size,
-            mirror: p.bool("ISMIRRORED"),
+            mirror: p.bool("MIRROR") || p.bool("ISMIRRORED"),
             sin,
             cos,
         }
