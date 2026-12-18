@@ -10,6 +10,8 @@ use ecad_model::{AlternatePart, Design, Diagnostic, SourceFormat, Variant};
 
 use crate::Error;
 
+mod harness;
+
 /// A parsed `.PrjPcb`: its documents, variants and the design options the readers use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectFile {
@@ -540,19 +542,23 @@ pub fn read_project_with_time(
     let mut sheets = Vec::new();
     let mut ports: Vec<Vec<usize>> = Vec::new();
     let mut physical_names = Vec::new();
+    let mut harnesses = harness::Definitions::default();
+    let mut missing_harness = false;
     for doc in &project.documents {
         let lower = doc.to_ascii_lowercase();
         // Sheet templates (`.SchDot`) are schematic documents of the same format.
         let is_sch = lower.ends_with(".schdoc") || lower.ends_with(".schdot");
         let is_pcb = lower.ends_with(".pcbdoc");
         let is_annotation = lower.ends_with(".annotation");
-        if !is_sch && !is_pcb && !is_annotation {
+        let is_harness = lower.ends_with(".harness");
+        if !is_sch && !is_pcb && !is_annotation && !is_harness {
             continue;
         }
         let rel = doc.replace('\\', "/");
         let data = match load(&rel) {
             Ok(d) => d,
             Err(e) => {
+                missing_harness |= is_harness;
                 design.diagnostics.push(Diagnostic::warning(
                     "altium.project.missing-document",
                     format!("{doc}: {e}"),
@@ -560,6 +566,10 @@ pub fn read_project_with_time(
                 continue;
             }
         };
+        if is_harness {
+            harnesses.read(&data);
+            continue;
+        }
         if is_annotation {
             physical_names.extend(annotations(&data));
             continue;
@@ -634,6 +644,15 @@ pub fn read_project_with_time(
                 .push(Diagnostic::error("altium.sch.instance-limit", message));
         }
         let scope = apply_net_scope(&mut schematic, &ports, project.net_scope);
+        if !missing_harness {
+            let resolved = harnesses.resolve(&mut schematic);
+            if resolved > 0 {
+                design.diagnostics.push(Diagnostic::info(
+                    "altium.project.harness-type",
+                    format!("Used declared child harness types for {resolved} sheet entries with unknown types"),
+                ));
+            }
+        }
         let mut placements = HashMap::new();
         for (c, path) in design
             .board

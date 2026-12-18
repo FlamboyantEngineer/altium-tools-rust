@@ -180,3 +180,57 @@ fn spirit_level_saved_ieee_symbol_is_mirrored() {
         ))
     );
 }
+
+#[test]
+fn stale_entry_type_needs_a_confirmed_child_harness_definition() {
+    let manifest = b"[Document1]\nDocumentPath=Top.SchDoc\n\
+        [Document2]\nDocumentPath=Child.SchDoc\n[Document3]\nDocumentPath=Bus.Harness\n";
+    let top = b"|HEADER=Version 5.0\n|RECORD=31\n\
+        |RECORD=15|UNIQUEID=A|NAME=Child|FILENAME=Child.SchDoc|XSIZE=80|YSIZE=90\n\
+        |RECORD=16|OWNERINDEX=1|NAME=Link|DISTANCEFROMTOP=2|HARNESSTYPE=Old\n";
+    let child = b"|HEADER=Version 5.0\n|RECORD=31\n\
+        |RECORD=18|NAME=Link|LOCATION.X=80|LOCATION.Y=490|WIDTH=60|HEIGHT=10|HARNESSTYPE=New\n\
+        |HEADER=Version 5.0\n\
+        |RECORD=218|LOCATIONCOUNT=2|X1=140|Y1=490|X2=340|Y2=490\n\
+        |RECORD=215|LOCATION.X=340|LOCATION.Y=540|XSIZE=60|YSIZE=100|PRIMARYCONNECTIONPOSITION=50\n\
+        |RECORD=216|OWNERINDEXADDITIONALLIST=T|OWNERINDEX=1|NAME=Clock|SIDE=1|DISTANCEFROMTOP=1\n\
+        |RECORD=216|OWNERINDEXADDITIONALLIST=T|OWNERINDEX=1|NAME=Data|SIDE=1|DISTANCEFROMTOP=2\n\
+        |RECORD=217|OWNERINDEXADDITIONALLIST=T|OWNERINDEX=1|TEXT=New\n";
+    let read = |declaration: &str| {
+        let design = read_project_with("Demo.PrjPcb", manifest, |file| {
+            Ok(match file {
+                "Top.SchDoc" => top.as_slice(),
+                "Child.SchDoc" => child.as_slice(),
+                "Bus.Harness" => declaration.as_bytes(),
+                _ => return Err("unknown".to_owned()),
+            }
+            .to_vec())
+        });
+        let s = design.schematic.unwrap();
+        assert_eq!(s.sheets[1].harness_connectors[0].entries.len(), 2);
+        let pin = &s.sheets[0].sheet_symbols[0].pins[0];
+        if pin.harness_type() == Some("New") {
+            assert_eq!(pin.parameters["SourceHarnessType"], "Old");
+            assert!(
+                design
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "altium.project.harness-type")
+            );
+        }
+        s.sheets[0].sheet_symbols[0].pins[0]
+            .harness_type()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(read("New=Clock,Data\r\n"), "New");
+    assert_eq!(read("New=data, CLOCK\nNEW=Clock,Data\n"), "New");
+    for other in [
+        "",
+        "New=Clock",
+        "New=Clock,Data\nOld=X,Y",
+        "New=Clock,Data\nNew=A,B",
+    ] {
+        assert_eq!(read(other), "Old", "{other}");
+    }
+}
