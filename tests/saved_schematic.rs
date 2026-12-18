@@ -18,7 +18,7 @@ fn annotation_uses_the_whole_instance_uid_path() {
     // AD23 Bluetooth Sentinel's annotation pairs physical names with hierarchical IDs.
     let annotation = b"[DesignatorManager]\r\n\
         LogicalDesignator0=R1\r\nUniqueID0=\\A\\PART\r\nPhysicalDesignator0=R9\r\n\
-        UniqueID2=\\Other\\PART\r\nPhysicalDesignator2=R10\r\n\
+        ChannelName0=Left2\r\nUniqueID2=\\Other\\PART\r\nPhysicalDesignator2=R10\r\n\
         [SheetNumberManager]\r\nUniqueID3=\\B\\PART\r\nPhysicalDesignator3=R11\r\n";
     let design = read_project_with("Design.PrjPcb", manifest, |file| {
         Ok(match file {
@@ -34,6 +34,9 @@ fn annotation_uses_the_whole_instance_uid_path() {
     assert_eq!(symbol.designator, "R1");
     assert_eq!(symbol.designator_in("/A"), "R9");
     assert_eq!(symbol.designator_in("/B"), "R1_Right");
+    assert_eq!(schematic.instances[1].name, "Left2");
+    assert_eq!(schematic.instances[2].name, "Right");
+    assert_eq!(schematic.sheets[0].sheet_symbols[0].name, "Left");
 }
 
 #[test]
@@ -100,7 +103,11 @@ fn bluetooth_sentinel_designators_match_the_placed_board() {
             .unwrap();
     let schematic = design.schematic.unwrap();
     let mut parts = std::collections::BTreeSet::new();
+    let mut leds = std::collections::BTreeSet::new();
     for instance in &schematic.instances {
+        if instance.name.starts_with("Red_LED") {
+            leds.insert(instance.name.as_str());
+        }
         for symbol in &schematic.sheets[instance.sheet].symbols {
             parts.insert(symbol.designator_in(&instance.path));
         }
@@ -113,4 +120,63 @@ fn bluetooth_sentinel_designators_match_the_placed_board() {
         .map(|c| &c.designator)
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(matched.len(), 72);
+    assert_eq!(leds.len(), 6);
+}
+
+#[test]
+#[ignore = "requires the Altium Designer 23 Examples directory in ALTIUM_EXAMPLES"]
+fn mini_pc_scope_and_directives_use_the_saved_sheet_hierarchy() {
+    use ecad_model::schematic::LabelKind::{Directive, Global, Hierarchical, Local, Power};
+    let root = std::path::PathBuf::from(std::env::var_os("ALTIUM_EXAMPLES").unwrap())
+        .join("Mini PC/Mini PC - Motherboard");
+    let mut manifest = std::fs::read(root.join("MiniPC.PrjPcb")).unwrap();
+    // AD23 ships this project as hierarchical. Switch only that one byte in memory
+    // and keep both real sheets unchanged across the other three modes.
+    let key = b"HierarchyMode=2";
+    let index = manifest.windows(key.len()).position(|w| w == key).unwrap() + key.len() - 1;
+    for (mode, port, net, power) in [
+        (b'2', Hierarchical, Local, Power),
+        (b'1', Global, Local, Power),
+        (b'3', Global, Global, Power),
+        (b'4', Hierarchical, Local, Local),
+    ] {
+        manifest[index] = mode;
+        let design = read_project_with("MiniPC.PrjPcb", &manifest, |p| match p {
+            "Arria10.SchDoc" | "2XSFP_Arria10.SchDoc" => {
+                std::fs::read(root.join(p)).map_err(|e| e.to_string())
+            }
+            _ => Err("outside test subtree".to_owned()),
+        });
+        let schematic = design.schematic.unwrap();
+        assert_eq!(schematic.instances.len(), 2);
+        let labels = &schematic.sheets[1].labels;
+        for (name, kind) in [("SFP_PORT_A", port), ("SFPA_RX_P", net), ("GND", power)] {
+            assert!(
+                labels.iter().any(|l| l.text.text == name && l.kind == kind),
+                "{mode}: {name}"
+            );
+        }
+        let flags = labels.iter().filter(|l| {
+            l.kind == Directive
+                && l.parameters
+                    .get("DifferentialPair")
+                    .is_some_and(|v| v == "True")
+        });
+        assert_eq!(flags.count(), 18);
+    }
+}
+
+#[test]
+#[ignore = "requires the Altium Designer 23 Examples directory in ALTIUM_EXAMPLES"]
+fn spirit_level_saved_ieee_symbol_is_mirrored() {
+    let root = std::path::PathBuf::from(std::env::var_os("ALTIUM_EXAMPLES").unwrap());
+    let data = std::fs::read(root.join("SpiritLevel-SL1/SL_Config_2E.SchDoc")).unwrap();
+    let doc = read_schdoc("SL_Config_2E.SchDoc", &data).unwrap();
+    let schematic = doc.schematic.unwrap();
+    let mut graphics = schematic.sheets[0].symbols.iter().flat_map(|s| &s.graphics);
+    assert!(
+        graphics.any(|g| matches!(&g.shape, Shape::Polyline { points }
+            if points.get(1) == Some(&Point::new(mil(2920.0), mil(3710.0)))
+        ))
+    );
 }

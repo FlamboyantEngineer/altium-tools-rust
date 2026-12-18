@@ -245,10 +245,11 @@ fn apply_annotations(schematic: &mut Schematic, rows: &[Annotation]) {
     for inst in &schematic.instances {
         counts[inst.sheet] += 1;
     }
-    for inst in &schematic.instances {
+    for inst in &mut schematic.instances {
         let sheet = &mut schematic.sheets[inst.sheet];
         let file = file_part(&sheet.file_name);
         let path = inst.path.trim_end_matches('/');
+        let mut channels = HashSet::new();
         for sym in &mut sheet.symbols {
             let Some(uid) = sym.uid.as_deref().filter(|s| !s.is_empty()) else {
                 continue;
@@ -271,7 +272,19 @@ fn apply_annotations(schematic: &mut Schematic, rows: &[Annotation]) {
             if let Some(row) = row {
                 sym.instance_designators
                     .insert(inst.path.clone(), row.physical.clone());
+                if counts[inst.sheet] > 1 && !row.channel.is_empty() {
+                    channels.insert(row.channel.as_str());
+                }
             }
+        }
+        // Equal sheet-symbol names can denote different physical rooms (e.g.
+        // Red_LED1 through Red_LED6 in Bluetooth Sentinel). Keep the drawing
+        // unchanged and trust the instance name only when all rows agree.
+        if channels.len() == 1
+            && let Some(name) = channels.into_iter().next()
+            && name != inst.name
+        {
+            name.clone_into(&mut inst.name);
         }
     }
 }
