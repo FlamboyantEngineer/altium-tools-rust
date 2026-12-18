@@ -1361,3 +1361,42 @@ fn regions_on_mechanical_layers_above_16_with_a_role_keep_their_layer() {
         ]
     );
 }
+
+#[test]
+fn mechanical_layers_above_255_do_not_wrap_and_glue_points_are_adhesive() {
+    // A4-7: Mechanical 257 must not take over Mechanical 1's role and name; MECHKIND
+    // GluePointsTop is the model's adhesive layer.
+    let props = concat!(
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535",
+        "|V9_CACHE_LAYER0_LAYERID=16908545|V9_CACHE_LAYER0_MECHKIND=CourtyardTop",
+        "|V9_CACHE_LAYER0_NAME=Far",
+        "|V9_CACHE_LAYER1_LAYERID=16908289|V9_CACHE_LAYER1_NAME=First",
+        "|V9_CACHE_LAYER2_LAYERID=16908290|V9_CACHE_LAYER2_MECHKIND=GluePointsTop",
+        "|V9_CACHE_LAYER2_NAME=Glue|",
+    );
+    let tracks = [track(57, (0, 0), (10, 0)), track(58, (0, 0), (10, 0))].concat();
+    let design = read_doc(&[("Tracks6", &tracks)], props);
+    let board = design.board.unwrap();
+    let layers: Vec<_> = board.graphics.iter().map(|g| g.layer).collect();
+    assert_eq!(layers, [Layer::Mechanical(1), Layer::Adhesive(Side::Top)]);
+    let names: Vec<_> = board
+        .layers
+        .iter()
+        .filter(|l| !l.layer.is_copper())
+        .filter(|l| ["Far", "First", "Glue"].contains(&l.name.as_str()))
+        .map(|l| (l.layer, l.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (Layer::Mechanical(1), "First"),
+            (Layer::Adhesive(Side::Top), "Glue")
+        ]
+    );
+    assert!(
+        design.diagnostics.iter().any(|d| d.message
+            == "1 mechanical layer(s) numbered above 255 skipped: not supported"),
+        "{:?}",
+        design.diagnostics
+    );
+}

@@ -438,7 +438,7 @@ fn inset_shape(shape: &Shape, distance: Coord) -> Option<Shape> {
 /// The id linking a placed part to its schematic symbol: the last segment of `SOURCEUNIQUEID`
 /// (`\SHEET\SYMBOL` paths name the symbol last), else the part's own `UNIQUEID`.
 /// The number `k` of a `MECHANICALk` layer name, any case.
-fn mechanical_number(name: &str) -> Option<u8> {
+fn mechanical_number(name: &str) -> Option<u32> {
     let upper = name.to_ascii_uppercase();
     upper.strip_prefix("MECHANICAL")?.parse().ok()
 }
@@ -759,12 +759,19 @@ impl<'d> PcbReader<'d> {
             if (id >> 16) & 0xFF != 2 {
                 continue;
             }
-            let n = (id & 0xFFFF) as u8;
+            // The model numbers mechanical layers with a byte: a higher layer is left out
+            // rather than wrapped onto a low one (A4-7). Its primitives are counted as dropped.
+            let Ok(n) = u8::try_from(id & 0xFFFF) else {
+                self.skip_unsupported("mechanical layer(s) numbered above 255", 1);
+                continue;
+            };
             let layer = match p.str(k.key("MECHKIND")) {
                 "AssemblyTop" => Layer::Fabrication(Side::Top),
                 "AssemblyBottom" => Layer::Fabrication(Side::Bottom),
                 "CourtyardTop" => Layer::Courtyard(Side::Top),
                 "CourtyardBottom" => Layer::Courtyard(Side::Bottom),
+                "GluePointsTop" => Layer::Adhesive(Side::Top),
+                "GluePointsBottom" => Layer::Adhesive(Side::Bottom),
                 "BoardShape" | "BoardOutline" => Layer::BoardOutline,
                 _ => Layer::Mechanical(n),
             };
@@ -2009,14 +2016,12 @@ impl<'d> PcbReader<'d> {
         }
         // The legacy byte saturates at Mechanical 16; `V7_LAYER` names a higher mechanical
         // layer, which may map to a role (courtyard, assembly, board shape) (A4-1).
-        let placement = match props
+        let v7 = props
             .get("V7_LAYER")
-            .filter(|name| mechanical_number(name).is_some_and(|k| k > 16))
-            .and_then(|name| self.layer_by_name(name))
-        {
-            Some(layer) => Some(Placement::One(layer)),
-            None => self.place("region", head.layer, None),
-        };
+            .and_then(mechanical_number)
+            .filter(|k| (17..=0xFFFF).contains(k))
+            .map(|k| 0x0102_0000 + k);
+        let placement = self.place("region", head.layer, v7);
         let Some(placement) = placement else { return };
         if head.keepout() {
             let restrictions = props
