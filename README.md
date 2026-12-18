@@ -22,6 +22,12 @@ name is the numeric net suffix. The parent sheet symbol retains its drawn captio
 The reader uses PCB placement order only when the full component paths establish
 a complete, consistent set of indices for the repeated sheet.
 
+For a renamed harness, the project reader checks the child port, connector
+members and project `.Harness` declarations before replacing an unknown sheet
+entry type. It reports the replacement and keeps the saved spelling in
+`SourceHarnessType`. A conflicting definition or missing declaration file
+prevents the replacement.
+
 The reader resolves schematic expressions such as `=Title+', Schematic'` and
 PCB special strings such as `'.PartNumber'-'.Revision'` before drawing. Sheet
 parameters take precedence over project defaults. Unknown parameters stay visible.
