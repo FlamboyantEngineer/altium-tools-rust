@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ecad_model::schematic::{LabelKind, Schematic};
-use ecad_model::{Design, Diagnostic, SourceFormat, Variant};
+use ecad_model::geometry::Point;
+use ecad_model::schematic::{LabelKind, LabelShape, NetLabel, Schematic, Sheet};
+use ecad_model::{AlternatePart, Design, Diagnostic, SourceFormat, Variant};
 
 use crate::Error;
 
@@ -24,9 +25,6 @@ pub struct ProjectFile {
     pub channel_room_separator: Option<String>,
     /// Project parameters (`[ParameterN]` `Name` and `Value`), by name as written.
     pub parameters: BTreeMap<String, String>,
-    /// Variant entries that fit an alternate part, as (variant name, designator). The model's
-    /// [`Variant`] cannot express them; the project reader reports them.
-    pub alternate_parts: Vec<(String, String)>,
 }
 
 /// Altium's net identifier scope (`[Design] HierarchyMode`).
@@ -112,13 +110,14 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                 );
             }
         } else if upper.starts_with("PROJECTVARIANT") {
-            let mut v = Variant {
-                name: keys
-                    .get("DESCRIPTION")
-                    .cloned()
-                    .unwrap_or_else(|| name.clone()),
-                ..Variant::default()
-            };
+            // Altium names a variant by its description; the section name stands in when the
+            // description is empty.
+            let description = keys
+                .get("DESCRIPTION")
+                .map(|d| d.trim().to_owned())
+                .filter(|d| !d.is_empty());
+            let mut v = Variant::new(description.clone().unwrap_or_else(|| name.clone()));
+            v.description = description;
             // Parameter variations name their part in a separate `ParamDesignatorN` key in
             // the files Altium writes; an inline `Designator=` is accepted too.
             let mut params: BTreeMap<&str, (BTreeMap<String, String>, Option<String>)> =
@@ -129,11 +128,11 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                     if variation.designator.is_empty() {
                         continue;
                     }
+                    let part = v.part_mut(&variation.designator);
                     if variation.kind == 1 {
-                        v.not_fitted.insert(variation.designator);
-                    } else if variation.alternate {
-                        out.alternate_parts
-                            .push((v.name.clone(), variation.designator));
+                        part.dnp = Some(true);
+                    } else if let Some(alternate) = variation.alternate {
+                        part.alternate = Some(alternate);
                     }
                 } else if let Some(n) = numbered(k, "PARAMVARIATION") {
                     params.entry(n).or_default().0 = pipe_fields(val);
@@ -151,10 +150,7 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                 if let (Some(param), Some(value)) =
                     (fields.get("PARAMETERNAME"), fields.get("VARIANTVALUE"))
                 {
-                    v.overrides
-                        .entry(des)
-                        .or_default()
-                        .insert(param.clone(), value.clone());
+                    v.part_mut(&des).fields.insert(param.clone(), value.clone());
                 }
             }
             out.variants.push(v);
@@ -256,34 +252,67 @@ fn numbered<'k>(key: &'k str, prefix: &str) -> Option<&'k str> {
 /// One `VariationN` entry of a project variant.
 struct Variation {
     designator: String,
-    /// 1 = not fitted; 0 (and 2 in some files) = fitted, possibly as an alternate part.
+    /// Altium's `TVariationKind`: 0 fitted as drawn (parameters may vary), 1 not fitted,
+    /// 2 fitted as an alternate part.
     kind: i64,
-    /// Whether the entry swaps in an alternate part (any value from `AlternatePart` on).
-    alternate: bool,
+    /// The alternate part, when the entry names one (any non-empty value from `AlternatePart`
+    /// on) and is not "not fitted".
+    alternate: Option<AlternatePart>,
 }
 
-/// Parses `Designator=C2|UniqueId=..|Kind=0|AlternatePart=X|Comment=..`: every field from
-/// `AlternatePart` on describes the alternate part, not the placed one.
+/// Parses `Designator=C2|UniqueId=..|Kind=2|AlternatePart=X|AlternateComment=..`: every field
+/// from `AlternatePart` on describes the alternate part, not the placed one.
+///
+/// `AlternatePart` holds the alternate's library reference. The later fields name the
+/// alternate's properties, with or without an `Alternate` prefix (`AlternateComment`,
+/// `Footprint`): `LibReference` replaces the library reference, `Library`/`LibraryName`/
+/// `SourceLibraryName` give its library, `Footprint` its footprint, and every other field
+/// (such as `Comment`, `Description`) becomes a field of the alternate under its name without
+/// the prefix. Altium's API calls kind 2 the alternate-part kind; KiCad's importer also
+/// applies an alternate written on a kind-0 entry, and so does this reader.
 fn parse_variation(v: &str) -> Variation {
     let mut out = Variation {
         designator: String::new(),
         kind: 0,
-        alternate: false,
+        alternate: None,
     };
-    let mut in_alternate = false;
+    let mut alternate: Option<AlternatePart> = None;
     for (k, val) in v.split('|').filter_map(|f| f.split_once('=')) {
         let (k, val) = (k.trim(), val.trim());
         if k.eq_ignore_ascii_case("ALTERNATEPART") {
-            in_alternate = true;
-            out.alternate |= !val.is_empty();
-        } else if in_alternate {
-            out.alternate |= !val.is_empty();
+            alternate.get_or_insert_default().lib_id = val.to_owned();
+        } else if let Some(alt) = alternate.as_mut() {
+            if val.is_empty() {
+                continue;
+            }
+            let name = if k.len() > 9 && k[..9].eq_ignore_ascii_case("ALTERNATE") {
+                &k[9..]
+            } else {
+                k
+            };
+            match name.to_ascii_uppercase().as_str() {
+                "LIBREFERENCE" | "LIBREF" => alt.lib_id = val.to_owned(),
+                "LIBRARY" | "LIBRARYNAME" | "SOURCELIBRARYNAME" => {
+                    alt.library = Some(val.to_owned());
+                }
+                "FOOTPRINT" => alt.footprint = Some(val.to_owned()),
+                _ => {
+                    alt.fields.insert(name.to_owned(), val.to_owned());
+                }
+            }
         } else if k.eq_ignore_ascii_case("DESIGNATOR") {
             out.designator = val.to_owned();
         } else if k.eq_ignore_ascii_case("KIND") {
             out.kind = val.parse().unwrap_or(0);
         }
     }
+    out.alternate = alternate.filter(|a| {
+        out.kind != 1
+            && (!a.lib_id.is_empty()
+                || a.library.is_some()
+                || a.footprint.is_some()
+                || !a.fields.is_empty())
+    });
     out
 }
 
@@ -355,32 +384,6 @@ pub fn read_project_with(
     let project = parse_prjpcb_bytes(bytes);
     let mut design = Design::new(SourceFormat::Altium, name);
     design.variants = project.variants.clone();
-    if !project.alternate_parts.is_empty() {
-        let list: Vec<String> = project
-            .alternate_parts
-            .iter()
-            .take(10)
-            .map(|(variant, des)| format!("{des} ({variant})"))
-            .collect();
-        design.diagnostics.push(Diagnostic::warning(
-            "altium.project.variant-alternate-part",
-            format!(
-                "{} variant entr{} fit an alternate part, which is not read: {}{}",
-                project.alternate_parts.len(),
-                if project.alternate_parts.len() == 1 {
-                    "y"
-                } else {
-                    "ies"
-                },
-                list.join(", "),
-                if project.alternate_parts.len() > 10 {
-                    ", …"
-                } else {
-                    ""
-                }
-            ),
-        ));
-    }
     let mut sheets = Vec::new();
     let mut ports: Vec<Vec<usize>> = Vec::new();
     for doc in &project.documents {
@@ -466,6 +469,9 @@ pub fn read_project_with(
             let file_name = sheet.file_name.clone();
             crate::sch::canonical_title_block(&mut sheet.title_block, &file_name);
         }
+        for sheet in &mut sheets {
+            expand_repeated_sheet_symbols(sheet);
+        }
         let mut schematic = Schematic {
             sheets,
             instances: Vec::new(),
@@ -490,6 +496,98 @@ pub fn read_project_with(
         design.schematic = Some(schematic);
     }
     design
+}
+
+/// `Repeat(Name, First, Last)` in `text` (ASCII case-insensitive, spaces allowed):
+/// the channel identifier and the index range.
+fn parse_repeat(text: &str) -> Option<(String, i64, i64)> {
+    let t = text.trim();
+    let head = t.get(..7)?;
+    if !head.eq_ignore_ascii_case("repeat(") || !t.ends_with(')') {
+        return None;
+    }
+    let args: Vec<&str> = t[7..t.len() - 1].split(',').map(str::trim).collect();
+    match args.as_slice() {
+        [name, first, last] => {
+            let (first, last) = (first.parse().ok()?, last.parse().ok()?);
+            (!name.is_empty() && 0 <= first && first <= last && last - first < 1024)
+                .then(|| ((*name).to_owned(), first, last))
+        }
+        _ => None,
+    }
+}
+
+/// The port name inside a `Repeat(Port)` sheet entry name.
+fn repeat_entry(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let head = t.get(..7)?;
+    (head.eq_ignore_ascii_case("repeat(") && t.ends_with(')') && !t.contains(','))
+        .then(|| t[7..t.len() - 1].trim())
+        .filter(|port| !port.is_empty())
+}
+
+/// Expands every sheet symbol named `Repeat(Name, First, Last)` into one sheet symbol per
+/// channel index `i`, named `Name<i>` (Altium's multi-channel design: the channel designator
+/// is the identifier followed by the index), so each channel becomes its own sheet instance.
+///
+/// Sheet entries named `Repeat(Port)` connect the parent's net `Port<i>` to the child port
+/// `Port` of channel `i`: the model joins a sheet entry by position, so each channel's entry is
+/// moved `k + 1` nanometres into the symbol body (off any wire or bus end) and a hidden local
+/// net label `Port<i>` is placed there. Other entries stay where they are and are shared by all
+/// channels. The first channel keeps the drawing; the copies draw nothing new (their texts are
+/// hidden and their shapes coincide with the first).
+fn expand_repeated_sheet_symbols(sheet: &mut Sheet) {
+    let mut expanded = Vec::with_capacity(sheet.sheet_symbols.len());
+    let mut hidden_labels = Vec::new();
+    for symbol in std::mem::take(&mut sheet.sheet_symbols) {
+        let Some((name, first, last)) = parse_repeat(&symbol.name) else {
+            expanded.push(symbol);
+            continue;
+        };
+        for (k, index) in (first..=last).enumerate() {
+            let mut channel = symbol.clone();
+            channel.name = format!("{name}{index}");
+            channel.uid = Some(format!(
+                "{}{index}",
+                symbol.uid.as_deref().unwrap_or(&symbol.name)
+            ));
+            let copy = k > 0;
+            for text in [&mut channel.name_text, &mut channel.file_text]
+                .into_iter()
+                .flatten()
+            {
+                text.visible &= !copy;
+            }
+            for pin in &mut channel.pins {
+                pin.text.visible &= !copy;
+                let Some(port) = repeat_entry(&pin.text.text).map(str::to_owned) else {
+                    continue;
+                };
+                let (sin, cos) = pin.text.rotation.to_radians().sin_cos();
+                let step = (k + 1) as f64;
+                let at = Point::from_f64(
+                    pin.text.position.x as f64 + cos * step,
+                    pin.text.position.y as f64 + sin * step,
+                );
+                pin.text.position = at;
+                pin.text.text.clone_from(&port);
+                let mut text = pin.text.clone();
+                text.text = format!("{port}{index}");
+                text.visible = false;
+                hidden_labels.push(NetLabel {
+                    kind: LabelKind::Local,
+                    shape: LabelShape::None,
+                    text,
+                    graphics: Vec::new(),
+                    length: None,
+                    parameters: BTreeMap::new(),
+                });
+            }
+            expanded.push(channel);
+        }
+    }
+    sheet.sheet_symbols = expanded;
+    sheet.labels.extend(hidden_labels);
 }
 
 /// Gives ports, net labels and power ports the reach the project's net identifier scope gives
@@ -523,15 +621,38 @@ fn apply_net_scope(schematic: &mut Schematic, ports: &[Vec<usize>], scope: NetSc
                 }
             }
         }
-        for label in &mut sheet.labels {
-            match (scope, label.kind) {
-                (NetScope::Global, LabelKind::Local) => label.kind = LabelKind::Global,
-                (NetScope::StrictHierarchical, LabelKind::Power) => label.kind = LabelKind::Local,
-                _ => {}
+        if scope == NetScope::StrictHierarchical {
+            for label in &mut sheet.labels {
+                if label.kind == LabelKind::Power {
+                    label.kind = LabelKind::Local;
+                }
             }
         }
     }
+    if scope == NetScope::Global {
+        promote_net_labels(schematic);
+    }
     scope
+}
+
+/// Under the global scope, net labels join across sheets: every named net label becomes a
+/// global label, so the net carries the label's own name as Altium names it (and its PCB).
+/// Blank names and harness bus groups (`{…}`) stay local.
+///
+/// KiCad's importer (`ApplyNetIdentifierScope`) promotes only names used on more than one
+/// sheet instance or equal to a power port's name. A name on one sheet instance joins the same
+/// items either way; only its generated name differs: a sheet-local `/NAME` in place of the
+/// `NAME` the Altium board uses (50 nets of `eDP_adapter_dvt1` in the end-to-end probe), so
+/// every name is promoted here.
+fn promote_net_labels(schematic: &mut Schematic) {
+    for sheet in &mut schematic.sheets {
+        for label in &mut sheet.labels {
+            let name = label.text.text.as_str();
+            if label.kind == LabelKind::Local && !name.trim().is_empty() && !name.starts_with('{') {
+                label.kind = LabelKind::Global;
+            }
+        }
+    }
 }
 
 /// Names the components of every sheet placed more than once per channel, in
@@ -679,7 +800,8 @@ mod tests {
         let p = parse_prjpcb(
             "[ProjectVariant1]\nDescription=Pilot\nVariationCount=3\n\
              Variation1=Designator=C1|Kind=1\n\
-             Variation2=Designator=C2|Kind=2|AlternatePart=X|AlternateComment=22uF\n\
+             Variation2=Designator=C2|Kind=2|AlternatePart=X|AlternateComment=22uF\
+             |AlternateFootprint=CAP0805|AlternateLibrary=Caps.SchLib|Description=Bulk\n\
              Variation3=Designator=R1|UniqueId=\\A\\|Kind=1|AlternatePart=\n\
              ParamVariationCount=2\n\
              ParamVariation1=ParameterName=Manufacturer Part Number|VariantValue=PN-ALT\n\
@@ -689,14 +811,26 @@ mod tests {
         );
         let v = &p.variants[0];
         assert_eq!(v.name, "Pilot");
+        assert_eq!(v.not_fitted().collect::<Vec<_>>(), ["C1", "R1"]);
+        assert_eq!(v.parts["C2"].fields["Manufacturer Part Number"], "PN-ALT");
+        assert_eq!(v.parts["R5"].fields["Comment"], "1k");
+        assert_eq!(v.parts.values().filter(|p| !p.fields.is_empty()).count(), 2);
+        assert_eq!(v.description.as_deref(), Some("Pilot"));
         assert_eq!(
-            v.not_fitted.iter().map(String::as_str).collect::<Vec<_>>(),
-            ["C1", "R1"]
+            v.parts["C2"].alternate,
+            Some(ecad_model::AlternatePart {
+                lib_id: "X".to_owned(),
+                library: Some("Caps.SchLib".to_owned()),
+                footprint: Some("CAP0805".to_owned()),
+                fields: [("Comment", "22uF"), ("Description", "Bulk")]
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .into(),
+            })
         );
-        assert_eq!(v.overrides["C2"]["Manufacturer Part Number"], "PN-ALT");
-        assert_eq!(v.overrides["R5"]["Comment"], "1k");
-        assert_eq!(v.overrides.len(), 2);
-        assert_eq!(p.alternate_parts, [("Pilot".to_owned(), "C2".to_owned())]);
+        // A not-fitted entry with an empty alternate swaps in nothing.
+        assert_eq!(v.parts["R1"].alternate, None);
+        assert_eq!(v.parts["C1"].dnp, Some(true));
+        assert_eq!(v.parts["C2"].dnp, None);
         assert_eq!(p.parameters.len(), 1);
         assert_eq!(p.parameters["PRJ_DrawnBy"], "Ada");
     }
@@ -710,8 +844,8 @@ mod tests {
         );
         assert_eq!(p.documents, ["Top.SchDoc", "Board.PcbDoc"]);
         assert_eq!(p.variants[0].name, "Lite");
-        assert!(p.variants[0].not_fitted.contains("R7"));
-        assert_eq!(p.variants[0].overrides["C1"]["Comment"], "22u");
+        assert!(p.variants[0].not_fitted().any(|d| d == "R7"));
+        assert_eq!(p.variants[0].parts["C1"].fields["Comment"], "22u");
     }
 
     #[test]
@@ -720,6 +854,6 @@ mod tests {
         let p = parse_prjpcb(&text);
         assert_eq!(p.documents.len(), 7);
         assert_eq!(p.variants.len(), 1);
-        assert!(p.variants[0].not_fitted.contains("CN3"));
+        assert!(p.variants[0].not_fitted().any(|d| d == "CN3"));
     }
 }
