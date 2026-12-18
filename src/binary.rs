@@ -128,7 +128,8 @@ mod tests {
         let mut c = Cursor::new(&bytes);
         c.skip(5);
         assert_eq!(c.bytes(usize::MAX - 2), [6]);
-        assert!(c.bytes(4).is_empty());
+        let rest = c.bytes(4);
+        assert!(rest.is_empty(), "{rest:?}");
         c.skip(usize::MAX);
         assert_eq!(c.remaining(), 0);
     }
