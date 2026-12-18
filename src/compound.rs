@@ -91,23 +91,25 @@ impl<'a> Compound<'a> {
         // sectors, each ending with the id of the next.
         // A file cannot hold more FAT sectors than sectors; the count comes from the file and must
         // not size an allocation unchecked.
-        let fat_sectors = (u32_at(data, 0x2C) as usize).min(data.len() / sector_size);
+        let fat_sectors = u32_at(data, 0x2C) as usize;
+        if fat_sectors > data.len() / sector_size {
+            return Err(invalid("compound file FAT larger than file"));
+        }
         let mut fat_ids: Vec<u32> = (0..109).map(|i| u32_at(data, 0x4C + 4 * i)).collect();
         let mut difat = u32_at(data, 0x44);
         let per_difat = sector_size / 4 - 1;
-        let mut guard = 0;
-        while difat <= MAX_SECTOR && fat_ids.len() < fat_sectors + 109 {
-            let s = c.sector(difat)?;
-            fat_ids.extend((0..per_difat).map(|i| u32_at(s, 4 * i)));
-            difat = u32_at(s, 4 * per_difat);
-            guard += 1;
-            if guard > data.len() / sector_size {
+        let mut seen = std::collections::HashSet::new();
+        while fat_ids.len() < fat_sectors {
+            if !seen.insert(difat) {
                 return Err(invalid("compound file DIFAT chain loops"));
             }
+            let s = c.table_sector(difat)?;
+            fat_ids.extend((0..per_difat).map(|i| u32_at(s, 4 * i)));
+            difat = u32_at(s, 4 * per_difat);
         }
         let mut fat = Vec::with_capacity(fat_sectors * sector_size / 4);
         for &id in fat_ids.iter().take(fat_sectors) {
-            let s = c.sector(id)?;
+            let s = c.table_sector(id)?;
             fat.extend(s.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)));
         }
         c.fat = fat;
@@ -171,10 +173,22 @@ impl<'a> Compound<'a> {
         Ok(&self.data[start..start.saturating_add(self.sector_size).min(self.data.len())])
     }
 
+    /// Allocation tables use fixed offsets. A short sector would shift FAT entries or leave
+    /// the final DIFAT link outside the slice.
+    fn table_sector(&self, id: u32) -> io::Result<&'a [u8]> {
+        let sector = self.sector(id)?;
+        if sector.len() != self.sector_size {
+            return Err(invalid("truncated compound file allocation table"));
+        }
+        Ok(sector)
+    }
+
     /// Reads a chain of regular sectors, up to `size` bytes when given.
     fn chain(&self, mut id: u32, size: Option<u64>) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
-        let limit = size.map_or(usize::MAX, |s| s as usize);
+        let limit = size
+            .and_then(|s| usize::try_from(s).ok())
+            .unwrap_or(usize::MAX);
         let mut steps = 0;
         while id != END && id <= MAX_SECTOR && out.len() < limit {
             out.extend_from_slice(self.sector(id)?);
@@ -199,10 +213,12 @@ impl<'a> Compound<'a> {
         let mut out = Vec::with_capacity(size.min(self.mini_stream.len()));
         let mut steps = 0;
         while id != END && id <= MAX_SECTOR && out.len() < size {
-            let start = id as usize * 64;
+            // Index whole mini sectors so a large id cannot wrap a byte offset on wasm32.
             let piece = self
                 .mini_stream
-                .get(start..start + 64)
+                .as_chunks::<64>()
+                .0
+                .get(id as usize)
                 .ok_or_else(|| invalid("compound file mini sector out of range"))?;
             out.extend_from_slice(piece);
             id = *self
@@ -320,6 +336,22 @@ mod tests {
         assert!(Compound::open(&[0u8; 1024]).is_err());
     }
 
+    #[test]
+    fn truncated_allocation_tables_are_rejected() {
+        // 109 FAT ids fit in the header. A 110th needs a DIFAT sector, truncated here
+        // before its trailing link. Regular FAT sectors must also be complete.
+        for (shift, count, at) in [(9u16, 110u32, 0x44), (12, 1, 0x4C)] {
+            let mut bytes = vec![0; ((count as usize) << shift) + 7];
+            bytes[..8].copy_from_slice(&SIGNATURE);
+            bytes[0x1E..0x20].copy_from_slice(&shift.to_le_bytes());
+            bytes[0x2C..0x30].copy_from_slice(&count.to_le_bytes());
+            bytes[at..at + 4].copy_from_slice(&(count - 1).to_le_bytes());
+            let err = Compound::open(&bytes).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("truncated"), "{err}");
+        }
+    }
+
     /// Header fields that size allocations come from the file; corrupt values must give an error
     /// or a parse, never an allocation failure (which aborts the process).
     #[test]
@@ -364,6 +396,8 @@ mod tests {
         assert!(c.mini_chain(0, u64::MAX).is_err());
         // Ids past the end, including ones that overflow a 32-bit `usize`, are refused.
         assert!(c.sector(MAX_SECTOR).is_err());
+        assert!(c.mini_chain(MAX_SECTOR, 64).is_err());
+        assert!(c.mini_chain(0x0400_0000, 64).is_err());
         assert!(c.sector(4).is_err());
         assert_eq!(c.sector(2).unwrap().len(), 512);
     }
