@@ -1169,3 +1169,32 @@ fn board_diagnostic_codes_follow_the_shared_grammar() {
         );
     }
 }
+
+#[test]
+fn truetype_cap_heights_use_the_model_font_families() {
+    // DR-5: the cap height stored for a TrueType text must be the one the drawing divides by
+    // (`FontFamily::cap_ratio`), so the em it rebuilds is Altium's 0.895 of the cell.
+    use ecad_model::geometry::FontFamily;
+    let with_font = |name: &str| {
+        let mut rec = text(
+            &TextRec {
+                truetype: true,
+                ..TextRec::default()
+            },
+            "x",
+        );
+        // Record id, block length, then the font name (UTF-16, 32 units) at offset 46.
+        let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        rec[5 + 46..5 + 46 + units.len()].copy_from_slice(&units);
+        rec
+    };
+    let names = ["Courier New", "Georgia", "Arial", "Times New Roman"];
+    let texts: Vec<u8> = names.iter().flat_map(|n| with_font(n)).collect();
+    let board = read_board(&[("Texts6", &texts)]);
+    let got: Vec<_> = board.texts.iter().map(|t| t.text.style.height).collect();
+    let want: Vec<_> = names
+        .iter()
+        .map(|n| (60.0 * MIL as f64 * 0.895 * FontFamily::from_name(n).cap_ratio()).round() as i64)
+        .collect();
+    assert_eq!(got, want);
+}

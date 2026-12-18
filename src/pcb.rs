@@ -14,8 +14,8 @@ use ecad_model::board::{
     ViaMask, Zone,
 };
 use ecad_model::geometry::{
-    Contour, Coord, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke, Text,
-    TextMetrics, TextStyle, VAlign, normalize_degrees,
+    Contour, Coord, FontFamily, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke,
+    Text, TextMetrics, TextStyle, VAlign, normalize_degrees,
 };
 use ecad_model::layer::{
     DEFAULT_BOARD_THICKNESS, Layer, LayerInfo, LayerSpan, Side, StackEntry, StackMaterial,
@@ -1682,15 +1682,8 @@ impl<'d> PcbReader<'d> {
         // A TrueType text's height is its whole cell (ascent plus descent); the model keeps
         // the cap height. Altium sets the em at about 0.895 of the cell.
         let height = if font_kind == 1 {
-            let f = font_name.to_ascii_lowercase();
-            let cap = if f.contains("times")
-                || f.contains("roman")
-                || f.contains("serif") && !f.contains("sans")
-            {
-                0.662
-            } else {
-                0.716
-            };
+            // The same family table the drawing divides by, so the em it rebuilds is Altium's.
+            let cap = FontFamily::from_name(&font_name).cap_ratio();
             (height as f64 * 0.895 * cap).round() as Coord
         } else {
             height
