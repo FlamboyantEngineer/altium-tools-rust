@@ -1011,15 +1011,14 @@ impl<'d> PcbReader<'d> {
     /// What a keep-out primitive restricts, from Altium's restriction bits (KiCad's importer:
     /// 0x01 vias, 0x02 tracks, 0x04 copper pours, 0x08 SMD pads, 0x10 through pads; records
     /// too short to hold them restrict everything, 0x1F). Pads are kept out only when both pad
-    /// bits are set; Altium keep-outs never restrict footprint placement. On an internal plane
-    /// every primitive also cuts the plane copper. A keep-out with no restriction restricts
-    /// nothing on a signal layer: it is skipped and counted, except on the Keep-Out layer, where
-    /// it restricts everything.
+    /// bits are set; Altium keep-outs never restrict footprint placement. A keep-out on an
+    /// internal (negative) plane is read like any other: it restricts what its bits say and is
+    /// never removed plane copper, in the 2D and 3D views alike (non-keep-out artwork on the plane
+    /// is what voids it). A keep-out with no restriction restricts nothing on a
+    /// copper layer: it is skipped and counted, except on the Keep-Out layer, where it restricts
+    /// everything.
     fn keepout_rule(&mut self, head: &Head, restrictions: Option<u8>) -> Option<KeepOut> {
         let mut bits = restrictions.unwrap_or(0x1F);
-        if (legacy::PLANE1..=legacy::PLANE16).contains(&head.layer) {
-            bits |= 0x04;
-        }
         if bits.trailing_zeros() >= 5 {
             if head.layer != legacy::KEEP_OUT {
                 self.empty_keepouts += 1;
