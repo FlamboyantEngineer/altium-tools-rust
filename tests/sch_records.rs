@@ -1075,3 +1075,52 @@ fn binary_storage_records_of_a_text_document_hold_its_images() {
         d.diagnostics
     );
 }
+
+#[test]
+fn a_port_wired_at_both_ends_connects_both() {
+    // AL1: Altium connects both ends of a port. The visible label sits at the low end; a
+    // hidden copy at the high end joins the second wire to the same net.
+    let wire = |a: (i32, i32), b: (i32, i32)| {
+        format!(
+            "|RECORD=27|LOCATIONCOUNT=2|X1={}|Y1={}|X2={}|Y2={}",
+            a.0, a.1, b.0, b.1
+        )
+    };
+    let port = "|RECORD=18|NAME=SIG|LOCATION.X=100|LOCATION.Y=100|WIDTH=100|STYLE=3|IOTYPE=3";
+    let both = [
+        PAPER.to_owned(),
+        wire((50, 100), (100, 100)),
+        wire((200, 100), (250, 100)),
+        port.to_owned(),
+    ];
+    let s = sheet(&both.iter().map(String::as_str).collect::<Vec<_>>());
+    let got: Vec<_> = s
+        .labels
+        .iter()
+        .map(|l| {
+            (
+                l.text.text.as_str(),
+                l.kind,
+                l.text.position,
+                l.text.visible,
+                l.graphics.is_empty(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("SIG", LabelKind::Global, at(100.0, 100.0), true, false),
+            ("SIG", LabelKind::Global, at(200.0, 100.0), false, true),
+        ]
+    );
+    // One wired end: one label, at that end.
+    let one = [
+        PAPER.to_owned(),
+        wire((200, 100), (250, 100)),
+        port.to_owned(),
+    ];
+    let s = sheet(&one.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(s.labels.len(), 1);
+    assert_eq!(s.labels[0].text.position, at(200.0, 100.0));
+}
