@@ -630,53 +630,25 @@ fn apply_net_scope(schematic: &mut Schematic, ports: &[Vec<usize>], scope: NetSc
         }
     }
     if scope == NetScope::Global {
-        promote_shared_net_labels(schematic);
+        promote_net_labels(schematic);
     }
     scope
 }
 
-/// Under the global scope, net labels join across sheets. Like KiCad's importer, only the
-/// names that can join something are promoted to global labels: names used on more than one
-/// sheet instance (a sheet placed twice counts twice) and names equal to a power port's.
-/// Blank names and harness bus groups (`{…}`) stay local. Connectivity is the same either
-/// way; the difference is the net names a consumer generates for sheet-local nets.
-fn promote_shared_net_labels(schematic: &mut Schematic) {
-    let mut sheet_count: BTreeMap<String, usize> = BTreeMap::new();
-    let mut power = std::collections::BTreeSet::new();
-    let mut uses = vec![0usize; schematic.sheets.len()];
-    for inst in &schematic.instances {
-        if let Some(u) = uses.get_mut(inst.sheet) {
-            *u += 1;
-        }
-    }
-    for (i, sheet) in schematic.sheets.iter().enumerate() {
-        let names: std::collections::BTreeSet<&str> = sheet
-            .labels
-            .iter()
-            .filter(|l| l.kind == LabelKind::Local)
-            .map(|l| l.text.text.as_str())
-            .collect();
-        // A sheet no instance reaches is still one sheet.
-        let n = uses[i].max(1);
-        for name in names {
-            *sheet_count.entry(name.to_owned()).or_default() += n;
-        }
-        power.extend(
-            sheet
-                .labels
-                .iter()
-                .filter(|l| l.kind == LabelKind::Power)
-                .map(|l| l.text.text.clone()),
-        );
-    }
+/// Under the global scope, net labels join across sheets: every named net label becomes a
+/// global label, so the net carries the label's own name as Altium names it (and its PCB).
+/// Blank names and harness bus groups (`{…}`) stay local.
+///
+/// KiCad's importer (`ApplyNetIdentifierScope`) promotes only names used on more than one
+/// sheet instance or equal to a power port's name. A name on one sheet instance joins the same
+/// items either way; only its generated name differs: a sheet-local `/NAME` in place of the
+/// `NAME` the Altium board uses (50 nets of `eDP_adapter_dvt1` in the end-to-end probe), so
+/// every name is promoted here.
+fn promote_net_labels(schematic: &mut Schematic) {
     for sheet in &mut schematic.sheets {
         for label in &mut sheet.labels {
             let name = label.text.text.as_str();
-            if label.kind == LabelKind::Local
-                && !name.trim().is_empty()
-                && !name.starts_with('{')
-                && (sheet_count.get(name).copied().unwrap_or(0) > 1 || power.contains(name))
-            {
+            if label.kind == LabelKind::Local && !name.trim().is_empty() && !name.starts_with('{') {
                 label.kind = LabelKind::Global;
             }
         }
