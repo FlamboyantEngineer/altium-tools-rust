@@ -14,6 +14,15 @@ impl Props {
     /// Parses a record such as `|RECORD=1|X=10|`. Values marked with a `%UTF8%` key prefix
     /// replace their Windows-1252 twin.
     pub fn parse(bytes: &[u8]) -> Self {
+        Self::parse_with(bytes, windows_1252)
+    }
+
+    /// A text schematic with a UTF-8 byte order mark uses UTF-8 even for untagged values.
+    pub(crate) fn parse_utf8(bytes: &[u8]) -> Self {
+        Self::parse_with(bytes, |value| String::from_utf8_lossy(value).into_owned())
+    }
+
+    fn parse_with(bytes: &[u8], decode: fn(&[u8]) -> String) -> Self {
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         let bytes = &bytes[..end];
         let mut map = HashMap::new();
@@ -27,7 +36,7 @@ impl Props {
             if key.len() >= 6 && key[..6].eq_ignore_ascii_case(b"%UTF8%") {
                 utf8.push((upper_latin1(&key[6..]), raw));
             } else {
-                map.insert(upper_latin1(key), windows_1252(raw));
+                map.insert(upper_latin1(key), decode(raw));
             }
         }
         for (k, v) in utf8 {
@@ -74,12 +83,15 @@ impl Props {
         })
     }
 
-    /// An integer, accepting Delphi float spellings.
+    /// An integer, accepting finite Delphi float spellings.
     pub fn int(&self, key: &str) -> Option<i64> {
         let v = self.get(key)?.trim();
-        v.parse()
-            .ok()
-            .or_else(|| v.parse::<f64>().ok().map(|f| f.round() as i64))
+        v.parse().ok().or_else(|| {
+            v.parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .map(|f| f.round() as i64)
+        })
     }
 
     /// A float, accepting Delphi's ` 3.15000000000000E+0002` spelling. `NaN` and infinities
@@ -221,6 +233,15 @@ mod tests {
         assert_eq!(p.float("ROT"), Some(315.0));
         assert!(p.bool("ON"));
         assert_eq!(p.color("COLOR"), Some(Color::rgb(128, 0, 0)));
+    }
+
+    #[test]
+    fn integer_fields_ignore_non_finite_values() {
+        let p = Props::parse(b"|A=NaN|B=-inf|C=1e399|D=1.5E+0001|");
+        for key in ["A", "B", "C"] {
+            assert_eq!(p.int(key), None);
+        }
+        assert_eq!(p.int("D"), Some(15));
     }
 
     #[test]

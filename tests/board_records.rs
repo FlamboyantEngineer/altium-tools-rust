@@ -125,8 +125,26 @@ fn region_hole_count_is_read_at_offset_14() {
     assert_eq!(board.zones.len(), 1);
     let fill = &board.zones[0].fill[0];
     assert_eq!(fill.holes.len(), 300);
+    assert_eq!(board.zones[0].holes, fill.holes);
     assert!(fill.holes.iter().all(|h| h.segments.len() >= 3));
     assert_eq!(fill.outline.bbox().width(), 200 * MIL);
+}
+
+#[test]
+fn keepout_region_excludes_its_holes_from_the_restricted_area() {
+    let mut region = plain_region(
+        74,
+        "|KIND=0|",
+        &square(0.0, 0.0, 50.0),
+        &[square(10.0, 10.0, 20.0)],
+    );
+    region[5 + 2] = 2;
+    let board = read_board(&[("Regions6", &region)]);
+    let zone = &board.zones[0];
+    assert_eq!(zone.layer, Layer::KeepOut);
+    assert!(zone.keepout.is_some() && zone.fill.is_empty());
+    assert_eq!(zone.holes.len(), 1);
+    assert_eq!(zone.holes[0].bbox().width(), 20 * MIL);
 }
 
 #[test]
@@ -657,6 +675,30 @@ fn via_mask_openings_follow_manual_expansions_from_the_hole_edge() {
             [None, Some(22)],
             [None, None],
         ]
+    );
+}
+
+#[test]
+fn blind_and_buried_vias_open_only_the_mask_they_reach() {
+    let mut vias = Vec::new();
+    for (from, to, short) in [(1, 2, false), (2, 3, false), (32, 3, true)] {
+        let mut v = via(0, 2, true, true, None);
+        v[5 + 29] = from;
+        v[5 + 30] = to;
+        if short {
+            v = extend_record(&v, 31, 0, &[]);
+        }
+        vias.extend(v);
+    }
+    let board = read_doc(
+        &[("Vias6", &vias)],
+        "|LAYER1NEXT=2|LAYER2NEXT=3|LAYER3NEXT=32|",
+    )
+    .board
+    .unwrap();
+    assert_eq!(
+        mask(&board),
+        [[Some(14), None], [None, None], [None, Some(20)]]
     );
 }
 
@@ -1575,4 +1617,64 @@ fn diff_pairs_xsignals_length_rules_and_permittivity() {
     assert_eq!(r[1].tolerance, Some(10 * MIL));
     assert!(!r[2].enabled);
     assert_eq!(r[2].xsignals, vec!["X1".to_owned()]);
+}
+
+#[test]
+fn rule_resolution_preserves_scopes_and_matches_every_pad_of_a_pin() {
+    let mut nets = Vec::new();
+    block(&mut nets, b"|NAME=A|");
+    block(&mut nets, b"|NAME=B|");
+    let mut components = Vec::new();
+    block(&mut components, b"|SOURCEDESIGNATOR=U1|");
+    let mut pads = Vec::new();
+    for (number, net) in [(b'1', u16::MAX), (b'1', 0), (b'2', 1)] {
+        let mut main = [0u8; 110];
+        main[0] = 1;
+        main[3..5].copy_from_slice(&net.to_le_bytes());
+        main[21..25].copy_from_slice(&200_000_i32.to_le_bytes());
+        main[25..29].copy_from_slice(&200_000_i32.to_le_bytes());
+        pads.push(2);
+        for bytes in [&[1, number][..], &[], &[], &[], &main, &[]] {
+            block(&mut pads, bytes);
+        }
+    }
+    let scope = " InXSignal ( 'Path' ) ";
+    let rules = [
+        rule(&format!(
+            "|RULEKIND=LENGTH|SCOPE1EXPRESSION={scope}|ENABLED=T|"
+        )),
+        rule("|RULEKIND=Length|SCOPE1EXPRESSION=InxSignal('Path') Or InxSignal('Other')|"),
+        rule("|RULEKIND=Length|SCOPE1EXPRESSION=inxsignalclass('All xSignals')|"),
+        rule("|RULEKIND=Length|SCOPE1EXPRESSION=INNET(\"B\")|ENABLED=1|"),
+        rule("|RULEKIND=Length|SCOPE1EXPRESSION=InxSignal('Unknown')|"),
+        rule(
+            "|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=IsVia|ENABLED=T|SOLDERMASKFROMHOLE=1|",
+        ),
+    ]
+    .concat();
+    let board = read_doc(
+        &[
+            ("Nets6", &nets),
+            ("Components6", &components),
+            ("Pads6", &pads),
+            ("Rules6", &rules),
+            ("Vias6", &via(0, 2, false, false, None)),
+        ],
+        "|PINPAIRCOUNT=1|PINPAIRNAME0=Path|PINPAIRPINS0=U1-1,U1-2|",
+    )
+    .board
+    .unwrap();
+    let r = &board.length_rules;
+    assert_eq!(r.len(), 5);
+    assert!(r[0].enabled && r[3].enabled);
+    assert_eq!(r[0].scope, scope);
+    for i in [0, 2] {
+        assert_eq!(r[i].xsignals, ["Path"]);
+        assert_eq!(r[i].nets, [0, 1]);
+    }
+    for i in [1, 4] {
+        assert!(r[i].xsignals.is_empty() && r[i].nets.is_empty());
+    }
+    assert_eq!(r[3].nets, [1]);
+    assert_eq!(mask(&board), [[Some(14), Some(14)]]);
 }
