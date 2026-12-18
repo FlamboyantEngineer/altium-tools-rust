@@ -1,5 +1,7 @@
 //! Flag, trunk connector and label geometry in sheet coordinates.
 
+use ecad_model::schematic::{HarnessConnector, HarnessEntry};
+
 use super::{
     Color, Contour, Coord, Dash, Fill, HAlign, LabelShape, Point, Polygon, Props, SchGraphic,
     Shape, Sheet, SheetReader, Size, Stroke, Text, VAlign, len, mil, pt, rec, units,
@@ -113,12 +115,10 @@ fn flag(
             p.color("AREACOLOR").unwrap_or(YELLOW),
         )
     };
-    poly(
-        &outline,
-        ink,
-        fill,
-        if entry { mil(5.0) } else { mil(10.0) },
-    )
+    // Signal ports and sheet entries have the same thin border. Keep the
+    // heavier outline on harness ports.
+    let stroke = mil(if harness && !entry { 10.0 } else { 5.0 });
+    poly(&outline, ink, fill, stroke)
 }
 
 pub(super) fn entry_flag(text: &Text, p: &Props, shape: LabelShape) -> SchGraphic {
@@ -191,8 +191,23 @@ impl SheetReader<'_, '_> {
             },
             fill: Fill::None,
         });
+        let mut connector = HarnessConnector {
+            position: xy(0, contact),
+            harness_type: String::new(),
+            entries: Vec::new(),
+        };
         for &i in &self.children[index] {
             let child = &self.records[i];
+            // Visibility changes the drawing only. Some saved libraries hide
+            // every harness type, including those used across sheet boundaries.
+            match self.kind(i) {
+                rec::HARNESS_TYPE => connector.harness_type = child.str("TEXT").to_owned(),
+                rec::HARNESS_ENTRY => connector.entries.push(HarnessEntry {
+                    position: entry_anchor(origin, size, child).0,
+                    name: child.str("NAME").to_owned(),
+                }),
+                _ => {}
+            }
             if child.bool("ISHIDDEN") {
                 continue;
             }
@@ -229,6 +244,7 @@ impl SheetReader<'_, '_> {
                 _ => {}
             }
         }
+        sheet.harness_connectors.push(connector);
     }
 }
 

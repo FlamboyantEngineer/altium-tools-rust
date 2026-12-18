@@ -1694,3 +1694,52 @@ fn rule_resolution_preserves_scopes_and_matches_every_pad_of_a_pin() {
     assert_eq!(r[3].nets, [1]);
     assert_eq!(mask(&board), [[Some(14), Some(14)]]);
 }
+
+#[test]
+fn a_project_resolves_document_expressions_in_schematic_and_silk_text() {
+    let manifest = "[Document1]\nDocumentPath=Demo.SchDoc\n[Document2]\nDocumentPath=Demo.PcbDoc\n\
+        [Parameter1]\nName=Prefix\nValue=BRD\n[Parameter2]\nName=Build\nValue=09\n\
+        [Parameter3]\nName=Title\nValue=Main\n[Parameter4]\nName=Code\nValue==Prefix+'-'+Build";
+    let sch = "|HEADER=Protel for Windows - Schematic Capture Ascii File Version 5.0\n\
+        |RECORD=31\n|RECORD=41|NAME=Title|TEXT=Controller\n|RECORD=41|NAME=SheetNumber|TEXT=2\n\
+        |RECORD=41|NAME=SheetTotal|TEXT=4\n|RECORD=4|TEXT==Title+', Schematic'\n\
+        |RECORD=4|TEXT==Code+'-SCH'\n|RECORD=4|TEXT==SheetNumber+' of '+SheetTotal\n\
+        |RECORD=4|TEXT==CurrentDate\n|RECORD=4|TEXT==CurrentTime\n|RECORD=4|TEXT==Unknown";
+    let mut props = Vec::new();
+    block(
+        &mut props,
+        b"|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let texts = [
+        text(&TextRec::default(), "'.prefix'-0'.Build'"),
+        text(&TextRec::default(), ".Code"),
+        text(&TextRec::default(), "'.Print_Date'_'.Unknown'"),
+    ]
+    .concat();
+    let board = compound(&[("Board6", &props), ("Texts6", &texts)]);
+    let d = altium_tools::read_project_with("Demo.PrjPcb", manifest.as_bytes(), |name| {
+        Ok(if name.ends_with(".SchDoc") {
+            sch.as_bytes().to_vec()
+        } else {
+            board.clone()
+        })
+    });
+    let t = &d.schematic.as_ref().unwrap().sheets[0].texts;
+    let values: Vec<_> = t.iter().map(|x| x.text.as_str()).collect();
+    assert_eq!(
+        &values[..3],
+        ["Controller, Schematic", "BRD-09-SCH", "2 of 4"]
+    );
+    assert!(
+        values[3].contains('/') && values[4].contains(':'),
+        "{values:?}"
+    );
+    assert_eq!(values[5], "=Unknown");
+    let t = &d.board.as_ref().unwrap().texts;
+    assert_eq!(t[0].text.text, "BRD-009");
+    assert_eq!(t[1].text.text, "BRD-09");
+    assert!(
+        t[2].text.text.contains('/') && t[2].text.text.ends_with("_'.Unknown'"),
+        "{t:?}"
+    );
+}

@@ -192,7 +192,7 @@ fn project_text(bytes: &[u8]) -> Cow<'_, str> {
     }
 }
 
-/// AD23's DesignatorManager stores numbered rows keyed by a path of sheet
+/// AD23's `DesignatorManager` stores numbered rows keyed by a path of sheet
 /// symbol UIDs followed by the component UID, separated by backslashes.
 #[derive(Default)]
 struct Annotation {
@@ -514,9 +514,21 @@ fn find_ignoring_case(dir: &Path, rel: &str) -> Option<PathBuf> {
 pub fn read_project_with(
     name: &str,
     bytes: &[u8],
+    load: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Design {
+    read_project_with_time(name, bytes, &crate::DocumentTime::now(), load)
+}
+
+/// Like [`read_project_with`], using the same supplied date and time across
+/// schematic sheets and the board. Useful for reproducible design exports.
+pub fn read_project_with_time(
+    name: &str,
+    bytes: &[u8],
+    at: &crate::DocumentTime,
     mut load: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Design {
     let project = parse_prjpcb_bytes(bytes);
+    let params = crate::parameters::Parameters::new(&project.parameters, at);
     let mut design = Design::new(SourceFormat::Altium, name);
     design.variants = project.variants.clone();
     let mut sheets = Vec::new();
@@ -550,7 +562,7 @@ pub fn read_project_with(
             crate::sch::read_project_schdoc(doc, &data, &project.documents)
                 .map(|(d, facts)| (d, Some(facts)))
         } else {
-            crate::read_pcbdoc(doc, &data).map(|d| (d, None))
+            crate::pcb::read_document(doc, &data, &params).map(|d| (d, None))
         };
         match result {
             Ok((mut d, facts)) => {
@@ -600,6 +612,7 @@ pub fn read_project_with(
             }
             let file_name = sheet.file_name.clone();
             crate::sch::canonical_title_block(&mut sheet.title_block, &file_name);
+            params.sheet(sheet);
         }
         for sheet in &mut sheets {
             expand_repeated_sheet_symbols(sheet);
