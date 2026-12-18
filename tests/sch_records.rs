@@ -474,6 +474,40 @@ fn a_pin_without_an_electrical_type_is_an_input() {
     assert_eq!(pins[1].electrical, PinElectrical::Passive);
 }
 
+/// AS17: a component parameter shown with its name keeps the value as its text and says so
+/// on the field (the drawing writes `Name: Value`). AS6: a pin's symbol line width sizes its
+/// decoration marks.
+#[test]
+fn shown_field_names_and_pin_symbol_line_widths_reach_the_model() {
+    use ecad_model::geometry::mm;
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=U|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=100|PINLENGTH=10|NAME=A|DESIGNATOR=1|SYMBOL_OUTEREDGE=1|SYMBOL_LINEWIDTH=1",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=110|PINLENGTH=10|NAME=B|DESIGNATOR=2|SYMBOL_OUTEREDGE=1",
+        "|RECORD=34|OWNERINDEX=1|LOCATION.X=110|LOCATION.Y=110|TEXT=U1|NAME=Designator",
+        "|RECORD=41|OWNERINDEX=1|LOCATION.X=110|LOCATION.Y=90|TEXT=100nF|NAME=Comment|SHOWNAME=T",
+        "|RECORD=41|OWNERINDEX=1|LOCATION.X=110|LOCATION.Y=80|TEXT=X7R|NAME=Dielectric",
+    ]);
+    let c = &s.symbols[0];
+    let fields: Vec<(&str, &str, bool)> = c
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.text.text.as_str(), f.show_name))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("Designator", "U1", false),
+            ("Comment", "100nF", true),
+            ("Dielectric", "X7R", false),
+        ]
+    );
+    assert_eq!(c.value, "100nF");
+    assert_eq!(c.pins[0].decoration_width, Some(mm(0.254)));
+    assert_eq!(c.pins[1].decoration_width, None);
+}
+
 #[test]
 fn harness_connector_side_comes_from_its_own_key() {
     use ecad_model::geometry::Shape;
