@@ -278,6 +278,19 @@ pub(super) fn read_project_schdoc(
 
 /// The format version a schematic header names, such as `5.0` from `Protel for Windows -
 /// Schematic Capture Binary File Version 5.0`.
+/// Whether `p` lies within a micrometre of the segment from `a` to `b`.
+fn near_segment(p: Point, a: Point, b: Point) -> bool {
+    let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+    let (px, py) = ((p.x - a.x) as f64, (p.y - a.y) as f64);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        ((px * dx + py * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (px - t * dx).hypot(py - t * dy) < 1_000.0
+}
+
 fn header_version(header: &str) -> Option<String> {
     let at = header.to_ascii_lowercase().rfind("version ")?;
     let v = header[at + "version ".len()..].trim();
@@ -667,6 +680,9 @@ enum Frame {
 
 const ABSENT_COLOR: Color = Color::rgb(0, 0, 0);
 
+/// The most sheet frame zones read per side; ecad-draw draws at most this many.
+const MAX_FRAME_ZONES: u32 = 512;
+
 fn stroke(p: &Props) -> Stroke {
     Stroke {
         width: line_width(p),
@@ -929,6 +945,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     .filter(|&v| v > 0)
                     // Altium's standard sheets divide every 3500 mil or so of paper into a zone.
                     .unwrap_or_else(|| u32::try_from((size / units(350, 0)).max(4)).unwrap_or(4))
+                    // A hostile count or a huge sheet must not ask for millions of zones;
+                    // ecad-draw lays out at most this many per side (D4-13).
+                    .min(MAX_FRAME_ZONES)
             };
             sheet.frame = Some(PageFrame {
                 border: !p.has("BORDERON") || p.bool("BORDERON"),
@@ -1103,10 +1122,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         for (t, name) in named {
             show_name(&mut sheet.texts[t].text, name, &sheet.title_block);
         }
-        // Ports last: they connect at whichever end a wire or bus touches.
+        // Ports last: they connect at whichever end a wire, bus, pin or power port touches.
+        let non_ports = sheet.labels.len();
         for i in ports {
             let records = self.records;
-            self.port(&mut sheet, &records[i]);
+            self.port(&mut sheet, &records[i], non_ports);
         }
         for sym in &mut sheet.symbols {
             resolve_fields(sym);
@@ -1172,11 +1192,17 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             .or_else(|| p.int("COMPONENTKIND"))
             .unwrap_or(0);
         let exclude_from_bom = matches!(kind, 2 | 4 | 5);
+        let mirrored = p.bool("ISMIRRORED");
+        let quarter_turn = p.int("ORIENTATION").unwrap_or(0).rem_euclid(2) == 1;
         SchSymbol {
             lib_id: p.str("LIBREFERENCE").to_owned(),
             position: pt(p, "LOCATION"),
             rotation: orientation(p),
-            mirror_x: p.bool("ISMIRRORED"),
+            // `ISMIRRORED` flips the part left to right in its own frame before it is turned
+            // (see `directives::Frame::map`). The model mirrors in sheet axes after turning:
+            // about the Y axis at 0 and 180 degrees, about the X axis at 90 and 270 (A4-4).
+            mirror_x: mirrored && quarter_turn,
+            mirror_y: mirrored && !quarter_turn,
             unit: u32::try_from(
                 self.part_override
                     .unwrap_or_else(|| p.int("CURRENTPARTID").unwrap_or(1)),
@@ -1497,7 +1523,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         });
     }
 
-    fn port(&mut self, sheet: &mut Sheet, p: &Props) {
+    fn port(&mut self, sheet: &mut Sheet, p: &Props, non_ports: usize) {
         let style = p.int("STYLE").unwrap_or(0);
         let vertical = (4..=7).contains(&style);
         let width = len(p, "WIDTH");
@@ -1507,17 +1533,32 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         } else {
             Point::new(low.x + width, low.y)
         };
+        // Altium joins a port end to any point of a wire, bus or harness and to a pin's hot
+        // end, a sheet entry or a power port there (A4-2). Ports are read last, so all of
+        // those are known; the labels from `non_ports` on are ports and are not counted.
         let touches = |at: Point| {
+            let near = |e: &Point| e.distance(at) < 1_000.0;
             sheet
                 .wires
                 .iter()
                 .chain(&sheet.buses)
                 .chain(&sheet.harnesses)
                 .any(|w| {
-                    [w.points.first(), w.points.last()]
-                        .into_iter()
-                        .flatten()
-                        .any(|e| e.distance(at) < 1_000.0)
+                    w.points.iter().any(near)
+                        || w.points.windows(2).any(|s| near_segment(at, s[0], s[1]))
+                })
+                || sheet
+                    .symbols
+                    .iter()
+                    .flat_map(|s| &s.pins)
+                    .any(|p| near(&p.position))
+                || sheet
+                    .sheet_symbols
+                    .iter()
+                    .flat_map(|s| &s.pins)
+                    .any(|p| near(&p.text.position))
+                || sheet.labels[..non_ports].iter().any(|l| {
+                    matches!(l.kind, LabelKind::Power | LabelKind::Global) && near(&l.text.position)
                 })
         };
         let (low_wired, high_wired) = (touches(low), touches(high));

@@ -1321,6 +1321,198 @@ fn keep_outs_on_a_negative_plane_keep_their_own_restrictions() {
 }
 
 #[test]
+fn regions_on_mechanical_layers_above_16_with_a_role_keep_their_layer() {
+    // A4-1: a region names its layer in `V7_LAYER`; the legacy byte saturates at 72
+    // (Mechanical 16). A layer above 16 with a role maps to that role, not to Mechanical 16.
+    let props = concat!(
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535",
+        "|V9_CACHE_LAYER0_LAYERID=16908308|V9_CACHE_LAYER0_MECHKIND=CourtyardTop",
+        "|V9_CACHE_LAYER1_LAYERID=16908309|",
+    );
+    let regions = [
+        plain_region(
+            72,
+            "|KIND=0|V7_LAYER=MECHANICAL20",
+            &square(0.0, 0.0, 10.0),
+            &[],
+        ),
+        plain_region(
+            72,
+            "|KIND=0|V7_LAYER=MECHANICAL21",
+            &square(0.0, 0.0, 10.0),
+            &[],
+        ),
+        plain_region(
+            72,
+            "|KIND=0|V7_LAYER=MECHANICAL16",
+            &square(0.0, 0.0, 10.0),
+            &[],
+        ),
+    ]
+    .concat();
+    let board = read_doc(&[("Regions6", &regions)], props).board.unwrap();
+    let layers: Vec<_> = board.graphics.iter().map(|g| g.layer).collect();
+    assert_eq!(
+        layers,
+        [
+            Layer::Courtyard(Side::Top),
+            Layer::Mechanical(21),
+            Layer::Mechanical(16)
+        ]
+    );
+}
+
+#[test]
+fn mechanical_layers_above_255_do_not_wrap_and_glue_points_are_adhesive() {
+    // A4-7: Mechanical 257 must not take over Mechanical 1's role and name; MECHKIND
+    // GluePointsTop is the model's adhesive layer.
+    let props = concat!(
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535",
+        "|V9_CACHE_LAYER0_LAYERID=16908545|V9_CACHE_LAYER0_MECHKIND=CourtyardTop",
+        "|V9_CACHE_LAYER0_NAME=Far",
+        "|V9_CACHE_LAYER1_LAYERID=16908289|V9_CACHE_LAYER1_NAME=First",
+        "|V9_CACHE_LAYER2_LAYERID=16908290|V9_CACHE_LAYER2_MECHKIND=GluePointsTop",
+        "|V9_CACHE_LAYER2_NAME=Glue|",
+    );
+    let tracks = [track(57, (0, 0), (10, 0)), track(58, (0, 0), (10, 0))].concat();
+    let design = read_doc(&[("Tracks6", &tracks)], props);
+    let board = design.board.unwrap();
+    let layers: Vec<_> = board.graphics.iter().map(|g| g.layer).collect();
+    assert_eq!(layers, [Layer::Mechanical(1), Layer::Adhesive(Side::Top)]);
+    let names: Vec<_> = board
+        .layers
+        .iter()
+        .filter(|l| !l.layer.is_copper())
+        .filter(|l| ["Far", "First", "Glue"].contains(&l.name.as_str()))
+        .map(|l| (l.layer, l.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (Layer::Mechanical(1), "First"),
+            (Layer::Adhesive(Side::Top), "Glue")
+        ]
+    );
+    assert!(
+        design.diagnostics.iter().any(|d| d.message
+            == "1 mechanical layer(s) numbered above 255 skipped: not supported"),
+        "{:?}",
+        design.diagnostics
+    );
+}
+
+const PLANE_STACK: &str = concat!(
+    "|V9_STACK_LAYER0_LAYERID=16777217|V9_STACK_LAYER1_LAYERID=16842753",
+    "|V9_STACK_LAYER2_LAYERID=16842751",
+    "|VX0=0mil|VY0=0mil|VX1=100mil|VY1=0mil|VX2=100mil|VY2=50mil|VX3=0mil|VY3=50mil",
+    "|VX4=0mil|VY4=0mil|",
+);
+
+#[test]
+fn a_plane_without_a_split_takes_its_net_from_board6() {
+    // A4-5 / CONTRACT D6: a plane with no split-plane polygon is the board area on the net
+    // `PLANE<n>NETNAME` names: an outline-only zone, so pads and vias on that net connect.
+    let mut nets = Vec::new();
+    block(&mut nets, b"|NAME=GND|");
+    let props = format!("{PLANE_STACK}PLANE1NETNAME=GND|PLANE2NETNAME=(No Net)|");
+    let board = read_doc(&[("Nets6", &nets)], &props).board.unwrap();
+    assert_eq!(board.negative_planes, [Layer::Copper(1)]);
+    assert_eq!(board.zones.len(), 1, "{:?}", board.zones);
+    let zone = &board.zones[0];
+    assert_eq!(zone.layer, Layer::Copper(1));
+    assert_eq!(board.nets[zone.net.unwrap()].name, "GND");
+    assert_eq!(zone.outline, board.outlines[0]);
+    assert!(zone.fill.is_empty() && zone.keepout.is_none(), "{zone:?}");
+    // "(No Net)" or a name that is no net adds nothing.
+    for name in ["(No Net)", "VCC"] {
+        let props = format!("{PLANE_STACK}PLANE1NETNAME={name}|");
+        let board = read_doc(&[("Nets6", &nets)], &props).board.unwrap();
+        assert!(board.zones.is_empty(), "{name}: {:?}", board.zones);
+    }
+    // A split-plane polygon already describes the plane: no second zone.
+    let mut polygons = Vec::new();
+    block(
+        &mut polygons,
+        concat!(
+            "|LAYER=PLANE1|POLYGONTYPE=Split Plane|NET=0|POURINDEX=0",
+            "|VX0=0mil|VY0=0mil|VX1=50mil|VY1=0mil|VX2=50mil|VY2=50mil|VX3=0mil|VY3=50mil",
+            "|VX4=0mil|VY4=0mil|",
+        )
+        .as_bytes(),
+    );
+    let board = read_doc(&[("Nets6", &nets), ("Polygons6", &polygons)], &props)
+        .board
+        .unwrap();
+    assert_eq!(board.zones.len(), 1, "{:?}", board.zones);
+    assert_eq!(board.zones[0].outline.bbox().width(), 50 * MIL);
+}
+
+#[test]
+fn a_free_region_on_a_plane_is_void_artwork() {
+    // Objects drawn on an Altium plane layer are voids (CONTRACT D6). A region that belongs
+    // to no split-plane polygon is stored like a fill there: filled artwork, holes kept.
+    let regions = plain_region(
+        39,
+        "|KIND=0|",
+        &square(0.0, 0.0, 40.0),
+        &[square(10.0, 10.0, 10.0)],
+    );
+    let board = read_doc(&[("Regions6", &regions)], PLANE_STACK)
+        .board
+        .unwrap();
+    assert!(board.zones.is_empty(), "{:?}", board.zones);
+    assert_eq!(board.graphics.len(), 1);
+    let g = &board.graphics[0];
+    assert_eq!(g.layer, Layer::Copper(1));
+    assert!(g.filled && !g.clear);
+    let Shape::Polygon(poly) = &g.shape else {
+        panic!("{:?}", g.shape)
+    };
+    assert_eq!(poly.holes.len(), 1);
+}
+
+#[test]
+fn library_footprints_share_one_parsed_layer_stack() {
+    // A4-8: the library's layer stack and mechanical roles are parsed once and given to every
+    // footprint; what that parse skips is reported once, not once per footprint.
+    let mut library = Vec::new();
+    block(
+        &mut library,
+        concat!(
+            "|V9_CACHE_LAYER0_LAYERID=16908289|V9_CACHE_LAYER0_MECHKIND=CourtyardTop",
+            "|V9_CACHE_LAYER0_NAME=Yard|V9_CACHE_LAYER1_LAYERID=16908545|\0",
+        )
+        .as_bytes(),
+    );
+    let footprint = |name: &[u8]| {
+        let mut data = Vec::new();
+        block(&mut data, name);
+        data.extend(track(57, (0, 0), (10, 0)));
+        data
+    };
+    let (a, b, c) = (footprint(b"A"), footprint(b"B"), footprint(b"C"));
+    let bytes = compound(&[("Library", &library), ("A", &a), ("B", &b), ("C", &c)]);
+    let design = altium_tools::read_pcblib("lib.PcbLib", &bytes).unwrap();
+    assert_eq!(design.footprints.len(), 3);
+    for fp in &design.footprints {
+        assert_eq!(fp.graphics[0].layer, Layer::Courtyard(Side::Top));
+        assert!(
+            fp.layers
+                .iter()
+                .any(|l| l.layer == Layer::Courtyard(Side::Top) && l.name == "Yard"),
+            "{:?}",
+            fp.layers
+        );
+    }
+    let skipped: Vec<_> = design
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("above 255"))
+        .collect();
+    assert_eq!(skipped.len(), 1, "{:?}", design.diagnostics);
+}
+
+#[test]
 fn diff_pairs_xsignals_length_rules_and_permittivity() {
     let mut nets = Vec::new();
     for n in ["D_P", "D_N", "QSPI_CLK"] {
