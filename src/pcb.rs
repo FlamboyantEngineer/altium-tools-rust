@@ -176,6 +176,11 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         let compressed = cf.stream(&format!("/Library/Models/{i}"));
         models.insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
     }
+    // The library's layer stack, palette and mechanical roles, parsed once for all
+    // footprints (A4-8). What it skips is reported once, after the footprints.
+    let mut library_diagnostics = Vec::new();
+    let mut library = PcbReader::new(&library_props, &mut library_diagnostics);
+    library.origin = Point::ZERO;
     let storages: Vec<String> = cf
         .root_storages()
         .into_iter()
@@ -192,8 +197,7 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             .stream(&format!("/{name}/Parameters"))
             .map(|d| records(&d).into_iter().next().unwrap_or_default())
             .unwrap_or_default();
-        let mut r = PcbReader::new(&library_props, &mut design.diagnostics);
-        r.origin = Point::ZERO;
+        let mut r = library.fork(&mut design.diagnostics);
         r.wide_strings = wide_strings(&wide);
         r.expansions = expansions(
             &cf.stream(&format!("/{name}/ExtendedPrimitiveInformation/Data"))
@@ -232,6 +236,8 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         models = std::mem::take(&mut r.models);
         design.footprints.push(r.board);
     }
+    library.report_dropped();
+    design.diagnostics.append(&mut library_diagnostics);
     Ok(design)
 }
 
@@ -554,7 +560,52 @@ impl<'d> PcbReader<'d> {
             p.length("ORIGINX").unwrap_or(0),
             p.length("ORIGINY").unwrap_or(0),
         );
-        let mut r = Self {
+        let default_mask = [
+            "SOLDERMASKEXPANSION",
+            "SOLDERMASKEXPANSION_DEFAULT",
+            "MASKEXPANSION",
+        ]
+        .iter()
+        .find_map(|key| p.length(key));
+        let default_paste = [
+            "PASTEMASKEXPANSION",
+            "PASTEMASKEXPANSION_DEFAULT",
+            "PASTEEXPANSION",
+        ]
+        .iter()
+        .find_map(|key| p.length(key));
+        let mut r = Self::blank(origin, default_mask, default_paste, diagnostics);
+        r.read_stack(p);
+        appearance::apply(&mut r.board, p);
+        r
+    }
+
+    /// A reader for another document that shares this one's layer stack, palette and
+    /// mechanical layer roles, without parsing them again: one per library footprint (A4-8).
+    /// Counts of skipped input are not copied; they stay with `self`. The source stack rows
+    /// (only `BoardRegions` of a PcbDoc use them) are not copied either.
+    fn fork<'e>(&self, diagnostics: &'e mut Vec<Diagnostic>) -> PcbReader<'e> {
+        let mut r = PcbReader::blank(
+            self.origin,
+            self.default_mask,
+            self.default_paste,
+            diagnostics,
+        );
+        r.board = self.board.clone();
+        r.via_mask_from_hole = self.via_mask_from_hole;
+        r.legacy_copper = self.legacy_copper.clone();
+        r.mech = self.mech.clone();
+        r
+    }
+
+    /// A reader with an empty board and nothing read yet.
+    fn blank(
+        origin: Point,
+        default_mask: Option<Coord>,
+        default_paste: Option<Coord>,
+        diagnostics: &'d mut Vec<Diagnostic>,
+    ) -> Self {
+        Self {
             board: Board {
                 thickness: DEFAULT_BOARD_THICKNESS,
                 copper_layer_count: 2,
@@ -562,20 +613,8 @@ impl<'d> PcbReader<'d> {
             },
             origin,
             source_stack: Vec::new(),
-            default_mask: [
-                "SOLDERMASKEXPANSION",
-                "SOLDERMASKEXPANSION_DEFAULT",
-                "MASKEXPANSION",
-            ]
-            .iter()
-            .find_map(|key| p.length(key)),
-            default_paste: [
-                "PASTEMASKEXPANSION",
-                "PASTEMASKEXPANSION_DEFAULT",
-                "PASTEEXPANSION",
-            ]
-            .iter()
-            .find_map(|key| p.length(key)),
+            default_mask,
+            default_paste,
             via_mask_from_hole: false,
             legacy_copper: HashMap::new(),
             mech: HashMap::new(),
@@ -593,10 +632,7 @@ impl<'d> PcbReader<'d> {
             collapsed_openings: 0,
             empty_keepouts: 0,
             diagnostics,
-        };
-        r.read_stack(p);
-        appearance::apply(&mut r.board, p);
-        r
+        }
     }
 
     /// Builds the copper order, stack-up and mechanical layer roles from `Board6`.

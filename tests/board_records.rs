@@ -1470,3 +1470,44 @@ fn a_free_region_on_a_plane_is_void_artwork() {
     };
     assert_eq!(poly.holes.len(), 1);
 }
+
+#[test]
+fn library_footprints_share_one_parsed_layer_stack() {
+    // A4-8: the library's layer stack and mechanical roles are parsed once and given to every
+    // footprint; what that parse skips is reported once, not once per footprint.
+    let mut library = Vec::new();
+    block(
+        &mut library,
+        concat!(
+            "|V9_CACHE_LAYER0_LAYERID=16908289|V9_CACHE_LAYER0_MECHKIND=CourtyardTop",
+            "|V9_CACHE_LAYER0_NAME=Yard|V9_CACHE_LAYER1_LAYERID=16908545|\0",
+        )
+        .as_bytes(),
+    );
+    let footprint = |name: &[u8]| {
+        let mut data = Vec::new();
+        block(&mut data, name);
+        data.extend(track(57, (0, 0), (10, 0)));
+        data
+    };
+    let (a, b, c) = (footprint(b"A"), footprint(b"B"), footprint(b"C"));
+    let bytes = compound(&[("Library", &library), ("A", &a), ("B", &b), ("C", &c)]);
+    let design = altium_tools::read_pcblib("lib.PcbLib", &bytes).unwrap();
+    assert_eq!(design.footprints.len(), 3);
+    for fp in &design.footprints {
+        assert_eq!(fp.graphics[0].layer, Layer::Courtyard(Side::Top));
+        assert!(
+            fp.layers
+                .iter()
+                .any(|l| l.layer == Layer::Courtyard(Side::Top) && l.name == "Yard"),
+            "{:?}",
+            fp.layers
+        );
+    }
+    let skipped: Vec<_> = design
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("above 255"))
+        .collect();
+    assert_eq!(skipped.len(), 1, "{:?}", design.diagnostics);
+}
