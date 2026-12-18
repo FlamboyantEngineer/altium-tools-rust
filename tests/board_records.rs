@@ -799,6 +799,22 @@ fn text(t: &TextRec, pascal: &str) -> Vec<u8> {
 }
 
 #[test]
+fn physical_board_designators_take_priority_over_logical_schematic_names() {
+    let mut components = Vec::new();
+    let mut texts = Vec::new();
+    for (i, contents) in ["R3", ".Designator"].into_iter().enumerate() {
+        block(&mut components, b"|SOURCEDESIGNATOR=R1|");
+        let mut record = text(&TextRec::default(), contents);
+        record[5 + 7..5 + 9].copy_from_slice(&u16::try_from(i).unwrap().to_le_bytes());
+        record[5 + 41] = 1;
+        texts.extend(record);
+    }
+    let board = read_board(&[("Components6", &components), ("Texts6", &texts)]);
+    assert_eq!(board.components[0].designator, "R3");
+    assert_eq!(board.components[1].designator, "R1");
+}
+
+#[test]
 fn wide_strings_are_read_from_the_binary_table() {
     // AP9: `WideStrings6` holds index, byte length and UTF-16LE text.
     let mut table = Vec::new();

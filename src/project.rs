@@ -1,6 +1,7 @@
 //! Altium projects (`.PrjPcb`): an INI file listing documents and assembly variants.
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ecad_model::geometry::Point;
@@ -166,6 +167,10 @@ fn normal_path(path: &str) -> String {
 
 /// Reads a project manifest in UTF-16 (with byte order mark), UTF-8 or Windows-1252.
 pub fn parse_prjpcb_bytes(bytes: &[u8]) -> ProjectFile {
+    parse_prjpcb(&project_text(bytes))
+}
+
+fn project_text(bytes: &[u8]) -> Cow<'_, str> {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         let words = bytes[2..]
             .as_chunks::<2>()
@@ -179,11 +184,95 @@ pub fn parse_prjpcb_bytes(bytes: &[u8]) -> ProjectFile {
                 }
             })
             .collect::<Vec<_>>();
-        return parse_prjpcb(&String::from_utf16_lossy(&words));
+        return Cow::Owned(String::from_utf16_lossy(&words));
     }
     match std::str::from_utf8(bytes) {
-        Ok(text) => parse_prjpcb(text),
-        Err(_) => parse_prjpcb(&crate::props::windows_1252(bytes)),
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => Cow::Owned(crate::props::windows_1252(bytes)),
+    }
+}
+
+/// AD23's DesignatorManager stores numbered rows keyed by a path of sheet
+/// symbol UIDs followed by the component UID, separated by backslashes.
+#[derive(Default)]
+struct Annotation {
+    uid: String,
+    logical: String,
+    physical: String,
+    document: String,
+    channel: String,
+}
+
+fn annotations(bytes: &[u8]) -> impl Iterator<Item = Annotation> + use<> {
+    let mut rows: BTreeMap<String, Annotation> = BTreeMap::new();
+    let mut active = false;
+    for line in project_text(bytes).lines().map(str::trim) {
+        if line.starts_with('[') {
+            active = line.eq_ignore_ascii_case("[DesignatorManager]");
+        } else if active && let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            let field = key.trim_end_matches(|c: char| c.is_ascii_digit());
+            if key.len() == field.len() {
+                continue;
+            }
+            let row = rows.entry(key[field.len()..].to_owned()).or_default();
+            let value = value.trim();
+            match field.to_ascii_uppercase().as_str() {
+                "UNIQUEID" => row.uid = normal_path(value),
+                "LOGICALDESIGNATOR" => row.logical = value.to_owned(),
+                "PHYSICALDESIGNATOR" => row.physical = value.to_owned(),
+                "DOCUMENTNAME" => row.document = file_part(value).to_owned(),
+                "CHANNELNAME" => row.channel = value.to_owned(),
+                _ => {}
+            }
+        }
+    }
+    rows.into_values()
+        .filter(|r| !r.physical.is_empty() && !r.uid.is_empty())
+}
+
+fn apply_annotations(schematic: &mut Schematic, rows: &[Annotation]) {
+    if rows.is_empty() {
+        return;
+    }
+    let mut by_path = HashMap::new();
+    let mut by_part: HashMap<&str, Vec<&Annotation>> = HashMap::new();
+    for row in rows {
+        by_path.insert(row.uid.as_str(), row);
+        by_part.entry(file_part(&row.uid)).or_default().push(row);
+    }
+    let mut counts = vec![0; schematic.sheets.len()];
+    for inst in &schematic.instances {
+        counts[inst.sheet] += 1;
+    }
+    for inst in &schematic.instances {
+        let sheet = &mut schematic.sheets[inst.sheet];
+        let file = file_part(&sheet.file_name);
+        let path = inst.path.trim_end_matches('/');
+        for sym in &mut sheet.symbols {
+            let Some(uid) = sym.uid.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let full = format!("{path}/{uid}").to_ascii_lowercase();
+            let row = by_path.get(full.as_str()).copied().or_else(|| {
+                // Bluetooth Sentinel retains old parent UIDs on a re-linked sheet. Match
+                // only a single placement with matching file, channel, logical name and UID.
+                if counts[inst.sheet] != 1 {
+                    return None;
+                }
+                let mut matches = by_part.get(file_part(&full))?.iter().copied().filter(|r| {
+                    r.document.eq_ignore_ascii_case(file)
+                        && r.channel.eq_ignore_ascii_case(&inst.name)
+                        && r.logical.eq_ignore_ascii_case(&sym.designator)
+                });
+                let row = matches.next()?;
+                matches.next().is_none().then_some(row)
+            });
+            if let Some(row) = row {
+                sym.instance_designators
+                    .insert(inst.path.clone(), row.physical.clone());
+            }
+        }
     }
 }
 
@@ -419,12 +508,14 @@ pub fn read_project_with(
     design.variants = project.variants.clone();
     let mut sheets = Vec::new();
     let mut ports: Vec<Vec<usize>> = Vec::new();
+    let mut physical_names = Vec::new();
     for doc in &project.documents {
         let lower = doc.to_ascii_lowercase();
         // Sheet templates (`.SchDot`) are schematic documents of the same format.
         let is_sch = lower.ends_with(".schdoc") || lower.ends_with(".schdot");
         let is_pcb = lower.ends_with(".pcbdoc");
-        if !is_sch && !is_pcb {
+        let is_annotation = lower.ends_with(".annotation");
+        if !is_sch && !is_pcb && !is_annotation {
             continue;
         }
         let rel = doc.replace('\\', "/");
@@ -438,6 +529,10 @@ pub fn read_project_with(
                 continue;
             }
         };
+        if is_annotation {
+            physical_names.extend(annotations(&data));
+            continue;
+        }
         let result = if is_sch {
             crate::sch::read_project_schdoc(doc, &data, &project.documents)
                 .map(|(d, facts)| (d, Some(facts)))
@@ -514,6 +609,7 @@ pub fn read_project_with(
                 .unwrap_or("$Component_$RoomName"),
             project.channel_room_separator.as_deref().unwrap_or("_"),
         );
+        apply_annotations(&mut schematic, &physical_names);
         design.diagnostics.push(Diagnostic::info(
             "altium.project.net-scope",
             format!(

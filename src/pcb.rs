@@ -1797,10 +1797,12 @@ impl<'d> PcbReader<'d> {
         {
             self.board.components[ci].value.clone_from(&content);
         }
+        // Components6 stores the logical schematic name. On a multi-channel board
+        // the actual physical designator is the concrete Texts6 designator string.
         if role == TextRole::Designator
             && let Some(ci) = component
             && !content.is_empty()
-            && self.board.components[ci].designator.is_empty()
+            && !content.starts_with(['.', '='])
         {
             self.board.components[ci].designator.clone_from(&content);
         }
