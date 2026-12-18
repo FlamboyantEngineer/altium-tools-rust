@@ -278,6 +278,19 @@ pub(super) fn read_project_schdoc(
 
 /// The format version a schematic header names, such as `5.0` from `Protel for Windows -
 /// Schematic Capture Binary File Version 5.0`.
+/// Whether `p` lies within a micrometre of the segment from `a` to `b`.
+fn near_segment(p: Point, a: Point, b: Point) -> bool {
+    let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+    let (px, py) = ((p.x - a.x) as f64, (p.y - a.y) as f64);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        ((px * dx + py * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (px - t * dx).hypot(py - t * dy) < 1_000.0
+}
+
 fn header_version(header: &str) -> Option<String> {
     let at = header.to_ascii_lowercase().rfind("version ")?;
     let v = header[at + "version ".len()..].trim();
@@ -1103,10 +1116,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         for (t, name) in named {
             show_name(&mut sheet.texts[t].text, name, &sheet.title_block);
         }
-        // Ports last: they connect at whichever end a wire or bus touches.
+        // Ports last: they connect at whichever end a wire, bus, pin or power port touches.
+        let non_ports = sheet.labels.len();
         for i in ports {
             let records = self.records;
-            self.port(&mut sheet, &records[i]);
+            self.port(&mut sheet, &records[i], non_ports);
         }
         for sym in &mut sheet.symbols {
             resolve_fields(sym);
@@ -1497,7 +1511,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         });
     }
 
-    fn port(&mut self, sheet: &mut Sheet, p: &Props) {
+    fn port(&mut self, sheet: &mut Sheet, p: &Props, non_ports: usize) {
         let style = p.int("STYLE").unwrap_or(0);
         let vertical = (4..=7).contains(&style);
         let width = len(p, "WIDTH");
@@ -1507,17 +1521,32 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         } else {
             Point::new(low.x + width, low.y)
         };
+        // Altium joins a port end to any point of a wire, bus or harness and to a pin's hot
+        // end, a sheet entry or a power port there (A4-2). Ports are read last, so all of
+        // those are known; the labels from `non_ports` on are ports and are not counted.
         let touches = |at: Point| {
+            let near = |e: &Point| e.distance(at) < 1_000.0;
             sheet
                 .wires
                 .iter()
                 .chain(&sheet.buses)
                 .chain(&sheet.harnesses)
                 .any(|w| {
-                    [w.points.first(), w.points.last()]
-                        .into_iter()
-                        .flatten()
-                        .any(|e| e.distance(at) < 1_000.0)
+                    w.points.iter().any(near)
+                        || w.points.windows(2).any(|s| near_segment(at, s[0], s[1]))
+                })
+                || sheet
+                    .symbols
+                    .iter()
+                    .flat_map(|s| &s.pins)
+                    .any(|p| near(&p.position))
+                || sheet
+                    .sheet_symbols
+                    .iter()
+                    .flat_map(|s| &s.pins)
+                    .any(|p| near(&p.text.position))
+                || sheet.labels[..non_ports].iter().any(|l| {
+                    matches!(l.kind, LabelKind::Power | LabelKind::Global) && near(&l.text.position)
                 })
         };
         let (low_wired, high_wired) = (touches(low), touches(high));
