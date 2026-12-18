@@ -132,6 +132,7 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         r.read_primitives(&data, None, false);
     }
     r.read_primitives(&regions.0, None, regions.1);
+    r.plane_nets(&board_props);
     let bodies = read("ShapeBasedComponentBodies6");
     if bodies.is_empty() {
         r.read_primitives(&read("ComponentBodies6"), None, false);
@@ -189,6 +190,11 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         let compressed = cf.stream(&format!("/Library/Models/{i}"));
         models.insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
     }
+    // The library's layer stack, palette and mechanical roles, parsed once for all
+    // footprints (A4-8). What it skips is reported once, after the footprints.
+    let mut library_diagnostics = Vec::new();
+    let mut library = PcbReader::new(&library_props, &mut library_diagnostics);
+    library.origin = Point::ZERO;
     let storages: Vec<String> = cf
         .root_storages()
         .into_iter()
@@ -205,8 +211,7 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             .stream(&format!("/{name}/Parameters"))
             .map(|d| records(&d).into_iter().next().unwrap_or_default())
             .unwrap_or_default();
-        let mut r = PcbReader::new(&library_props, &mut design.diagnostics);
-        r.origin = Point::ZERO;
+        let mut r = library.fork(&mut design.diagnostics);
         r.wide_strings = wide_strings(&wide);
         r.expansions = expansions(
             &cf.stream(&format!("/{name}/ExtendedPrimitiveInformation/Data"))
@@ -245,6 +250,8 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         models = std::mem::take(&mut r.models);
         design.footprints.push(r.board);
     }
+    library.report_dropped();
+    design.diagnostics.append(&mut library_diagnostics);
     Ok(design)
 }
 
@@ -451,6 +458,12 @@ fn inset_shape(shape: &Shape, distance: Coord) -> Option<Shape> {
 
 /// The id linking a placed part to its schematic symbol: the last segment of `SOURCEUNIQUEID`
 /// (`\SHEET\SYMBOL` paths name the symbol last), else the part's own `UNIQUEID`.
+/// The number `k` of a `MECHANICALk` layer name, any case.
+fn mechanical_number(name: &str) -> Option<u32> {
+    let upper = name.to_ascii_uppercase();
+    upper.strip_prefix("MECHANICAL")?.parse().ok()
+}
+
 fn component_uid(p: &Props) -> Option<String> {
     p.get("SOURCEUNIQUEID")
         .and_then(|s| s.rsplit('\\').find(|seg| !seg.trim().is_empty()))
@@ -582,7 +595,52 @@ impl<'d> PcbReader<'d> {
             p.length("ORIGINX").unwrap_or(0),
             p.length("ORIGINY").unwrap_or(0),
         );
-        let mut r = Self {
+        let default_mask = [
+            "SOLDERMASKEXPANSION",
+            "SOLDERMASKEXPANSION_DEFAULT",
+            "MASKEXPANSION",
+        ]
+        .iter()
+        .find_map(|key| p.length(key));
+        let default_paste = [
+            "PASTEMASKEXPANSION",
+            "PASTEMASKEXPANSION_DEFAULT",
+            "PASTEEXPANSION",
+        ]
+        .iter()
+        .find_map(|key| p.length(key));
+        let mut r = Self::blank(origin, default_mask, default_paste, diagnostics);
+        r.read_stack(p);
+        appearance::apply(&mut r.board, p);
+        r
+    }
+
+    /// A reader for another document that shares this one's layer stack, palette and
+    /// mechanical layer roles, without parsing them again: one per library footprint (A4-8).
+    /// Counts of skipped input are not copied; they stay with `self`. The source stack rows
+    /// (only `BoardRegions` of a PcbDoc use them) are not copied either.
+    fn fork<'e>(&self, diagnostics: &'e mut Vec<Diagnostic>) -> PcbReader<'e> {
+        let mut r = PcbReader::blank(
+            self.origin,
+            self.default_mask,
+            self.default_paste,
+            diagnostics,
+        );
+        r.board = self.board.clone();
+        r.via_mask_from_hole = self.via_mask_from_hole;
+        r.legacy_copper = self.legacy_copper.clone();
+        r.mech = self.mech.clone();
+        r
+    }
+
+    /// A reader with an empty board and nothing read yet.
+    fn blank(
+        origin: Point,
+        default_mask: Option<Coord>,
+        default_paste: Option<Coord>,
+        diagnostics: &'d mut Vec<Diagnostic>,
+    ) -> Self {
+        Self {
             board: Board {
                 thickness: DEFAULT_BOARD_THICKNESS,
                 copper_layer_count: 2,
@@ -590,20 +648,8 @@ impl<'d> PcbReader<'d> {
             },
             origin,
             source_stack: Vec::new(),
-            default_mask: [
-                "SOLDERMASKEXPANSION",
-                "SOLDERMASKEXPANSION_DEFAULT",
-                "MASKEXPANSION",
-            ]
-            .iter()
-            .find_map(|key| p.length(key)),
-            default_paste: [
-                "PASTEMASKEXPANSION",
-                "PASTEMASKEXPANSION_DEFAULT",
-                "PASTEEXPANSION",
-            ]
-            .iter()
-            .find_map(|key| p.length(key)),
+            default_mask,
+            default_paste,
             via_mask_from_hole: false,
             legacy_copper: HashMap::new(),
             mech: HashMap::new(),
@@ -621,10 +667,7 @@ impl<'d> PcbReader<'d> {
             collapsed_openings: 0,
             empty_keepouts: 0,
             diagnostics,
-        };
-        r.read_stack(p);
-        appearance::apply(&mut r.board, p);
-        r
+        }
     }
 
     /// Builds the copper order, stack-up and mechanical layer roles from `Board6`.
@@ -803,12 +846,19 @@ impl<'d> PcbReader<'d> {
             if (id >> 16) & 0xFF != 2 {
                 continue;
             }
-            let n = (id & 0xFFFF) as u8;
+            // The model numbers mechanical layers with a byte: a higher layer is left out
+            // rather than wrapped onto a low one (A4-7). Its primitives are counted as dropped.
+            let Ok(n) = u8::try_from(id & 0xFFFF) else {
+                self.skip_unsupported("mechanical layer(s) numbered above 255", 1);
+                continue;
+            };
             let layer = match p.str(k.key("MECHKIND")) {
                 "AssemblyTop" => Layer::Fabrication(Side::Top),
                 "AssemblyBottom" => Layer::Fabrication(Side::Bottom),
                 "CourtyardTop" => Layer::Courtyard(Side::Top),
                 "CourtyardBottom" => Layer::Courtyard(Side::Bottom),
+                "GluePointsTop" => Layer::Adhesive(Side::Top),
+                "GluePointsBottom" => Layer::Adhesive(Side::Bottom),
                 "BoardShape" | "BoardOutline" => Layer::BoardOutline,
                 _ => Layer::Mechanical(n),
             };
@@ -964,6 +1014,45 @@ impl<'d> PcbReader<'d> {
         let c = vertex_contour(p, &|p, x, y| self.mil_pt(p, x, y));
         if !c.is_empty() {
             self.board.outlines.push(c);
+        }
+    }
+
+    /// Gives each plane that no split-plane polygon describes the net `Board6` assigns it
+    /// (`PLANE<n>NETNAME`): an outline-only zone over each board outline (CONTRACT D6), so
+    /// pads and vias on that net connect to the plane (A4-5). `(No Net)` names no net.
+    fn plane_nets(&mut self, p: &Props) {
+        for n in 1..=16u8 {
+            let Some(layer) = self.layer(legacy::PLANE1 + n - 1) else {
+                continue;
+            };
+            let name = p.str(&format!("PLANE{n}NETNAME"));
+            let has_zone = |b: &Board| {
+                b.zones
+                    .iter()
+                    .any(|z| z.layer == layer && z.keepout.is_none())
+            };
+            if name.is_empty()
+                || !self.board.negative_planes.contains(&layer)
+                || has_zone(&self.board)
+            {
+                continue;
+            }
+            let Some(net) = self.board.nets.iter().position(|net| net.name == name) else {
+                continue;
+            };
+            for outline in self.board.outlines.clone() {
+                self.board.zones.push(Zone {
+                    layer,
+                    net: Some(net),
+                    outline,
+                    holes: Vec::new(),
+                    fill: Vec::new(),
+                    priority: 0,
+                    keepout: None,
+                    component: None,
+                    name: None,
+                });
+            }
         }
     }
 
@@ -2052,13 +2141,14 @@ impl<'d> PcbReader<'d> {
             // Polygon cut-outs, dashed outlines and cavities are design aids, not copper.
             return;
         }
-        let placement = match props
+        // The legacy byte saturates at Mechanical 16; `V7_LAYER` names a higher mechanical
+        // layer, which may map to a role (courtyard, assembly, board shape) (A4-1).
+        let v7 = props
             .get("V7_LAYER")
-            .and_then(|name| self.layer_by_name(name))
-        {
-            Some(layer @ Layer::Mechanical(n)) if n > 16 => Some(Placement::One(layer)),
-            _ => self.place("region", head.layer, None),
-        };
+            .and_then(mechanical_number)
+            .filter(|k| (17..=0xFFFF).contains(k))
+            .map(|k| 0x0102_0000 + k);
+        let placement = self.place("region", head.layer, v7);
         let Some(placement) = placement else { return };
         if head.keepout() {
             let restrictions = props
@@ -2084,7 +2174,9 @@ impl<'d> PcbReader<'d> {
             return;
         }
         for layer in self.layers_of(&placement) {
-            if layer.is_copper() {
+            // Everything drawn on an Altium plane layer is a void (CONTRACT D6), so a region
+            // there that is no split-plane piece is stored like a fill: void artwork.
+            if layer.is_copper() && !self.board.negative_planes.contains(&layer) {
                 self.board.zones.push(Zone {
                     layer,
                     net: head.net,

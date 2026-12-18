@@ -829,6 +829,28 @@ fn a_second_header_in_a_text_document_starts_an_additional_section() {
 }
 
 #[test]
+fn sheet_frame_zone_counts_are_bounded() {
+    // D4-13: a hostile zone count, or a huge custom sheet that derives one, stays within
+    // 512 zones per side, the most the drawing lays out.
+    for record in [
+        "|RECORD=31|USECUSTOMSHEET=T|CUSTOMX=1000|CUSTOMY=800|CUSTOMXZONES=4000000000|CUSTOMYZONES=2147483647",
+        "|RECORD=31|USECUSTOMSHEET=T|CUSTOMX=2000000000|CUSTOMY=2000000000",
+    ] {
+        let frame = sheet(&[record]).frame.unwrap();
+        assert!(
+            (1..=512).contains(&frame.zones_x) && (1..=512).contains(&frame.zones_y),
+            "{record}: {frame:?}"
+        );
+    }
+    let frame = sheet(&[
+        "|RECORD=31|USECUSTOMSHEET=T|CUSTOMX=1000|CUSTOMY=800|CUSTOMXZONES=6|CUSTOMYZONES=4",
+    ])
+    .frame
+    .unwrap();
+    assert_eq!((frame.zones_x, frame.zones_y), (6, 4));
+}
+
+#[test]
 fn custom_sheet_size_and_margin_keep_their_fractions() {
     let s = sheet(&[
         "|RECORD=31|USECUSTOMSHEET=T|CUSTOMX=1181|CUSTOMX_FRAC=10240|CUSTOMY=787|CUSTOMY_FRAC=40160|CUSTOMMARGINWIDTH=19|CUSTOMMARGINWIDTH_FRAC=68504",
@@ -956,9 +978,25 @@ fn text_of_mirrored_parts_stays_readable() {
         "|RECORD=34|OWNERINDEX=1|LOCATION.X=10|LOCATION.Y=10|TEXT=U1|NAME=Designator|ISMIRRORED=T",
         "|RECORD=4|LOCATION.X=10|LOCATION.Y=10|TEXT=note|ISMIRRORED=T",
     ]);
-    assert!(s.symbols[0].mirror_x);
+    // A4-4: Altium mirrors left to right in the part's own frame, then turns it. At 180
+    // degrees that is a mirror about the sheet's Y axis (X changes sign).
+    assert!(s.symbols[0].mirror_y && !s.symbols[0].mirror_x);
     assert!(!s.symbols[0].fields[0].text.style.mirrored);
     assert!(!s.texts[0].style.mirrored);
+}
+
+#[test]
+fn a_mirrored_part_turned_a_quarter_mirrors_about_the_sheet_x_axis() {
+    // A4-4: turning by 90 degrees after a left-right mirror equals turning and then mirroring
+    // top to bottom (Y changes sign), as the IEEE symbol frame maps it.
+    for (orientation, x, y) in [(0, false, true), (1, true, false), (3, true, false)] {
+        let record = format!("|RECORD=1|LIBREFERENCE=U|ISMIRRORED=T|ORIENTATION={orientation}");
+        let s = sheet(&[PAPER, &record]);
+        let sym = &s.symbols[0];
+        assert_eq!((sym.mirror_x, sym.mirror_y), (x, y), "{orientation}");
+    }
+    let s = sheet(&[PAPER, "|RECORD=1|LIBREFERENCE=U|ORIENTATION=1"]);
+    assert!(!s.symbols[0].mirror_x && !s.symbols[0].mirror_y);
 }
 
 #[test]
@@ -1190,4 +1228,49 @@ fn a_word_wrapped_frame_in_a_symbol_is_a_symbol_text_box() {
     assert_eq!(sym.text_boxes.len(), 1, "{:?}", sym.fields);
     assert_eq!(sym.text_boxes[0].text.text, "inside the part");
     assert!(sym.fields.iter().all(|f| f.text.text != "inside the part"));
+}
+
+#[test]
+fn a_port_whose_high_end_touches_a_pin_or_a_wire_middle_connects_there() {
+    // A4-2: a port connects at the end where a pin, sheet entry, power port or any point of
+    // a wire is, not only at a wire end.
+    let pin_at_high = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=RES|LOCATION.X=300|LOCATION.Y=100|CURRENTPARTID=1",
+        // Pointing left (180 degrees): its hot end is at (290, 100).
+        "|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|LOCATION.X=300|LOCATION.Y=100|PINLENGTH=10|PINCONGLOMERATE=2|NAME=2|DESIGNATOR=2",
+        "|RECORD=18|NAME=SIG|LOCATION.X=250|LOCATION.Y=100|WIDTH=40",
+    ]);
+    assert_eq!(pin_at_high.symbols[0].pins[0].position, at(290.0, 100.0));
+    let ends: Vec<_> = pin_at_high
+        .labels
+        .iter()
+        .map(|l| (l.text.position, l.text.visible))
+        .collect();
+    assert_eq!(ends, [(at(290.0, 100.0), true)]);
+    let wire_through_high = sheet(&[
+        PAPER,
+        "|RECORD=27|LOCATIONCOUNT=2|X1=290|Y1=150|X2=290|Y2=250",
+        "|RECORD=18|NAME=SIG|LOCATION.X=250|LOCATION.Y=200|WIDTH=40",
+    ]);
+    let ends: Vec<_> = wire_through_high
+        .labels
+        .iter()
+        .map(|l| (l.text.position, l.text.visible))
+        .collect();
+    assert_eq!(ends, [(at(290.0, 200.0), true)]);
+    // A wire at the low end and a pin at the high end: both ends are joined.
+    let both = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=RES|LOCATION.X=300|LOCATION.Y=100|CURRENTPARTID=1",
+        "|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|LOCATION.X=300|LOCATION.Y=100|PINLENGTH=10|PINCONGLOMERATE=2|NAME=2|DESIGNATOR=2",
+        "|RECORD=27|LOCATIONCOUNT=2|X1=200|Y1=100|X2=250|Y2=100",
+        "|RECORD=18|NAME=SIG|LOCATION.X=250|LOCATION.Y=100|WIDTH=40",
+    ]);
+    let ends: Vec<_> = both
+        .labels
+        .iter()
+        .map(|l| (l.text.position, l.text.visible))
+        .collect();
+    assert_eq!(ends, [(at(250.0, 100.0), true), (at(290.0, 100.0), false)]);
 }
