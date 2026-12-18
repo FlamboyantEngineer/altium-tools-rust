@@ -17,7 +17,10 @@ let project = altium_tools::read_project(std::path::Path::new("design.PrjPcb"))?
 Open the project to include project parameters, physical designators from
 `.Annotation`, and signal harness connections across sheets. A hidden connector
 type still identifies its bundle. A hidden pin's `HiddenNetName` parameter overrides
-the pin name for connectivity.
+the pin name for connectivity. For indexed channels the compiled instance
+name is the numeric net suffix. The parent sheet symbol retains its drawn caption.
+The reader uses PCB placement order only when the full component paths establish
+a complete, consistent set of indices for the repeated sheet.
 
 The reader resolves schematic expressions such as `=Title+', Schematic'` and
 PCB special strings such as `'.PartNumber'-'.Revision'` before drawing. Sheet

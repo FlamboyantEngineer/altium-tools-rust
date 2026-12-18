@@ -1743,3 +1743,60 @@ fn a_project_resolves_document_expressions_in_schematic_and_silk_text() {
         "{t:?}"
     );
 }
+
+#[test]
+fn indexed_channels_take_physical_order_from_their_placed_uid_paths() {
+    let manifest = b"[Design]\nChannelDesignatorFormatString=$Component_$ChannelIndex\n\
+        [Document1]\nDocumentPath=Top.SchDoc\n[Document2]\nDocumentPath=Child.SchDoc\n\
+        [Document3]\nDocumentPath=Main.PcbDoc\n";
+    let top = b"|HEADER=Version 5.0\n|RECORD=31\n\
+        |RECORD=15|UNIQUEID=A|NAME=Unit|FILENAME=Child.SchDoc\n\
+        |RECORD=15|UNIQUEID=B|NAME=Unit|FILENAME=Child.SchDoc\n";
+    let child = b"|HEADER=Version 5.0\n|RECORD=31\n\
+        |RECORD=1|UNIQUEID=PART|LIBREFERENCE=Resistor\n|RECORD=34|OWNERINDEX=1|TEXT=R1\n\
+        |RECORD=1|UNIQUEID=UNPLACED|LIBREFERENCE=Cap\n|RECORD=34|OWNERINDEX=3|TEXT=C1\n";
+    let load = |second: &str| {
+        let mut components = Vec::new();
+        let mut props = Vec::new();
+        block(&mut props, b"|VERSION=5.0|");
+        let mut texts = Vec::new();
+        for (i, (channel, contents)) in [("A", "R1_2"), ("B", second)].into_iter().enumerate() {
+            block(
+                &mut components,
+                format!("|SOURCEDESIGNATOR=R1|SOURCEUNIQUEID=\\{channel}\\PART|").as_bytes(),
+            );
+            let mut record = text(&TextRec::default(), contents);
+            record[5 + 7..5 + 9].copy_from_slice(&u16::try_from(i).unwrap().to_le_bytes());
+            record[5 + 41] = 1;
+            texts.extend(record);
+        }
+        let pcb = compound(&[
+            ("Board6", &props),
+            ("Components6", &components),
+            ("Texts6", &texts),
+        ]);
+        let design = altium_tools::read_project_with("Demo.PrjPcb", manifest, |name| {
+            Ok(match name {
+                "Top.SchDoc" => top.to_vec(),
+                "Child.SchDoc" => child.to_vec(),
+                "Main.PcbDoc" => pcb.clone(),
+                _ => return Err("unknown".to_owned()),
+            })
+        });
+        design.schematic.unwrap()
+    };
+    let s = load("R1_1");
+    assert_eq!(s.sheets[1].symbols[0].designator_in("/A"), "R1_2");
+    assert_eq!(s.sheets[1].symbols[1].designator_in("/B"), "C1_1");
+    assert_eq!(s.sheets[0].sheet_symbols[0].name, "Unit");
+    assert_eq!(s.instances[1].name, "2");
+    assert_eq!(s.instances[2].name, "1");
+
+    // A stale or conflicting board cannot collapse both instances onto R1_2.
+    for second in [".Designator", "R1_2", "R1_7"] {
+        let fallback = load(second);
+        let r = &fallback.sheets[1].symbols[0];
+        assert_eq!(r.designator_in("/A"), "R1_1");
+        assert_eq!(r.designator_in("/B"), "R1_2");
+    }
+}
