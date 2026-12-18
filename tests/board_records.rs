@@ -1319,3 +1319,45 @@ fn keep_outs_on_a_negative_plane_keep_their_own_restrictions() {
     );
     assert!(board.tracks.is_empty(), "{:?}", board.tracks);
 }
+
+#[test]
+fn regions_on_mechanical_layers_above_16_with_a_role_keep_their_layer() {
+    // A4-1: a region names its layer in `V7_LAYER`; the legacy byte saturates at 72
+    // (Mechanical 16). A layer above 16 with a role maps to that role, not to Mechanical 16.
+    let props = concat!(
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535",
+        "|V9_CACHE_LAYER0_LAYERID=16908308|V9_CACHE_LAYER0_MECHKIND=CourtyardTop",
+        "|V9_CACHE_LAYER1_LAYERID=16908309|",
+    );
+    let regions = [
+        plain_region(
+            72,
+            "|KIND=0|V7_LAYER=MECHANICAL20",
+            &square(0.0, 0.0, 10.0),
+            &[],
+        ),
+        plain_region(
+            72,
+            "|KIND=0|V7_LAYER=MECHANICAL21",
+            &square(0.0, 0.0, 10.0),
+            &[],
+        ),
+        plain_region(
+            72,
+            "|KIND=0|V7_LAYER=MECHANICAL16",
+            &square(0.0, 0.0, 10.0),
+            &[],
+        ),
+    ]
+    .concat();
+    let board = read_doc(&[("Regions6", &regions)], props).board.unwrap();
+    let layers: Vec<_> = board.graphics.iter().map(|g| g.layer).collect();
+    assert_eq!(
+        layers,
+        [
+            Layer::Courtyard(Side::Top),
+            Layer::Mechanical(21),
+            Layer::Mechanical(16)
+        ]
+    );
+}
