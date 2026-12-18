@@ -6,7 +6,9 @@
 //! as the record lets the reader tell. Directive flags are drawn plainly so a viewer can see
 //! where a directive sits; their exact outline is not in any reference the reader follows.
 
-use super::{Fill, Point, Props, SchGraphic, Shape, Stroke, len, mil, orientation, pt, stroke};
+use super::{
+    Coord, Fill, Point, Props, SchGraphic, Shape, Stroke, len, mil, orientation, pt, stroke,
+};
 
 /// A unit-box path: points as fractions of the symbol size.
 type Path = &'static [(f64, f64)];
@@ -243,6 +245,47 @@ pub(super) fn no_erc_mark(p: &Props) -> Vec<SchGraphic> {
         .into_iter()
         .map(|path| frame.polyline(path, ink))
         .collect()
+}
+
+/// A class directive has a short stem, a circled lowercase i and an upright caption.
+/// The dimensions are approximate, measured relative to a 100 mil port. Only the
+/// stem and the centre of the ring follow orientation, so the i stays upright.
+pub(super) fn class_mark(p: &Props) -> (Vec<SchGraphic>, Coord) {
+    let frame = Frame::new(p, mil(10.0) as f64);
+    let ink = Stroke {
+        width: mil(6.0),
+        ..stroke(p)
+    };
+    let center = frame.map((11.0, 0.0));
+    let at = |y| Point::new(center.x, center.y + mil(y));
+    let stem = frame.polyline(&[(0.0, 0.0), (5.0, 0.0)], ink);
+    let ring = SchGraphic {
+        shape: Shape::Circle {
+            center,
+            radius: mil(60.0),
+        },
+        stroke: ink,
+        fill: Fill::None,
+    };
+    let body = SchGraphic {
+        shape: Shape::Polyline {
+            points: vec![at(-30.0), at(8.0)],
+        },
+        stroke: Stroke {
+            width: mil(10.0),
+            ..ink
+        },
+        fill: Fill::None,
+    };
+    let dot = SchGraphic {
+        shape: Shape::Circle {
+            center: at(28.0),
+            radius: mil(4.0),
+        },
+        stroke: ink,
+        fill: Fill::Outline,
+    };
+    (vec![stem, ring, body, dot], mil(200.0))
 }
 
 /// The flag of a parameter-set directive: a 100 mil pole from the location in the record's

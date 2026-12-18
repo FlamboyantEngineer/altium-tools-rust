@@ -32,6 +32,65 @@ fn at(x: f64, y: f64) -> Point {
 const PAPER: &str = "|RECORD=31|FONTIDCOUNT=2|FONTNAME1=Times New Roman|SIZE1=10|FONTNAME2=Times New Roman|SIZE2=10|BOLD2=T|AREACOLOR=16317695|VISIBLEGRIDON=T|VISIBLEGRIDSIZE=10";
 
 #[test]
+fn altium_saved_blanket_keeps_its_area_color_without_a_solid_fill_flag() {
+    let sheet = read(
+        &[PAPER],
+        &[
+            "|RECORD=225|COLOR=30940|AREACOLOR=11978970|LINESTYLE=1|LOCATIONCOUNT=4|X1=40|Y1=90|X2=90|Y2=90|X3=90|Y3=10|X4=40|Y4=10",
+        ],
+    );
+    let area = &sheet.areas[0];
+    assert_eq!(area.graphic.stroke.color, Some(Color::rgb(220, 120, 0)));
+    assert_eq!(area.graphic.fill, Fill::Color(Color::rgb(218, 200, 182)));
+}
+
+#[test]
+fn altium_saved_class_directives_have_an_upright_info_mark_and_caption() {
+    let sheet = read(
+        &[
+            PAPER,
+            "|RECORD=43|LOCATION.X=60|LOCATION.Y=90|NAME=Group|ORIENTATION=1|COLOR=30940",
+            "|RECORD=41|OWNERINDEX=1|NAME=ClassName|TEXT=Group|ISHIDDEN=T|COLOR=128",
+            "|RECORD=43|LOCATION.X=60|LOCATION.Y=10|NAME=Group|ORIENTATION=3|COLOR=30940",
+            "|RECORD=41|OWNERINDEX=3|NAME=ClassName|TEXT=Group|ISHIDDEN=T|COLOR=128",
+        ],
+        &[],
+    );
+    assert!(sheet.texts.is_empty(), "hidden parameter children");
+    for (index, y, sign) in [(0, 90.0, 1), (1, 10.0, -1)] {
+        let label = &sheet.labels[index];
+        let anchor = at(60.0, y);
+        assert_eq!(label.text.position, anchor);
+        assert_eq!(label.parameters["ClassName"], "Group");
+        assert!(label.text.visible);
+        assert_eq!(label.text.text, "Group");
+        assert_eq!(label.text.style.color, Some(Color::rgb(220, 120, 0)));
+        let [stem, ring, body, dot] = &label.graphics[..] else {
+            panic!("expected stem, circle and i")
+        };
+        assert!(
+            label
+                .graphics
+                .iter()
+                .all(|g| g.stroke.color == label.text.style.color)
+        );
+        let Shape::Circle { center, radius } = ring.shape else {
+            panic!("missing ring")
+        };
+        assert_eq!(center.x, anchor.x);
+        assert!((center.y - anchor.y) * sign > radius);
+        assert!(
+            matches!(&stem.shape, Shape::Polyline { points } if points == &[anchor, Point::new(center.x, center.y - sign * radius)])
+        );
+        assert!(
+            dot.shape.bbox().min.y > body.shape.bbox().max.y,
+            "upright i"
+        );
+        assert!(label.length.unwrap() > (center.y - anchor.y).abs() + radius);
+    }
+}
+
+#[test]
 fn terminal_flags_extend_inward_and_reserve_space_for_the_name() {
     let s = read(
         &[
@@ -64,6 +123,8 @@ fn terminal_flags_extend_inward_and_reserve_space_for_the_name() {
         (at(80.0, 10.0), at(80.0, 27.5), HAlign::Left),
     ];
     assert_eq!(sym.pins.len(), expected.len());
+    assert_eq!(sym.pins[1].harness_type(), Some("Serial"));
+    assert_eq!(sym.pins[0].harness_type(), None);
     for (pin, (contact, label, h)) in sym.pins.iter().zip(expected) {
         assert_eq!(pin.text.position, contact);
         let placed = pin.artwork_text().unwrap();
@@ -133,6 +194,12 @@ fn additional_list_harness_owns_entries_and_trunk_connects_to_port() {
         ],
     );
     assert_eq!(s.harnesses[0].points, [at(140.0, 490.0), at(340.0, 490.0)]);
+    let connector = &s.harness_connectors[0];
+    assert_eq!(connector.harness_type, "Invisible");
+    assert_eq!(connector.position, at(340.0, 490.0));
+    assert_eq!(connector.entries[0].position, at(400.0, 530.0));
+    assert_eq!(connector.entries[0].name, "Clock");
+    assert_eq!(s.labels[0].harness_type(), Some("Bus"));
     assert!(
         s.graphics.iter().any(
             |g| matches!(&g.shape,Shape::Polyline{points} if points.contains(&at(340.0,490.0)))
