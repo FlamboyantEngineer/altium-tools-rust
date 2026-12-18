@@ -91,6 +91,26 @@ fn altium_saved_class_directives_have_an_upright_info_mark_and_caption() {
 }
 
 #[test]
+fn altium_saved_signal_port_matches_the_sheet_entry_hairline() {
+    let sheet = read(
+        &[
+            PAPER,
+            "|RECORD=15|LOCATION.X=140|LOCATION.Y=120|XSIZE=80|YSIZE=70",
+            "|RECORD=16|OWNERINDEX=1|NAME=Data|DISTANCEFROMTOP=3|IOTYPE=2|COLOR=128",
+            "|RECORD=18|NAME=Data|LOCATION.X=40|LOCATION.Y=90|WIDTH=60|HEIGHT=10|IOTYPE=2|COLOR=128",
+            "|RECORD=27|LOCATIONCOUNT=2|X1=100|Y1=90|X2=140|Y2=90",
+        ],
+        &[],
+    );
+    let port = &sheet.labels[0];
+    let entry = &sheet.sheet_symbols[0].pins[0];
+    assert_eq!(port.text.position, at(100.0, 90.0));
+    assert_eq!(entry.text.position, at(140.0, 90.0));
+    assert_eq!(entry.graphics[0].stroke.width, mil(5.0));
+    assert_eq!(port.graphics[0].stroke, entry.graphics[0].stroke);
+}
+
+#[test]
 fn terminal_flags_extend_inward_and_reserve_space_for_the_name() {
     let s = read(
         &[
