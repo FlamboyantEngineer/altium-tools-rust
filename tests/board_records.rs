@@ -1287,3 +1287,35 @@ fn skipped_geometry_is_reported_once_per_kind() {
     );
     assert_eq!(design.board.unwrap().texts.len(), 1);
 }
+
+#[test]
+fn keep_outs_on_a_negative_plane_keep_their_own_restrictions() {
+    // A keep-out on an internal plane is not plane-copper removal: it carries the restrictions
+    // it stores (here tracks only), like on any other copper layer, and is not plain artwork
+    // that would void the plane.
+    let props = concat!(
+        "|LAYER_V8_0NAME=Top Layer|LAYER_V8_0LAYERID=16777217|LAYER_V8_0COPTHICK=1.4mil",
+        "|LAYER_V8_1NAME=Internal Plane 1|LAYER_V8_1LAYERID=16842753|LAYER_V8_1COPTHICK=1.4mil",
+        "|LAYER_V8_2NAME=Bottom Layer|LAYER_V8_2LAYERID=16842751|LAYER_V8_2COPTHICK=1.4mil|",
+    );
+    let mut keepout = extend_record(&track(39, (0, 0), (10, 0)), 46, 45, &[0x02]);
+    keepout[5 + 2] = 2;
+    let board = read_doc(&[("Tracks6", &keepout)], props).board.unwrap();
+    assert_eq!(board.negative_planes, [Layer::Copper(1)]);
+    let got: Vec<_> = board
+        .graphics
+        .iter()
+        .map(|g| (g.layer, g.keepout))
+        .collect();
+    assert_eq!(
+        got,
+        [(
+            Layer::Copper(1),
+            Some(KeepOut {
+                tracks: true,
+                ..KeepOut::NONE
+            })
+        )]
+    );
+    assert!(board.tracks.is_empty(), "{:?}", board.tracks);
+}
