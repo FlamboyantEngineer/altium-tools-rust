@@ -1245,3 +1245,45 @@ fn library_extended_primitive_information_counts_each_record_type() {
         ]
     );
 }
+
+#[test]
+fn skipped_geometry_is_reported_once_per_kind() {
+    // AL7 (CONTRACT D9): input with geometry that the reader skips is counted, not dropped
+    // silently.
+    let mut multi = text(&TextRec::default(), "multi");
+    multi[5] = 74; // Multi-Layer
+    let texts = [multi, text(&TextRec::default(), "kept")].concat();
+    let bodies = [step_body(0xFFFF), step_body(0xFFFF)].concat();
+    let mut polygons = Vec::new();
+    block(&mut polygons, polygon_record("MID5", 0, 0).as_bytes());
+    let mut dimensions = Vec::new();
+    for _ in 0..2 {
+        block(&mut dimensions, b"|LAYER=MECHANICAL1|DIMENSIONKIND=1|\0");
+    }
+    let design = read_doc(
+        &[
+            ("Texts6", &texts),
+            ("ComponentBodies6", &bodies),
+            ("Polygons6", &polygons),
+            ("Dimensions6", &dimensions),
+            ("EmbeddedBoards6", &[]),
+        ],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let got: Vec<_> = design
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "altium.pcb.unsupported-record")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "1 Multi-Layer text(s) skipped: not supported",
+            "2 dimension(s) skipped: not supported",
+            "2 free 3D body(ies) without a component skipped: not supported",
+            "1 polygon(s) on a layer with no model layer skipped: not supported",
+        ]
+    );
+    assert_eq!(design.board.unwrap().texts.len(), 1);
+}

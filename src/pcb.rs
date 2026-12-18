@@ -140,6 +140,17 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     r.finish_texts(file_name);
     r.read_stack_regions(&board_props, &read("BoardRegions"));
     r.finish_through_bodies();
+    // Streams with geometry that is not read yet: report what is lost.
+    for (stream, what) in [
+        ("Dimensions6", "dimension(s)"),
+        ("Coordinates6", "coordinate marker(s)"),
+        ("EmbeddedBoards6", "embedded board array(s)"),
+        ("Embeddeds6", "embedded object(s)"),
+    ] {
+        let data = read(stream);
+        let count = records(&data).iter().filter(|p| !p.is_empty()).count();
+        r.skip_unsupported(what, if data.is_empty() { 0 } else { count.max(1) });
+    }
     r.report_dropped();
     design.board = Some(r.board);
     Ok(design)
@@ -525,6 +536,8 @@ struct PcbReader<'d> {
     through_bodies: Vec<(ComponentId, usize)>,
     /// Primitives skipped because their layer has no model layer: kind → (count, layer ids).
     dropped: std::collections::BTreeMap<&'static str, (usize, std::collections::BTreeSet<u32>)>,
+    /// Input with geometry the reader does not model: description → count.
+    unsupported: std::collections::BTreeMap<&'static str, usize>,
     diagnostics: &'d mut Vec<Diagnostic>,
 }
 
@@ -565,6 +578,7 @@ impl<'d> PcbReader<'d> {
             polygons: Vec::new(),
             texts_by_component: Vec::new(),
             dropped: std::collections::BTreeMap::new(),
+            unsupported: std::collections::BTreeMap::new(),
             through_bodies: Vec::new(),
             expansions: HashMap::new(),
             net_map: Vec::new(),
@@ -975,6 +989,9 @@ impl<'d> PcbReader<'d> {
                 holes: Vec::new(),
             });
         }
+        if layer.is_none() {
+            self.skip_unsupported("polygon(s) on a layer with no model layer", 1);
+        }
         self.polygons.push(PolygonInfo {
             layer,
             zone: if layer.is_some() { zone } else { usize::MAX },
@@ -1089,8 +1106,21 @@ impl<'d> PcbReader<'d> {
         entry.1.insert(layer);
     }
 
+    /// Counts `count` records of a kind the reader skips although they carry geometry.
+    fn skip_unsupported(&mut self, what: &'static str, count: usize) {
+        if count > 0 {
+            *self.unsupported.entry(what).or_default() += count;
+        }
+    }
+
     /// Emits one diagnostic per kind of skipped primitive.
     fn report_dropped(&mut self) {
+        for (what, count) in std::mem::take(&mut self.unsupported) {
+            self.diagnostics.push(Diagnostic::info(
+                "altium.pcb.unsupported-record",
+                format!("{count} {what} skipped: not supported"),
+            ));
+        }
         if self.empty_keepouts > 0 {
             self.diagnostics.push(Diagnostic::info(
                 "altium.pcb.empty-keepout",
@@ -1648,9 +1678,15 @@ impl<'d> PcbReader<'d> {
             c.seek(226);
             c.u32()
         });
-        // Multi-Layer text has no single layer to draw on.
-        let Some(Placement::One(layer)) = self.place("text", layer_b, v7) else {
-            return;
+        // Multi-Layer text has no single layer to draw on. (An unmapped layer is counted by
+        // `place`.)
+        let layer = match self.place("text", layer_b, v7) {
+            Some(Placement::One(layer)) => layer,
+            Some(Placement::AllCopper) => {
+                self.skip_unsupported("Multi-Layer text(s)", 1);
+                return;
+            }
+            None => return,
         };
         let mut content = self
             .wide_strings
@@ -2028,6 +2064,8 @@ impl<'d> PcbReader<'d> {
     fn body(&mut self, b: &[u8], fixed: Option<ComponentId>, shape_based: bool) {
         let (head, _holes, props, mut c) = self.region_head(b, fixed);
         let Some(component) = head.component else {
+            // The model has 3D models only on components.
+            self.skip_unsupported("free 3D body(ies) without a component", 1);
             return;
         };
         let outline = if shape_based {
