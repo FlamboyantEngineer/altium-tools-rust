@@ -14,6 +14,15 @@ impl Props {
     /// Parses a record such as `|RECORD=1|X=10|`. Values marked with a `%UTF8%` key prefix
     /// replace their Windows-1252 twin.
     pub fn parse(bytes: &[u8]) -> Self {
+        Self::parse_with(bytes, windows_1252)
+    }
+
+    /// A text schematic with a UTF-8 byte order mark uses UTF-8 even for untagged values.
+    pub(crate) fn parse_utf8(bytes: &[u8]) -> Self {
+        Self::parse_with(bytes, |value| String::from_utf8_lossy(value).into_owned())
+    }
+
+    fn parse_with(bytes: &[u8], decode: fn(&[u8]) -> String) -> Self {
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         let bytes = &bytes[..end];
         let mut map = HashMap::new();
@@ -27,7 +36,7 @@ impl Props {
             if key.len() >= 6 && key[..6].eq_ignore_ascii_case(b"%UTF8%") {
                 utf8.push((upper_latin1(&key[6..]), raw));
             } else {
-                map.insert(upper_latin1(key), windows_1252(raw));
+                map.insert(upper_latin1(key), decode(raw));
             }
         }
         for (k, v) in utf8 {

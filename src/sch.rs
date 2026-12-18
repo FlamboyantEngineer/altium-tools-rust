@@ -145,7 +145,13 @@ pub(super) fn read_project_schdoc(
     bytes: &[u8],
     documents: &[String],
 ) -> Result<(Design, SheetFacts), Error> {
-    let data = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let utf8 = bytes.strip_prefix(b"\xef\xbb\xbf");
+    let data = utf8.unwrap_or(bytes);
+    let parse: fn(&[u8]) -> Props = if utf8.is_some() {
+        Props::parse_utf8
+    } else {
+        Props::parse
+    };
     let mut unreadable_images = 0;
     let mut header_text = String::new();
     let (records, images) = if data
@@ -159,14 +165,14 @@ pub(super) fn read_project_schdoc(
         let mut budget = MAX_IMAGES;
         let mut lines = data.split(|&c| c == b'\n');
         if let Some(first) = lines.next() {
-            header_text = Props::parse(first.trim_ascii()).str("HEADER").to_owned();
+            header_text = parse(first.trim_ascii()).str("HEADER").to_owned();
         }
         for line in lines {
             let line = line.trim_ascii();
             if line.is_empty() {
                 continue;
             }
-            let record = Props::parse(line);
+            let record = parse(line);
             if record.has("BINARY") {
                 // Embedded files of a text document (the binary `Storage` stream's content).
                 match binary_storage(&record, budget) {

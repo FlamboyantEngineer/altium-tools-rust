@@ -812,6 +812,24 @@ fn word_wrapped_frames_become_text_boxes_the_viewer_wraps() {
 }
 
 #[test]
+fn text_schematic_encoding_respects_the_bom_and_explicit_utf8_twin() {
+    let text = "\u{feff}|HEADER=Version 5.0\n\
+        |RECORD=25|TEXT=Réseau_電源\n\
+        |RECORD=25|%UTF8%TEXT=測試|TEXT=legacy\n";
+    let doc = altium_tools::read_schdoc("utf8.SchDoc", text.as_bytes()).unwrap();
+    let labels = &doc.schematic.as_ref().unwrap().sheets[0].labels;
+    assert_eq!(labels[0].text.text, "Réseau_電源");
+    assert_eq!(labels[1].text.text, "測試");
+
+    let latin = b"|HEADER=Version 5.0\n|RECORD=25|TEXT=R\xe9seau\n";
+    let doc = altium_tools::read_schdoc("legacy.SchDoc", latin).unwrap();
+    assert_eq!(
+        doc.schematic.unwrap().sheets[0].labels[0].text.text,
+        "Réseau"
+    );
+}
+
+#[test]
 fn a_second_header_in_a_text_document_starts_an_additional_section() {
     let text = "|HEADER=Protel for Windows - Schematic Capture Ascii File Version 5.0\r\n\
         |RECORD=31|FONTIDCOUNT=1|FONTNAME1=Arial|SIZE1=10\r\n\

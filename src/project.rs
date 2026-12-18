@@ -1,6 +1,6 @@
 //! Altium projects (`.PrjPcb`): an INI file listing documents and assembly variants.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ecad_model::geometry::Point;
@@ -72,6 +72,7 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
         }
     }
     let mut out = ProjectFile::default();
+    let mut documents = HashSet::new();
     for (name, keys) in &sections {
         let upper = name.to_ascii_uppercase();
         if upper == "DESIGN" {
@@ -95,10 +96,8 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                 .get("DOCUMENTPATH")
                 .map(|s| s.trim())
                 .filter(|p| !p.is_empty())
-                && !out
-                    .documents
-                    .iter()
-                    .any(|doc| doc.eq_ignore_ascii_case(path))
+                // Match the path identity used by the loader and Schematic::build_instances.
+                && documents.insert(normal_path(path))
             {
                 out.documents.push(path.to_owned());
             }
@@ -158,6 +157,13 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
     }
     out
 }
+
+fn normal_path(path: &str) -> String {
+    let mut name = path.replace('\\', "/");
+    name.make_ascii_lowercase();
+    name
+}
+
 /// Reads a project manifest in UTF-16 (with byte order mark), UTF-8 or Windows-1252.
 pub fn parse_prjpcb_bytes(bytes: &[u8]) -> ProjectFile {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
@@ -247,14 +253,12 @@ pub(super) fn sheet_target<'a>(
 /// `Schematic::build_instances`: `\` as `/`, without ASCII case, then by a base name that is
 /// unique among the sheets.
 fn placed_sheets(sheets: &[Sheet]) -> Vec<bool> {
-    let norm = |f: &str| f.replace('\\', "/").to_ascii_lowercase();
-    let files: Vec<String> = sheets.iter().map(|s| norm(&s.file_name)).collect();
-    let base = |f: &str| f.rsplit('/').next().unwrap_or(f).to_owned();
+    let files: Vec<String> = sheets.iter().map(|s| normal_path(&s.file_name)).collect();
     let find = |file: &str| {
-        let f = norm(file);
+        let f = normal_path(file);
         files.iter().position(|k| *k == f).or_else(|| {
-            let b = base(&f);
-            let mut hits = files.iter().enumerate().filter(|(_, k)| base(k) == b);
+            let b = file_part(&f);
+            let mut hits = files.iter().enumerate().filter(|(_, k)| file_part(k) == b);
             match (hits.next(), hits.next()) {
                 (Some((i, _)), None) => Some(i),
                 _ => None,
@@ -793,6 +797,19 @@ pub(crate) fn file_part(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_paths_keep_the_first_spelling_of_each_document() {
+        let project = parse_prjpcb(
+            "[Document1]\nDocumentPath=Lib\\Child.SchDoc\n\
+             [DeviceSheet1]\nDocumentPath=LIB/child.schdoc\n\
+             [Document2]\nDocumentPath=Other/Child.SchDoc\n",
+        );
+        assert_eq!(
+            project.documents,
+            ["Lib\\Child.SchDoc", "Other/Child.SchDoc"]
+        );
+    }
 
     #[test]
     fn placed_sheets_match_like_build_instances() {
