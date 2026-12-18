@@ -1400,3 +1400,73 @@ fn mechanical_layers_above_255_do_not_wrap_and_glue_points_are_adhesive() {
         design.diagnostics
     );
 }
+
+const PLANE_STACK: &str = concat!(
+    "|V9_STACK_LAYER0_LAYERID=16777217|V9_STACK_LAYER1_LAYERID=16842753",
+    "|V9_STACK_LAYER2_LAYERID=16842751",
+    "|VX0=0mil|VY0=0mil|VX1=100mil|VY1=0mil|VX2=100mil|VY2=50mil|VX3=0mil|VY3=50mil",
+    "|VX4=0mil|VY4=0mil|",
+);
+
+#[test]
+fn a_plane_without_a_split_takes_its_net_from_board6() {
+    // A4-5 / CONTRACT D6: a plane with no split-plane polygon is the board area on the net
+    // `PLANE<n>NETNAME` names: an outline-only zone, so pads and vias on that net connect.
+    let mut nets = Vec::new();
+    block(&mut nets, b"|NAME=GND|");
+    let props = format!("{PLANE_STACK}PLANE1NETNAME=GND|PLANE2NETNAME=(No Net)|");
+    let board = read_doc(&[("Nets6", &nets)], &props).board.unwrap();
+    assert_eq!(board.negative_planes, [Layer::Copper(1)]);
+    assert_eq!(board.zones.len(), 1, "{:?}", board.zones);
+    let zone = &board.zones[0];
+    assert_eq!(zone.layer, Layer::Copper(1));
+    assert_eq!(board.nets[zone.net.unwrap()].name, "GND");
+    assert_eq!(zone.outline, board.outlines[0]);
+    assert!(zone.fill.is_empty() && zone.keepout.is_none(), "{zone:?}");
+    // "(No Net)" or a name that is no net adds nothing.
+    for name in ["(No Net)", "VCC"] {
+        let props = format!("{PLANE_STACK}PLANE1NETNAME={name}|");
+        let board = read_doc(&[("Nets6", &nets)], &props).board.unwrap();
+        assert!(board.zones.is_empty(), "{name}: {:?}", board.zones);
+    }
+    // A split-plane polygon already describes the plane: no second zone.
+    let mut polygons = Vec::new();
+    block(
+        &mut polygons,
+        concat!(
+            "|LAYER=PLANE1|POLYGONTYPE=Split Plane|NET=0|POURINDEX=0",
+            "|VX0=0mil|VY0=0mil|VX1=50mil|VY1=0mil|VX2=50mil|VY2=50mil|VX3=0mil|VY3=50mil",
+            "|VX4=0mil|VY4=0mil|",
+        )
+        .as_bytes(),
+    );
+    let board = read_doc(&[("Nets6", &nets), ("Polygons6", &polygons)], &props)
+        .board
+        .unwrap();
+    assert_eq!(board.zones.len(), 1, "{:?}", board.zones);
+    assert_eq!(board.zones[0].outline.bbox().width(), 50 * MIL);
+}
+
+#[test]
+fn a_free_region_on_a_plane_is_void_artwork() {
+    // Objects drawn on an Altium plane layer are voids (CONTRACT D6). A region that belongs
+    // to no split-plane polygon is stored like a fill there: filled artwork, holes kept.
+    let regions = plain_region(
+        39,
+        "|KIND=0|",
+        &square(0.0, 0.0, 40.0),
+        &[square(10.0, 10.0, 10.0)],
+    );
+    let board = read_doc(&[("Regions6", &regions)], PLANE_STACK)
+        .board
+        .unwrap();
+    assert!(board.zones.is_empty(), "{:?}", board.zones);
+    assert_eq!(board.graphics.len(), 1);
+    let g = &board.graphics[0];
+    assert_eq!(g.layer, Layer::Copper(1));
+    assert!(g.filled && !g.clear);
+    let Shape::Polygon(poly) = &g.shape else {
+        panic!("{:?}", g.shape)
+    };
+    assert_eq!(poly.holes.len(), 1);
+}

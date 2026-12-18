@@ -131,6 +131,7 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         r.read_primitives(&data, None, false);
     }
     r.read_primitives(&regions.0, None, regions.1);
+    r.plane_nets(&board_props);
     let bodies = read("ShapeBasedComponentBodies6");
     if bodies.is_empty() {
         r.read_primitives(&read("ComponentBodies6"), None, false);
@@ -927,6 +928,45 @@ impl<'d> PcbReader<'d> {
         let c = vertex_contour(p, &|p, x, y| self.mil_pt(p, x, y));
         if !c.is_empty() {
             self.board.outlines.push(c);
+        }
+    }
+
+    /// Gives each plane that no split-plane polygon describes the net `Board6` assigns it
+    /// (`PLANE<n>NETNAME`): an outline-only zone over each board outline (CONTRACT D6), so
+    /// pads and vias on that net connect to the plane (A4-5). `(No Net)` names no net.
+    fn plane_nets(&mut self, p: &Props) {
+        for n in 1..=16u8 {
+            let Some(layer) = self.layer(legacy::PLANE1 + n - 1) else {
+                continue;
+            };
+            let name = p.str(&format!("PLANE{n}NETNAME"));
+            let has_zone = |b: &Board| {
+                b.zones
+                    .iter()
+                    .any(|z| z.layer == layer && z.keepout.is_none())
+            };
+            if name.is_empty()
+                || !self.board.negative_planes.contains(&layer)
+                || has_zone(&self.board)
+            {
+                continue;
+            }
+            let Some(net) = self.board.nets.iter().position(|net| net.name == name) else {
+                continue;
+            };
+            for outline in self.board.outlines.clone() {
+                self.board.zones.push(Zone {
+                    layer,
+                    net: Some(net),
+                    outline,
+                    holes: Vec::new(),
+                    fill: Vec::new(),
+                    priority: 0,
+                    keepout: None,
+                    component: None,
+                    name: None,
+                });
+            }
         }
     }
 
@@ -2047,7 +2087,9 @@ impl<'d> PcbReader<'d> {
             return;
         }
         for layer in self.layers_of(&placement) {
-            if layer.is_copper() {
+            // Everything drawn on an Altium plane layer is a void (CONTRACT D6), so a region
+            // there that is no split-plane piece is stored like a fill: void artwork.
+            if layer.is_copper() && !self.board.negative_planes.contains(&layer) {
                 self.board.zones.push(Zone {
                     layer,
                     net: head.net,
