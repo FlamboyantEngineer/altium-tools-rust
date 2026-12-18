@@ -1198,3 +1198,50 @@ fn truetype_cap_heights_use_the_model_font_families() {
         .collect();
     assert_eq!(got, want);
 }
+
+#[test]
+fn library_extended_primitive_information_counts_each_record_type() {
+    // AL2: in a footprint's mixed `Data` stream, `PRIMITIVEINDEX` counts records of its own
+    // type: "Track 0" is the first track even after a fill, and "Fill 0" is the first fill.
+    let mut data = Vec::new();
+    block(&mut data, b"FP");
+    data.extend(fill(1, 0, (0, 0), (5, 5)));
+    data.extend(track(1, (0, 50), (100, 50)));
+    data.extend(fill(1, 0, (10, 0), (20, 10)));
+    let mut info = Vec::new();
+    for record in [
+        "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Track|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=1mil|",
+        "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Fill|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=2mil|",
+    ] {
+        block(&mut info, record.as_bytes());
+    }
+    let bytes = compound(&[
+        ("FP", &data),
+        ("FP/ExtendedPrimitiveInformation/Data", &info),
+    ]);
+    let design = altium_tools::read_pcblib("lib.PcbLib", &bytes).unwrap();
+    let fp = &design.footprints[0];
+    let openings: Vec<_> = fp
+        .graphics
+        .iter()
+        .filter(|g| g.layer == Layer::SolderMask(Side::Top))
+        .map(|g| {
+            let size = g.shape.bbox();
+            (
+                g.filled,
+                g.stroke.width,
+                size.width() / MIL,
+                size.height() / MIL,
+            )
+        })
+        .collect();
+    assert_eq!(
+        openings,
+        [
+            // The track, 1 mil each side.
+            (false, 12 * MIL, 100, 0),
+            // The second fill (10 × 10 mil) grown by 2 mil with a 4 mil stroke.
+            (true, 4 * MIL, 10, 10),
+        ]
+    );
+}
