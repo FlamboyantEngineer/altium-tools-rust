@@ -74,12 +74,15 @@ impl Props {
         })
     }
 
-    /// An integer, accepting Delphi float spellings.
+    /// An integer, accepting finite Delphi float spellings.
     pub fn int(&self, key: &str) -> Option<i64> {
         let v = self.get(key)?.trim();
-        v.parse()
-            .ok()
-            .or_else(|| v.parse::<f64>().ok().map(|f| f.round() as i64))
+        v.parse().ok().or_else(|| {
+            v.parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .map(|f| f.round() as i64)
+        })
     }
 
     /// A float, accepting Delphi's ` 3.15000000000000E+0002` spelling. `NaN` and infinities
@@ -221,6 +224,15 @@ mod tests {
         assert_eq!(p.float("ROT"), Some(315.0));
         assert!(p.bool("ON"));
         assert_eq!(p.color("COLOR"), Some(Color::rgb(128, 0, 0)));
+    }
+
+    #[test]
+    fn integer_fields_ignore_non_finite_values() {
+        let p = Props::parse(b"|A=NaN|B=-inf|C=1e399|D=1.5E+0001|");
+        for key in ["A", "B", "C"] {
+            assert_eq!(p.int(key), None);
+        }
+        assert_eq!(p.int("D"), Some(15));
     }
 
     #[test]
