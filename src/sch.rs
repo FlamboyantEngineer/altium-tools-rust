@@ -1769,6 +1769,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
     fn parameter_set(&self, i: usize, p: &Props) -> (NetLabel, Vec<Text>) {
         let mut parameters = BTreeMap::new();
         let mut shown = Vec::new();
+        let mut class_mark = false;
         for &c in &self.children[i] {
             let child = &self.records[c];
             if self.kind(c) != rec::PARAMETER {
@@ -1776,6 +1777,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             }
             let (name, value) = (child.str("NAME"), child.str("TEXT"));
             parameters.insert(name.to_owned(), value.to_owned());
+            // The marker's own NAME is visible independently of its hidden ClassName
+            // parameter. The child's location and colour do not place that caption.
+            class_mark |= name.eq_ignore_ascii_case("ClassName") && child.bool("ISHIDDEN");
             if !child.bool("ISHIDDEN") && !value.is_empty() {
                 let mut t = self.text(child, value.to_owned(), pt(child, "LOCATION"));
                 if child.bool("SHOWNAME") {
@@ -1785,13 +1789,22 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             }
         }
         let mut text = self.text(p, p.str("NAME").to_owned(), pt(p, "LOCATION"));
-        text.visible = false;
+        let (graphics, length) = if class_mark {
+            if p.bool("MIRROR") || p.bool("ISMIRRORED") {
+                text.rotation = (text.rotation + 180.0) % 360.0;
+            }
+            let (mark, offset) = directives::class_mark(p);
+            (mark, Some(offset))
+        } else {
+            text.visible = false;
+            (directives::parameter_set_flag(p), None)
+        };
         let label = NetLabel {
             kind: LabelKind::Directive,
             shape: LabelShape::None,
             text,
-            graphics: directives::parameter_set_flag(p),
-            length: None,
+            graphics,
+            length,
             parameters,
         };
         (label, shown)
@@ -1873,7 +1886,13 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             graphic: SchGraphic {
                 shape,
                 stroke: stroke(p),
-                fill: fill(p),
+                // Blankets store their translucent tint without the ISSOLID flag
+                // that ordinary filled shapes carry. The drawer applies opacity.
+                fill: if kind == rec::BLANKET && p.has("AREACOLOR") {
+                    Fill::Color(p.color("AREACOLOR").unwrap_or(ABSENT_COLOR))
+                } else {
+                    fill(p)
+                },
             },
             region: outline,
             parameters,
