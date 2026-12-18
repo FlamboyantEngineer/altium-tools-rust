@@ -529,6 +529,12 @@ pub fn read_project_with_time(
 ) -> Design {
     let project = parse_prjpcb_bytes(bytes);
     let params = crate::parameters::Parameters::new(&project.parameters, at);
+    let format = project
+        .channel_designator_format
+        .as_deref()
+        .unwrap_or("$Component_$RoomName");
+    let indexed = format.eq_ignore_ascii_case("$Component_$ChannelIndex");
+    let mut source_paths = Vec::new();
     let mut design = Design::new(SourceFormat::Altium, name);
     design.variants = project.variants.clone();
     let mut sheets = Vec::new();
@@ -562,7 +568,8 @@ pub fn read_project_with_time(
             crate::sch::read_project_schdoc(doc, &data, &project.documents)
                 .map(|(d, facts)| (d, Some(facts)))
         } else {
-            crate::pcb::read_document(doc, &data, &params).map(|d| (d, None))
+            let paths = (indexed && design.board.is_none()).then_some(&mut source_paths);
+            crate::pcb::read_document(doc, &data, &params, paths).map(|d| (d, None))
         };
         match result {
             Ok((mut d, facts)) => {
@@ -627,13 +634,25 @@ pub fn read_project_with_time(
                 .push(Diagnostic::error("altium.sch.instance-limit", message));
         }
         let scope = apply_net_scope(&mut schematic, &ports, project.net_scope);
+        let mut placements = HashMap::new();
+        for (c, path) in design
+            .board
+            .iter()
+            .flat_map(|b| &b.components)
+            .zip(source_paths)
+        {
+            if !path.is_empty() {
+                placements
+                    .entry(normal_path(&path))
+                    .and_modify(|v| *v = "")
+                    .or_insert(c.designator.as_str());
+            }
+        }
         channel_designators(
             &mut schematic,
-            project
-                .channel_designator_format
-                .as_deref()
-                .unwrap_or("$Component_$RoomName"),
+            format,
             project.channel_room_separator.as_deref().unwrap_or("_"),
+            &placements,
         );
         apply_annotations(&mut schematic, &physical_names);
         design.diagnostics.push(Diagnostic::info(
@@ -810,13 +829,20 @@ fn promote_net_labels(schematic: &mut Schematic) {
 ///
 /// The room name of a channel is the name of the sheet symbol that places it, prefixed by the
 /// room names of enclosing channels (sheets that are themselves placed more than once) joined
-/// by `separator`. The channel index counts the sheet's instances from 1 in instance order, and
-/// the channel prefix is the sheet symbol's name.
-fn channel_designators(schematic: &mut Schematic, format: &str, separator: &str) {
+/// by `separator`. An indexed channel uses its placement number when known, otherwise
+/// the sheet's one-based instance order. The prefix is the sheet symbol's name.
+fn channel_designators(
+    schematic: &mut Schematic,
+    format: &str,
+    separator: &str,
+    placements: &HashMap<String, &str>,
+) {
     let mut count = vec![0usize; schematic.sheets.len()];
     for inst in &schematic.instances {
         count[inst.sheet] += 1;
     }
+    let indexed = format.eq_ignore_ascii_case("$Component_$ChannelIndex");
+    let placed = placed_indices(schematic, &count, placements);
     let mut ordinal = vec![0usize; schematic.sheets.len()];
     for i in 0..schematic.instances.len() {
         let inst = &schematic.instances[i];
@@ -837,7 +863,7 @@ fn channel_designators(schematic: &mut Schematic, format: &str, separator: &str)
         let channel = Channel {
             room: rooms.join(separator),
             prefix: inst.name.clone(),
-            index: ordinal[inst.sheet],
+            index: placed[i].unwrap_or(ordinal[inst.sheet]),
         };
         let path = inst.path.clone();
         for sym in &mut schematic.sheets[inst.sheet].symbols {
@@ -847,7 +873,62 @@ fn channel_designators(schematic: &mut Schematic, format: &str, separator: &str)
             let name = channel.designator(format, &sym.designator);
             sym.instance_designators.insert(path.clone(), name);
         }
+        if indexed {
+            // Use the compiled channel suffix for local net names. The parent
+            // sheet symbol still holds the authored name and its drawing.
+            schematic.instances[i].name = channel.index.to_string();
+        }
     }
+}
+
+// The order of repeated sheet symbols can change after the board was placed.
+// Accept a saved order only if every placement identifies one index and the
+// set for that sheet is a permutation of 1..=count. A stale or partial board
+// must not give two instances the same physical components.
+fn placed_indices(
+    schematic: &Schematic,
+    counts: &[usize],
+    placements: &HashMap<String, &str>,
+) -> Vec<Option<usize>> {
+    let mut indices = vec![None; schematic.instances.len()];
+    if placements.is_empty() {
+        return indices;
+    }
+    let mut used = HashSet::new();
+    let mut invalid = HashSet::new();
+    for (i, inst) in schematic.instances.iter().enumerate() {
+        if counts[inst.sheet] < 2 {
+            continue;
+        }
+        let mut matches = schematic.sheets[inst.sheet]
+            .symbols
+            .iter()
+            .filter_map(|sym| {
+                let path = format!("{}/{}", inst.path.trim_end_matches('/'), sym.uid.as_ref()?)
+                    .to_ascii_lowercase();
+                let physical = placements.get(&path)?;
+                let (logical, suffix) = physical.rsplit_once('_')?;
+                if !logical.eq_ignore_ascii_case(&sym.designator) {
+                    return None;
+                }
+                suffix.parse::<usize>().ok()
+            });
+        if let Some(index) = matches.next()
+            && (1..=counts[inst.sheet]).contains(&index)
+            && matches.all(|n| n == index)
+            && used.insert((inst.sheet, index))
+        {
+            indices[i] = Some(index);
+        } else {
+            invalid.insert(inst.sheet);
+        }
+    }
+    for (i, inst) in schematic.instances.iter().enumerate() {
+        if invalid.contains(&inst.sheet) {
+            indices[i] = None;
+        }
+    }
+    indices
 }
 
 /// One channel of a sheet placed more than once.

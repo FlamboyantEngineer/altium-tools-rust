@@ -79,13 +79,14 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         &std::collections::BTreeMap::new(),
         &crate::DocumentTime::now(),
     );
-    read_document(file_name, bytes, &params)
+    read_document(file_name, bytes, &params, None)
 }
 
 pub(crate) fn read_document(
     file_name: &str,
     bytes: &[u8],
     params: &crate::parameters::Parameters,
+    mut source_paths: Option<&mut Vec<String>>,
 ) -> Result<Design, Error> {
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
     let board_props = cf
@@ -125,6 +126,11 @@ pub(crate) fn read_document(
         r.net_map.push(id);
     }
     for p in records(&read("Components6")) {
+        // Component.uid keeps the leaf ID. Indexed channels need the full
+        // sheet-symbol path until the project has matched the physical names.
+        if let Some(paths) = &mut source_paths {
+            paths.push(p.str("SOURCEUNIQUEID").to_owned());
+        }
         r.add_component(&p);
     }
     for p in records(&read("Polygons6")) {
