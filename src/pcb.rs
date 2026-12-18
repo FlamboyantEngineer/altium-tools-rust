@@ -437,6 +437,12 @@ fn inset_shape(shape: &Shape, distance: Coord) -> Option<Shape> {
 
 /// The id linking a placed part to its schematic symbol: the last segment of `SOURCEUNIQUEID`
 /// (`\SHEET\SYMBOL` paths name the symbol last), else the part's own `UNIQUEID`.
+/// The number `k` of a `MECHANICALk` layer name, any case.
+fn mechanical_number(name: &str) -> Option<u8> {
+    let upper = name.to_ascii_uppercase();
+    upper.strip_prefix("MECHANICAL")?.parse().ok()
+}
+
 fn component_uid(p: &Props) -> Option<String> {
     p.get("SOURCEUNIQUEID")
         .and_then(|s| s.rsplit('\\').find(|seg| !seg.trim().is_empty()))
@@ -2001,12 +2007,15 @@ impl<'d> PcbReader<'d> {
             // Polygon cut-outs, dashed outlines and cavities are design aids, not copper.
             return;
         }
+        // The legacy byte saturates at Mechanical 16; `V7_LAYER` names a higher mechanical
+        // layer, which may map to a role (courtyard, assembly, board shape) (A4-1).
         let placement = match props
             .get("V7_LAYER")
+            .filter(|name| mechanical_number(name).is_some_and(|k| k > 16))
             .and_then(|name| self.layer_by_name(name))
         {
-            Some(layer @ Layer::Mechanical(n)) if n > 16 => Some(Placement::One(layer)),
-            _ => self.place("region", head.layer, None),
+            Some(layer) => Some(Placement::One(layer)),
+            None => self.place("region", head.layer, None),
         };
         let Some(placement) = placement else { return };
         if head.keepout() {
