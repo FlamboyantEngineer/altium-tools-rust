@@ -1186,11 +1186,17 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             .or_else(|| p.int("COMPONENTKIND"))
             .unwrap_or(0);
         let exclude_from_bom = matches!(kind, 2 | 4 | 5);
+        let mirrored = p.bool("ISMIRRORED");
+        let quarter_turn = p.int("ORIENTATION").unwrap_or(0).rem_euclid(2) == 1;
         SchSymbol {
             lib_id: p.str("LIBREFERENCE").to_owned(),
             position: pt(p, "LOCATION"),
             rotation: orientation(p),
-            mirror_x: p.bool("ISMIRRORED"),
+            // `ISMIRRORED` flips the part left to right in its own frame before it is turned
+            // (see `directives::Frame::map`). The model mirrors in sheet axes after turning:
+            // about the Y axis at 0 and 180 degrees, about the X axis at 90 and 270 (A4-4).
+            mirror_x: mirrored && quarter_turn,
+            mirror_y: mirrored && !quarter_turn,
             unit: u32::try_from(
                 self.part_override
                     .unwrap_or_else(|| p.int("CURRENTPARTID").unwrap_or(1)),
