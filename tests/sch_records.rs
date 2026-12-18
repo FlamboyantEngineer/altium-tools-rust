@@ -956,9 +956,25 @@ fn text_of_mirrored_parts_stays_readable() {
         "|RECORD=34|OWNERINDEX=1|LOCATION.X=10|LOCATION.Y=10|TEXT=U1|NAME=Designator|ISMIRRORED=T",
         "|RECORD=4|LOCATION.X=10|LOCATION.Y=10|TEXT=note|ISMIRRORED=T",
     ]);
-    assert!(s.symbols[0].mirror_x);
+    // A4-4: Altium mirrors left to right in the part's own frame, then turns it. At 180
+    // degrees that is a mirror about the sheet's Y axis (X changes sign).
+    assert!(s.symbols[0].mirror_y && !s.symbols[0].mirror_x);
     assert!(!s.symbols[0].fields[0].text.style.mirrored);
     assert!(!s.texts[0].style.mirrored);
+}
+
+#[test]
+fn a_mirrored_part_turned_a_quarter_mirrors_about_the_sheet_x_axis() {
+    // A4-4: turning by 90 degrees after a left-right mirror equals turning and then mirroring
+    // top to bottom (Y changes sign), as the IEEE symbol frame maps it.
+    for (orientation, x, y) in [(0, false, true), (1, true, false), (3, true, false)] {
+        let record = format!("|RECORD=1|LIBREFERENCE=U|ISMIRRORED=T|ORIENTATION={orientation}");
+        let s = sheet(&[PAPER, &record]);
+        let sym = &s.symbols[0];
+        assert_eq!((sym.mirror_x, sym.mirror_y), (x, y), "{orientation}");
+    }
+    let s = sheet(&[PAPER, "|RECORD=1|LIBREFERENCE=U|ORIENTATION=1"]);
+    assert!(!s.symbols[0].mirror_x && !s.symbols[0].mirror_y);
 }
 
 #[test]
