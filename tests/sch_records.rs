@@ -1124,3 +1124,42 @@ fn a_port_wired_at_both_ends_connects_both() {
     assert_eq!(s.labels.len(), 1);
     assert_eq!(s.labels[0].text.position, at(200.0, 100.0));
 }
+
+#[test]
+fn a_sheet_symbol_naming_a_foreign_folder_still_finds_its_child() {
+    // AL3: the child is listed first and its sheet symbol names `Lib\Child.SchDoc`, a folder
+    // the project does not have. The unique base name still finds it, so the top sheet is the
+    // root and the child is placed once, under it.
+    let top = schdoc(
+        &[
+            PAPER,
+            "|RECORD=15|LOCATION.X=100|LOCATION.Y=500|XSIZE=100|YSIZE=100|UNIQUEID=AAAA",
+            "|RECORD=32|OWNERINDEX=1|TEXT=U_Child",
+            "|RECORD=33|OWNERINDEX=1|TEXT=Lib\\Child.SchDoc",
+        ],
+        &[],
+    );
+    let child = schdoc(
+        &[
+            PAPER,
+            "|RECORD=1|LIBREFERENCE=RES|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1|UNIQUEID=BBBB",
+            "|RECORD=34|OWNERINDEX=1|TEXT=R1|LOCATION.X=100|LOCATION.Y=120|NAME=Designator",
+        ],
+        &[],
+    );
+    let d = project(
+        &manifest("", &["Child.SchDoc", "Top.SchDoc"]),
+        &[("Child.SchDoc", child), ("Top.SchDoc", top)],
+    );
+    let sch = d.schematic.unwrap();
+    assert_eq!(sch.sheets[0].file_name, "Top.SchDoc");
+    assert_eq!(sch.sheets[0].sheet_symbols[0].file_name, "Child.SchDoc");
+    let instances: Vec<_> = sch
+        .instances
+        .iter()
+        .map(|i| (i.path.as_str(), i.sheet))
+        .collect();
+    assert_eq!(instances.len(), 2, "{instances:?}");
+    assert_eq!(instances[0], ("/", 0));
+    assert_eq!(instances[1].1, 1);
+}
