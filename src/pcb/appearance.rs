@@ -101,6 +101,7 @@ pub(super) fn apply(board: &mut Board, props: &Props) {
                     thickness: 0,
                     name: String::new(),
                     color: Some(color),
+                    ..StackEntry::default()
                 };
                 let index = if side == Side::Top {
                     usize::from(
