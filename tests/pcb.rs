@@ -117,8 +117,8 @@ fn sample_models_are_unchanged() {
     let expected: [(&str, u64); 4] = [
         ("simple.PcbDoc", 0xaba4_d776_8bf7_e1ac),
         ("Simple.PcbLib", 0x8851_7320_8013_9ae8),
-        ("simple.SchDoc", 0xa3d3_cb01_99e0_b954),
-        ("simple.SchLib", 0xdf3b_5567_efa4_fd24),
+        ("simple.SchDoc", 0x5c19_8b4d_79c9_949b),
+        ("simple.SchLib", 0x3c72_8c7f_5e6c_9630),
     ];
     let mut wrong = Vec::new();
     for (name, hash) in expected {
@@ -144,7 +144,7 @@ fn project_model_is_unchanged() {
         std::fs::read(format!("tests/samples/{sample}")).map_err(|e| e.to_string())
     });
     let got = fnv(&format!("{design:?}"));
-    assert_eq!(got, 0xa3a5_7f12_b0b4_3254, "model changed: {got:#018x}");
+    assert_eq!(got, 0x6b6e_ad36_957f_076b, "model changed: {got:#018x}");
 }
 
 #[test]

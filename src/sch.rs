@@ -621,7 +621,18 @@ fn points(p: &Props) -> Vec<Point> {
 
 /// Altium's four line widths: smallest, small, medium and large.
 fn line_width(p: &Props) -> Coord {
-    match p.int("LINEWIDTH").unwrap_or(0) {
+    width_of(p.int("LINEWIDTH").unwrap_or(0))
+}
+
+/// The width of a pin's decoration marks (`SYMBOL_LINEWIDTH`, AS6), on the same scale as
+/// [`line_width`].
+fn symbol_line_width(p: &Props) -> Coord {
+    width_of(p.int("SYMBOL_LINEWIDTH").unwrap_or(0))
+}
+
+/// Altium's line width code: 0 smallest, 1 small, 2 medium, 3 large.
+fn width_of(code: i64) -> Coord {
+    match code {
         0 => mil(2.0),
         1 => mil(10.0),
         2 => mil(30.0),
@@ -1185,6 +1196,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     name: "Designator".to_owned(),
                     text,
                     role: FieldRole::Reference,
+                    show_name: p.bool("SHOWNAME"),
                 });
             }
             rec::PARAMETER => {
@@ -1192,7 +1204,13 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 let text = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
                 sym.properties.insert(name.clone(), text.text.clone());
                 let role = FieldRole::from_name(&name);
-                sym.fields.push(Field { name, text, role });
+                // SHOWNAME draws `Name: Value`; the text keeps the value (AS17).
+                sym.fields.push(Field {
+                    name,
+                    text,
+                    role,
+                    show_name: p.bool("SHOWNAME"),
+                });
             }
             rec::IMPLEMENTATION => implementation(sym, p),
             // Images inside a symbol are in sheet coordinates like all symbol content.
@@ -1208,6 +1226,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         name: String::new(),
                         text: t,
                         role: FieldRole::Other,
+                        show_name: false,
                     });
                 }
             }
@@ -1218,6 +1237,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     name: String::new(),
                     text,
                     role: FieldRole::Other,
+                    show_name: false,
                 });
             }
             _ if rec::DRAWINGS.contains(&kind) => sym.graphics.extend(graphic(kind, p)),
@@ -1278,6 +1298,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             name_size: size,
             number_size: size,
             color: None,
+            // From the `PinSymbolLineWidth` side stream (AS6); absent: the pin's line.
+            decoration_width: p.has("SYMBOL_LINEWIDTH").then(|| symbol_line_width(p)),
         }
     }
 
