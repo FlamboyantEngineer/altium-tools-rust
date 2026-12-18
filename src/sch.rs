@@ -12,9 +12,9 @@ use ecad_model::geometry::{
     Text, TextMetrics, TextStyle, VAlign, mil, normalize_degrees,
 };
 use ecad_model::schematic::{
-    Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, PageFrame, Pin, PinDecoration,
-    PinElectrical, SchArea, SchAreaKind, SchGraphic, SchHyperlink, SchImage, SchSymbol, Schematic,
-    Sheet, SheetSymbol, Wire,
+    BoxMargins, Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, PageFrame, Pin,
+    PinDecoration, PinElectrical, SchArea, SchAreaKind, SchGraphic, SchHyperlink, SchImage,
+    SchSymbol, SchTextBox, Schematic, Sheet, SheetSymbol, Wire,
 };
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
@@ -657,6 +657,14 @@ fn dash(p: &Props) -> Dash {
 /// `COLOR`, `AREACOLOR` or `TEXTCOLOR` is explicit black, not the viewer's theme colour. This
 /// holds for strokes, solid fills, texts, junctions and the sheet border (KiCad's importer
 /// also reads every colour with default 0).
+/// A text frame or note as read: see `SheetReader::text_frame`.
+enum Frame {
+    /// A word-wrapping frame, wrapped by the consumer.
+    Wrapped(SchTextBox),
+    /// A frame whose lines stay as written: its box (when drawn) and its text.
+    Plain(Option<SchGraphic>, Text),
+}
+
 const ABSENT_COLOR: Color = Color::rgb(0, 0, 0);
 
 fn stroke(p: &Props) -> Stroke {
@@ -1051,11 +1059,13 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         sheet.texts.push(t);
                     }
                 }
-                rec::TEXT_FRAME | rec::NOTE => {
-                    let (frame, text) = self.text_frame(p);
-                    sheet.graphics.extend(frame);
-                    sheet.texts.push(text);
-                }
+                rec::TEXT_FRAME | rec::NOTE => match self.text_frame(p) {
+                    Frame::Wrapped(tb) => sheet.text_boxes.push(tb),
+                    Frame::Plain(frame, text) => {
+                        sheet.graphics.extend(frame);
+                        sheet.texts.push(text);
+                    }
+                },
                 rec::IMAGE => sheet.images.extend(self.image(p)),
                 rec::PARAMETER_SET => {
                     let (label, shown) = self.parameter_set(i, p);
@@ -1230,16 +1240,18 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     });
                 }
             }
-            rec::TEXT_FRAME | rec::NOTE => {
-                let (frame, text) = self.text_frame(p);
-                sym.graphics.extend(frame);
-                sym.fields.push(Field {
-                    name: String::new(),
-                    text,
-                    role: FieldRole::Other,
-                    show_name: false,
-                });
-            }
+            rec::TEXT_FRAME | rec::NOTE => match self.text_frame(p) {
+                Frame::Wrapped(tb) => sym.text_boxes.push(tb),
+                Frame::Plain(frame, text) => {
+                    sym.graphics.extend(frame);
+                    sym.fields.push(Field {
+                        name: String::new(),
+                        text,
+                        role: FieldRole::Other,
+                        show_name: false,
+                    });
+                }
+            },
             _ if rec::DRAWINGS.contains(&kind) => sym.graphics.extend(graphic(kind, p)),
             _ if rec::QUIET.contains(&kind) => {}
             _ => *self.dropped.entry(kind).or_default() += 1,
@@ -1508,7 +1520,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         .any(|e| e.distance(at) < 1_000.0)
                 })
         };
-        let at_high = !touches(low) && touches(high);
+        let (low_wired, high_wired) = (touches(low), touches(high));
+        let at_high = !low_wired && high_wired;
         let mut text = self.text(
             p,
             p.str("NAME").to_owned(),
@@ -1536,6 +1549,22 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 arrow_shape(lo, hi)
             }
         };
+        // Altium connects a port at both ends. The label is anchored at one end, so when wires
+        // reach both, a hidden copy at the high end joins that wire to the same net (and gets
+        // the same scope through `port_labels`).
+        let far_end = (low_wired && high_wired).then(|| {
+            let mut hidden = text.clone();
+            hidden.position = high;
+            hidden.visible = false;
+            NetLabel {
+                kind: LabelKind::Global,
+                shape,
+                graphics: Vec::new(),
+                text: hidden,
+                length: Some(width),
+                parameters: BTreeMap::new(),
+            }
+        });
         self.port_labels.push(sheet.labels.len());
         sheet.labels.push(NetLabel {
             kind: LabelKind::Global,
@@ -1547,14 +1576,46 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             length: Some(width),
             parameters: BTreeMap::new(),
         });
+        if let Some(label) = far_end {
+            self.port_labels.push(sheet.labels.len());
+            sheet.labels.push(label);
+        }
     }
 
-    /// A text frame or note: its box (when drawn) and its text.
-    fn text_frame(&self, p: &Props) -> (Option<SchGraphic>, Text) {
+    /// A text frame or note. One that word-wraps becomes a [`SchTextBox`], which consumers
+    /// wrap with their own font metrics; one that does not keeps its lines as written, as its
+    /// box (when drawn) and a plain text, because a text box always wraps.
+    fn text_frame(&self, p: &Props) -> Frame {
         let a = pt(p, "LOCATION");
         let b = pt(p, "CORNER");
         let min = Point::new(a.x.min(b.x), a.y.min(b.y));
         let max = Point::new(a.x.max(b.x), a.y.max(b.y));
+        let content = artwork::multiline(p.str("TEXT"));
+        let margin = len(p, "TEXTMARGIN").max(mil(20.0));
+        let (h_align, x) = match p.int("ALIGNMENT").unwrap_or(1) {
+            0 => (HAlign::Center, i64::midpoint(min.x, max.x)),
+            2 => (HAlign::Right, max.x - margin),
+            _ => (HAlign::Left, min.x + margin),
+        };
+        let mut t = self.text(p, content, Point::new(x, max.y - margin));
+        t.rotation = 0.0;
+        t.style.h_align = h_align;
+        t.style.v_align = VAlign::Top;
+        t.style.color = Some(p.color("TEXTCOLOR").unwrap_or(ABSENT_COLOR));
+        if p.bool("WORDWRAP") {
+            let mut stroke = stroke(p);
+            if !p.bool("SHOWBORDER") {
+                stroke.width = -1;
+            }
+            return Frame::Wrapped(SchTextBox {
+                min,
+                max,
+                margins: BoxMargins::uniform(margin),
+                text: t,
+                stroke,
+                fill: fill(p),
+            });
+        }
         let frame = (p.bool("SHOWBORDER") || p.bool("ISSOLID")).then(|| {
             let mut s = stroke(p);
             if !p.bool("SHOWBORDER") {
@@ -1571,30 +1632,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 fill: fill(p),
             }
         });
-        let mut content = artwork::multiline(p.str("TEXT"));
-        let margin = len(p, "TEXTMARGIN").max(mil(20.0));
-        if p.bool("WORDWRAP") {
-            // The model text has no box width: break the lines here, with the drawer's
-            // estimate of the font's average advance.
-            let font = self.font(p);
-            let family = FontFamily::from_name(font.name.as_deref().unwrap_or(""));
-            let advance = font.size as f64 / family.cap_ratio() * family.advance_ratio();
-            let room = (max.x - min.x - 2 * margin) as f64;
-            if advance > 0.0 && room > 0.0 {
-                content = wrap(&content, (room / advance).floor() as usize);
-            }
-        }
-        let (h_align, x) = match p.int("ALIGNMENT").unwrap_or(1) {
-            0 => (HAlign::Center, i64::midpoint(min.x, max.x)),
-            2 => (HAlign::Right, max.x - margin),
-            _ => (HAlign::Left, min.x + margin),
-        };
-        let mut t = self.text(p, content, Point::new(x, max.y - margin));
-        t.rotation = 0.0;
-        t.style.h_align = h_align;
-        t.style.v_align = VAlign::Top;
-        t.style.color = Some(p.color("TEXTCOLOR").unwrap_or(ABSENT_COLOR));
-        (frame, t)
+        Frame::Plain(frame, t)
     }
 
     /// A parameter-set directive (record 43): a [`LabelKind::Directive`] label named by `NAME`,
@@ -1741,32 +1779,6 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             data,
         })
     }
-}
-
-/// Breaks every line of `text` at spaces so that no line is longer than `columns` characters,
-/// except a single word that is longer by itself.
-fn wrap(text: &str, columns: usize) -> String {
-    let columns = columns.max(1);
-    let mut out = String::with_capacity(text.len());
-    for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        let mut width = 0;
-        for word in line.split(' ') {
-            let n = word.chars().count();
-            if width > 0 && width + 1 + n > columns {
-                out.push('\n');
-                width = 0;
-            } else if width > 0 {
-                out.push(' ');
-                width += 1;
-            }
-            out.push_str(word);
-            width += n;
-        }
-    }
-    out
 }
 
 /// Where a record belongs, by its owner.
@@ -2123,13 +2135,6 @@ mod tests {
         }
         assert!((cap_ratio("Courier New") - 0.66).abs() < 1e-12);
         assert!((cap_ratio("Times New Roman") - 0.662).abs() < 1e-12);
-    }
-
-    #[test]
-    fn wraps_at_spaces() {
-        assert_eq!(wrap("one two three four", 9), "one two\nthree\nfour");
-        assert_eq!(wrap("a verylongword b", 4), "a\nverylongword\nb");
-        assert_eq!(wrap("x\ny z", 80), "x\ny z");
     }
 
     #[test]

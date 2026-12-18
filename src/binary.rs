@@ -31,14 +31,15 @@ impl<'a> Cursor<'a> {
 
     /// Skips `n` bytes.
     pub fn skip(&mut self, n: usize) {
-        self.pos += n;
+        // Lengths come from the file; on 32-bit targets `pos + n` can overflow.
+        self.pos = self.pos.saturating_add(n);
     }
 
     /// Reads `n` bytes, or fewer at the end.
     pub fn bytes(&mut self, n: usize) -> &'a [u8] {
         let start = self.pos.min(self.data.len());
-        let end = (self.pos + n).min(self.data.len());
-        self.pos += n;
+        let end = self.pos.saturating_add(n).min(self.data.len());
+        self.pos = self.pos.saturating_add(n);
         &self.data[start..end]
     }
 
@@ -118,5 +119,18 @@ mod tests {
         let mut c = Cursor::new(&bytes);
         let got: Vec<f64> = (0..4).map(|_| c.f64()).collect();
         assert_eq!(got, [0.0, 0.0, 0.0, 2.5]);
+    }
+
+    /// AL6: lengths near `usize::MAX` (any `u32` on 32-bit targets) saturate, never overflow.
+    #[test]
+    fn huge_lengths_saturate() {
+        let bytes = [1u8, 2, 3, 4, 5, 6];
+        let mut c = Cursor::new(&bytes);
+        c.skip(5);
+        assert_eq!(c.bytes(usize::MAX - 2), [6]);
+        let rest = c.bytes(4);
+        assert!(rest.is_empty(), "{rest:?}");
+        c.skip(usize::MAX);
+        assert_eq!(c.remaining(), 0);
     }
 }

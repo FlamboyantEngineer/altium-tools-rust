@@ -14,8 +14,8 @@ use ecad_model::board::{
     ViaMask, Zone,
 };
 use ecad_model::geometry::{
-    Contour, Coord, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke, Text,
-    TextMetrics, TextStyle, VAlign, normalize_degrees,
+    Contour, Coord, FontFamily, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke,
+    Text, TextMetrics, TextStyle, VAlign, normalize_degrees,
 };
 use ecad_model::layer::{
     DEFAULT_BOARD_THICKNESS, Layer, LayerInfo, LayerSpan, Side, StackEntry, StackMaterial,
@@ -140,6 +140,17 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     r.finish_texts(file_name);
     r.read_stack_regions(&board_props, &read("BoardRegions"));
     r.finish_through_bodies();
+    // Streams with geometry that is not read yet: report what is lost.
+    for (stream, what) in [
+        ("Dimensions6", "dimension(s)"),
+        ("Coordinates6", "coordinate marker(s)"),
+        ("EmbeddedBoards6", "embedded board array(s)"),
+        ("Embeddeds6", "embedded object(s)"),
+    ] {
+        let data = read(stream);
+        let count = records(&data).iter().filter(|p| !p.is_empty()).count();
+        r.skip_unsupported(what, if data.is_empty() { 0 } else { count.max(1) });
+    }
     r.report_dropped();
     design.board = Some(r.board);
     Ok(design)
@@ -525,6 +536,8 @@ struct PcbReader<'d> {
     through_bodies: Vec<(ComponentId, usize)>,
     /// Primitives skipped because their layer has no model layer: kind → (count, layer ids).
     dropped: std::collections::BTreeMap<&'static str, (usize, std::collections::BTreeSet<u32>)>,
+    /// Input with geometry the reader does not model: description → count.
+    unsupported: std::collections::BTreeMap<&'static str, usize>,
     diagnostics: &'d mut Vec<Diagnostic>,
 }
 
@@ -565,6 +578,7 @@ impl<'d> PcbReader<'d> {
             polygons: Vec::new(),
             texts_by_component: Vec::new(),
             dropped: std::collections::BTreeMap::new(),
+            unsupported: std::collections::BTreeMap::new(),
             through_bodies: Vec::new(),
             expansions: HashMap::new(),
             net_map: Vec::new(),
@@ -975,6 +989,9 @@ impl<'d> PcbReader<'d> {
                 holes: Vec::new(),
             });
         }
+        if layer.is_none() {
+            self.skip_unsupported("polygon(s) on a layer with no model layer", 1);
+        }
         self.polygons.push(PolygonInfo {
             layer,
             zone: if layer.is_some() { zone } else { usize::MAX },
@@ -994,15 +1011,14 @@ impl<'d> PcbReader<'d> {
     /// What a keep-out primitive restricts, from Altium's restriction bits (KiCad's importer:
     /// 0x01 vias, 0x02 tracks, 0x04 copper pours, 0x08 SMD pads, 0x10 through pads; records
     /// too short to hold them restrict everything, 0x1F). Pads are kept out only when both pad
-    /// bits are set; Altium keep-outs never restrict footprint placement. On an internal plane
-    /// every primitive also cuts the plane copper. A keep-out with no restriction restricts
-    /// nothing on a signal layer: it is skipped and counted, except on the Keep-Out layer, where
-    /// it restricts everything.
+    /// bits are set; Altium keep-outs never restrict footprint placement. A keep-out on an
+    /// internal (negative) plane is read like any other: it restricts what its bits say and is
+    /// never removed plane copper, in the 2D and 3D views alike (non-keep-out artwork on the plane
+    /// is what voids it). A keep-out with no restriction restricts nothing on a
+    /// copper layer: it is skipped and counted, except on the Keep-Out layer, where it restricts
+    /// everything.
     fn keepout_rule(&mut self, head: &Head, restrictions: Option<u8>) -> Option<KeepOut> {
         let mut bits = restrictions.unwrap_or(0x1F);
-        if (legacy::PLANE1..=legacy::PLANE16).contains(&head.layer) {
-            bits |= 0x04;
-        }
         if bits.trailing_zeros() >= 5 {
             if head.layer != legacy::KEEP_OUT {
                 self.empty_keepouts += 1;
@@ -1089,8 +1105,21 @@ impl<'d> PcbReader<'d> {
         entry.1.insert(layer);
     }
 
+    /// Counts `count` records of a kind the reader skips although they carry geometry.
+    fn skip_unsupported(&mut self, what: &'static str, count: usize) {
+        if count > 0 {
+            *self.unsupported.entry(what).or_default() += count;
+        }
+    }
+
     /// Emits one diagnostic per kind of skipped primitive.
     fn report_dropped(&mut self) {
+        for (what, count) in std::mem::take(&mut self.unsupported) {
+            self.diagnostics.push(Diagnostic::info(
+                "altium.pcb.unsupported-record",
+                format!("{count} {what} skipped: not supported"),
+            ));
+        }
         if self.empty_keepouts > 0 {
             self.diagnostics.push(Diagnostic::info(
                 "altium.pcb.empty-keepout",
@@ -1148,11 +1177,13 @@ impl<'d> PcbReader<'d> {
         shape_based: bool,
     ) {
         let mut c = Cursor::new(data);
-        let mut index = 0;
+        // `ExtendedPrimitiveInformation` numbers each record type on its own: a PcbDoc stream
+        // holds one type, but a footprint's `Data` mixes them, and "Track 0" is its first track.
+        let mut seen = [0usize; 256];
         while !c.at_end() {
             let t = c.u8();
-            self.primitive_index = index;
-            index += 1;
+            self.primitive_index = seen[usize::from(t)];
+            seen[usize::from(t)] += 1;
             let result = match t {
                 kind::ARC => {
                     let b = c.block();
@@ -1646,9 +1677,15 @@ impl<'d> PcbReader<'d> {
             c.seek(226);
             c.u32()
         });
-        // Multi-Layer text has no single layer to draw on.
-        let Some(Placement::One(layer)) = self.place("text", layer_b, v7) else {
-            return;
+        // Multi-Layer text has no single layer to draw on. (An unmapped layer is counted by
+        // `place`.)
+        let layer = match self.place("text", layer_b, v7) {
+            Some(Placement::One(layer)) => layer,
+            Some(Placement::AllCopper) => {
+                self.skip_unsupported("Multi-Layer text(s)", 1);
+                return;
+            }
+            None => return,
         };
         let mut content = self
             .wide_strings
@@ -1682,15 +1719,8 @@ impl<'d> PcbReader<'d> {
         // A TrueType text's height is its whole cell (ascent plus descent); the model keeps
         // the cap height. Altium sets the em at about 0.895 of the cell.
         let height = if font_kind == 1 {
-            let f = font_name.to_ascii_lowercase();
-            let cap = if f.contains("times")
-                || f.contains("roman")
-                || f.contains("serif") && !f.contains("sans")
-            {
-                0.662
-            } else {
-                0.716
-            };
+            // The same family table the drawing divides by, so the em it rebuilds is Altium's.
+            let cap = FontFamily::from_name(&font_name).cap_ratio();
             (height as f64 * 0.895 * cap).round() as Coord
         } else {
             height
@@ -2033,6 +2063,8 @@ impl<'d> PcbReader<'d> {
     fn body(&mut self, b: &[u8], fixed: Option<ComponentId>, shape_based: bool) {
         let (head, _holes, props, mut c) = self.region_head(b, fixed);
         let Some(component) = head.component else {
+            // The model has 3D models only on components.
+            self.skip_unsupported("free 3D body(ies) without a component", 1);
             return;
         };
         let outline = if shape_based {
