@@ -277,7 +277,11 @@ pub(super) fn read_project_schdoc(
         sheets: vec![sheet],
         instances: Vec::new(),
     };
-    schematic.build_instances();
+    if let Err(message) = schematic.try_build_instances() {
+        design
+            .diagnostics
+            .push(Diagnostic::error("altium.sch.instance-limit", message));
+    }
     design.schematic = Some(schematic);
     Ok((design, facts))
 }
