@@ -18,16 +18,28 @@ pub(super) struct Classes {
 }
 
 impl Classes {
-    pub(super) fn read(&mut self, data: &[u8]) {
+    pub(super) fn read(&mut self, board: &mut Board, nets: &NetInterner, data: &[u8]) {
         for p in records(data) {
             let (Some(kind), name) = (p.int("KIND"), p.str("NAME").trim()) else {
                 continue;
             };
+            if name.is_empty() || !matches!(kind, NET_CLASS | PAIR_CLASS | XSIGNAL_CLASS) {
+                continue;
+            }
+            // A net keeps its first non-superclass assignment. The rules below can
+            // still refer to any of its other classes.
+            let assign = kind == NET_CLASS && !p.bool("SUPERCLASS");
             let list = self.members.entry((kind, name.to_owned())).or_default();
             for i in 0.. {
                 let Some(m) = p.get(&format!("M{i}")) else {
                     break;
                 };
+                if assign
+                    && let Some(id) = nets.get(m)
+                    && board.nets[id].class.is_none()
+                {
+                    board.nets[id].class = Some(name.to_owned());
+                }
                 list.push(m.to_owned());
             }
         }
@@ -39,15 +51,20 @@ impl Classes {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// Classes of `kind` that list `member`.
-    fn containing(&self, kind: i64, member: &str) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .members
-            .iter()
-            .filter(|((k, _), m)| *k == kind && m.iter().any(|x| x == member))
-            .map(|((_, c), _)| c.clone())
-            .collect();
-        out.sort();
+    /// Invert once per kind instead of scanning all memberships for every pair or signal.
+    fn by_member(&self, kind: i64, skip: &str) -> HashMap<&str, Vec<&str>> {
+        let mut out: HashMap<&str, Vec<&str>> = HashMap::new();
+        for ((k, class), members) in &self.members {
+            if *k == kind && class != skip {
+                for member in members {
+                    out.entry(member).or_default().push(class);
+                }
+            }
+        }
+        for names in out.values_mut() {
+            names.sort_unstable();
+            names.dedup();
+        }
         out
     }
 }
@@ -66,6 +83,7 @@ pub(super) fn read_diff_pairs(
     data: &[u8],
     classes: &Classes,
 ) {
+    let memberships = classes.by_member(PAIR_CLASS, "All Differential Pairs");
     for p in records(data) {
         let name = p.str("NAME").trim();
         let (Some(pos), Some(neg)) = (
@@ -81,10 +99,11 @@ pub(super) fn read_diff_pairs(
             name: name.to_owned(),
             positive: pos,
             negative: neg,
-            classes: classes
-                .containing(PAIR_CLASS, name)
+            classes: memberships
+                .get(name)
                 .into_iter()
-                .filter(|c| c != "All Differential Pairs")
+                .flatten()
+                .map(|s| (*s).to_owned())
                 .collect(),
             source: ValueSource::File,
         });
@@ -94,6 +113,7 @@ pub(super) fn read_diff_pairs(
 /// xSignals: `Board6` keeps `PINPAIRCOUNT` entries `PINPAIRNAME<i>` and `PINPAIRPINS<i>`
 /// (`U3-5,R6-2,R6-1,D1-2,J5-3`, designator and pad joined by the last `-`).
 pub(super) fn read_xsignals(board: &mut Board, props: &Props, classes: &Classes) {
+    let memberships = classes.by_member(XSIGNAL_CLASS, "All xSignals");
     let count = props.int("PINPAIRCOUNT").unwrap_or(0).clamp(0, 100_000);
     for i in 0..count {
         let name = props.str(&format!("PINPAIRNAME{i}")).trim();
@@ -114,25 +134,43 @@ pub(super) fn read_xsignals(board: &mut Board, props: &Props, classes: &Classes)
         board.xsignals.push(XSignal {
             name: name.to_owned(),
             pins,
-            classes: classes
-                .containing(XSIGNAL_CLASS, name)
+            classes: memberships
+                .get(name)
                 .into_iter()
-                .filter(|c| c != "All xSignals")
+                .flatten()
+                .map(|s| (*s).to_owned())
                 .collect(),
         });
     }
 }
 
-/// `Length` (`MINLIMIT`, `MAXLIMIT`) and `MatchedLengths` (`TOLERANCE`) rules. A matched-length
-/// rule that only checks the nets inside each differential pair is a skew rule.
-pub(super) fn read_length_rules(board: &mut Board, data: &[u8], classes: &Classes) {
+/// Read `Rules6` once. The enabled `SolderMaskExpansion` rule for `All` or `IsVia` with
+/// the lowest priority number decides whether to expand from the hole edge. Length scopes
+/// can only be resolved after the board's nets, pads, pairs and xSignals are known.
+pub(super) fn read_rules(data: &[u8]) -> (bool, Vec<LengthRule>) {
     let mut c = Cursor::new(data);
+    let mut best: Option<(i64, bool)> = None;
+    let mut rules = Vec::new();
     while c.remaining() >= 6 {
         c.skip(2);
         let p = Props::parse(c.block());
-        let kind = match p.str("RULEKIND").trim() {
-            "Length" => LengthRuleKind::Length,
-            "MatchedLengths" => {
+        let scope = p.str("SCOPE1EXPRESSION");
+        let enabled = !p.has("ENABLED") || p.bool("ENABLED");
+        let priority = p.int("PRIORITY");
+        let kind = match p.str("RULEKIND").trim().to_ascii_lowercase().as_str() {
+            "soldermaskexpansion" => {
+                let scope = scope.trim();
+                let priority = priority.unwrap_or(i64::MAX);
+                if enabled
+                    && (scope.eq_ignore_ascii_case("All") || scope.eq_ignore_ascii_case("IsVia"))
+                    && best.is_none_or(|(b, _)| priority < b)
+                {
+                    best = Some((priority, p.bool("SOLDERMASKFROMHOLE")));
+                }
+                continue;
+            }
+            "length" => LengthRuleKind::Length,
+            "matchedlengths" => {
                 let pairs_only = p.bool("CHECKNETSINDIFFPAIR")
                     && !p.bool("CHECKDIFFPAIRVSDIFFPAIR")
                     && !p.bool("CHECKXSIGNALS")
@@ -145,18 +183,12 @@ pub(super) fn read_length_rules(board: &mut Board, data: &[u8], classes: &Classe
             }
             _ => continue,
         };
-        let scope = p.str("SCOPE1EXPRESSION").trim().to_owned();
-        let (nets, xsignals) = resolve(&scope, board, classes);
         let mut rule = LengthRule {
             name: p.str("NAME").trim().to_owned(),
             kind,
-            scope,
-            nets,
-            xsignals,
-            enabled: p
-                .get("ENABLED")
-                .is_none_or(|e| e.trim().eq_ignore_ascii_case("TRUE")),
-            priority: p.int("PRIORITY"),
+            scope: scope.to_owned(),
+            enabled,
+            priority,
             ..LengthRule::default()
         };
         if kind == LengthRuleKind::Length {
@@ -165,87 +197,119 @@ pub(super) fn read_length_rules(board: &mut Board, data: &[u8], classes: &Classe
         } else {
             rule.tolerance = p.length("TOLERANCE");
         }
-        board.length_rules.push(rule);
+        rules.push(rule);
     }
+    (best.is_some_and(|(_, from_hole)| from_hole), rules)
 }
 
-/// The nets and xSignals of a scope: `All`, `InNet`, `InNetClass`, `InDifferentialPair`,
-/// `InDifferentialPairClass`, `InxSignal`, `InxSignalClass`. Anything else (combined or other
-/// queries) resolves to nothing; the expression stays in the rule's `scope`.
-fn resolve(scope: &str, board: &Board, classes: &Classes) -> (Vec<NetId>, Vec<String>) {
-    let s = scope.trim();
-    let net = |n: &str| board.net_by_name(n);
-    let pair_nets = |name: &str| -> Vec<NetId> {
-        board
-            .diff_pairs
-            .iter()
-            .filter(|p| p.name == name)
-            .flat_map(|p| [p.positive, p.negative])
-            .collect()
-    };
-    let xsignal_nets = |name: &str| -> Vec<NetId> {
-        board
-            .xsignals
-            .iter()
-            .filter(|x| x.name == name)
-            .flat_map(|x| x.pins.iter())
-            .filter_map(|pin| {
-                board.pads.iter().find(|p| {
-                    p.number == pin.pad
-                        && p.component
-                            .and_then(|c| board.components.get(c))
-                            .is_some_and(|c| c.designator == pin.designator)
-                })
-            })
-            .filter_map(|p| p.net)
-            .collect()
-    };
-    let arg = |f: &str| -> Option<String> {
-        let rest = s.strip_prefix(f)?.trim_start().strip_prefix('(')?;
-        let rest = rest.trim().strip_suffix(')')?.trim();
-        let q = rest.chars().next()?;
-        (matches!(q, '\'' | '"') && rest.ends_with(q) && rest.len() >= 2)
-            .then(|| rest[1..rest.len() - 1].to_owned())
-    };
-    let mut nets: Vec<NetId> = Vec::new();
-    let mut xs: Vec<String> = Vec::new();
-    if s.eq_ignore_ascii_case("All") {
-        // Every net: leave the list empty but say so in the scope; the rule applies to all.
-    } else if let Some(a) = arg("InNet") {
-        nets.extend(net(&a));
-    } else if let Some(a) = arg("InNetClass") {
-        nets.extend(classes.of(NET_CLASS, &a).iter().filter_map(|n| net(n)));
-        if a == "All Nets" {
-            nets = (0..board.nets.len()).collect();
-        }
-    } else if let Some(a) = arg("InDifferentialPair") {
-        nets = pair_nets(&a);
-    } else if let Some(a) = arg("InDifferentialPairClass") {
-        if a == "All Differential Pairs" {
-            nets = board
-                .diff_pairs
-                .iter()
-                .flat_map(|p| [p.positive, p.negative])
-                .collect();
-        } else {
-            nets = classes
-                .of(PAIR_CLASS, &a)
-                .iter()
-                .flat_map(|p| pair_nets(p))
-                .collect();
-        }
-    } else if let Some(a) = arg("InxSignal") {
-        nets = xsignal_nets(&a);
-        xs.push(a);
-    } else if let Some(a) = arg("InxSignalClass") {
-        xs = if a == "All xSignals" {
-            board.xsignals.iter().map(|x| x.name.clone()).collect()
-        } else {
-            classes.of(XSIGNAL_CLASS, &a).to_vec()
-        };
-        nets = xs.iter().flat_map(|x| xsignal_nets(x)).collect();
+/// Match the model's xSignal length calculation: a single (designator, number)
+/// can refer to multiple pads, including an unconnected pad preceding a connected one.
+fn signal_nets(board: &Board) -> HashMap<&str, Vec<NetId>> {
+    let mut out: HashMap<&str, Vec<NetId>> = HashMap::new();
+    if board.xsignals.is_empty() {
+        return out;
     }
-    nets.sort_unstable();
-    nets.dedup();
-    (nets, xs)
+    let mut by_pin: HashMap<(&str, &str), Vec<NetId>> = HashMap::new();
+    for pad in &board.pads {
+        if let Some(net) = pad.net
+            && let Some(c) = pad.component.and_then(|i| board.components.get(i))
+        {
+            by_pin
+                .entry((&c.designator, &pad.number))
+                .or_default()
+                .push(net);
+        }
+    }
+    for x in &board.xsignals {
+        let nets = out.entry(&x.name).or_default();
+        for pin in &x.pins {
+            if let Some(ids) = by_pin.get(&(pin.designator.as_str(), pin.pad.as_str())) {
+                nets.extend_from_slice(ids);
+            }
+        }
+    }
+    out
+}
+
+/// Only a single quoted argument is supported. Reject combined queries such as
+/// `InxSignal('A') Or InxSignal('B')` instead of reading the whole expression as a name.
+fn argument(scope: &str) -> Option<(&str, &str)> {
+    let (function, args) = scope.trim().split_once('(')?;
+    let args = args.strip_suffix(')')?.trim();
+    let q = args.chars().next()?;
+    let name = args.strip_prefix(q)?.strip_suffix(q)?;
+    (matches!(q, '\'' | '"') && !name.contains(q)).then_some((function.trim_end(), name))
+}
+
+/// Resolve simple scopes while keeping the original query text. `All` and unsupported
+/// expressions leave the resolved lists empty.
+pub(super) fn resolve_length_rules(
+    rules: &mut [LengthRule],
+    board: &Board,
+    classes: &Classes,
+    nets: &NetInterner,
+) {
+    if rules.is_empty() {
+        return;
+    }
+    let mut pairs: HashMap<&str, Vec<NetId>> = HashMap::new();
+    for pair in &board.diff_pairs {
+        pairs
+            .entry(&pair.name)
+            .or_default()
+            .extend([pair.positive, pair.negative]);
+    }
+    let signals = signal_nets(board);
+    for rule in rules {
+        let Some((function, name)) = argument(&rule.scope) else {
+            continue;
+        };
+        match function.to_ascii_lowercase().as_str() {
+            "innet" => rule.nets.extend(nets.get(name)),
+            "innetclass" if name == "All Nets" => rule.nets.extend(0..board.nets.len()),
+            "innetclass" => rule.nets.extend(
+                classes
+                    .of(NET_CLASS, name)
+                    .iter()
+                    .filter_map(|n| nets.get(n)),
+            ),
+            "indifferentialpair" => rule.nets.extend(pairs.get(name).into_iter().flatten()),
+            "indifferentialpairclass" if name == "All Differential Pairs" => {
+                rule.nets.extend(pairs.values().flatten());
+            }
+            "indifferentialpairclass" => {
+                for member in classes.of(PAIR_CLASS, name) {
+                    if let Some(ids) = pairs.get(member.as_str()) {
+                        rule.nets.extend_from_slice(ids);
+                    }
+                }
+            }
+            "inxsignal" => {
+                if signals.contains_key(name) {
+                    rule.xsignals.push(name.to_owned());
+                }
+            }
+            "inxsignalclass" if name == "All xSignals" => {
+                rule.xsignals
+                    .extend(board.xsignals.iter().map(|x| x.name.clone()));
+            }
+            "inxsignalclass" => {
+                rule.xsignals.extend(
+                    classes
+                        .of(XSIGNAL_CLASS, name)
+                        .iter()
+                        .filter(|s| signals.contains_key(s.as_str()))
+                        .cloned(),
+                );
+            }
+            _ => continue,
+        }
+        for signal in &rule.xsignals {
+            if let Some(ids) = signals.get(signal.as_str()) {
+                rule.nets.extend_from_slice(ids);
+            }
+        }
+        rule.nets.sort_unstable();
+        rule.nets.dedup();
+    }
 }
