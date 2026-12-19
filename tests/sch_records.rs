@@ -1351,3 +1351,150 @@ fn nested_channel_repeats_report_hierarchy_limits() {
     assert_eq!(sch.instances.len(), 3);
     assert!(sch.instances.iter().all(|i| i.parent.is_none()));
 }
+
+#[test]
+fn a_part_in_an_alternate_display_mode_keeps_its_designator_and_parameters() {
+    // AS5-1: designator and parameter records carry no display mode; they are the symbol's
+    // fields in every mode. Drawn items still follow the mode.
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=AND|CURRENTPARTID=1|DISPLAYMODE=1|DISPLAYMODECOUNT=2",
+        "|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|OWNERPARTDISPLAYMODE=1|NAME=A|DESIGNATOR=1",
+        "|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|NAME=B|DESIGNATOR=2",
+        "|RECORD=14|OWNERINDEX=1|OWNERPARTID=1|LOCATION.X=0|LOCATION.Y=0|CORNER.X=10|CORNER.Y=10",
+        "|RECORD=34|OWNERINDEX=1|OWNERPARTID=-1|TEXT=U7|NAME=Designator",
+        "|RECORD=41|OWNERINDEX=1|OWNERPARTID=-1|NAME=Comment|TEXT=74HC08",
+    ]);
+    let c = &s.symbols[0];
+    assert_eq!(c.designator, "U7");
+    assert_eq!(c.value, "74HC08");
+    assert_eq!(c.fields.len(), 2);
+    let pins: Vec<_> = c.pins.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(pins, ["A"]);
+    assert!(c.graphics.is_empty(), "{:?}", c.graphics);
+}
+
+#[test]
+fn wire_tees_and_pins_on_wires_get_automatic_junctions() {
+    // AS5-2: Altium stores only manual junctions. A T and a pin end on a wire's middle get a
+    // dot; a crossing does not; a stored junction is not doubled.
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=27|LOCATIONCOUNT=2|X1=100|Y1=100|X2=200|Y2=100|COLOR=128",
+        "|RECORD=27|LOCATIONCOUNT=2|X1=150|Y1=100|X2=150|Y2=50",
+        "|RECORD=27|LOCATIONCOUNT=2|X1=180|Y1=150|X2=180|Y2=50",
+        "|RECORD=27|LOCATIONCOUNT=2|X1=300|Y1=0|X2=300|Y2=100",
+        "|RECORD=27|LOCATIONCOUNT=2|X1=300|Y1=50|X2=350|Y2=50",
+        "|RECORD=29|LOCATION.X=300|LOCATION.Y=50",
+        "|RECORD=1|LIBREFERENCE=R|CURRENTPARTID=1",
+        // Pin body at (120, 140), 40 long pointing down: its end lands on (120, 100).
+        "|RECORD=2|OWNERINDEX=7|OWNERPARTID=1|LOCATION.X=120|LOCATION.Y=140|PINLENGTH=40|PINCONGLOMERATE=3|NAME=1|DESIGNATOR=1",
+    ]);
+    let dots: Vec<_> = s.junctions.iter().map(|j| j.position).collect();
+    assert_eq!(dots, [at(300.0, 50.0), at(120.0, 100.0), at(150.0, 100.0)]);
+    assert!(s.junctions[1].color.is_some());
+}
+
+#[test]
+fn schlib_symbols_list_their_other_parts() {
+    // AS5-3: the sample's `Multipart 1` has 3 parts with two pins each.
+    let bytes = std::fs::read("tests/samples/simple.SchLib").unwrap();
+    let d = altium_tools::read_schlib("simple.SchLib", &bytes).unwrap();
+    let sym = d
+        .symbols
+        .iter()
+        .find(|s| s.lib_id == "Multipart 1")
+        .expect("Multipart 1");
+    assert_eq!((sym.unit, sym.unit_count), (1, 3));
+    assert_eq!(sym.pins.len(), 2);
+    let units: Vec<_> = sym
+        .other_units
+        .iter()
+        .map(|u| (u.unit, u.pins.len()))
+        .collect();
+    assert_eq!(units, [(2, 2), (3, 2)]);
+    let numbers: Vec<_> = sym
+        .other_units
+        .iter()
+        .flat_map(|u| u.pins.iter().map(|p| p.number.as_str()))
+        .chain(sym.pins.iter().map(|p| p.number.as_str()))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(numbers.len(), 6, "{numbers:?}");
+}
+
+#[test]
+fn net_labels_name_nets_ahead_of_power_ports_unless_the_project_says_otherwise() {
+    // AS5-4: `PowerPortNamesTakePriority` off (Altium's default) or a lone sheet: labels win.
+    assert!(
+        design(&[PAPER])
+            .schematic
+            .unwrap()
+            .labels_name_nets_before_power
+    );
+    let doc = || schdoc(&[PAPER], &[]);
+    for (option, labels_first) in [
+        ("HierarchyMode=1", true),
+        ("HierarchyMode=1\nPowerPortNamesTakePriority=0", true),
+        ("HierarchyMode=1\nPowerPortNamesTakePriority=1", false),
+    ] {
+        let d = project(&manifest(option, &["A.SchDoc"]), &[("A.SchDoc", doc())]);
+        assert_eq!(
+            d.schematic.unwrap().labels_name_nets_before_power,
+            labels_first,
+            "{option}"
+        );
+    }
+}
+
+#[test]
+fn pin_inside_and_outside_symbols_and_low_input_clocks() {
+    use ecad_model::geometry::Shape;
+    use ecad_model::schematic::PinDecoration;
+    // AS5-5: a clock with an active-low input is the model's `ClockLow`. AS5-7: Outside 6
+    // alone is the non-logic cross; other Inside / Outside symbols are drawn as graphics.
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=U|CURRENTPARTID=1",
+        "|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|NAME=CLK|DESIGNATOR=1|SYMBOL_OUTEREDGE=4|SYMBOL_INNEREDGE=3",
+        "|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|NAME=NC|DESIGNATOR=2|SYMBOL_OUTER=6",
+        // Pin pointing right from (100, 100): Schmitt inside the body (to the left).
+        "|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|LOCATION.X=100|LOCATION.Y=100|PINLENGTH=30|NAME=S|DESIGNATOR=3|SYMBOL_INNER=13|SYMBOL_OUTER=5",
+    ]);
+    let c = &s.symbols[0];
+    let decorations: Vec<_> = c.pins.iter().map(|p| p.decoration).collect();
+    assert_eq!(
+        decorations,
+        [
+            PinDecoration::ClockLow,
+            PinDecoration::NonLogic,
+            PinDecoration::Line
+        ]
+    );
+    // Schmitt: two polylines left of the body edge; analog: one polyline right of it.
+    assert_eq!(c.graphics.len(), 3, "{:?}", c.graphics);
+    let xs = |g: &ecad_model::schematic::SchGraphic| match &g.shape {
+        Shape::Polyline { points } => (
+            points.iter().map(|p| p.x).min().unwrap(),
+            points.iter().map(|p| p.x).max().unwrap(),
+        ),
+        other => panic!("{other:?}"),
+    };
+    let body = at(100.0, 100.0).x;
+    assert!(xs(&c.graphics[0]).1 < body && xs(&c.graphics[1]).1 < body);
+    assert!(xs(&c.graphics[2]).0 > body);
+}
+
+#[test]
+fn transparent_solid_fills_are_half_opaque() {
+    use ecad_model::geometry::{Color, Fill};
+    // AS5-6: ISSOLID with TRANSPARENT is drawn at 50 % alpha.
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=14|LOCATION.X=10|LOCATION.Y=10|CORNER.X=20|CORNER.Y=20|ISSOLID=T|TRANSPARENT=T|AREACOLOR=255",
+        "|RECORD=14|LOCATION.X=10|LOCATION.Y=10|CORNER.X=20|CORNER.Y=20|ISSOLID=T|AREACOLOR=255",
+    ]);
+    assert_eq!(s.graphics[0].fill, Fill::Color(Color::rgba(255, 0, 0, 128)));
+    assert_eq!(s.graphics[1].fill, Fill::Color(Color::rgb(255, 0, 0)));
+}

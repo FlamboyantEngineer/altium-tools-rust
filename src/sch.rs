@@ -14,7 +14,7 @@ use ecad_model::geometry::{
 use ecad_model::schematic::{
     BoxMargins, Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, PageFrame, Pin,
     PinDecoration, PinElectrical, SchArea, SchAreaKind, SchGraphic, SchHyperlink, SchImage,
-    SchSymbol, SchTextBox, Schematic, Sheet, SheetSymbol, Wire,
+    SchSymbol, SchTextBox, Schematic, Sheet, SheetSymbol, UnitBody, Wire,
 };
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
@@ -25,6 +25,7 @@ use crate::props::{Props, snap_nm};
 
 mod artwork;
 mod directives;
+mod junctions;
 
 /// Nanometres in one schematic unit (10 mil).
 const NM_PER_UNIT: f64 = 254_000.0;
@@ -290,7 +291,10 @@ pub(super) fn read_project_schdoc(
     canonical_title_block(&mut sheet.title_block, file_name);
     let mut schematic = Schematic {
         sheets: vec![sheet],
-        instances: Vec::new(),
+        // A lone sheet has no project option: Altium's default, net labels name nets ahead
+        // of power ports (AS5-4).
+        labels_name_nets_before_power: true,
+        ..Schematic::default()
     };
     if let Err(message) = schematic.try_build_instances() {
         design
@@ -425,21 +429,42 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
                 r
             })
             .collect();
-        let mut reader = SheetReader::new(&records, &images, &mut design.diagnostics);
-        reader.part_override = Some(1);
-        reader.read_fonts(&header);
-        let mut sheet = reader.read_sheet();
-        if let Some(mut sym) = sheet.symbols.pop() {
+        let read_part = |part: i64, diagnostics: &mut Vec<Diagnostic>| {
+            let mut reader = SheetReader::new(&records, &images, diagnostics);
+            reader.part_override = Some(part);
+            reader.read_fonts(&header);
+            let mut sheet = reader.read_sheet();
+            let mut sym = sheet.symbols.pop()?;
+            sym.graphics.append(&mut sheet.graphics);
+            sym.images.append(&mut sheet.images);
+            Some(sym)
+        };
+        if let Some(mut sym) = read_part(1, &mut design.diagnostics) {
             if sym.lib_id.is_empty() {
                 sym.lib_id.clone_from(&name);
             }
-            sym.graphics.append(&mut sheet.graphics);
-            sym.images.append(&mut sheet.images);
+            // A library symbol lists its other parts too (AS5-3). They are read again with
+            // the part chosen; what that reports was already reported for part 1. The model's
+            // unit bodies carry no images, so images owned by parts 2..N are not kept.
+            let mut repeated = Vec::new();
+            for part in 2..=sym.unit_count.min(MAX_LIBRARY_PARTS) {
+                if let Some(other) = read_part(i64::from(part), &mut repeated) {
+                    sym.other_units.push(UnitBody {
+                        unit: part,
+                        graphics: other.graphics,
+                        pins: other.pins,
+                    });
+                }
+            }
             design.symbols.push(sym);
         }
     }
     Ok(design)
 }
+
+/// The most parts of one library symbol read into `other_units`; a hostile `PARTCOUNT` must
+/// not read the symbol millions of times.
+const MAX_LIBRARY_PARTS: u32 = 256;
 
 /// Splits schematic records. The `u32` prefix holds the length in its low 24 bits and the
 /// record kind in its high byte: 0 for text properties, 1 for a binary pin.
@@ -469,8 +494,9 @@ fn binary_pin(b: &[u8]) -> Props {
     p.set("OWNERPARTDISPLAYMODE", &c.u8().to_string());
     p.set("SYMBOL_INNEREDGE", &c.u8().to_string());
     p.set("SYMBOL_OUTEREDGE", &c.u8().to_string());
-    p.set("SYMBOL_INSIDE", &c.u8().to_string());
-    p.set("SYMBOL_OUTSIDE", &c.u8().to_string());
+    // The keys text pins use (KiCad's binary decoder writes the same names, AS5-7).
+    p.set("SYMBOL_INNER", &c.u8().to_string());
+    p.set("SYMBOL_OUTER", &c.u8().to_string());
     let desc_len = c.u8() as usize;
     let desc = c.bytes(desc_len);
     p.set("DESCRIPTION", &crate::props::windows_1252(desc));
@@ -716,6 +742,35 @@ fn line_width(p: &Props) -> Coord {
 
 /// The width of a pin's decoration marks (`SYMBOL_LINEWIDTH`, AS6), on the same scale as
 /// [`line_width`].
+/// The Inside (`SYMBOL_INNER`) and Outside (`SYMBOL_OUTER`) symbols of a pin as graphics:
+/// the IEEE mark of the code inside the body past an inner-edge clock, or outside it past an
+/// outer-edge mark, in the pin's colour and symbol line width (AS5-7). An Outside 6 that the
+/// pin's decoration already shows as the non-logic cross is not drawn again.
+fn pin_symbols(p: &Props, pin: &Pin) -> Vec<SchGraphic> {
+    let body = pt(p, "LOCATION");
+    let outward = normalize_degrees(pin.direction + 180.0);
+    let ink = Stroke {
+        width: symbol_line_width(p),
+        ..stroke(p)
+    };
+    let mut out = Vec::new();
+    let inner_edge = p.int("SYMBOL_INNEREDGE").unwrap_or(0) != 0;
+    let outer_edge = p.int("SYMBOL_OUTEREDGE").unwrap_or(0) != 0;
+    if let Some(code) = p.int("SYMBOL_INNER").filter(|&c| c != 0) {
+        let gap = if inner_edge { 30.0 } else { 5.0 };
+        out.extend(directives::pin_symbol(code, body, outward, true, gap, ink).unwrap_or_default());
+    }
+    if let Some(code) = p.int("SYMBOL_OUTER").filter(|&c| c != 0)
+        && pin.decoration != PinDecoration::NonLogic
+    {
+        let gap = if outer_edge { 60.0 } else { 5.0 };
+        out.extend(
+            directives::pin_symbol(code, body, outward, false, gap, ink).unwrap_or_default(),
+        );
+    }
+    out
+}
+
 fn symbol_line_width(p: &Props) -> Coord {
     width_of(p.int("SYMBOL_LINEWIDTH").unwrap_or(0))
 }
@@ -765,12 +820,21 @@ fn stroke(p: &Props) -> Stroke {
         width: line_width(p),
         color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
         dash: dash(p),
+        ..Stroke::default()
     }
 }
 
+/// The fill of a shape: `AREACOLOR` when `ISSOLID`, at half opacity when also `TRANSPARENT`
+/// (KiCad draws such fills at 50 % alpha, AS5-6). Sheet symbols read `TRANSPARENT` as no fill
+/// before calling this.
 fn fill(p: &Props) -> Fill {
     if p.bool("ISSOLID") {
-        Fill::Color(p.color("AREACOLOR").unwrap_or(ABSENT_COLOR))
+        let color = p.color("AREACOLOR").unwrap_or(ABSENT_COLOR);
+        if p.bool("TRANSPARENT") {
+            Fill::Color(Color::rgba(color.r, color.g, color.b, 128))
+        } else {
+            Fill::Color(color)
+        }
     } else {
         Fill::None
     }
@@ -951,6 +1015,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
                 metrics: TextMetrics::Altium,
                 fit_width: 0,
+                ..TextStyle::default()
             },
             visible: !p.bool("ISHIDDEN"),
         }
@@ -1079,7 +1144,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             match self.placement(i) {
                 Placement::Symbol(ci) => {
                     if let Some(&slot) = component_slot.get(&ci)
-                        && self.visible_in_part(p, &self.records[ci])
+                        && self.visible_in_part(p, kind, &self.records[ci])
                     {
                         self.add_symbol_child(&mut sheet.symbols[slot], i);
                     }
@@ -1214,6 +1279,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         for sym in &mut sheet.symbols {
             resolve_fields(sym);
         }
+        junctions::add_automatic(&mut sheet);
         self.report();
         sheet
     }
@@ -1242,14 +1308,18 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         }
     }
 
-    fn visible_in_part(&self, p: &Props, comp: &Props) -> bool {
+    /// Whether a record a component owns belongs to the part and display mode shown. The
+    /// designator and parameters are the symbol's fields, shown in every display mode: their
+    /// records carry no `OWNERPARTDISPLAYMODE` (AS5-1).
+    fn visible_in_part(&self, p: &Props, kind: i64, comp: &Props) -> bool {
         let part = p.int("OWNERPARTID").unwrap_or(-1);
         let current = self
             .part_override
             .unwrap_or_else(|| comp.int("CURRENTPARTID").unwrap_or(1));
         let mode = p.int("OWNERPARTDISPLAYMODE").unwrap_or(0);
+        let any_mode = matches!(kind, rec::DESIGNATOR | rec::PARAMETER);
         // Part 0 or below is common to all parts.
-        (part <= 0 || part == current) && mode == comp.int("DISPLAYMODE").unwrap_or(0)
+        (part <= 0 || part == current) && (any_mode || mode == comp.int("DISPLAYMODE").unwrap_or(0))
     }
 
     fn component(&self, p: &Props) -> SchSymbol {
@@ -1309,7 +1379,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let p = &self.records[i];
         let kind = self.kind(i);
         match kind {
-            rec::PIN => sym.pins.push(self.pin(i)),
+            rec::PIN => {
+                let pin = self.pin(i);
+                sym.graphics.extend(pin_symbols(p, &pin));
+                sym.pins.push(pin);
+            }
             rec::DESIGNATOR => {
                 let text = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
                 sym.designator.clone_from(&text.text);
@@ -1383,13 +1457,18 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let inner = p.int("SYMBOL_INNEREDGE").unwrap_or(0);
         let outer = p.int("SYMBOL_OUTEREDGE").unwrap_or(0);
         // Outer edge 1 is a bubble, 4 an active-low input and 17 an active-low output; inner
-        // edge 3 is a clock. The model has no low-input clock: it is drawn as a low input.
+        // edge 3 is a clock (with an active-low input: the model's `ClockLow`, AS5-5). An
+        // Outside symbol 6 (not a logic connection) on a pin with no edge mark is the
+        // model's non-logic cross (AS5-7); other Inside and Outside symbols are drawn as
+        // graphics by `pin_symbols`.
         let decoration = match (outer, inner == 3) {
             (1, true) => PinDecoration::InvertedClock,
             (1, false) => PinDecoration::Inverted,
-            (4, _) => PinDecoration::InputLow,
+            (4, true) => PinDecoration::ClockLow,
+            (4, false) => PinDecoration::InputLow,
             (17, _) => PinDecoration::OutputLow,
             (_, true) => PinDecoration::Clock,
+            (_, false) if p.int("SYMBOL_OUTER") == Some(6) => PinDecoration::NonLogic,
             (_, false) => PinDecoration::Line,
         };
         // Altium omits values of zero, and 0 is Input.
@@ -1502,6 +1581,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             width: mil(10.0),
             color: Some(p.color("COLOR").unwrap_or(artwork::BLACK)),
             dash: Dash::Solid,
+            ..Stroke::default()
         };
         let local = |x: f64, y: f64| Point::new(at.x + mil(x), at.y + mil(y)).rotated(at, dir);
         let mut shapes: Vec<(Shape, bool)> = Vec::new();
@@ -1912,7 +1992,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 fill: if kind == rec::BLANKET && p.has("AREACOLOR") {
                     Fill::Color(p.color("AREACOLOR").unwrap_or(ABSENT_COLOR))
                 } else {
-                    fill(p)
+                    // The drawer gives areas their own opacity: `TRANSPARENT` adds none.
+                    match fill(p) {
+                        Fill::Color(c) => Fill::Color(Color { a: 255, ..c }),
+                        other => other,
+                    }
                 },
             },
             region: outline,
@@ -1945,6 +2029,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             max: Point::new(a.x.max(b.x), a.y.max(b.y)),
             mime: sniff_mime(&data).to_owned(),
             data,
+            ..SchImage::default()
         })
     }
 }

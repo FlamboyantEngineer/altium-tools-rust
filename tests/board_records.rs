@@ -395,6 +395,8 @@ fn keep_out_areas_become_keep_out_zones_on_their_own_layer() {
         [
             (Layer::TOP_COPPER, Some(all), 0),
             (Layer::KeepOut, Some(all), 0),
+            // AP5-6: an unflagged fill on the Keep-Out layer keeps everything out too.
+            (Layer::KeepOut, Some(all), 0),
             (
                 Layer::TOP_COPPER,
                 Some(KeepOut {
@@ -418,7 +420,7 @@ fn keep_out_areas_become_keep_out_zones_on_their_own_layer() {
     );
     assert_eq!(board.zones[0].outline.bbox().width(), 10 * MIL);
     // Keep-out lines (read first: tracks come before fills) are graphics on the layer they
-    // restrict, carrying their restrictions; artwork drawn on the Keep-Out layer stays plain.
+    // restrict, carrying their restrictions.
     let art: Vec<_> = board
         .graphics
         .iter()
@@ -437,7 +439,6 @@ fn keep_out_areas_become_keep_out_zones_on_their_own_layer() {
                 })
             ),
             (Layer::KeepOut, false, Some(all)),
-            (Layer::KeepOut, true, None),
         ]
     );
     assert!(board.tracks.is_empty(), "{:?}", board.tracks);
@@ -781,6 +782,8 @@ fn text(t: &TextRec, pascal: &str) -> Vec<u8> {
     b[21..25].copy_from_slice(&600_000_i32.to_le_bytes());
     b[36..40].copy_from_slice(&100_000_i32.to_le_bytes());
     b[43] = u8::from(t.truetype);
+    // Records of 230 bytes or more repeat the font type at byte 160 (AP5-2).
+    b[160] = b[43];
     b[110] = u8::from(t.inverted);
     b[111..115].copy_from_slice(&20_000_i32.to_le_bytes());
     b[115..119].copy_from_slice(&t.wide_index.to_le_bytes());
@@ -1315,8 +1318,11 @@ fn skipped_geometry_is_reported_once_per_kind() {
     let mut polygons = Vec::new();
     block(&mut polygons, polygon_record("MID5", 0, 0).as_bytes());
     let mut dimensions = Vec::new();
+    // Each `Dimensions6` record has two bytes before its property block (AP5-5); angular
+    // dimensions are not drawn.
     for _ in 0..2 {
-        block(&mut dimensions, b"|LAYER=MECHANICAL1|DIMENSIONKIND=1|\0");
+        dimensions.extend([0, 0]);
+        block(&mut dimensions, b"|LAYER=MECHANICAL1|DIMENSIONKIND=0|\0");
     }
     let design = read_doc(
         &[
@@ -1337,13 +1343,26 @@ fn skipped_geometry_is_reported_once_per_kind() {
     assert_eq!(
         got,
         [
-            "1 Multi-Layer text(s) skipped: not supported",
             "2 dimension(s) skipped: not supported",
             "2 free 3D body(ies) without a component skipped: not supported",
             "1 polygon(s) on a layer with no model layer skipped: not supported",
         ]
     );
-    assert_eq!(design.board.unwrap().texts.len(), 1);
+    // AP5-7: the Multi-Layer text is copied to both copper layers.
+    let board = design.board.unwrap();
+    let texts: Vec<_> = board
+        .texts
+        .iter()
+        .map(|t| (t.text.text.as_str(), t.layer))
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            ("multi", Layer::TOP_COPPER),
+            ("multi", Layer::BOTTOM_COPPER),
+            ("kept", Layer::Silkscreen(Side::Top)),
+        ]
+    );
 }
 
 #[test]
@@ -1799,4 +1818,321 @@ fn indexed_channels_take_physical_order_from_their_placed_uid_paths() {
         assert_eq!(r.designator_in("/A"), "R1_1");
         assert_eq!(r.designator_in("/B"), "R1_2");
     }
+}
+
+#[test]
+fn library_footprints_keep_their_designator_and_comment_placeholders() {
+    // AP5-1: a footprint has no designator or comment, so the special strings stay literal.
+    let mut data = Vec::new();
+    block(&mut data, b"FP");
+    let mut designator = text(&TextRec::default(), ".Designator");
+    designator[5 + 41] = 1;
+    let mut comment = text(&TextRec::default(), ".Comment");
+    comment[5 + 40] = 1;
+    data.extend(designator);
+    data.extend(comment);
+    data.extend(text(&TextRec::default(), ".Designator"));
+    let bytes = compound(&[("FP", &data)]);
+    let design = altium_tools::read_pcblib("lib.PcbLib", &bytes).unwrap();
+    let got: Vec<_> = design.footprints[0]
+        .texts
+        .iter()
+        .map(|t| t.text.text.as_str())
+        .collect();
+    assert_eq!(got, [".Designator", ".Comment", ".Designator"]);
+}
+
+/// A 252-byte barcode text: font type 0 at byte 43, overridden by 2 at byte 160, a
+/// `w × h` mil rectangle, `margin` mil, symbology `kind` and inversion.
+fn barcode_text(content: &str, kind: u8, inverted: bool, margin: i32) -> Vec<u8> {
+    let mut record = text(
+        &TextRec {
+            rect: (200, 50),
+            ..TextRec::default()
+        },
+        content,
+    );
+    let body = 5;
+    record[body + 145..body + 149].copy_from_slice(&(margin * 10_000).to_le_bytes());
+    record[body + 149..body + 153].copy_from_slice(&(margin * 10_000).to_le_bytes());
+    record[body + 157] = kind;
+    record[body + 159] = u8::from(inverted);
+    record[body + 160] = 2;
+    record
+}
+
+#[test]
+fn barcode_texts_are_drawn_as_bars() {
+    // AP5-2: byte 160 says barcode, so the payload is bars, not letters.
+    let texts = [
+        barcode_text("ABC123", 0, false, 10),
+        barcode_text("ABC123", 1, false, 0),
+        barcode_text("ABC", 0, true, 10),
+        barcode_text("abc", 0, false, 0),
+    ]
+    .concat();
+    let design = read_doc(
+        &[("Texts6", &texts)],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let board = design.board.unwrap();
+    assert!(board.texts.is_empty(), "{:?}", board.texts);
+    let polygons: Vec<_> = board
+        .graphics
+        .iter()
+        .map(|g| {
+            assert!(g.filled && g.layer == Layer::Silkscreen(Side::Top), "{g:?}");
+            let Shape::Polygon(p) = &g.shape else {
+                panic!("{g:?}")
+            };
+            p
+        })
+        .collect();
+    // `*ABC123*`: 8 characters of 5 bars; Code 128: start, 6 characters, check (3 bars each)
+    // and stop (4 bars); inverted `*ABC*`: one plate with 25 open bars.
+    assert_eq!(polygons.len(), 40 + 28 + 1);
+    // The first Code 39 bar starts inside the 10 mil margin from the text position (0, 0).
+    let first = polygons[0].outline.bbox();
+    assert_eq!(first.min, Point::new(10 * MIL, 10 * MIL));
+    assert_eq!(first.max.y, 40 * MIL);
+    // The last bar ends at the right margin.
+    assert_eq!(polygons[39].outline.bbox().max.x, 190 * MIL);
+    // Code 128 without margin spans the whole rectangle.
+    assert_eq!(polygons[40].outline.bbox().min.x, 0);
+    assert_eq!(polygons[67].outline.bbox().max.x, 200 * MIL);
+    let plate = polygons[68];
+    assert_eq!(plate.holes.len(), 25);
+    assert_eq!(plate.outline.bbox().width(), 200 * MIL);
+    assert!(
+        design.diagnostics.iter().any(|d| d.message
+            == "1 barcode(s) with text the symbology cannot encode skipped: not supported"),
+        "{:?}",
+        design.diagnostics
+    );
+}
+
+#[test]
+fn cylinder_and_sphere_bodies_are_round() {
+    // AP5-3: the point list of a cylinder or sphere is its bounding box, not its outline.
+    let mut components = Vec::new();
+    block(&mut components, b"|X=0mil|Y=0mil|PATTERN=A|");
+    let body = |props: &str| {
+        let mut record = region_head(0, 0);
+        record[7..9].copy_from_slice(&0_u16.to_le_bytes());
+        block(&mut record, format!("{props}\0").as_bytes());
+        pairs(&mut record, &square(-50.0, -50.0, 100.0));
+        let mut out = vec![12];
+        block(&mut out, &record);
+        out
+    };
+    let bodies = [
+        body(
+            "|MODEL.MODELTYPE=2|MODEL.CYLINDER.RADIUS=50mil|MODEL.CYLINDER.HEIGHT=200mil|STANDOFFHEIGHT=10mil|MODEL.2D.X=20mil|MODEL.2D.Y=0mil|",
+        ),
+        body("|MODEL.MODELTYPE=3|MODEL.SPHERE.RADIUS=30mil|STANDOFFHEIGHT=5mil|"),
+        body("|MODEL.MODELTYPE=2|MODEL.CYLINDER.RADIUS=0mil|MODEL.CYLINDER.HEIGHT=10mil|"),
+    ]
+    .concat();
+    let design = read_doc(
+        &[("Components6", &components), ("ComponentBodies6", &bodies)],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let board = design.board.unwrap();
+    let got: Vec<_> = board.components[0]
+        .models
+        .iter()
+        .map(|m| {
+            let ecad_model::board::ModelSource::Extruded {
+                outline,
+                standoff,
+                height,
+                ..
+            } = &m.source
+            else {
+                panic!("{m:?}")
+            };
+            let bb = outline.bbox();
+            (
+                outline.segments.len(),
+                bb.center(),
+                bb.width() / MIL,
+                *standoff / MIL,
+                *height / MIL,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (2, Point::new(20 * MIL, 0), 100, 10, 210),
+            (2, Point::ZERO, 60, 5, 65),
+        ]
+    );
+    let messages: Vec<_> = design
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        messages.contains(&"1 sphere 3D body(ies) drawn as the cylinder around the sphere"),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .contains(&"1 cylinder or sphere 3D body(ies) without a size skipped: not supported"),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn degenerate_round_vertices_are_straight() {
+    // AP5-4: a round vertex whose arc has no sweep joins its neighbours with lines; a lone
+    // round vertex is still a whole circle.
+    use altium_tools::pcb::build_contour;
+    use ecad_model::geometry::PathSegment;
+    let p = |x, y| Point::new(x * MIL, y * MIL);
+    let verts = vec![
+        (p(0, 0), None),
+        (p(100, 0), Some((p(100, 10), 10 * MIL, 270.0, 270.0))),
+        (p(100, 100), None),
+        (p(0, 100), None),
+    ];
+    let c = build_contour(&verts);
+    assert!(
+        c.segments
+            .iter()
+            .all(|s| matches!(s, PathSegment::Line { .. })),
+        "{c:?}"
+    );
+    assert_eq!(c.bbox().width(), 100 * MIL);
+    let lone = build_contour(&[(p(10, 0), Some((p(0, 0), 10 * MIL, 0.0, 0.0)))]);
+    assert_eq!(lone.bbox().width(), 20 * MIL);
+}
+
+#[test]
+fn linear_dimensions_are_drawn_as_lines_and_text() {
+    // AP5-5: two-byte prefix, then the properties. 100 mil between the references, the
+    // dimension line 50 mil above them.
+    let mut dimensions = Vec::new();
+    dimensions.extend([0, 0]);
+    block(
+        &mut dimensions,
+        concat!(
+            "|LAYER=MECHANICAL1|DIMENSIONKIND=1|REFERENCES_COUNT=2",
+            "|REFERENCE0POINTX=0mil|REFERENCE0POINTY=0mil|REFERENCE1POINTX=100mil|REFERENCE1POINTY=0mil",
+            "|X1=0mil|Y1=50mil|LINEWIDTH=2mil|ARROWSIZE=10mil|TEXT1X=40mil|TEXT1Y=60mil",
+            "|TEXTHEIGHT=20mil|TEXTLINEWIDTH=3mil|TEXTPRECISION=1|TEXTDIMENSIONUNIT=Millimeters",
+            "|TEXTPREFIX=L=|TEXTSUFFIX=mm|ANGLE=0|\0"
+        )
+        .as_bytes(),
+    );
+    let design = read_doc(
+        &[("Dimensions6", &dimensions)],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    assert!(
+        !design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("dimension")),
+        "{:?}",
+        design.diagnostics
+    );
+    let board = design.board.unwrap();
+    let lines: Vec<_> = board
+        .graphics
+        .iter()
+        .map(|g| {
+            assert_eq!(g.layer, Layer::Mechanical(1));
+            assert_eq!(g.stroke.width, 2 * MIL);
+            let Shape::Line { start, end } = g.shape else {
+                panic!("{g:?}")
+            };
+            (start, end)
+        })
+        .collect();
+    let p = |x, y| Point::new(x * MIL, y * MIL);
+    // Two extension lines, the dimension line and two barbs per arrow.
+    assert_eq!(lines.len(), 7);
+    assert_eq!(lines[0], (p(0, 0), p(0, 50)));
+    assert_eq!(lines[1], (p(100, 0), p(100, 50)));
+    assert_eq!(lines[2], (p(0, 50), p(100, 50)));
+    // The barbs point back along the line from each tip.
+    assert_eq!(lines[3].0, p(0, 50));
+    assert!(lines[3].1.x > 9 * MIL && lines[3].1.x < 10 * MIL);
+    assert_eq!(lines[5].0, p(100, 50));
+    assert!(lines[5].1.x < 91 * MIL);
+    assert_eq!(board.texts.len(), 1);
+    let t = &board.texts[0];
+    // 100 mil = 2.54 mm, one decimal.
+    assert_eq!(t.text.text, "L=2.5mm");
+    assert_eq!(t.text.position, p(40, 60));
+    assert_eq!(t.text.style.height, 20 * MIL);
+    assert_eq!(t.text.style.thickness, 3 * MIL);
+}
+
+#[test]
+fn artwork_on_the_keep_out_layer_is_a_keep_out() {
+    // AP5-6: Altium's Keep-Out layer keeps everything out of every copper layer, flag or not.
+    let tracks = track(56, (0, 0), (100, 0));
+    let fills = fill(56, 0, (0, 0), (10, 10));
+    let board = read_board(&[("Tracks6", &tracks), ("Fills6", &fills)]);
+    assert_eq!(board.graphics.len(), 1);
+    assert_eq!(board.graphics[0].layer, Layer::KeepOut);
+    let all = Some(KeepOut {
+        footprints: false,
+        ..KeepOut::ALL
+    });
+    assert_eq!(board.graphics[0].keepout, all);
+    assert_eq!(board.zones.len(), 1);
+    assert_eq!(board.zones[0].layer, Layer::KeepOut);
+    assert_eq!(board.zones[0].keepout, all);
+}
+
+#[test]
+fn polygons_on_mechanical_layers_above_16_use_layer_v7() {
+    // AP5-8: `LAYER` saturates at Mechanical 16.
+    let mut polygons = Vec::new();
+    block(
+        &mut polygons,
+        polygon_record("MECHANICAL16|LAYER_V7=MECHANICAL20", 0, 0).as_bytes(),
+    );
+    block(
+        &mut polygons,
+        polygon_record("MECHANICAL3|LAYER_V7=MECHANICAL3", 0, 0).as_bytes(),
+    );
+    let board = read_board(&[("Polygons6", &polygons)]);
+    let layers: Vec<_> = board.zones.iter().map(|z| z.layer).collect();
+    assert_eq!(layers, [Layer::Mechanical(20), Layer::Mechanical(3)]);
+}
+
+#[test]
+fn dashed_outline_regions_are_drawn_and_cavities_reported() {
+    // AP5-9: KIND=2 is a dashed outline on its layer; KIND=4 (cavity) is counted.
+    let regions = [
+        plain_region(57, "|KIND=2|", &square(0.0, 0.0, 50.0), &[]),
+        plain_region(57, "|KIND=4|", &square(0.0, 0.0, 50.0), &[]),
+        plain_region(1, "|KIND=1|", &square(0.0, 0.0, 50.0), &[]),
+    ]
+    .concat();
+    let design = read_doc(
+        &[("Regions6", &regions)],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let board = design.board.unwrap();
+    assert!(board.zones.is_empty(), "{:?}", board.zones);
+    assert_eq!(board.graphics.len(), 1);
+    let g = &board.graphics[0];
+    assert_eq!(g.layer, Layer::Mechanical(1));
+    assert!(!g.filled);
+    assert_eq!(g.stroke.width, 100_000);
+    assert_eq!(g.stroke.dash, ecad_model::geometry::Dash::Dash);
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.message == "1 cavity region(s) skipped: not supported"),
+        "{:?}",
+        design.diagnostics
+    );
 }
