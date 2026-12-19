@@ -12,13 +12,14 @@ const YELLOW: Color = Color::rgb(255, 255, 128);
 const HARNESS_FILL: Color = Color::rgb(227, 235, 250);
 const HARNESS_INK: Color = Color::rgb(71, 95, 139);
 
-/// Decode line breaks and escaped tildes once. In particular, "~~1" is literal "~1".
+/// Decode line breaks, field separators and escaped tildes once. In particular, "~~1" is literal "~1".
 pub(super) fn multiline(s: &str) -> String {
     let mut chars = s.chars().peekable();
     let mut out = String::with_capacity(s.len());
     while let Some(ch) = chars.next() {
         match ch {
             '~' if chars.next_if_eq(&'1').is_some() => out.push('\n'),
+            '~' if chars.next_if_eq(&'2').is_some() => out.push('|'),
             '~' if chars.next_if_eq(&'~').is_some() => out.push('~'),
             '\r' => {
                 chars.next_if_eq(&'\n');
