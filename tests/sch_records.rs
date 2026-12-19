@@ -1375,8 +1375,30 @@ fn a_part_in_an_alternate_display_mode_keeps_its_designator_and_parameters() {
 }
 
 #[test]
+fn cached_and_inferred_automatic_junctions_match_without_recolouring_manual_dots() {
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=27|LINEWIDTH=2|COLOR=2232046|LOCATIONCOUNT=2|X1=520|Y1=290|X2=520|Y2=240",
+        "|RECORD=27|LINEWIDTH=2|COLOR=2232046|LOCATIONCOUNT=2|X1=520|Y1=280|X2=530|Y2=280",
+        "|RECORD=27|LINEWIDTH=2|COLOR=2232046|LOCATIONCOUNT=2|X1=520|Y1=270|X2=530|Y2=270",
+        "|RECORD=29|INDEXINSHEET=-1|LOCATION.X=520|LOCATION.Y=280|COLOR=128",
+        "|RECORD=29|INDEXINSHEET=7|LOCATION.X=520|LOCATION.Y=240|COLOR=128",
+    ]);
+    assert_eq!(s.junctions.len(), 3);
+    for j in [&s.junctions[0], &s.junctions[2]] {
+        assert_eq!(j.color, Some(ecad_model::geometry::Color::rgb(0, 0, 128)));
+        assert_eq!(j.diameter, mil(60.0));
+    }
+    assert_eq!(
+        s.junctions[1].color,
+        Some(ecad_model::geometry::Color::rgb(128, 0, 0))
+    );
+    assert_eq!(s.junctions[1].diameter, mil(40.0));
+}
+
+#[test]
 fn wire_tees_and_pins_on_wires_get_automatic_junctions() {
-    // AS5-2: Altium stores only manual junctions. A T and a pin end on a wire's middle get a
+    // AS5-2: A T and a pin end on a wire's middle get a
     // dot; a crossing does not; a stored junction is not doubled.
     let s = sheet(&[
         PAPER,
