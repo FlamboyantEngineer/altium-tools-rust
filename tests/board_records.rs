@@ -818,6 +818,59 @@ fn physical_board_designators_take_priority_over_logical_schematic_names() {
 }
 
 #[test]
+fn component_placeholders_use_the_final_names_without_changing_literal_text() {
+    let mut components = Vec::new();
+    block(&mut components, b"|SOURCEDESIGNATOR=R1|SOURCECOMMENT=?|UNICODE__SOURCECOMMENT=49,107,937|NAMEON=F|COMMENTON=T|");
+    let mut texts = Vec::new();
+    for (contents, role) in [
+        ("'.designator' = '.COMMENT'", None),
+        (".DesignatorSuffix", None),
+        ("literal.Comment", None),
+        ("'.designator'", Some(41)),
+        (".Comment", Some(40)),
+        ("R9", Some(41)),
+    ] {
+        let mut record = text(&TextRec::default(), contents);
+        record[5 + 7..5 + 9].copy_from_slice(&0_u16.to_le_bytes());
+        if let Some(offset) = role {
+            record[5 + offset] = 1;
+        }
+        texts.extend(record);
+    }
+    let board = read_board(&[("Components6", &components), ("Texts6", &texts)]);
+    assert_eq!(board.components[0].value, "1kΩ");
+    let got: Vec<_> = board
+        .texts
+        .iter()
+        .map(|t| (t.text.text.as_str(), t.text.visible))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("R9 = 1kΩ", true),
+            (".DesignatorSuffix", true),
+            ("literal.Comment", true),
+            ("R9", false),
+            ("1kΩ", true),
+            ("R9", false),
+        ]
+    );
+}
+
+#[test]
+fn component_metadata_accepts_unicode_scalars_and_utf16_pairs() {
+    let mut components = Vec::new();
+    block(&mut components, b"|SOURCEUNIQUEID=/parent/leaf|UNICODE__SOURCEDESIGNATOR=937,49|PATTERN=Legacy|UNICODE__PATTERN=55357,56481|UNICODE__SOURCEFOOTPRINTLIBRARY=128161|SOURCEDESCRIPTION=fallback|UNICODE__SOURCEDESCRIPTION=55357,65|");
+    let board = read_board(&[("Components6", &components)]);
+    let c = &board.components[0];
+    assert_eq!(c.uid.as_deref(), Some("leaf"));
+    assert_eq!(c.designator, "Ω1");
+    assert_eq!(c.footprint, "\u{1f4a1}");
+    assert_eq!(c.library.as_deref(), Some("\u{1f4a1}"));
+    assert_eq!(c.properties["description"], "fallback");
+}
+
+#[test]
 fn wide_strings_are_read_from_the_binary_table() {
     // AP9: `WideStrings6` holds index, byte length and UTF-16LE text.
     let mut table = Vec::new();
@@ -1437,6 +1490,49 @@ fn regions_on_mechanical_layers_above_16_with_a_role_keep_their_layer() {
             Layer::Mechanical(16)
         ]
     );
+}
+
+#[test]
+fn invalid_stack_ids_cannot_redirect_copper_to_another_layer() {
+    let tracks = [track(1, (0, 0), (10, 0)), track(32, (0, 0), (10, 0))].concat();
+    let design = read_doc(
+        &[("Tracks6", &tracks)],
+        concat!(
+            "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=257",
+            "|V9_STACK_LAYER2_LAYERID=65537|V9_STACK_LAYER3_LAYERID=65793",
+            "|V9_STACK_LAYER4_LAYERID=1|V9_STACK_LAYER5_LAYERID=65535|",
+        ),
+    );
+    let b = design.board.unwrap();
+    assert_eq!(b.copper_layer_count, 3);
+    assert_eq!(b.negative_planes, [Layer::Copper(1)]);
+    assert_eq!(b.tracks[0].layer, Layer::TOP_COPPER);
+    assert_eq!(b.tracks[1].layer, Layer::BOTTOM_COPPER);
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "altium.pcb.unsupported-record")
+    );
+}
+
+#[test]
+fn out_of_range_finite_lengths_cannot_overflow_stack_or_origin_math() {
+    let mut components = Vec::new();
+    block(&mut components, b"|X=1e100mm|Y=-1e100mil|HEIGHT=3mm|");
+    let design = read_doc(
+        &[("Components6", &components)],
+        concat!(
+            "|ORIGINX=-1e100mm|ORIGINY=1e100mil",
+            "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER0_COPTHICK=1e100mil",
+            "|V9_STACK_LAYER1_LAYERID=262145|V9_STACK_LAYER1_DIELHEIGHT=1mm",
+            "|V9_STACK_LAYER2_LAYERID=65535|V9_STACK_LAYER2_COPTHICK=1e100mil|",
+        ),
+    );
+    let b = design.board.unwrap();
+    assert_eq!(b.thickness, 1_000_000);
+    assert_eq!(b.components[0].position, Point::ZERO);
+    assert_eq!(b.components[0].height, Some(3_000_000));
 }
 
 #[test]

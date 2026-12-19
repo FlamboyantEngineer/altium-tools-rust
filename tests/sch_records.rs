@@ -416,6 +416,43 @@ fn a_repeat_sheet_symbol_creates_one_channel_per_index() {
 }
 
 #[test]
+fn generated_channel_paths_preserve_explicit_ids_and_do_not_overwrite_designators() {
+    let top = schdoc(
+        &[
+            PAPER,
+            "|RECORD=15|UNIQUEID=A|NAME=Left|FILENAME=Channel.SchDoc",
+            "|RECORD=15|UNIQUEID=A|NAME=Right|FILENAME=Channel.SchDoc",
+            "|RECORD=15|UNIQUEID=A-2|NAME=Middle|FILENAME=Channel.SchDoc",
+            "|RECORD=15|UNIQUEID=B|NAME=Repeat(CH,1,2)|FILENAME=Channel.SchDoc",
+            "|RECORD=15|UNIQUEID=B1|NAME=Saved|FILENAME=Channel.SchDoc",
+            "|RECORD=15|UNIQUEID=|NAME=Empty|FILENAME=Channel.SchDoc",
+        ],
+        &[],
+    );
+    let d = project(
+        &manifest("", &["Top.SchDoc", "Channel.SchDoc"]),
+        &[("Top.SchDoc", top), ("Channel.SchDoc", channel())],
+    );
+    let sch = d.schematic.unwrap();
+    let parts = &sch.sheets[1].symbols[0];
+    assert_eq!(parts.instance_designators.len(), 7);
+    for (path, name) in [
+        ("/A", "R1_Left"),
+        ("/A-2", "R1_Middle"),
+        ("/B1", "R1_Saved"),
+        ("/Empty", "R1_Empty"),
+    ] {
+        assert_eq!(parts.designator_in(path), name);
+    }
+    for inst in &sch.instances[1..] {
+        assert_eq!(parts.designator_in(&inst.path), format!("R1_{}", inst.name));
+    }
+    let copy = &sch.sheets[0].sheet_symbols[4];
+    assert!(!copy.name_text.as_ref().unwrap().visible);
+    assert!(!copy.file_text.as_ref().unwrap().visible);
+}
+
+#[test]
 fn components_of_a_sheet_placed_three_times_get_channel_designators() {
     let docs = [("Top.SchDoc", channel_top()), ("Channel.SchDoc", channel())];
     let d = project(
@@ -981,6 +1018,44 @@ fn shown_names_and_absent_text_colours_follow_altium() {
     assert_eq!(boxed.style.color, black);
     assert_eq!(s.junctions[0].color, black);
     assert_eq!(s.frame.as_ref().unwrap().color, black);
+}
+
+#[test]
+fn canonical_title_fields_and_displayed_text_resolve_the_same_project_expressions() {
+    let manifest = b"[Document1]\nDocumentPath=Main.SchDoc\n\
+        [Parameter1]\nName=Prefix\nValue=Driver\n\
+        [Parameter2]\nName=Revision\nValue=B\n";
+    let doc = b"|HEADER=Test\n|RECORD=31\n\
+        |RECORD=41|NAME=Title|TEXT==Prefix+' - '+DocumentName\n\
+        |RECORD=41|NAME=Revision|TEXT=*\n\
+        |RECORD=41|NAME=Date|TEXT==CurrentDate\n\
+        |RECORD=41|NAME=CompanyName|TEXT==Absent\n\
+        |RECORD=41|NAME=SheetNumber|TEXT==SheetTotal\n\
+        |RECORD=41|NAME=SheetTotal|TEXT==SheetNumber\n\
+        |RECORD=4|TEXT==Title\n|RECORD=4|TEXT==Revision\n|RECORD=4|TEXT==Date\n";
+    let at = altium_tools::DocumentTime {
+        date: "1/2/2026".into(),
+        time: "3:00 PM".into(),
+    };
+    let d =
+        altium_tools::read_project_with_time("Board.PrjPcb", manifest, &at, |_| Ok(doc.to_vec()));
+    let s = &d.schematic.as_ref().unwrap().sheets[0];
+    for (i, (key, value)) in [
+        ("title", "Driver - Main.SchDoc"),
+        ("revision", "B"),
+        ("date", "1/2/2026"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(s.texts[i].text, value);
+        assert_eq!(s.title_block[key], value);
+    }
+    assert_eq!(s.title_block["Title"], "=Prefix+' - '+DocumentName");
+    assert_eq!(s.title_block["Revision"], "*");
+    for key in ["sheet_number", "sheet_count", "company"] {
+        assert!(!s.title_block.contains_key(key));
+    }
 }
 
 #[test]

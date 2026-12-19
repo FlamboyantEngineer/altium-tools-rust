@@ -121,8 +121,15 @@ impl Props {
 }
 
 /// Parses `12.5mil`, `0.3mm`, `1in` or a bare number of mils.
+/// Lengths outside the full span of the PCB coordinate grid are ignored.
 pub fn parse_length(v: &str) -> Option<Coord> {
-    parse_length_nm(v).map(snap_nm)
+    // Two signed 32-bit coordinates, each in 1/10 000 mil units, can
+    // differ by at most this much. Reject even finite values beyond the
+    // grid before rounding can saturate them to i64::MIN or i64::MAX.
+    let span = f64::from(u32::MAX) * 2.54;
+    parse_length_any(v)
+        .filter(|nm| nm.abs() <= span)
+        .map(snap_nm)
 }
 
 /// Rounds nanometres to a whole coordinate.
@@ -136,10 +143,6 @@ pub fn snap_nm(nm: f64) -> Coord {
     } else {
         nm.round() as Coord
     }
-}
-
-fn parse_length_nm(v: &str) -> Option<f64> {
-    parse_length_any(v).filter(|nm| nm.is_finite())
 }
 
 fn parse_length_any(v: &str) -> Option<f64> {
