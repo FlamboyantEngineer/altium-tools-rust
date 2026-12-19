@@ -1192,11 +1192,20 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     points: vec![pt(p, "LOCATION"), pt(p, "CORNER")],
                     stroke: stroke(p),
                 }),
-                rec::JUNCTION => sheet.junctions.push(Junction {
-                    position: pt(p, "LOCATION"),
-                    diameter: mil(40.0),
-                    color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
-                }),
+                rec::JUNCTION => {
+                    let position = pt(p, "LOCATION");
+                    // Cached automatic junctions have no sheet index. Altium
+                    // displays them in its junction colour, even on a power wire.
+                    sheet.junctions.push(if p.int("INDEXINSHEET") == Some(-1) {
+                        junctions::automatic(position)
+                    } else {
+                        Junction {
+                            position,
+                            diameter: mil(40.0),
+                            color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
+                        }
+                    });
+                }
                 // Only an active generic No-ERC (suppress all) marks an intended open pin; a
                 // specific one suppresses chosen checks only. Both keys default to true.
                 rec::NO_ERC => {

@@ -1,6 +1,6 @@
 //! Altium's automatic junctions (AS5-2).
 //!
-//! Altium stores only the junctions placed by hand and draws a dot on its own wherever three or
+//! Altium can cache automatic junctions as well as manual junctions. It draws a dot where three or
 //! more connections meet (KiCad `sch_io_altium.cpp` 798-799, `FixupJunctionsAfterImport`). At a
 //! point, a wire end counts 1, a point strictly inside a wire segment counts 2 (the wire passes
 //! through) and a shown pin's connection end counts 1; buses are counted on their own, with bus
@@ -15,13 +15,13 @@ use super::{Color, Junction, Point, Sheet, Wire, mil};
 /// horizontal segments by y, vertical ones by x and the rest in a list.
 #[derive(Default)]
 struct Segments {
-    horizontal: HashMap<i64, Vec<(i64, i64, usize)>>,
-    vertical: HashMap<i64, Vec<(i64, i64, usize)>>,
-    other: Vec<(Point, Point, usize)>,
+    horizontal: HashMap<i64, Vec<(i64, i64)>>,
+    vertical: HashMap<i64, Vec<(i64, i64)>>,
+    other: Vec<(Point, Point)>,
 }
 
 impl Segments {
-    fn add(&mut self, a: Point, b: Point, wire: usize) {
+    fn add(&mut self, a: Point, b: Point) {
         if a == b {
             return;
         }
@@ -29,31 +29,31 @@ impl Segments {
             self.horizontal
                 .entry(a.y)
                 .or_default()
-                .push((a.x.min(b.x), a.x.max(b.x), wire));
+                .push((a.x.min(b.x), a.x.max(b.x)));
         } else if a.x == b.x {
             self.vertical
                 .entry(a.x)
                 .or_default()
-                .push((a.y.min(b.y), a.y.max(b.y), wire));
+                .push((a.y.min(b.y), a.y.max(b.y)));
         } else {
-            self.other.push((a, b, wire));
+            self.other.push((a, b));
         }
     }
 
-    /// The wires of the segments that pass strictly through `p` (not ending there).
-    fn through(&self, p: Point) -> Vec<usize> {
-        let mut out = Vec::new();
-        for &(lo, hi, w) in self.horizontal.get(&p.y).into_iter().flatten() {
+    /// The number of segments that pass strictly through `p` (not ending there).
+    fn through(&self, p: Point) -> usize {
+        let mut out = 0;
+        for &(lo, hi) in self.horizontal.get(&p.y).into_iter().flatten() {
             if lo < p.x && p.x < hi {
-                out.push(w);
+                out += 1;
             }
         }
-        for &(lo, hi, w) in self.vertical.get(&p.x).into_iter().flatten() {
+        for &(lo, hi) in self.vertical.get(&p.x).into_iter().flatten() {
             if lo < p.y && p.y < hi {
-                out.push(w);
+                out += 1;
             }
         }
-        for &(a, b, w) in &self.other {
+        for &(a, b) in &self.other {
             if p == a || p == b {
                 continue;
             }
@@ -62,54 +62,56 @@ impl Segments {
             let (px, py) = (d(p.x, a.x), d(p.y, a.y));
             let dot = px * dx + py * dy;
             if px * dy == py * dx && dot > 0 && dot < dx * dx + dy * dy {
-                out.push(w);
+                out += 1;
             }
         }
         out
     }
 }
 
+/// The automatic dot has the same appearance on signal and power wires.
+/// At 100 mil pin spacing the dot spans three fifths of the pitch.
+pub(super) fn automatic(position: Point) -> Junction {
+    Junction {
+        position,
+        diameter: mil(60.0),
+        color: Some(Color::rgb(0, 0, 128)),
+    }
+}
+
 /// The junctions three or more connections need among `lines` (wires or buses) and the extra
-/// end points `ends` (pin ends, bus entry ends), each with the colour of a line meeting there.
+/// end points `ends` (pin ends, bus entry ends).
 fn needed(lines: &[Wire], ends: &[Point], stored: &HashSet<Point>) -> Vec<Junction> {
-    let mut counts: HashMap<Point, (usize, Option<usize>)> = HashMap::new();
+    let mut counts: HashMap<Point, (usize, bool)> = HashMap::new();
     let mut segments = Segments::default();
-    for (w, line) in lines.iter().enumerate() {
+    for line in lines {
         for pair in line.points.windows(2) {
             if pair[0] == pair[1] {
                 continue;
             }
-            segments.add(pair[0], pair[1], w);
+            segments.add(pair[0], pair[1]);
             for &end in pair {
-                let entry = counts.entry(end).or_insert((0, None));
+                let entry = counts.entry(end).or_default();
                 entry.0 += 1;
-                entry.1 = Some(w);
+                entry.1 = true;
             }
         }
     }
     for &end in ends {
-        counts.entry(end).or_insert((0, None)).0 += 1;
+        counts.entry(end).or_default().0 += 1;
     }
     let mut points: Vec<_> = counts.into_iter().collect();
     // Deterministic output order.
     points.sort_by_key(|(p, _)| (p.x, p.y));
     let mut out = Vec::new();
-    for (p, (count, mut wire)) in points {
+    for (p, (count, on_line)) in points {
         if stored.contains(&p) {
             continue;
         }
         let through = segments.through(p);
-        if wire.is_none() {
-            wire = through.first().copied();
-        }
         // Only a point a line reaches can need a dot.
-        let Some(wire) = wire else { continue };
-        if count + 2 * through.len() >= 3 {
-            out.push(Junction {
-                position: p,
-                diameter: mil(40.0),
-                color: lines[wire].stroke.color.or(Some(Color::rgb(0, 0, 0))),
-            });
+        if (on_line || through > 0) && count + 2 * through >= 3 {
+            out.push(automatic(p));
         }
     }
     out
