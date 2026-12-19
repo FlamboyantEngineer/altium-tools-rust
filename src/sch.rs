@@ -290,7 +290,7 @@ pub(super) fn read_project_schdoc(
     canonical_title_block(&mut sheet.title_block, file_name);
     let mut schematic = Schematic {
         sheets: vec![sheet],
-        instances: Vec::new(),
+        ..Schematic::default()
     };
     if let Err(message) = schematic.try_build_instances() {
         design
@@ -765,6 +765,7 @@ fn stroke(p: &Props) -> Stroke {
         width: line_width(p),
         color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
         dash: dash(p),
+        ..Stroke::default()
     }
 }
 
@@ -951,6 +952,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
                 metrics: TextMetrics::Altium,
                 fit_width: 0,
+                ..TextStyle::default()
             },
             visible: !p.bool("ISHIDDEN"),
         }
@@ -1502,6 +1504,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             width: mil(10.0),
             color: Some(p.color("COLOR").unwrap_or(artwork::BLACK)),
             dash: Dash::Solid,
+            ..Stroke::default()
         };
         let local = |x: f64, y: f64| Point::new(at.x + mil(x), at.y + mil(y)).rotated(at, dir);
         let mut shapes: Vec<(Shape, bool)> = Vec::new();
@@ -1945,6 +1948,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             max: Point::new(a.x.max(b.x), a.y.max(b.y)),
             mime: sniff_mime(&data).to_owned(),
             data,
+            ..SchImage::default()
         })
     }
 }

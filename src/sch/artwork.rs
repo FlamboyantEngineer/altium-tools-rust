@@ -53,6 +53,7 @@ fn poly(points: &[Point], ink: Color, fill: Color, width: Coord) -> SchGraphic {
             width,
             color: Some(ink),
             dash: Dash::Solid,
+            ..Stroke::default()
         },
         fill: Fill::Color(fill),
     }
@@ -189,6 +190,7 @@ impl SheetReader<'_, '_> {
                 width: mil(12.0),
                 color: Some(HARNESS_INK),
                 dash: Dash::Solid,
+                ..Stroke::default()
             },
             fill: Fill::None,
         });
@@ -224,6 +226,7 @@ impl SheetReader<'_, '_> {
                             width: mil(2.0),
                             color: Some(HARNESS_INK),
                             dash: Dash::Solid,
+                            ..Stroke::default()
                         },
                         fill: Fill::Color(HARNESS_INK),
                     });

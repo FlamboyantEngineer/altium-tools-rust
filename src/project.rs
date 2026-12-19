@@ -636,7 +636,7 @@ pub fn read_project_with_time(
         }
         let mut schematic = Schematic {
             sheets,
-            instances: Vec::new(),
+            ..Schematic::default()
         };
         if let Err(message) = schematic.try_build_instances() {
             design

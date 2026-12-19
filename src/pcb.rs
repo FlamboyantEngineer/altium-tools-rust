@@ -1851,6 +1851,7 @@ impl<'d> PcbReader<'d> {
             } else {
                 0
             },
+            ..TextStyle::default()
         };
         let visible = match (role, component) {
             (TextRole::Designator, Some(ci)) => self
