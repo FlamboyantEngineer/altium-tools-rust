@@ -256,17 +256,11 @@ pub(super) fn read_project_schdoc(
     let facts = SheetFacts {
         ports: std::mem::take(&mut reader.port_labels),
     };
-    let mut used_ids = std::collections::HashSet::new();
-    for (i, (symbol, record)) in sheet
-        .sheet_symbols
-        .iter_mut()
-        .zip(
-            records
-                .iter()
-                .filter(|p| p.int("RECORD") == Some(rec::SHEET_SYMBOL)),
-        )
-        .enumerate()
-    {
+    for (symbol, record) in sheet.sheet_symbols.iter_mut().zip(
+        records
+            .iter()
+            .filter(|p| p.int("RECORD") == Some(rec::SHEET_SYMBOL)),
+    ) {
         if let Some(resolved) = crate::project::sheet_target(
             documents,
             file_name,
@@ -281,14 +275,10 @@ pub(super) fn read_project_schdoc(
             }
             symbol.file_name = resolved.to_owned();
         }
-        let key = symbol.uid.as_ref().unwrap_or(&symbol.name).clone();
-        if !used_ids.insert(key.clone()) {
-            symbol.uid = Some(format!("{key}-{}", i + 1));
-        }
     }
+    crate::project::distinct_sheet_ids(&mut sheet);
     sheet.name = stem;
     sheet.file_name = file_name.to_owned();
-    canonical_title_block(&mut sheet.title_block, file_name);
     let mut schematic = Schematic {
         sheets: vec![sheet],
         // A lone sheet has no project option: Altium's default, net labels name nets ahead
@@ -305,8 +295,6 @@ pub(super) fn read_project_schdoc(
     Ok((design, facts))
 }
 
-/// The format version a schematic header names, such as `5.0` from `Protel for Windows -
-/// Schematic Capture Binary File Version 5.0`.
 /// Whether `p` lies within a micrometre of the segment from `a` to `b`.
 fn near_segment(p: Point, a: Point, b: Point) -> bool {
     let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
@@ -320,6 +308,7 @@ fn near_segment(p: Point, a: Point, b: Point) -> bool {
     (px - t * dx).hypot(py - t * dy) < 1_000.0
 }
 
+/// Extract the format version from a schematic header.
 fn header_version(header: &str) -> Option<String> {
     let at = header.to_ascii_lowercase().rfind("version ")?;
     let v = header[at + "version ".len()..].trim();
@@ -1130,7 +1119,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     } else {
                         fill(p)
                     },
-                    uid: p.get("UNIQUEID").map(str::to_owned),
+                    uid: p
+                        .get("UNIQUEID")
+                        .filter(|id| !id.trim().is_empty())
+                        .map(str::to_owned),
                     ..SheetSymbol::default()
                 });
             }
@@ -2149,49 +2141,6 @@ fn resolve_fields(sym: &mut SchSymbol) {
         });
     if let Some(d) = set(datasheet) {
         sym.properties.insert("datasheet".to_owned(), d);
-    }
-}
-
-/// Adds the canonical title block keys (`title`, `revision`, `date`, `company`,
-/// `sheet_number`, `sheet_count`) for Altium's sheet parameters, keeping Altium's own names
-/// for special strings. A value `=Name` is resolved one step through the title block (and
-/// `=DocumentName` to `file_name`); unset (`*`, empty) and unresolved values are left out.
-pub(crate) fn canonical_title_block(tb: &mut BTreeMap<String, String>, file_name: &str) {
-    let lookup = |name: &str| {
-        let name = name.trim();
-        if name.eq_ignore_ascii_case("DocumentName") {
-            return Some(crate::project::file_part(file_name).to_owned());
-        }
-        if name.eq_ignore_ascii_case("DocumentFullPathAndName") {
-            return Some(file_name.to_owned());
-        }
-        tb.iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.trim().to_owned())
-    };
-    let mut found = Vec::new();
-    for (altium, canonical) in [
-        ("Title", "title"),
-        ("Revision", "revision"),
-        ("Date", "date"),
-        ("CompanyName", "company"),
-        ("SheetNumber", "sheet_number"),
-        ("SheetTotal", "sheet_count"),
-    ] {
-        let value = tb
-            .iter()
-            .find(|(k, _)| k.as_str() != canonical && k.eq_ignore_ascii_case(altium))
-            .map(|(_, v)| v.trim().to_owned());
-        let value = match value {
-            Some(v) if v.starts_with('=') => lookup(&v[1..]),
-            other => other,
-        };
-        if let Some(v) = value.filter(|v| !v.is_empty() && !v.starts_with(['*', '='])) {
-            found.push((canonical, v));
-        }
-    }
-    for (k, v) in found {
-        tb.insert(k.to_owned(), v);
     }
 }
 

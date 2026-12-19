@@ -126,7 +126,8 @@ pub(crate) fn read_document(
         let id = interner.intern(&mut r.board, p.str("NAME"));
         r.net_map.push(id);
     }
-    for p in records(&read("Components6")) {
+    for (_, record) in crate::props::raw_records(&read("Components6")) {
+        let p = Props::parse(record);
         // Component.uid keeps the leaf ID. Indexed channels need the full
         // sheet-symbol path until the project has matched the physical names.
         if let Some(paths) = &mut source_paths {
@@ -158,8 +159,7 @@ pub(crate) fn read_document(
     } else {
         r.read_primitives(&bodies, None, true);
     }
-    r.finish_texts(file_name);
-    params.board(&mut r.board);
+    crate::parameters::board_texts(&mut r.board, file_name, Some(params));
     r.read_stack_regions(&board_props, &read("BoardRegions"));
     r.finish_through_bodies();
     r.dimensions(&read("Dimensions6"));
@@ -233,7 +233,6 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             .map(|d| records(&d).into_iter().next().unwrap_or_default())
             .unwrap_or_default();
         let mut r = library.fork(&mut design.diagnostics);
-        r.library = true;
         r.wide_strings = wide_strings(&wide);
         r.expansions = expansions(
             &cf.stream(&format!("/{name}/ExtendedPrimitiveInformation/Data"))
@@ -260,13 +259,14 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
                 .collect(),
             ..Component::default()
         });
-        r.component_props.push(Props::default());
+        r.component_visibility
+            .push(ComponentVisibility::from_props(&params));
         let mut c = Cursor::new(&data);
         let header = c.block();
         let skip = header.len() + 4;
         // Library footprints store region and body vertices as plain coordinate pairs.
         r.read_primitives(&data[skip.min(data.len())..], Some(0), false);
-        r.finish_texts(file_name);
+        crate::parameters::board_texts(&mut r.board, file_name, None);
         r.finish_through_bodies();
         r.report_dropped();
         models = std::mem::take(&mut r.models);
@@ -450,17 +450,16 @@ fn inset_shape(shape: &Shape, distance: Coord) -> Option<Shape> {
     Some(Shape::Polygon(Polygon { outline, holes }))
 }
 
-/// The id linking a placed part to its schematic symbol: the last segment of `SOURCEUNIQUEID`
-/// (`\SHEET\SYMBOL` paths name the symbol last), else the part's own `UNIQUEID`.
 /// The number `k` of a `MECHANICALk` layer name, any case.
 fn mechanical_number(name: &str) -> Option<u32> {
     let upper = name.to_ascii_uppercase();
     upper.strip_prefix("MECHANICAL")?.parse().ok()
 }
 
+/// Use the leaf of the source sheet path, falling back to the component ID.
 fn component_uid(p: &Props) -> Option<String> {
     p.get("SOURCEUNIQUEID")
-        .and_then(|s| s.rsplit('\\').find(|seg| !seg.trim().is_empty()))
+        .and_then(|s| s.rsplit(['\\', '/']).find(|seg| !seg.trim().is_empty()))
         .or_else(|| p.get("UNIQUEID").filter(|s| !s.trim().is_empty()))
         .map(|s| s.trim().to_owned())
 }
@@ -470,30 +469,27 @@ fn component_uid(p: &Props) -> Option<String> {
 fn unicode_value(p: &Props, key: &str) -> Option<String> {
     p.get(&format!("UNICODE__{key}"))
         .and_then(|v| {
-            v.split(',')
-                .map(|c| c.trim().parse::<u32>().ok().and_then(char::from_u32))
-                .collect::<Option<String>>()
+            // Windows writers can emit a supplementary character as two
+            // UTF-16 code units. Also accept a single Unicode scalar value.
+            let mut values = v.split(',').map(|c| c.trim().parse::<u32>().ok());
+            let mut text = String::new();
+            while let Some(value) = values.next() {
+                let value = value?;
+                if (0xD800..=0xDBFF).contains(&value) {
+                    let low = values.next()??;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return None;
+                    }
+                    text.push(char::from_u32(
+                        0x1_0000 + ((value - 0xD800) << 10) + low - 0xDC00,
+                    )?);
+                } else {
+                    text.push(char::from_u32(value)?);
+                }
+            }
+            Some(text)
         })
         .or_else(|| p.get(key).map(str::to_owned))
-}
-
-/// Substitutes the special string `key` (ASCII case-insensitive) in `text`: the whole text, or
-/// a quoted `'key'` inside a longer one.
-fn special_string(text: &str, key: &str, value: &str) -> String {
-    if text.trim().eq_ignore_ascii_case(key) {
-        return value.to_owned();
-    }
-    let quoted = format!("'{}'", key.to_ascii_lowercase());
-    let lower = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut rest = 0;
-    while let Some(i) = lower[rest..].find(&quoted) {
-        out.push_str(&text[rest..rest + i]);
-        out.push_str(value);
-        rest += i + quoted.len();
-    }
-    out.push_str(&text[rest..]);
-    out
 }
 
 /// The pin package (pad-to-die) length and delay of a pad: Altium 20+ pad records of 202 bytes
@@ -507,8 +503,8 @@ fn pin_package(block: &[u8]) -> Option<ecad_model::board::PinLength> {
     c.seek(158);
     let length = units(i64::from(c.i32()));
     c.seek(194);
-    let seconds = c.f64();
-    let delay_ps = (seconds.is_finite() && seconds != 0.0).then_some(seconds * 1e12);
+    let ps = c.f64() * 1e12;
+    let delay_ps = (ps.is_finite() && ps != 0.0).then_some(ps);
     (length != 0 || delay_ps.is_some()).then(|| ecad_model::board::PinLength {
         length,
         delay_ps,
@@ -521,6 +517,21 @@ struct PolygonInfo {
     layer: Option<Layer>,
     zone: usize,
     pour_index: i32,
+}
+
+/// Only these two component flags are needed after reading `Components6`.
+struct ComponentVisibility {
+    designator: bool,
+    comment: bool,
+}
+
+impl ComponentVisibility {
+    fn from_props(p: &Props) -> Self {
+        Self {
+            designator: !p.has("NAMEON") || p.bool("NAMEON"),
+            comment: p.bool("COMMENTON"),
+        }
+    }
 }
 
 struct PcbReader<'d> {
@@ -537,9 +548,8 @@ struct PcbReader<'d> {
     mech: HashMap<u8, Layer>,
     wide_strings: HashMap<u32, String>,
     models: HashMap<String, EmbeddedModel>,
-    component_props: Vec<Props>,
+    component_visibility: Vec<ComponentVisibility>,
     polygons: Vec<PolygonInfo>,
-    texts_by_component: Vec<(usize, ComponentId, TextRole)>,
     /// Model net of each `Nets6` record (`None` for a net without a name).
     net_map: Vec<Option<NetId>>,
     /// Manual or rule mask and paste expansions of tracks, arcs, fills and regions from
@@ -551,9 +561,6 @@ struct PcbReader<'d> {
     collapsed_openings: usize,
     /// Keep-out primitives that restrict nothing.
     empty_keepouts: usize,
-    /// Reading a `.PcbLib` footprint: its component has no designator or comment, so
-    /// `.Designator` / `.Comment` stay literal, as Altium's library editor shows them.
-    library: bool,
     /// Sphere bodies stored as the cylinder around them (the model has no sphere).
     sphere_bodies: usize,
     /// Models projected on the side opposite their component, whose height still lacks the
@@ -640,9 +647,8 @@ impl<'d> PcbReader<'d> {
             mech: HashMap::new(),
             wide_strings: HashMap::new(),
             models: HashMap::new(),
-            component_props: Vec::new(),
+            component_visibility: Vec::new(),
             polygons: Vec::new(),
-            texts_by_component: Vec::new(),
             dropped: std::collections::BTreeMap::new(),
             unsupported: std::collections::BTreeMap::new(),
             through_bodies: Vec::new(),
@@ -651,7 +657,6 @@ impl<'d> PcbReader<'d> {
             primitive_index: 0,
             collapsed_openings: 0,
             empty_keepouts: 0,
-            library: false,
             sphere_bodies: 0,
             diagnostics,
         }
@@ -685,21 +690,25 @@ impl<'d> PcbReader<'d> {
             let (group, index) = ((id >> 16) & 0xFF, id & 0xFFFF);
             let substance = p.str(k.key("DIELMATERIAL"));
             match group {
-                0 => {
-                    let legacy = match index {
-                        1 => legacy::TOP,
-                        0xFFFF => legacy::BOTTOM,
-                        n => (n as u8).saturating_add(legacy::TOP - 1),
+                0 | 1 => {
+                    // Narrowing the native ID first can turn e.g. 257
+                    // into another Top, redirecting all top-side tracks.
+                    let native = match (group, index) {
+                        (0, 1..=32) => index as u8,
+                        (0, 0xFFFF) => legacy::BOTTOM,
+                        (1, 1..=16) => legacy::PLANE1 + index as u8 - 1,
+                        _ => {
+                            self.skip_unsupported("copper layer(s) with invalid IDs", 1);
+                            continue;
+                        }
                     };
+                    if copper.iter().any(|&(other, _)| native == other) {
+                        self.skip_unsupported("duplicate copper layer(s)", 1);
+                        continue;
+                    }
                     let t = p.length(k.key("COPTHICK")).unwrap_or(0);
-                    copper.push((legacy, false));
-                    stack.push((StackMaterial::Copper, Some(legacy), name, t));
-                }
-                1 => {
-                    let legacy = (index as u8).saturating_add(legacy::PLANE1 - 1);
-                    let t = p.length(k.key("COPTHICK")).unwrap_or(0);
-                    copper.push((legacy, true));
-                    stack.push((StackMaterial::Copper, Some(legacy), name, t));
+                    copper.push((native, group == 1));
+                    stack.push((StackMaterial::Copper, Some(native), name, t));
                 }
                 3 => {
                     let t = p.length(k.key("DIELHEIGHT")).unwrap_or(0);
@@ -1070,10 +1079,10 @@ impl<'d> PcbReader<'d> {
             properties.insert("description".to_owned(), d);
         }
         self.board.components.push(Component {
-            designator: p.str("SOURCEDESIGNATOR").to_owned(),
-            value: p.str("SOURCECOMMENT").to_owned(),
-            footprint: p.str("PATTERN").to_owned(),
-            library: p.get("SOURCEFOOTPRINTLIBRARY").map(str::to_owned),
+            designator: unicode_value(p, "SOURCEDESIGNATOR").unwrap_or_default(),
+            value: unicode_value(p, "SOURCECOMMENT").unwrap_or_default(),
+            footprint: unicode_value(p, "PATTERN").unwrap_or_default(),
+            library: unicode_value(p, "SOURCEFOOTPRINTLIBRARY"),
             position: self.mil_pt(p, "X", "Y"),
             rotation: normalize_degrees(p.float("ROTATION").unwrap_or(0.0)),
             side,
@@ -1082,7 +1091,8 @@ impl<'d> PcbReader<'d> {
             uid: component_uid(p),
             ..Component::default()
         });
-        self.component_props.push(p.clone());
+        self.component_visibility
+            .push(ComponentVisibility::from_props(p));
     }
 
     fn add_polygon(&mut self, p: &Props) {
@@ -1843,10 +1853,12 @@ impl<'d> PcbReader<'d> {
         } else {
             TextRole::Plain
         };
+        let literal = !content.trim().is_empty()
+            && !content.trim().starts_with(['.', '='])
+            && !content.contains("'.");
         if role == TextRole::Value
             && let Some(ci) = component
-            && !content.is_empty()
-            && !content.starts_with(['.', '='])
+            && literal
             && self.board.components[ci].value.is_empty()
         {
             self.board.components[ci].value.clone_from(&content);
@@ -1855,8 +1867,7 @@ impl<'d> PcbReader<'d> {
         // the actual physical designator is the concrete Texts6 designator string.
         if role == TextRole::Designator
             && let Some(ci) = component
-            && !content.is_empty()
-            && !content.starts_with(['.', '='])
+            && literal
         {
             self.board.components[ci].designator.clone_from(&content);
         }
@@ -1889,18 +1900,11 @@ impl<'d> PcbReader<'d> {
             ..TextStyle::default()
         };
         let visible = match (role, component) {
-            (TextRole::Designator, Some(ci)) => self
-                .component_props
-                .get(ci)
-                .is_none_or(|p| !p.has("NAMEON") || p.bool("NAMEON")),
-            (TextRole::Value, Some(ci)) => self
-                .component_props
-                .get(ci)
-                .is_none_or(|p| p.bool("COMMENTON")),
+            (TextRole::Designator, Some(ci)) => self.component_visibility[ci].designator,
+            (TextRole::Value, Some(ci)) => self.component_visibility[ci].comment,
             _ => true,
         };
         for layer in layers {
-            let idx = self.board.texts.len();
             self.board.texts.push(BoardText {
                 layer,
                 text: Text {
@@ -1915,11 +1919,6 @@ impl<'d> PcbReader<'d> {
                 knockout: inverted,
                 frame,
             });
-            if let Some(ci) = component
-                && role != TextRole::Plain
-            {
-                self.texts_by_component.push((idx, ci, role));
-            }
         }
     }
 
@@ -2126,60 +2125,6 @@ impl<'d> PcbReader<'d> {
                     net: None,
                 });
             }
-        }
-    }
-
-    /// Replaces `.Designator` / `.Comment` placeholders once all components are known, and the
-    /// special strings the reader can know: `.Layer_Name` (the text's own layer) and
-    /// `.Pcb_File_Name` / `.Pcb_File_Name_No_Path`. Others (board parameters, `.Legend`) stay.
-    fn finish_texts(&mut self, file_name: &str) {
-        if self.library {
-            // A library footprint has no designator or comment to substitute (AP5-1).
-            self.texts_by_component.clear();
-        }
-        for (idx, ci, role) in std::mem::take(&mut self.texts_by_component) {
-            let comp = &self.board.components[ci];
-            let replacement = match role {
-                TextRole::Designator => comp.designator.clone(),
-                TextRole::Value => comp.value.clone(),
-                TextRole::Plain => continue,
-            };
-            let t = &mut self.board.texts[idx].text.text;
-            if t.is_empty() || t.starts_with(['.', '=']) {
-                *t = replacement;
-            }
-        }
-        for t in &mut self.board.texts {
-            if let Some(ci) = t.component
-                && !self.library
-            {
-                let comp = &self.board.components[ci];
-                t.text.text = t
-                    .text
-                    .text
-                    .replace(".Designator", &comp.designator)
-                    .replace(".Comment", &comp.value);
-            }
-        }
-        let no_path = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
-        for t in &mut self.board.texts {
-            if !t.text.text.contains('.') {
-                continue;
-            }
-            let layer_name = self
-                .board
-                .layers
-                .iter()
-                .find(|l| l.layer == t.layer)
-                .map(|l| l.name.as_str())
-                .filter(|n| !n.is_empty());
-            let mut text = std::mem::take(&mut t.text.text);
-            if let Some(name) = layer_name {
-                text = special_string(&text, ".Layer_Name", name);
-            }
-            text = special_string(&text, ".Pcb_File_Name_No_Path", no_path);
-            text = special_string(&text, ".Pcb_File_Name", file_name);
-            t.text.text = text;
         }
     }
 

@@ -3,7 +3,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use ecad_model::{board::Board, schematic::Sheet};
+use ecad_model::{
+    board::{Board, TextRole},
+    schematic::Sheet,
+};
 
 /// A document may use nested parameters. Bound both recursion and total
 /// substitutions, including exponential chains that expand to empty strings.
@@ -136,62 +139,109 @@ impl Parameters {
             for f in &mut sym.fields {
                 local.resolve(&mut f.text.text);
             }
+            for frame in &mut sym.text_boxes {
+                local.resolve(&mut frame.text.text);
+            }
             local.resolve(&mut sym.value);
         }
-        // Retain source parameters alongside resolved canonical title fields.
-        for key in [
-            "title",
-            "revision",
-            "date",
-            "company",
-            "sheet_number",
-            "sheet_count",
+        // Resolve the canonical fields with the same precedence, recursion
+        // limits and clock as the sheet text. Keep the source parameters.
+        for (name, canonical) in [
+            ("Title", "title"),
+            ("Revision", "revision"),
+            ("Date", "date"),
+            ("CompanyName", "company"),
+            ("SheetNumber", "sheet_number"),
+            ("SheetTotal", "sheet_count"),
         ] {
-            if let Some(v) = sheet.title_block.get_mut(key) {
-                local.resolve(v);
+            if let Some(value) = local.value(name, &mut 512, 0) {
+                let value = value.trim();
+                if !value.is_empty() && value != "*" {
+                    sheet.title_block.insert(canonical.into(), value.into());
+                }
             }
         }
     }
+}
 
-    pub(crate) fn board(&self, board: &mut Board) {
-        for item in &mut board.texts {
-            let text = &mut item.text.text;
-            self.resolve(text);
-            if text.len() > MAX_TEXT || !text.contains('.') {
-                continue;
-            }
-            let mut budget = 512;
-            if let Some(key) = text.trim().strip_prefix('.')
-                && let Some(v) = self.value(key, &mut budget, 0)
-            {
-                *text = v;
-                continue;
-            }
-            // PCB special strings may also be embedded as '.Name' in
-            // ordinary text. Unknown fields stay verbatim.
-            let mut rest = text.as_str();
-            let mut result = String::new();
-            while let Some((before, after)) = rest.split_once("'.") {
-                let Some((key, tail)) = after.split_once('\'') else {
-                    break;
-                };
-                result.push_str(before);
-                if let Some(v) = self.value(key, &mut budget, 0) {
-                    result.push_str(&v);
-                } else {
-                    result.push_str("'.");
-                    result.push_str(key);
-                    result.push('\'');
+/// Resolve PCB text once physical designators are known. Library footprints
+/// have no document parameters and keep their component placeholders.
+pub(crate) fn board_texts(board: &mut Board, file: &str, params: Option<&Parameters>) {
+    for item in &mut board.texts {
+        let text = &mut item.text.text;
+        let component = item
+            .component
+            .filter(|_| params.is_some())
+            .and_then(|i| board.components.get(i));
+        if let Some(c) = component {
+            let value = match item.role {
+                TextRole::Designator
+                    if text.is_empty() || text.eq_ignore_ascii_case("=Designator") =>
+                {
+                    Some(&c.designator)
                 }
-                rest = tail;
-                if result.len() > MAX_TEXT {
-                    break;
+                TextRole::Value if text.is_empty() || text.eq_ignore_ascii_case("=Comment") => {
+                    Some(&c.value)
                 }
+                _ => None,
+            };
+            if let Some(value) = value {
+                text.clone_from(value);
             }
-            if result.len() + rest.len() <= MAX_TEXT && rest.len() != text.len() {
-                result.push_str(rest);
-                *text = result;
+        }
+        if let Some(params) = params {
+            params.resolve(text);
+        }
+        if text.len() > MAX_TEXT || !text.contains('.') {
+            continue;
+        }
+        let mut budget = 512;
+        let mut lookup = |key: &str| {
+            let value = match key.trim().to_ascii_uppercase().as_str() {
+                "DESIGNATOR" => component?.designator.as_str(),
+                "COMMENT" => component?.value.as_str(),
+                "LAYER_NAME" => board
+                    .layers
+                    .iter()
+                    .find(|l| l.layer == item.layer && !l.name.is_empty())?
+                    .name
+                    .as_str(),
+                "PCB_FILE_NAME" => file,
+                "PCB_FILE_NAME_NO_PATH" => crate::project::file_part(file),
+                _ => return params?.value(key, &mut budget, 0),
+            };
+            (value.len() <= MAX_TEXT).then(|| value.to_owned())
+        };
+        if let Some(key) = text.trim().strip_prefix('.')
+            && let Some(v) = lookup(key)
+        {
+            *text = v;
+            continue;
+        }
+        // PCB special strings may also be embedded as '.Name' in
+        // ordinary text. Unknown fields stay verbatim.
+        let mut rest = text.as_str();
+        let mut result = String::new();
+        while let Some((before, after)) = rest.split_once("'.") {
+            let Some((key, tail)) = after.split_once('\'') else {
+                break;
+            };
+            result.push_str(before);
+            if let Some(v) = lookup(key) {
+                result.push_str(&v);
+            } else {
+                result.push_str("'.");
+                result.push_str(key);
+                result.push('\'');
             }
+            rest = tail;
+            if result.len() > MAX_TEXT {
+                break;
+            }
+        }
+        if result.len() + rest.len() <= MAX_TEXT && rest.len() != text.len() {
+            result.push_str(rest);
+            *text = result;
         }
     }
 }

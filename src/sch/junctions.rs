@@ -40,32 +40,49 @@ impl Segments {
         }
     }
 
-    /// The number of segments that pass strictly through `p` (not ending there).
-    fn through(&self, p: Point) -> usize {
-        let mut out = 0;
-        for &(lo, hi) in self.horizontal.get(&p.y).into_iter().flatten() {
-            if lo < p.x && p.x < hi {
-                out += 1;
+    /// Each candidate is already an endpoint, so a single passing segment
+    /// suffices. Store the furthest end among all intervals starting up to
+    /// each position to avoid scanning every wire on a busy row or column.
+    fn index(&mut self) {
+        for runs in self
+            .horizontal
+            .values_mut()
+            .chain(self.vertical.values_mut())
+        {
+            runs.sort_unstable();
+            let mut furthest = i64::MIN;
+            for (_, hi) in runs {
+                furthest = furthest.max(*hi);
+                *hi = furthest;
             }
         }
-        for &(lo, hi) in self.vertical.get(&p.x).into_iter().flatten() {
-            if lo < p.y && p.y < hi {
-                out += 1;
-            }
+    }
+
+    /// Strictly interior points only. Intervals sharing just an endpoint
+    /// must remain separate at that point.
+    fn through(&self, p: Point) -> bool {
+        let inside = |runs: &[(i64, i64)], at| {
+            let n = runs.partition_point(|&(lo, _)| lo < at);
+            n > 0 && at < runs[n - 1].1
+        };
+        if self.horizontal.get(&p.y).is_some_and(|r| inside(r, p.x))
+            || self.vertical.get(&p.x).is_some_and(|r| inside(r, p.y))
+        {
+            return true;
         }
-        for &(a, b) in &self.other {
-            if p == a || p == b {
-                continue;
+        self.other.iter().any(|&(a, b)| {
+            if p.x <= a.x.min(b.x)
+                || p.x >= a.x.max(b.x)
+                || p.y <= a.y.min(b.y)
+                || p.y >= a.y.max(b.y)
+            {
+                return false;
             }
             let d = |u: i64, v: i64| i128::from(u) - i128::from(v);
             let (dx, dy) = (d(b.x, a.x), d(b.y, a.y));
             let (px, py) = (d(p.x, a.x), d(p.y, a.y));
-            let dot = px * dx + py * dy;
-            if px * dy == py * dx && dot > 0 && dot < dx * dx + dy * dy {
-                out += 1;
-            }
-        }
-        out
+            px * dy == py * dx
+        })
     }
 }
 
@@ -100,6 +117,7 @@ fn needed(lines: &[Wire], ends: &[Point], stored: &HashSet<Point>) -> Vec<Juncti
     for &end in ends {
         counts.entry(end).or_default().0 += 1;
     }
+    segments.index();
     let mut points: Vec<_> = counts.into_iter().collect();
     // Deterministic output order.
     points.sort_by_key(|(p, _)| (p.x, p.y));
@@ -108,9 +126,8 @@ fn needed(lines: &[Wire], ends: &[Point], stored: &HashSet<Point>) -> Vec<Juncti
         if stored.contains(&p) {
             continue;
         }
-        let through = segments.through(p);
         // Only a point a line reaches can need a dot.
-        if (on_line || through > 0) && count + 2 * through >= 3 {
+        if (on_line && count >= 3) || segments.through(p) {
             out.push(automatic(p));
         }
     }
@@ -119,7 +136,7 @@ fn needed(lines: &[Wire], ends: &[Point], stored: &HashSet<Point>) -> Vec<Juncti
 
 /// Adds the junctions Altium draws on its own to `sheet` (after all records are read).
 pub(super) fn add_automatic(sheet: &mut Sheet) {
-    let stored: HashSet<Point> = sheet.junctions.iter().map(|j| j.position).collect();
+    let mut stored: HashSet<Point> = sheet.junctions.iter().map(|j| j.position).collect();
     let pins: Vec<Point> = sheet
         .symbols
         .iter()
@@ -134,6 +151,7 @@ pub(super) fn add_automatic(sheet: &mut Sheet) {
         .copied()
         .collect();
     let mut added = needed(&sheet.wires, &pins, &stored);
+    stored.extend(added.iter().map(|j| j.position));
     added.extend(needed(&sheet.buses, &entries, &stored));
     sheet.junctions.extend(added);
 }
@@ -156,6 +174,34 @@ mod tests {
             .iter()
             .map(|j| (j.position.x, j.position.y))
             .collect()
+    }
+
+    #[test]
+    fn nested_spans_keep_the_longest_reach_without_joining_touching_ends() {
+        let lines = [
+            wire(&[(9, 0), (0, 0)]),
+            wire(&[(2, 0), (4, 0)]),
+            wire(&[(9, 0), (15, 0)]),
+            wire(&[(20, 9), (20, 0)]),
+            wire(&[(20, 2), (20, 4)]),
+            wire(&[(20, 9), (20, 15)]),
+        ];
+        assert_eq!(
+            at(&lines, &[(7, 0), (20, 7)]),
+            [(2, 0), (4, 0), (7, 0), (20, 2), (20, 4), (20, 7)]
+        );
+    }
+
+    #[test]
+    fn coincident_bus_and_wire_tees_get_one_dot() {
+        let tee = vec![wire(&[(0, 0), (8, 0)]), wire(&[(4, 0), (4, 2)])];
+        let mut sheet = Sheet {
+            wires: tee.clone(),
+            buses: tee,
+            ..Sheet::default()
+        };
+        add_automatic(&mut sheet);
+        assert_eq!(sheet.junctions, [automatic(Point::new(4, 0))]);
     }
 
     #[test]

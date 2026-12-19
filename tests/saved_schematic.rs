@@ -16,7 +16,7 @@ fn annotation_uses_the_whole_instance_uid_path() {
         |RECORD=31\n|RECORD=1|UNIQUEID=PART|LIBREFERENCE=Resistor\n\
         |RECORD=34|OWNERINDEX=1|TEXT=R1\n";
     // AD23 Bluetooth Sentinel's annotation pairs physical names with hierarchical IDs.
-    let annotation = b"[DesignatorManager]\r\n\
+    let annotation = b"\xef\xbb\xbf[DesignatorManager]\r\n\
         LogicalDesignator0=R1\r\nUniqueID0=\\A\\PART\r\nPhysicalDesignator0=R9\r\n\
         ChannelName0=Left2\r\nUniqueID2=\\Other\\PART\r\nPhysicalDesignator2=R10\r\n\
         [SheetNumberManager]\r\nUniqueID3=\\B\\PART\r\nPhysicalDesignator3=R11\r\n";

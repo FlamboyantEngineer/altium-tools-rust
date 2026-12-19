@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ecad_model::geometry::Point;
+use ecad_model::geometry::{Point, Text, TextStyle};
 use ecad_model::schematic::{LabelKind, LabelShape, NetLabel, Schematic, Sheet};
 use ecad_model::{AlternatePart, Design, Diagnostic, SourceFormat, Variant};
 
@@ -220,7 +220,11 @@ struct Annotation {
 fn annotations(bytes: &[u8]) -> impl Iterator<Item = Annotation> + use<> {
     let mut rows: BTreeMap<String, Annotation> = BTreeMap::new();
     let mut active = false;
-    for line in project_text(bytes).lines().map(str::trim) {
+    for line in project_text(bytes)
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+    {
         if line.starts_with('[') {
             active = line.eq_ignore_ascii_case("[DesignatorManager]");
         } else if active && let Some((key, value)) = line.split_once('=') {
@@ -434,7 +438,7 @@ fn parse_variation(v: &str) -> Variation {
             if val.is_empty() {
                 continue;
             }
-            let name = if k.len() > 9 && k[..9].eq_ignore_ascii_case("ALTERNATE") {
+            let name = if k.len() > 9 && k.as_bytes()[..9].eq_ignore_ascii_case(b"ALTERNATE") {
                 &k[9..]
             } else {
                 k
@@ -639,8 +643,6 @@ pub fn read_project_with_time(
                     sheet.title_block.insert(name.clone(), value.clone());
                 }
             }
-            let file_name = sheet.file_name.clone();
-            crate::sch::canonical_title_block(&mut sheet.title_block, &file_name);
             params.sheet(sheet);
         }
         for sheet in &mut sheets {
@@ -727,6 +729,36 @@ fn repeat_entry(text: &str) -> Option<&str> {
         .filter(|port| !port.is_empty())
 }
 
+/// Reserve explicit IDs, including ones that appear later in the file,
+/// before generating replacements for duplicate or missing path segments.
+pub(super) fn distinct_sheet_ids(sheet: &mut Sheet) {
+    let mut reserved = HashSet::new();
+    let mut duplicates = Vec::new();
+    for (i, symbol) in sheet.sheet_symbols.iter().enumerate() {
+        let key = symbol.uid.as_ref().unwrap_or(&symbol.name);
+        if key.is_empty() || !reserved.insert(key.clone()) {
+            duplicates.push(i);
+        }
+    }
+    let mut next = 1;
+    for i in duplicates {
+        let symbol = &mut sheet.sheet_symbols[i];
+        let key = symbol.uid.as_ref().unwrap_or(&symbol.name);
+        next = next.max(i + 1);
+        symbol.uid = Some(fresh_id(&mut reserved, key, &mut next));
+    }
+}
+
+fn fresh_id(reserved: &mut HashSet<String>, key: &str, next: &mut usize) -> String {
+    loop {
+        let id = format!("{key}-{next}");
+        *next += 1;
+        if reserved.insert(id.clone()) {
+            return id;
+        }
+    }
+}
+
 /// Expands every sheet symbol named `Repeat(Name, First, Last)` into one sheet symbol per
 /// channel index `i`, named `Name<i>` (Altium's multi-channel design: the channel designator
 /// is the identifier followed by the index), so each channel becomes its own sheet instance.
@@ -738,8 +770,21 @@ fn repeat_entry(text: &str) -> Option<&str> {
 /// channels. The first channel keeps the drawing; the copies draw nothing new (their texts are
 /// hidden and their shapes coincide with the first).
 fn expand_repeated_sheet_symbols(sheet: &mut Sheet) {
+    if !sheet
+        .sheet_symbols
+        .iter()
+        .any(|s| parse_repeat(&s.name).is_some())
+    {
+        return;
+    }
     let mut expanded = Vec::with_capacity(sheet.sheet_symbols.len());
     let mut hidden_labels = Vec::new();
+    let mut reserved: HashSet<_> = sheet
+        .sheet_symbols
+        .iter()
+        .map(|s| s.uid.as_ref().unwrap_or(&s.name).clone())
+        .collect();
+    let mut suffix = 1;
     for symbol in std::mem::take(&mut sheet.sheet_symbols) {
         let Some((name, first, last)) = parse_repeat(&symbol.name) else {
             expanded.push(symbol);
@@ -748,16 +793,27 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) {
         for (k, index) in (first..=last).enumerate() {
             let mut channel = symbol.clone();
             channel.name = format!("{name}{index}");
-            channel.uid = Some(format!(
-                "{}{index}",
-                symbol.uid.as_deref().unwrap_or(&symbol.name)
-            ));
+            let base = symbol.uid.as_deref().unwrap_or(&symbol.name);
+            let id = format!("{base}{index}");
+            channel.uid = Some(if reserved.insert(id.clone()) {
+                id
+            } else {
+                fresh_id(&mut reserved, &id, &mut suffix)
+            });
             let copy = k > 0;
-            for text in [&mut channel.name_text, &mut channel.file_text]
-                .into_iter()
-                .flatten()
-            {
-                text.visible &= !copy;
+            if copy {
+                // A missing caption makes the renderer draw a default one.
+                for caption in [&mut channel.name_text, &mut channel.file_text] {
+                    caption
+                        .get_or_insert_with(|| Text {
+                            text: String::new(),
+                            position: symbol.position,
+                            rotation: 0.0,
+                            style: TextStyle::default(),
+                            visible: false,
+                        })
+                        .visible = false;
+                }
             }
             for pin in &mut channel.pins {
                 pin.text.visible &= !copy;
@@ -1093,6 +1149,17 @@ mod tests {
         assert_eq!(alpha(1), "A");
         assert_eq!(alpha(26), "Z");
         assert_eq!(alpha(27), "AA");
+    }
+
+    #[test]
+    fn alternate_fields_can_have_unicode_names() {
+        let project = parse_prjpcb(
+            "[ProjectVariant1]\nVariation1=Designator=C1|Kind=2|AlternatePart=X\
+             |Materialétiquette=3|aLTeRnAtE尺寸=0603\n",
+        );
+        let alt = project.variants[0].parts["C1"].alternate.as_ref().unwrap();
+        assert_eq!(alt.fields["Materialétiquette"], "3");
+        assert_eq!(alt.fields["尺寸"], "0603");
     }
 
     #[test]
