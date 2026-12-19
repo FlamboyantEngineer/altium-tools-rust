@@ -987,6 +987,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             .find(|r| r.int("RECORD") == Some(rec::SHEET))
         {
             self.read_fonts(p);
+            let system = self.fonts.get(self.system_font.wrapping_sub(1)).cloned();
             let custom = p.bool("USECUSTOMSHEET");
             // A custom length with its fraction, or the default when the sheet has none.
             let custom_len = |key: &str, default: i64| {
@@ -1033,6 +1034,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 zones_y: zones("CUSTOMYZONES", h),
                 margin: custom_len("CUSTOMMARGINWIDTH", 20),
                 color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
+                // Altium letters the zones and the standard title block in the system font.
+                text_height: system.as_ref().map_or(0, |f| f.size),
+                text_font: system
+                    .as_ref()
+                    .map(|f| FontFamily::from_name(f.name.as_deref().unwrap_or("Times New Roman"))),
             });
         }
         // Collect owners before attaching children, even for out-of-order records.
