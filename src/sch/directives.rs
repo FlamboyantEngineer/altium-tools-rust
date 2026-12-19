@@ -298,3 +298,49 @@ pub(super) fn parameter_set_flag(p: &Props) -> Vec<SchGraphic> {
         frame.polyline(&[(2.0, 0.0), (2.0, 1.0), (1.4, 0.5), (2.0, 0.0)], ink),
     ]
 }
+
+/// Size of a pin's Inside or Outside symbol box, and its distance from the body edge.
+const PIN_SYMBOL_SIZE: f64 = 40.0;
+
+/// The strokes of a pin's Inside (`inside`) or Outside symbol `code` (`ASCH_PIN_SYMBOL`, the
+/// IEEE symbol numbers): the IEEE mark upright in a 40 mil box on the pin's axis, inside the
+/// body past the inner edge mark, or outside it past the outer edge mark (`gap` from the
+/// body edge, mil). `None` for "no symbol" and marks without a drawn shape (AS5-7).
+pub(super) fn pin_symbol(
+    code: i64,
+    body: Point,
+    outward: f64,
+    inside: bool,
+    gap: f64,
+    stroke: Stroke,
+) -> Option<Vec<SchGraphic>> {
+    let (paths, circle) = ieee_paths(code)?;
+    let size = mil(PIN_SYMBOL_SIZE) as f64;
+    let direction = if inside { outward + 180.0 } else { outward };
+    let (sin, cos) = direction.to_radians().sin_cos();
+    let reach = mil(gap) as f64 + size / 2.0;
+    let center = (body.x as f64 + cos * reach, body.y as f64 + sin * reach);
+    let frame = Frame {
+        origin: Point::from_f64(center.0 - size / 2.0, center.1 - size / 2.0),
+        size,
+        mirror: false,
+        sin: 0.0,
+        cos: 1.0,
+    };
+    if circle {
+        return Some(vec![SchGraphic {
+            shape: Shape::Circle {
+                center: frame.map((0.5, 0.5)),
+                radius: (size / 2.0).round() as Coord,
+            },
+            stroke,
+            fill: Fill::None,
+        }]);
+    }
+    Some(
+        paths
+            .into_iter()
+            .map(|path| frame.polyline(path, stroke))
+            .collect(),
+    )
+}
