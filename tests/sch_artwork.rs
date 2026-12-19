@@ -199,6 +199,23 @@ fn power_circle_and_text_share_the_contact_owner_and_face_outward() {
 }
 
 #[test]
+fn text_frames_decode_escaped_bars_without_moving_table_columns() {
+    let s = read(
+        &[
+            PAPER,
+            "|RECORD=28|LOCATION.X=10|LOCATION.Y=10|CORNER.X=160|CORNER.Y=60|WORDWRAP=T|TEXT=BOOT1 ~2 BOOT0 ~2 Mode~1  X   ~2   0   ~2 Flash",
+            "|RECORD=28|LOCATION.X=10|LOCATION.Y=60|CORNER.X=160|CORNER.Y=80|TEXT=~~2 ~2 ~9 ~~1",
+        ],
+        &[],
+    );
+    assert_eq!(
+        s.text_boxes[0].text.text,
+        "BOOT1 | BOOT0 | Mode\n  X   |   0   | Flash"
+    );
+    assert!(s.texts.iter().any(|t| t.text == "~2 | ~9 ~1"));
+}
+
+#[test]
 fn additional_list_harness_owns_entries_and_trunk_connects_to_port() {
     let s = read(
         &[
