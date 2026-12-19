@@ -28,6 +28,7 @@ use crate::compound::Compound;
 use crate::props::{Props, records};
 
 mod appearance;
+mod barcode;
 mod palette;
 mod signals;
 mod stack_regions;
@@ -161,9 +162,9 @@ pub(crate) fn read_document(
     params.board(&mut r.board);
     r.read_stack_regions(&board_props, &read("BoardRegions"));
     r.finish_through_bodies();
+    r.dimensions(&read("Dimensions6"));
     // Streams with geometry that is not read yet: report what is lost.
     for (stream, what) in [
-        ("Dimensions6", "dimension(s)"),
         ("Coordinates6", "coordinate marker(s)"),
         ("EmbeddedBoards6", "embedded board array(s)"),
         ("Embeddeds6", "embedded object(s)"),
@@ -232,6 +233,7 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             .map(|d| records(&d).into_iter().next().unwrap_or_default())
             .unwrap_or_default();
         let mut r = library.fork(&mut design.diagnostics);
+        r.library = true;
         r.wide_strings = wide_strings(&wide);
         r.expansions = expansions(
             &cf.stream(&format!("/{name}/ExtendedPrimitiveInformation/Data"))
@@ -336,9 +338,11 @@ struct Head {
 }
 
 impl Head {
-    /// Altium marks keep-out primitives with `flags2 == 2`.
+    /// Altium marks keep-out primitives with `flags2 == 2`. Anything drawn on the Keep-Out
+    /// layer is a keep-out as well: that layer means "keep everything out of every copper
+    /// layer" (AP5-6).
     fn keepout(&self) -> bool {
-        self.flags2 == 2
+        self.flags2 == 2 || self.layer == legacy::KEEP_OUT
     }
 }
 
@@ -547,6 +551,11 @@ struct PcbReader<'d> {
     collapsed_openings: usize,
     /// Keep-out primitives that restrict nothing.
     empty_keepouts: usize,
+    /// Reading a `.PcbLib` footprint: its component has no designator or comment, so
+    /// `.Designator` / `.Comment` stay literal, as Altium's library editor shows them.
+    library: bool,
+    /// Sphere bodies stored as the cylinder around them (the model has no sphere).
+    sphere_bodies: usize,
     /// Models projected on the side opposite their component, whose height still lacks the
     /// board thickness: (component, model index).
     through_bodies: Vec<(ComponentId, usize)>,
@@ -642,6 +651,8 @@ impl<'d> PcbReader<'d> {
             primitive_index: 0,
             collapsed_openings: 0,
             empty_keepouts: 0,
+            library: false,
+            sphere_bodies: 0,
             diagnostics,
         }
     }
@@ -1075,7 +1086,11 @@ impl<'d> PcbReader<'d> {
     }
 
     fn add_polygon(&mut self, p: &Props) {
-        let layer = self.layer_by_name(p.str("LAYER"));
+        // `LAYER` saturates at Mechanical 16; `LAYER_V7` names a higher mechanical layer (AP5-8).
+        let v7 = p
+            .get("LAYER_V7")
+            .filter(|name| mechanical_number(name).is_some_and(|k| k > 16));
+        let layer = self.layer_by_name(v7.unwrap_or(p.str("LAYER")));
         let net = p
             .int("NET")
             .and_then(|n| u16::try_from(n).ok())
@@ -1241,6 +1256,15 @@ impl<'d> PcbReader<'d> {
                 format!(
                     "{} keep-out primitive(s) without restrictions skipped",
                     std::mem::take(&mut self.empty_keepouts)
+                ),
+            ));
+        }
+        if self.sphere_bodies > 0 {
+            self.diagnostics.push(Diagnostic::info(
+                "altium.pcb.approximated-body",
+                format!(
+                    "{} sphere 3D body(ies) drawn as the cylinder around the sphere",
+                    std::mem::take(&mut self.sphere_bodies)
                 ),
             ));
         }
@@ -1761,7 +1785,12 @@ impl<'d> PcbReader<'d> {
         let is_comment = c.u8() != 0;
         let is_designator = c.u8() != 0;
         c.skip(1);
-        let font_kind = c.u8();
+        let mut font_kind = c.u8();
+        // Records of 230 bytes or more store the font type again at byte 160, and that copy
+        // wins (KiCad's ATEXT6); 2 there is a barcode (AP5-2).
+        if let Some(&kind) = b.get(160).filter(|_| b.len() >= 230) {
+            font_kind = kind;
+        }
         let bold = c.u8() != 0;
         let italic = c.u8() != 0;
         let font_name = utf16_z(c.bytes(64));
@@ -1784,16 +1813,12 @@ impl<'d> PcbReader<'d> {
             c.seek(226);
             c.u32()
         });
-        // Multi-Layer text has no single layer to draw on. (An unmapped layer is counted by
-        // `place`.)
-        let layer = match self.place("text", layer_b, v7) {
-            Some(Placement::One(layer)) => layer,
-            Some(Placement::AllCopper) => {
-                self.skip_unsupported("Multi-Layer text(s)", 1);
-                return;
-            }
-            None => return,
+        // Multi-Layer text is copied to every copper layer (AP5-7). (An unmapped layer is
+        // counted by `place`.)
+        let Some(placement) = self.place("text", layer_b, v7) else {
+            return;
         };
+        let layers = self.layers_of(&placement);
         let mut content = self
             .wide_strings
             .get(&wide_index)
@@ -1801,6 +1826,16 @@ impl<'d> PcbReader<'d> {
             .cloned()
             .unwrap_or_else(|| Cursor::new(s).pascal_string());
         content = content.replace("\r\n", "\n");
+        if font_kind == 2 {
+            self.barcode(
+                b,
+                &content,
+                &layers,
+                (position, rotation, mirrored),
+                component,
+            );
+            return;
+        }
         let role = if is_designator {
             TextRole::Designator
         } else if is_comment {
@@ -1864,25 +1899,233 @@ impl<'d> PcbReader<'d> {
                 .is_none_or(|p| p.bool("COMMENTON")),
             _ => true,
         };
-        let idx = self.board.texts.len();
+        for layer in layers {
+            let idx = self.board.texts.len();
+            self.board.texts.push(BoardText {
+                layer,
+                text: Text {
+                    text: content.clone(),
+                    position,
+                    rotation,
+                    style: style.clone(),
+                    visible,
+                },
+                role,
+                component,
+                knockout: inverted,
+                frame,
+            });
+            if let Some(ci) = component
+                && role != TextRole::Plain
+            {
+                self.texts_by_component.push((idx, ci, role));
+            }
+        }
+    }
+
+    /// Reads `Dimensions6`: each record is two bytes and a property block (KiCad's
+    /// `ADIMENSION6`). Linear dimensions (`DIMENSIONKIND=1`) are drawn as ordinary artwork on
+    /// their layer (AP5-5): extension lines from `REFERENCE0POINT` / `REFERENCE1POINT` to the
+    /// dimension line through `X1/Y1`, the dimension line with an open arrow head at each end
+    /// (`ARROWSIZE` long, `LINEWIDTH` wide) and the value text at `TEXT1X/Y`
+    /// (`TEXTPREFIX`, the measured distance in `TEXTDIMENSIONUNIT` to `TEXTPRECISION` places,
+    /// `TEXTSUFFIX`). Other kinds are counted as unsupported.
+    fn dimensions(&mut self, data: &[u8]) {
+        let mut c = Cursor::new(data);
+        while c.remaining() >= 6 {
+            c.skip(2);
+            let p = Props::parse(c.block());
+            if p.is_empty() {
+                continue;
+            }
+            if p.int("DIMENSIONKIND") != Some(1) || !self.linear_dimension(&p) {
+                self.skip_unsupported("dimension(s)", 1);
+            }
+        }
+    }
+
+    /// Draws one linear dimension; `false` when it cannot be drawn.
+    fn linear_dimension(&mut self, p: &Props) -> bool {
+        let v7 = p
+            .get("LAYER_V7")
+            .filter(|name| mechanical_number(name).is_some_and(|k| k > 16));
+        let Some(layer) = self.layer_by_name(v7.unwrap_or(p.str("LAYER"))) else {
+            return false;
+        };
+        if p.int("REFERENCES_COUNT") != Some(2) {
+            return false;
+        }
+        let r0 = self.mil_pt(p, "REFERENCE0POINTX", "REFERENCE0POINTY");
+        let r1 = self.mil_pt(p, "REFERENCE1POINTX", "REFERENCE1POINTY");
+        let at = self.mil_pt(p, "X1", "Y1");
+        let f = |q: Point| [q.x as f64, q.y as f64];
+        let (r0f, r1f) = (f(r0), f(r1));
+        // `X1/Y1` is the dimension line's end above `REFERENCE0POINT`. The other end is above
+        // the foot of `REFERENCE1POINT` on the base line through `REFERENCE0POINT`,
+        // perpendicular to that offset (KiCad `HelperParseDimensions6Linear`).
+        let offset = [at.x as f64 - r0f[0], at.y as f64 - r0f[1]];
+        let offset_len = offset[0].hypot(offset[1]);
+        let (foot, dim_start, dim_end) = if offset_len > 0.0 {
+            let n = [-offset[1] / offset_len, offset[0] / offset_len];
+            let t = (r1f[0] - r0f[0]) * n[0] + (r1f[1] - r0f[1]) * n[1];
+            let foot = [r0f[0] + n[0] * t, r0f[1] + n[1] * t];
+            (foot, f(at), [foot[0] + offset[0], foot[1] + offset[1]])
+        } else {
+            (r1f, r0f, r1f)
+        };
+        let distance = (foot[0] - r0f[0]).hypot(foot[1] - r0f[1]);
+        let width = p.length("LINEWIDTH").unwrap_or(10 * 25_400);
+        let arrow = p.length("ARROWSIZE").unwrap_or(60 * 25_400) as f64;
+        let to_point = |q: [f64; 2]| Point::from_f64(q[0], q[1]);
+        let mut lines = Vec::new();
+        if offset_len > 0.0 {
+            lines.push((r0, to_point(dim_start)));
+            lines.push((r1, to_point(dim_end)));
+        }
+        lines.push((to_point(dim_start), to_point(dim_end)));
+        let along = [dim_end[0] - dim_start[0], dim_end[1] - dim_start[1]];
+        let len = along[0].hypot(along[1]);
+        if len > 0.0 && arrow > 0.0 {
+            // Each head points out of the dimension line at its end, its barbs 20° off it.
+            let (sin, cos) = 20f64.to_radians().sin_cos();
+            for (tip, dir) in [
+                (dim_start, [along[0] / len, along[1] / len]),
+                (dim_end, [-along[0] / len, -along[1] / len]),
+            ] {
+                for sign in [1.0, -1.0] {
+                    let barb = [
+                        dir[0] * cos - sign * dir[1] * sin,
+                        sign * dir[0] * sin + dir[1] * cos,
+                    ];
+                    lines.push((
+                        to_point(tip),
+                        to_point([tip[0] + barb[0] * arrow, tip[1] + barb[1] * arrow]),
+                    ));
+                }
+            }
+        }
+        for (start, end) in lines {
+            self.board.graphics.push(Graphic {
+                clear: false,
+                keepout: None,
+                layer,
+                shape: Shape::Line { start, end },
+                stroke: Stroke {
+                    width,
+                    ..Stroke::default()
+                },
+                filled: false,
+                component: None,
+                net: None,
+            });
+        }
+        let nm_per_unit = match p.str("TEXTDIMENSIONUNIT") {
+            "Mils" => 25_400.0,
+            "Inches" => 25_400_000.0,
+            "Centimeters" => 10_000_000.0,
+            _ => 1_000_000.0,
+        };
+        let precision = p
+            .int("TEXTPRECISION")
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(2)
+            .min(9);
+        let value = format!(
+            "{}{:.*}{}",
+            p.str("TEXTPREFIX"),
+            precision,
+            distance / nm_per_unit,
+            p.str("TEXTSUFFIX")
+        );
+        let height = p.length("TEXTHEIGHT").unwrap_or(10 * 25_400);
+        let thickness = p.length("TEXTLINEWIDTH").unwrap_or(6 * 25_400);
         self.board.texts.push(BoardText {
             layer,
             text: Text {
-                text: content,
-                position,
-                rotation,
-                style,
-                visible,
+                text: value,
+                position: self.mil_pt(p, "TEXT1X", "TEXT1Y"),
+                rotation: normalize_degrees(p.float("ANGLE").unwrap_or(0.0)),
+                style: TextStyle {
+                    height,
+                    thickness,
+                    bold: p.bool("BOLD"),
+                    italic: p.bool("ITALIC"),
+                    h_align: HAlign::Left,
+                    v_align: VAlign::Bottom,
+                    metrics: TextMetrics::Altium,
+                    ..TextStyle::default()
+                },
+                visible: true,
             },
-            role,
-            component,
-            knockout: inverted,
-            frame,
+            role: TextRole::Plain,
+            component: None,
+            knockout: false,
+            frame: None,
         });
-        if let Some(ci) = component
-            && role != TextRole::Plain
-        {
-            self.texts_by_component.push((idx, ci, role));
+        true
+    }
+
+    /// Draws a barcode text (font type 2) as filled bars (AP5-2): Code 39 (byte 157 = 0) or
+    /// Code 128 (1) of the text, filling the record's rectangle (`i32` 124/128, corner at the
+    /// text position, turned and mirrored with the text) less the margin (`i32` 145/149) on
+    /// each side. Byte 159 inverts it: the rectangle is filled and the bars are left open.
+    /// Text the symbology cannot encode is skipped and reported.
+    fn barcode(
+        &mut self,
+        b: &[u8],
+        content: &str,
+        layers: &[Layer],
+        (position, rotation, mirrored): (Point, f64, bool),
+        component: Option<ComponentId>,
+    ) {
+        let mut c = Cursor::new(b);
+        let mut length = |at: usize| {
+            c.seek(at);
+            units(i64::from(c.i32()))
+        };
+        let size = (length(124), length(128));
+        let margin = (length(145), length(149));
+        let kind = b.get(157).copied().unwrap_or(0);
+        let inverted = b.get(159).is_some_and(|&v| v != 0);
+        let modules = if kind == 1 {
+            barcode::code128(content)
+        } else {
+            barcode::code39(content)
+        };
+        let Some(modules) = modules.filter(|_| size.0 > 0 && size.1 > 0) else {
+            self.skip_unsupported("barcode(s) with text the symbology cannot encode", 1);
+            return;
+        };
+        // The frame's own axes, as the drawing places a text frame: mirrored, then turned.
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let local = |x: f64, y: f64| {
+            let x = if mirrored { -x } else { x };
+            Point::from_f64(
+                position.x as f64 + cos * x - sin * y,
+                position.y as f64 + sin * x + cos * y,
+            )
+        };
+        for polygon in barcode::polygons(&modules, size, margin, inverted) {
+            let corners = |ring: &[[f64; 2]]| {
+                let points: Vec<Point> = ring.iter().map(|&[x, y]| local(x, y)).collect();
+                Contour::from_points(&points)
+            };
+            let polygon = Polygon {
+                outline: corners(&polygon[0]),
+                holes: polygon[1..].iter().map(|h| corners(h)).collect(),
+            };
+            for &layer in layers {
+                self.board.graphics.push(Graphic {
+                    clear: false,
+                    keepout: None,
+                    layer,
+                    shape: Shape::Polygon(polygon.clone()),
+                    stroke: Stroke::default(),
+                    filled: true,
+                    component,
+                    net: None,
+                });
+            }
         }
     }
 
@@ -1890,6 +2133,10 @@ impl<'d> PcbReader<'d> {
     /// special strings the reader can know: `.Layer_Name` (the text's own layer) and
     /// `.Pcb_File_Name` / `.Pcb_File_Name_No_Path`. Others (board parameters, `.Legend`) stay.
     fn finish_texts(&mut self, file_name: &str) {
+        if self.library {
+            // A library footprint has no designator or comment to substitute (AP5-1).
+            self.texts_by_component.clear();
+        }
         for (idx, ci, role) in std::mem::take(&mut self.texts_by_component) {
             let comp = &self.board.components[ci];
             let replacement = match role {
@@ -1903,7 +2150,9 @@ impl<'d> PcbReader<'d> {
             }
         }
         for t in &mut self.board.texts {
-            if let Some(ci) = t.component {
+            if let Some(ci) = t.component
+                && !self.library
+            {
                 let comp = &self.board.components[ci];
                 t.text.text = t
                     .text
@@ -2105,8 +2354,13 @@ impl<'d> PcbReader<'d> {
             self.board.cutouts.push(poly.outline);
             return;
         }
-        if kind == 1 || kind == 2 || kind == 4 {
-            // Polygon cut-outs, dashed outlines and cavities are design aids, not copper.
+        if kind == 1 {
+            // A polygon cut-out only shapes the pour, whose stored fill already leaves it out.
+            return;
+        }
+        if kind == 4 {
+            // The model has no cavity.
+            self.skip_unsupported("cavity region(s)", 1);
             return;
         }
         // The legacy byte saturates at Mechanical 16; `V7_LAYER` names a higher mechanical
@@ -2118,6 +2372,26 @@ impl<'d> PcbReader<'d> {
             .map(|k| 0x0102_0000 + k);
         let placement = self.place("region", head.layer, v7);
         let Some(placement) = placement else { return };
+        if kind == 2 {
+            // A dashed outline: a design aid drawn as an unfilled outline, 0.1 mm wide (AP5-9).
+            for layer in self.layers_of(&placement) {
+                self.board.graphics.push(Graphic {
+                    clear: false,
+                    keepout: None,
+                    layer,
+                    shape: Shape::Polygon(poly.clone()),
+                    stroke: Stroke {
+                        width: 100_000,
+                        dash: ecad_model::geometry::Dash::Dash,
+                        ..Stroke::default()
+                    },
+                    filled: false,
+                    component: head.component,
+                    net: None,
+                });
+            }
+            return;
+        }
         if head.keepout() {
             let restrictions = props
                 .int("KEEPOUTRESTRICTIONS")
@@ -2239,14 +2513,45 @@ impl<'d> PcbReader<'d> {
                 visible: true,
             }
         } else {
-            let standoff = props
-                .length("MODEL.EXTRUDED.MINZ")
-                .or_else(|| props.length("STANDOFFHEIGHT"))
-                .unwrap_or(0);
-            let height = props
-                .length("MODEL.EXTRUDED.MAXZ")
-                .or_else(|| props.length("OVERALLHEIGHT"))
-                .unwrap_or(0);
+            let (outline, standoff, height) = if model_type == 2 || model_type == 3 {
+                // A cylinder or sphere: the point list is only its bounding box. The body is a
+                // circle at `MODEL.2D.X/Y` from the standoff up by the cylinder's height or the
+                // sphere's diameter (AP5-3, KiCad `altium_pcb.cpp` 3143-3162).
+                let (radius, span) = if model_type == 2 {
+                    (
+                        props.length("MODEL.CYLINDER.RADIUS").unwrap_or(0),
+                        props.length("MODEL.CYLINDER.HEIGHT").unwrap_or(0),
+                    )
+                } else {
+                    let r = props.length("MODEL.SPHERE.RADIUS").unwrap_or(0);
+                    (r, 2 * r)
+                };
+                if radius <= 0 || span <= 0 {
+                    self.skip_unsupported("cylinder or sphere 3D body(ies) without a size", 1);
+                    return;
+                }
+                if model_type == 3 {
+                    self.sphere_bodies += 1;
+                }
+                let standoff = props.length("STANDOFFHEIGHT").unwrap_or(0);
+                // Without a stored centre, the centre of the bounding box.
+                let center = if props.has("MODEL.2D.X") && props.has("MODEL.2D.Y") {
+                    self.mil_pt(&props, "MODEL.2D.X", "MODEL.2D.Y")
+                } else {
+                    outline.bbox().center()
+                };
+                (Contour::circle(center, radius), standoff, standoff + span)
+            } else {
+                let standoff = props
+                    .length("MODEL.EXTRUDED.MINZ")
+                    .or_else(|| props.length("STANDOFFHEIGHT"))
+                    .unwrap_or(0);
+                let height = props
+                    .length("MODEL.EXTRUDED.MAXZ")
+                    .or_else(|| props.length("OVERALLHEIGHT"))
+                    .unwrap_or(0);
+                (outline, standoff, height)
+            };
             Model3d {
                 source: ModelSource::Extruded {
                     outline,
@@ -2512,7 +2817,9 @@ impl Keys {
 pub type VertexArc = (Point, Coord, f64, f64);
 
 /// Builds a contour from vertices that may each start an arc `(center, radius, start, end)`.
-/// The arc's end nearest the vertex is entered first.
+/// The arc's end nearest the vertex is entered first. In a contour of several vertices, an
+/// arc whose ends are within 1 µm or whose sweep is under 0.2° is a degenerate round vertex,
+/// joined by straight lines as KiCad does (AP5-4); a lone round vertex is a whole circle.
 pub fn build_contour(verts: &[(Point, Option<VertexArc>)]) -> Contour {
     let mut points: Vec<PathSegment> = Vec::new();
     let mut start: Option<Point> = None;
@@ -2540,14 +2847,21 @@ pub fn build_contour(verts: &[(Point, Option<VertexArc>)]) -> Contour {
                 };
                 let (a, b) = (at(*sa), at(*ea));
                 let mut sweep = normalize_degrees(ea - sa);
+                let short = a.distance(b) < 1_000.0 || sweep < 0.2;
+                let (from, to) = if v.distance(a) <= v.distance(b) {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                if short && verts.len() > 1 {
+                    push_line(from, &mut points, &mut start, &mut cursor);
+                    push_line(to, &mut points, &mut start, &mut cursor);
+                    continue;
+                }
                 if sweep == 0.0 {
                     sweep = 360.0;
                 }
-                let (from, to, sweep) = if v.distance(a) <= v.distance(b) {
-                    (a, b, sweep)
-                } else {
-                    (b, a, -sweep)
-                };
+                let sweep = if from == a { sweep } else { -sweep };
                 push_line(from, &mut points, &mut start, &mut cursor);
                 points.push(PathSegment::Arc {
                     center: *center,
