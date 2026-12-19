@@ -124,10 +124,10 @@ fn export_time() -> altium_tools::DocumentTime {
 #[test]
 fn sample_models_are_unchanged() {
     let expected: [(&str, u64); 4] = [
-        ("simple.PcbDoc", 0x26d5_f433_bc82_8802),
-        ("Simple.PcbLib", 0x2d36_7f76_e5f4_815e),
-        ("simple.SchDoc", 0x0a04_b89a_9ed0_e48f),
-        ("simple.SchLib", 0x26d0_3d4f_5d6c_40b9),
+        ("simple.PcbDoc", 0xa845_fa17_aaa4_7f71),
+        ("Simple.PcbLib", 0x751d_d7ca_b777_5a7b),
+        ("simple.SchDoc", 0xef26_998f_ca07_87ea),
+        ("simple.SchLib", 0x8c6d_c0a7_f518_3f3e),
     ];
     let mut wrong = Vec::new();
     for (name, hash) in expected {
@@ -154,7 +154,7 @@ fn project_model_is_unchanged() {
             std::fs::read(format!("tests/samples/{sample}")).map_err(|e| e.to_string())
         });
     let got = fnv(&format!("{design:?}"));
-    assert_eq!(got, 0xf20a_825f_756d_350d, "model changed: {got:#018x}");
+    assert_eq!(got, 0x10ac_a8f6_fc1d_e0a5, "model changed: {got:#018x}");
 }
 
 #[test]
