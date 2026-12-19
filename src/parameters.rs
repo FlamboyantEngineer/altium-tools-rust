@@ -19,11 +19,13 @@ impl Parameters {
             .iter()
             .map(|(k, v)| (k.to_ascii_uppercase(), v.clone()))
             .collect();
-        // Unreleased documents have no managed revision. Altium prints an
-        // explicit failure message for this built-in rather than a value.
-        values
-            .entry("ITEMREVISION".into())
-            .or_insert_with(|| "ItemRevision not interpreted".into());
+        // Unreleased documents are not managed items. Altium prints an explicit
+        // failure message for these built-ins rather than a value.
+        for name in ["Item", "ItemRevision", "ItemAndRevision"] {
+            values
+                .entry(name.to_ascii_uppercase())
+                .or_insert_with(|| format!("{name} not interpreted"));
+        }
         let crate::DocumentTime { date, time } = at;
         for key in ["CURRENTDATE", "PRINT_DATE"] {
             values.insert(key.into(), date.clone());
@@ -40,10 +42,8 @@ impl Parameters {
         }
         *budget = budget.checked_sub(1)?;
         let key = key.trim().to_ascii_uppercase();
-        let raw = self
-            .values
-            .get(&key)
-            .filter(|s| !s.is_empty() && s.as_str() != "*")?;
+        // `*` is Altium's "not set" value and is printed as it is.
+        let raw = self.values.get(&key).filter(|s| !s.is_empty())?;
         if let Some(expr) = raw.strip_prefix('=') {
             self.expression(expr, budget, depth + 1)
         } else {
@@ -106,8 +106,15 @@ impl Parameters {
             values: self.values.clone(),
         };
         for (key, value) in &sheet.title_block {
-            if !value.is_empty() && value != "*" {
-                local.values.insert(key.to_ascii_uppercase(), value.clone());
+            if value.is_empty() {
+                continue;
+            }
+            let key = key.to_ascii_uppercase();
+            // An unset (`*`) sheet parameter defers to a project value of the same name.
+            if value == "*" {
+                local.values.entry(key).or_insert_with(|| value.clone());
+            } else {
+                local.values.insert(key, value.clone());
             }
         }
         local.values.insert(
@@ -212,5 +219,50 @@ mod tests {
         let mut t = "='It''s + ' + n".to_owned();
         p.resolve(&mut t);
         assert_eq!(t, "It's + 42");
+    }
+
+    #[test]
+    fn unset_and_unmanaged_title_block_strings_print_as_altium_does() {
+        let p = Parameters::new(
+            &[("ProjectTotal".into(), "3".into())].into(),
+            &crate::DocumentTime::now(),
+        );
+        let mut sheet = Sheet::default();
+        for (k, v) in [
+            ("SheetNumber", "*"),
+            ("SheetTotal", "*"),
+            ("ProjectTotal", "*"),
+        ] {
+            sheet.title_block.insert(k.into(), v.into());
+        }
+        for s in [
+            "=SheetNumber",
+            "=sheettotal",
+            "=ProjectTotal",
+            "=Item",
+            "=ItemRevision",
+            "=ProjectTitle",
+        ] {
+            sheet.texts.push(ecad_model::geometry::Text {
+                text: s.into(),
+                position: ecad_model::geometry::Point::default(),
+                rotation: 0.0,
+                style: ecad_model::geometry::TextStyle::default(),
+                visible: true,
+            });
+        }
+        p.sheet(&mut sheet);
+        let shown: Vec<&str> = sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                "*",
+                "*",
+                "3",
+                "Item not interpreted",
+                "ItemRevision not interpreted",
+                "=ProjectTitle",
+            ]
+        );
     }
 }
