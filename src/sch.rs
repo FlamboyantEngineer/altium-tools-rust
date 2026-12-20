@@ -772,6 +772,30 @@ fn units(whole: i64, frac: i64) -> Coord {
     snap_nm(((whole as f64 + frac as f64 / 100_000.0) * NM_PER_UNIT).clamp(-LIMIT, LIMIT))
 }
 
+/// A length as its raw whole and `_FRAC` parts, unconverted.
+fn raw_len(p: &Props, key: &str) -> (i64, i64) {
+    (
+        p.int(key).unwrap_or(0),
+        with_key(key, "_FRAC", |k| p.int(k)).unwrap_or(0),
+    )
+}
+
+/// A coordinate that is a sum of record lengths, `(whole, frac)` each, scaled by `sign`
+/// (-1, 0 or 1). The parts are added before one rounding, as Altium stores the summed
+/// coordinate of the wire end that meets it; rounding each part apart can miss that wire end
+/// by a nanometre, and connectivity joins by exact point (AS6-5).
+fn units_sum(parts: &[((i64, i64), i64)]) -> Coord {
+    let (whole, frac) = parts
+        .iter()
+        .fold((0i64, 0i64), |(w, f), &((pw, pf), sign)| {
+            (
+                w.saturating_add(pw.saturating_mul(sign)),
+                f.saturating_add(pf.saturating_mul(sign)),
+            )
+        });
+    units(whole, frac)
+}
+
 /// `ORIENTATION` in degrees: quarter turns counter-clockwise.
 fn orientation(p: &Props) -> f64 {
     (p.int("ORIENTATION").unwrap_or(0).rem_euclid(4) * 90) as f64
@@ -1272,7 +1296,12 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }
                 Placement::SheetSymbol(o) => {
                     if let Some(&slot) = sheet_slot.get(&o) {
-                        self.add_sheet_symbol_child(&mut sheet.sheet_symbols[slot], kind, p);
+                        self.add_sheet_symbol_child(
+                            &mut sheet.sheet_symbols[slot],
+                            &self.records[o],
+                            kind,
+                            p,
+                        );
                     }
                     continue;
                 }
@@ -1639,11 +1668,17 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let conglomerate = p.int("PINCONGLOMERATE").unwrap_or(0);
         let outward = ((conglomerate & 3) * 90) as f64;
         let length = len(p, "PINLENGTH");
-        let body = pt(p, "LOCATION");
-        let (sin, cos) = outward.to_radians().sin_cos();
-        let position = Point::from_f64(
-            body.x as f64 + length as f64 * cos,
-            body.y as f64 + length as f64 * sin,
+        // The connection end: body plus length, summed before rounding (AS6-5).
+        let (dx, dy) = match conglomerate & 3 {
+            0 => (1, 0),
+            1 => (0, 1),
+            2 => (-1, 0),
+            _ => (0, -1),
+        };
+        let reach = raw_len(p, "PINLENGTH");
+        let position = Point::new(
+            units_sum(&[(raw_len(p, "LOCATION.X"), 1), (reach, dx)]),
+            units_sum(&[(raw_len(p, "LOCATION.Y"), 1), (reach, dy)]),
         );
         let inner = p.int("SYMBOL_INNEREDGE").unwrap_or(0);
         let outer = p.int("SYMBOL_OUTEREDGE").unwrap_or(0);
@@ -1718,7 +1753,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
     }
 
     /// Adds a sheet entry, name or file name to a sheet symbol.
-    fn add_sheet_symbol_child(&self, s: &mut SheetSymbol, kind: i64, p: &Props) {
+    fn add_sheet_symbol_child(&self, s: &mut SheetSymbol, owner: &Props, kind: i64, p: &Props) {
         match kind {
             rec::SHEET_NAME | rec::SHEET_FILE_NAME => {
                 let value = p.str("TEXT").to_owned();
@@ -1742,7 +1777,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }
             }
             rec::SHEET_ENTRY => {
-                let (position, rotation) = artwork::entry_anchor(s.position, s.size, p);
+                let (position, rotation) = artwork::entry_anchor(owner, p);
                 let mut text = self.text(p, p.str("NAME").to_owned(), position);
                 text.rotation = rotation;
                 text.style.color = Some(p.color("TEXTCOLOR").unwrap_or(artwork::BLACK));
@@ -1915,10 +1950,12 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let vertical = (4..=7).contains(&style);
         let width = len(p, "WIDTH");
         let low = pt(p, "LOCATION");
+        // The far end, summed before rounding (AS6-5).
+        let along = |axis: &str| units_sum(&[(raw_len(p, axis), 1), (raw_len(p, "WIDTH"), 1)]);
         let high = if vertical {
-            Point::new(low.x, low.y + width)
+            Point::new(low.x, along("LOCATION.Y"))
         } else {
-            Point::new(low.x + width, low.y)
+            Point::new(along("LOCATION.X"), low.y)
         };
         // Altium joins a port end to any point of a wire, bus or harness and to a pin's hot
         // end, a sheet entry or a power port there (A4-2). Ports are read last, so all of

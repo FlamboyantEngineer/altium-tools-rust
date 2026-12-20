@@ -4,7 +4,8 @@ use ecad_model::schematic::{HarnessConnector, HarnessEntry};
 
 use super::{
     Color, Contour, Coord, Dash, Fill, HAlign, LabelShape, Point, Polygon, Props, SchGraphic,
-    Shape, Sheet, SheetReader, Size, Stroke, Text, VAlign, len, mil, pt, rec, units, width_of,
+    Shape, Sheet, SheetReader, Size, Stroke, Text, VAlign, len, mil, pt, raw_len, rec, units_sum,
+    width_of,
 };
 
 pub(super) const BLACK: Color = Color::rgb(0, 0, 0);
@@ -39,18 +40,25 @@ pub(super) fn multiline(s: &str) -> String {
     out
 }
 
-/// Entries are located in hundred-mil steps with millionths in the Frac1 field.
-pub(super) fn entry_anchor(origin: Point, size: Size, p: &Props) -> (Point, f64) {
-    let d = units(
+/// Entries are located in hundred-mil steps with millionths in the Frac1 field, from the
+/// corner and size of their `owner` (sheet symbol or harness connector). Each coordinate is
+/// summed from the raw parts before one rounding, so it meets the wire Altium drew to it
+/// (AS6-5).
+pub(super) fn entry_anchor(owner: &Props, p: &Props) -> (Point, f64) {
+    let d = (
         p.int("DISTANCEFROMTOP").unwrap_or(0).saturating_mul(10),
         p.int("DISTANCEFROMTOP_FRAC1").unwrap_or(0),
     );
-    let (x, y) = (origin.x, origin.y);
+    let (x, y) = (raw_len(owner, "LOCATION.X"), raw_len(owner, "LOCATION.Y"));
+    let (w, h) = (raw_len(owner, "XSIZE"), raw_len(owner, "YSIZE"));
+    let at = |px: &[((i64, i64), i64)], py: &[((i64, i64), i64)]| {
+        Point::new(units_sum(px), units_sum(py))
+    };
     match p.int("SIDE").unwrap_or(0) {
-        1 => (Point::new(x + size.width, y - d), 180.0),
-        2 => (Point::new(x + d, y), 270.0),
-        3 => (Point::new(x + d, y - size.height), 90.0),
-        _ => (Point::new(x, y - d), 0.0),
+        1 => (at(&[(x, 1), (w, 1)], &[(y, 1), (d, -1)]), 180.0),
+        2 => (at(&[(x, 1), (d, 1)], &[(y, 1)]), 270.0),
+        3 => (at(&[(x, 1), (d, 1)], &[(y, 1), (h, -1)]), 90.0),
+        _ => (at(&[(x, 1)], &[(y, 1), (d, -1)]), 0.0),
     }
 }
 
@@ -215,7 +223,7 @@ impl SheetReader<'_, '_> {
             match self.kind(i) {
                 rec::HARNESS_TYPE => connector.harness_type = child.str("TEXT").to_owned(),
                 rec::HARNESS_ENTRY => connector.entries.push(HarnessEntry {
-                    position: entry_anchor(origin, size, child).0,
+                    position: entry_anchor(p, child).0,
                     name: child.str("NAME").to_owned(),
                 }),
                 _ => {}
@@ -225,7 +233,7 @@ impl SheetReader<'_, '_> {
             }
             match self.kind(i) {
                 rec::HARNESS_ENTRY => {
-                    let (at, rotation) = entry_anchor(origin, size, child);
+                    let (at, rotation) = entry_anchor(p, child);
                     let ink = child.color("TEXTCOLOR").unwrap_or(HARNESS_INK);
                     // A 20 mil dot in the entry's colour marks where its wire lands.
                     sheet.graphics.push(SchGraphic {

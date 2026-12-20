@@ -1850,6 +1850,28 @@ fn bus_entries_get_no_junction_dot() {
 }
 
 #[test]
+fn pin_ends_meet_wires_on_fractional_grids() {
+    // AS6-5: a pin's connection end is its location plus its length, summed before rounding as
+    // the wire end Altium stores there. Rounding the two apart misses the wire by 1 nm.
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=U|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.X_FRAC=10|LOCATION.Y=100|PINLENGTH=20|PINLENGTH_FRAC=30|NAME=A|DESIGNATOR=1",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=90|LOCATION.Y_FRAC=10|PINLENGTH=20|PINLENGTH_FRAC=30|PINCONGLOMERATE=3|NAME=B|DESIGNATOR=2",
+        "|RECORD=27|LOCATIONCOUNT=2|X1=120|X1_FRAC=40|Y1=100|X2=150|Y2=100",
+        "|RECORD=27|LOCATIONCOUNT=2|X1=100|Y1=69|Y1_FRAC=99980|X2=100|Y2=50",
+        // A port whose far end lands on a fractional wire end.
+        "|RECORD=18|NAME=P|LOCATION.X=200|LOCATION.X_FRAC=10|LOCATION.Y=200|WIDTH=20|WIDTH_FRAC=30|STYLE=3|IOTYPE=3",
+        "|RECORD=27|LOCATIONCOUNT=2|X1=220|X1_FRAC=40|Y1=200|X2=250|Y2=200",
+    ]);
+    let pins = &s.symbols[0].pins;
+    assert_eq!(pins[0].position, s.wires[0].points[0]);
+    assert_eq!(pins[1].position, s.wires[1].points[0]);
+    let port = s.labels.iter().find(|l| l.text.text == "P").unwrap();
+    assert_eq!(port.text.position, s.wires[2].points[0]);
+}
+
+#[test]
 fn repeated_channels_are_bounded_per_sheet() {
     // AS6-3: every `Repeat(X,0,1023)` symbol makes 1024 channels; their total per sheet is
     // bounded, and the symbols past the budget stay single with one warning.
