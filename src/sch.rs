@@ -899,6 +899,23 @@ fn width_of(code: i64) -> Coord {
     }
 }
 
+/// The drawn width of a bus by its `LINEWIDTH` code (0 smallest to 3 large). Altium draws a
+/// bus one step thicker than a wire of the same code, so a bus stands out from the wires
+/// it carries (AS6-7). ESTIMATE pending a measurement on an Altium screenshot: the values
+/// are 10/30/50/70 mil; correct them here once measured.
+const BUS_WIDTHS_MIL: [f64; 4] = [10.0, 30.0, 50.0, 70.0];
+
+fn bus_width(p: &Props) -> Coord {
+    // Same code mapping as `width_of`: unknown codes read as large.
+    let step = match p.int("LINEWIDTH").unwrap_or(0) {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 3,
+    };
+    mil(BUS_WIDTHS_MIL[step])
+}
+
 fn dash(p: &Props) -> Dash {
     match p
         .int("LINESTYLEEXT")
@@ -1329,7 +1346,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }),
                 rec::BUS => sheet.buses.push(Wire {
                     points: points(p),
-                    stroke: stroke(p),
+                    stroke: Stroke {
+                        width: bus_width(p),
+                        ..stroke(p)
+                    },
                 }),
                 rec::BUS_ENTRY => sheet.bus_entries.push(Wire {
                     points: vec![pt(p, "LOCATION"), pt(p, "CORNER")],

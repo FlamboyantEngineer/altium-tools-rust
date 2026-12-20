@@ -17,6 +17,13 @@ fn schdoc_counts() {
     assert_eq!(s.symbols.iter().map(|s| s.pins.len()).sum::<usize>(), 9);
     assert_eq!(s.wires.len(), 9);
     assert_eq!(s.buses.len(), 1);
+    // AS6-7: the bus carries the same width code as the wires but is drawn thicker.
+    assert!(
+        s.buses[0].stroke.width > s.wires[0].stroke.width,
+        "{:?} {:?}",
+        s.buses[0].stroke,
+        s.wires[0].stroke
+    );
     assert_eq!(s.sheet_symbols.len(), 1);
     assert_eq!(s.images.len(), 1);
 }
