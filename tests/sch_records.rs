@@ -1813,3 +1813,38 @@ fn transparent_solid_fills_are_half_opaque() {
     assert_eq!(s.graphics[0].fill, Fill::Color(Color::rgba(255, 0, 0, 128)));
     assert_eq!(s.graphics[1].fill, Fill::Color(Color::rgb(255, 0, 0)));
 }
+
+#[test]
+fn bus_entries_get_no_junction_dot() {
+    // AS6-2: a bus entry ends inside its bus; Altium draws no dot there (KiCad's
+    // `AllowsExplicitJunction` refuses one too). A bus ending on the middle of another bus is a
+    // real fork and keeps its dot.
+    let line = |record: u8, a: (i32, i32), b: (i32, i32)| {
+        format!(
+            "|RECORD={record}|LOCATIONCOUNT=2|X1={}|Y1={}|X2={}|Y2={}",
+            a.0, a.1, b.0, b.1
+        )
+    };
+    let entry = |a: (i32, i32), b: (i32, i32)| {
+        format!(
+            "|RECORD=37|LOCATION.X={}|LOCATION.Y={}|CORNER.X={}|CORNER.Y={}",
+            a.0, a.1, b.0, b.1
+        )
+    };
+    let records = [
+        PAPER.to_owned(),
+        line(26, (470, 400), (470, 300)),
+        entry((470, 370), (480, 380)),
+        entry((470, 350), (480, 360)),
+        line(27, (480, 380), (520, 380)),
+        line(27, (480, 360), (520, 360)),
+    ];
+    let s = sheet(&records.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(s.bus_entries.len(), 2);
+    assert!(s.junctions.is_empty(), "{:?}", s.junctions);
+    let mut fork = records.to_vec();
+    fork.push(line(26, (470, 330), (400, 330)));
+    let s = sheet(&fork.iter().map(String::as_str).collect::<Vec<_>>());
+    let dots: Vec<Point> = s.junctions.iter().map(|j| j.position).collect();
+    assert_eq!(dots, [at(470.0, 330.0)]);
+}

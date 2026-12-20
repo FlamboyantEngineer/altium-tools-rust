@@ -3,9 +3,12 @@
 //! Altium can cache automatic junctions as well as manual junctions. It draws a dot where three or
 //! more connections meet (KiCad `sch_io_altium.cpp` 798-799, `FixupJunctionsAfterImport`). At a
 //! point, a wire end counts 1, a point strictly inside a wire segment counts 2 (the wire passes
-//! through) and a shown pin's connection end counts 1; buses are counted on their own, with bus
-//! entry ends counting 1. A point that reaches 3 gets a dot unless one is stored there. A plain
-//! crossing (two segment interiors, no end) is never a candidate, so it gets no dot.
+//! through) and a shown pin's connection end counts 1; buses are counted on their own. Bus entry
+//! ends are not counted: an entry normally ends inside its bus, and Altium draws no dot there
+//! (KiCad `junction_helpers.h` `AllowsExplicitJunction` likewise refuses a dot at a bus entry
+//! unless real wires or buses fork at the same point, which the wire and bus passes still find).
+//! A point that reaches 3 gets a dot unless one is stored there. A plain crossing (two segment
+//! interiors, no end) is never a candidate, so it gets no dot.
 
 use std::collections::{HashMap, HashSet};
 
@@ -97,7 +100,7 @@ pub(super) fn automatic(position: Point) -> Junction {
 }
 
 /// The junctions three or more connections need among `lines` (wires or buses) and the extra
-/// end points `ends` (pin ends, bus entry ends).
+/// end points `ends` (pin ends).
 fn needed(lines: &[Wire], ends: &[Point], stored: &HashSet<Point>) -> Vec<Junction> {
     let mut counts: HashMap<Point, (usize, bool)> = HashMap::new();
     let mut segments = Segments::default();
@@ -144,15 +147,10 @@ pub(super) fn add_automatic(sheet: &mut Sheet) {
         .filter(|p| !p.hidden)
         .map(|p| p.position)
         .collect();
-    let entries: Vec<Point> = sheet
-        .bus_entries
-        .iter()
-        .flat_map(|e| e.points.first().into_iter().chain(e.points.last()))
-        .copied()
-        .collect();
     let mut added = needed(&sheet.wires, &pins, &stored);
     stored.extend(added.iter().map(|j| j.position));
-    added.extend(needed(&sheet.buses, &entries, &stored));
+    // Bus entries add no ends: where one meets its bus Altium draws no dot (AS6-2).
+    added.extend(needed(&sheet.buses, &[], &stored));
     sheet.junctions.extend(added);
 }
 
