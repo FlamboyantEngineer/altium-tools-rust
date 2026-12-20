@@ -1973,8 +1973,9 @@ fn schlib_side_streams_ignore_entries_without_a_pin() {
 #[test]
 fn port_placement_does_not_scan_every_wire_per_port() {
     // AS6-10: each port end is looked up in a per-sheet index, not checked against every wire,
-    // pin and label. 8000 wires and 8000 ports took seconds in release when scanned.
-    const N: i32 = 8000;
+    // pin and label. 16 000 wires and ports took about 10 s in release when scanned (and far
+    // longer in a debug build); indexed they take well under a second.
+    const N: i32 = 16_000;
     let mut rows = vec![PAPER.to_owned()];
     for i in 0..N {
         let y = 10 * i;
@@ -2005,5 +2006,5 @@ fn port_placement_does_not_scan_every_wire_per_port() {
             .iter()
             .all(|l| l.text.visible && l.text.rotation.abs() < 1e-9)
     );
-    assert!(elapsed.as_secs() < 15, "{elapsed:?}");
+    assert!(elapsed.as_secs() < 10, "{elapsed:?}");
 }
