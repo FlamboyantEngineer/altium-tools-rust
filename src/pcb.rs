@@ -152,7 +152,6 @@ pub(crate) fn read_document(
         r.read_primitives(&data, None, false);
     }
     r.read_primitives(&regions.0, None, regions.1);
-    r.plane_nets(&board_props);
     let bodies = read("ShapeBasedComponentBodies6");
     if bodies.is_empty() {
         r.read_primitives(&read("ComponentBodies6"), None, false);
@@ -161,6 +160,9 @@ pub(crate) fn read_document(
     }
     crate::parameters::board_texts(&mut r.board, file_name, Some(params));
     r.read_stack_regions(&board_props, &read("BoardRegions"));
+    // A rigid-flex document may acquire its first usable perimeter from
+    // BoardRegions. Unsplit planes inherit that final routed outline.
+    r.plane_nets(&board_props, &interner);
     r.finish_through_bodies();
     r.dimensions(&read("Dimensions6"));
     // Streams with geometry that is not read yet: report what is lost.
@@ -216,12 +218,12 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let mut library_diagnostics = Vec::new();
     let mut library = PcbReader::new(&library_props, &mut library_diagnostics);
     library.origin = Point::ZERO;
-    let storages: Vec<String> = cf
-        .root_storages()
-        .into_iter()
-        .filter(|n| !matches!(n.as_str(), "Library" | "FileVersionInfo"))
-        .collect();
-    for name in storages {
+    for name in cf.root_storages() {
+        // Compound directory names are case insensitive, including the
+        // reserved metadata storages. Neither is a footprint.
+        if name.eq_ignore_ascii_case("Library") || name.eq_ignore_ascii_case("FileVersionInfo") {
+            continue;
+        }
         let Some(data) = cf.stream(&format!("/{name}/Data")) else {
             continue;
         };
@@ -240,20 +242,19 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         );
         // Lend the shared model table to this footprint's reader; bytes are inflated once.
         r.models = std::mem::take(&mut models);
-        let pattern = params
-            .get("PATTERN")
-            .map_or_else(|| name.clone(), str::to_owned);
+        let pattern = unicode_value(&params, "PATTERN")
+            .filter(|value| !value.is_empty())
+            .unwrap_or(name);
         r.board.components.push(Component {
             footprint: pattern,
             height: params.length("HEIGHT"),
-            properties: params
-                .get("DESCRIPTION")
+            properties: unicode_value(&params, "DESCRIPTION")
                 .filter(|d| !d.is_empty())
                 .into_iter()
                 .flat_map(|d| {
                     [
-                        ("Description".to_owned(), d.to_owned()),
-                        ("description".to_owned(), d.to_owned()),
+                        ("Description".to_owned(), d.clone()),
+                        ("description".to_owned(), d),
                     ]
                 })
                 .collect(),
@@ -319,8 +320,9 @@ fn wide_strings(data: &[u8]) -> HashMap<u32, String> {
             else {
                 continue;
             };
-            let units: Vec<u16> = v.split(',').filter_map(|c| c.trim().parse().ok()).collect();
-            out.insert(idx, String::from_utf16_lossy(&units));
+            if let Some(text) = unicode_codes(v) {
+                out.insert(idx, text);
+            }
         }
     }
     out
@@ -397,11 +399,16 @@ fn expansions(data: &[u8]) -> HashMap<(u8, usize), Expansion> {
         if !p.str("TYPE").trim().eq_ignore_ascii_case("Mask") {
             continue;
         }
-        let record = match p.str("PRIMITIVEOBJECTID").trim() {
-            "Arc" => kind::ARC,
-            "Track" => kind::TRACK,
-            "Fill" => kind::FILL,
-            "Region" => kind::REGION,
+        let record = match p
+            .str("PRIMITIVEOBJECTID")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "arc" => kind::ARC,
+            "track" => kind::TRACK,
+            "fill" => kind::FILL,
+            "region" => kind::REGION,
             _ => continue,
         };
         let Some(index) = p
@@ -411,7 +418,9 @@ fn expansions(data: &[u8]) -> HashMap<(u8, usize), Expansion> {
             continue;
         };
         let value = |mode: &str, manual: &str| {
-            matches!(p.str(mode).trim(), "Manual" | "Rule").then(|| p.length(manual).unwrap_or(0))
+            let mode = p.str(mode).trim();
+            (mode.eq_ignore_ascii_case("Manual") || mode.eq_ignore_ascii_case("Rule"))
+                .then(|| p.length(manual).unwrap_or(0))
         };
         let e = out.entry((record, index)).or_default();
         if let Some(m) = value("SOLDERMASKEXPANSIONMODE", "SOLDERMASKEXPANSION_MANUAL") {
@@ -468,28 +477,36 @@ fn component_uid(p: &Props) -> Option<String> {
 /// Windows-1252 copy.
 fn unicode_value(p: &Props, key: &str) -> Option<String> {
     p.get(&format!("UNICODE__{key}"))
-        .and_then(|v| {
-            // Windows writers can emit a supplementary character as two
-            // UTF-16 code units. Also accept a single Unicode scalar value.
-            let mut values = v.split(',').map(|c| c.trim().parse::<u32>().ok());
-            let mut text = String::new();
-            while let Some(value) = values.next() {
-                let value = value?;
-                if (0xD800..=0xDBFF).contains(&value) {
-                    let low = values.next()??;
-                    if !(0xDC00..=0xDFFF).contains(&low) {
-                        return None;
-                    }
-                    text.push(char::from_u32(
-                        0x1_0000 + ((value - 0xD800) << 10) + low - 0xDC00,
-                    )?);
-                } else {
-                    text.push(char::from_u32(value)?);
-                }
-            }
-            Some(text)
-        })
+        .and_then(unicode_codes)
         .or_else(|| p.get(key).map(str::to_owned))
+}
+
+fn unicode_codes(v: &str) -> Option<String> {
+    // Windows writers can emit a supplementary character as two
+    // UTF-16 code units. Also accept a single Unicode scalar value.
+    let mut values = v
+        .trim_end_matches(',')
+        .split(',')
+        .map(|c| c.trim().parse::<u32>().ok());
+    let mut text = String::new();
+    while let Some(value) = values.next() {
+        let value = value?;
+        if value == 0 {
+            break;
+        }
+        if (0xD800..=0xDBFF).contains(&value) {
+            let low = values.next()??;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return None;
+            }
+            text.push(char::from_u32(
+                0x1_0000 + ((value - 0xD800) << 10) + low - 0xDC00,
+            )?);
+        } else {
+            text.push(char::from_u32(value)?);
+        }
+    }
+    Some(text)
 }
 
 /// The pin package (pad-to-die) length and delay of a pad: Altium 20+ pad records of 202 bytes
@@ -1016,7 +1033,7 @@ impl<'d> PcbReader<'d> {
     /// Gives each plane that no split-plane polygon describes the net `Board6` assigns it
     /// (`PLANE<n>NETNAME`): an outline-only zone over each board outline (CONTRACT D6), so
     /// pads and vias on that net connect to the plane (A4-5). `(No Net)` names no net.
-    fn plane_nets(&mut self, p: &Props) {
+    fn plane_nets(&mut self, p: &Props, nets: &NetInterner) {
         for n in 1..=16u8 {
             let Some(layer) = self.layer(legacy::PLANE1 + n - 1) else {
                 continue;
@@ -1028,19 +1045,20 @@ impl<'d> PcbReader<'d> {
                     .any(|z| z.layer == layer && z.keepout.is_none())
             };
             if name.is_empty()
+                || name.eq_ignore_ascii_case("(No Net)")
                 || !self.board.negative_planes.contains(&layer)
                 || has_zone(&self.board)
             {
                 continue;
             }
-            let Some(net) = self.board.nets.iter().position(|net| net.name == name) else {
+            let Some(net) = nets.get(name) else {
                 continue;
             };
-            for outline in self.board.outlines.clone() {
+            for outline in &self.board.outlines {
                 self.board.zones.push(Zone {
                     layer,
                     net: Some(net),
-                    outline,
+                    outline: outline.clone(),
                     holes: Vec::new(),
                     fill: Vec::new(),
                     priority: 0,
@@ -1106,11 +1124,7 @@ impl<'d> PcbReader<'d> {
             .and_then(|n| u16::try_from(n).ok())
             .and_then(|n| self.net(n));
         let outline = vertex_contour(p, &|p, x, y| self.mil_pt(p, x, y));
-        let name: String = p
-            .str("NAME")
-            .split(',')
-            .filter_map(|c| c.trim().parse::<u32>().ok().and_then(char::from_u32))
-            .collect();
+        let name = unicode_codes(p.str("NAME")).filter(|s| !s.is_empty());
         let zone = self.board.zones.len();
         let priority = p
             .int("POURINDEX")
@@ -1125,7 +1139,7 @@ impl<'d> PcbReader<'d> {
                 priority,
                 keepout: None,
                 component: None,
-                name: (!name.is_empty()).then_some(name),
+                name,
                 holes: Vec::new(),
             });
         }
@@ -1333,59 +1347,44 @@ impl<'d> PcbReader<'d> {
             let t = c.u8();
             self.primitive_index = seen[usize::from(t)];
             seen[usize::from(t)] += 1;
-            let result = match t {
-                kind::ARC => {
-                    let b = c.block();
-                    self.arc(b, fixed_component);
-                    true
+            // A shorter, complete record from an older writer may omit
+            // optional fields. A block that overruns its stream is damaged:
+            // zero-padding it could invent a via or a track to the origin.
+            let at = c.pos() - 1;
+            let count = match t {
+                kind::PAD => 6,
+                kind::TEXT => 2,
+                kind::ARC | kind::TRACK | kind::VIA | kind::FILL | kind::REGION | kind::BODY => 1,
+                _ => {
+                    self.diagnostics.push(Diagnostic::warning(
+                        "altium.pcb.unknown-record",
+                        format!("stopped at unknown primitive type {t} at byte {at}"),
+                    ));
+                    break;
                 }
-                kind::TRACK => {
-                    let b = c.block();
-                    self.track(b, fixed_component);
-                    true
-                }
-                kind::VIA => {
-                    let b = c.block();
-                    self.via(b);
-                    true
-                }
-                kind::PAD => {
-                    let blocks: [&[u8]; 6] = std::array::from_fn(|_| c.block());
-                    self.pad(&blocks, fixed_component);
-                    true
-                }
-                kind::TEXT => {
-                    let b = c.block();
-                    let s = c.block();
-                    self.text(b, s, fixed_component);
-                    true
-                }
-                kind::FILL => {
-                    let b = c.block();
-                    self.fill(b, fixed_component);
-                    true
-                }
-                kind::REGION => {
-                    let b = c.block();
-                    self.region(b, fixed_component, shape_based);
-                    true
-                }
-                kind::BODY => {
-                    let b = c.block();
-                    self.body(b, fixed_component, shape_based);
-                    true
-                }
-                _ => false,
             };
-            if !result {
+            let mut blocks: [&[u8]; 6] = [&[]; 6];
+            for block in &mut blocks[..count] {
+                *block = c.block();
+            }
+            if c.pos() > data.len() {
                 self.diagnostics.push(Diagnostic::warning(
-                    "altium.pcb.unknown-record",
-                    format!(
-                        "stopped at unknown primitive type {t} at byte {}",
-                        c.pos() - 1
-                    ),
+                    "altium.pcb.truncated-record",
+                    format!("stopped at truncated primitive type {t} at byte {at}"),
                 ));
                 break;
+            }
+            let b = blocks[0];
+            match t {
+                kind::ARC => self.arc(b, fixed_component),
+                kind::TRACK => self.track(b, fixed_component),
+                kind::VIA => self.via(b),
+                kind::PAD => self.pad(&blocks, fixed_component),
+                kind::TEXT => self.text(b, blocks[1], fixed_component),
+                kind::FILL => self.fill(b, fixed_component),
+                kind::REGION => self.region(b, fixed_component, shape_based),
+                kind::BODY => self.body(b, fixed_component, shape_based),
+                _ => unreachable!(),
             }
         }
     }
@@ -1510,6 +1509,10 @@ impl<'d> PcbReader<'d> {
     }
 
     fn via(&mut self, b: &[u8]) {
+        if b.len() < 29 {
+            self.skip_unsupported("via(s) without complete geometry", 1);
+            return;
+        }
         let mut c = Cursor::new(b);
         let Head { flags1, net, .. } = self.head(&mut c, None);
         c.skip(4);
@@ -1518,8 +1521,16 @@ impl<'d> PcbReader<'d> {
         let drill = units(i64::from(c.i32()));
         let (from_b, to_b) = (c.u8(), c.u8());
         let span = match (self.layer(from_b), self.layer(to_b)) {
-            (Some(from), Some(to)) => LayerSpan { from, to },
-            _ => LayerSpan::THROUGH,
+            (Some(from), Some(to)) if from.is_copper() && to.is_copper() && from != to => {
+                LayerSpan { from, to }
+            }
+            // Retain the through default for records without any layer
+            // information, never for an explicit, unresolvable blind span.
+            _ if (from_b, to_b) == (0, 0) => LayerSpan::THROUGH,
+            _ => {
+                self.skip_unsupported("via(s) with an invalid copper span", 1);
+                return;
+            }
         };
         let mut via = Via {
             position,
@@ -2766,6 +2777,15 @@ pub type VertexArc = (Point, Coord, f64, f64);
 /// arc whose ends are within 1 µm or whose sweep is under 0.2° is a degenerate round vertex,
 /// joined by straight lines as KiCad does (AP5-4); a lone round vertex is a whole circle.
 pub fn build_contour(verts: &[(Point, Option<VertexArc>)]) -> Contour {
+    // Shape-based regions store the closing vertex explicitly. It is not
+    // a second corner of a one-arc circle, nor should an initial fillet be
+    // traced again when its round-vertex record is repeated at the end.
+    let verts = match verts {
+        [first, .., last] if first == last || (first.0 == last.0 && last.1.is_none()) => {
+            &verts[..verts.len() - 1]
+        }
+        _ => verts,
+    };
     let mut points: Vec<PathSegment> = Vec::new();
     let mut start: Option<Point> = None;
     let mut cursor = Point::ZERO;

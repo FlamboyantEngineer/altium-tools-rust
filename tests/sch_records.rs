@@ -1300,6 +1300,70 @@ fn a_port_wired_at_both_ends_connects_both() {
 }
 
 #[test]
+fn a_missing_manifest_sheet_cannot_place_a_different_sheet_with_the_same_name() {
+    // The loaded child would appear unique if resolution ran a second time
+    // after A/Child.SchDoc failed to load. It must stay an independent root.
+    for reference in ["A/Child.SchDoc", "Child.SchDoc", r"X\Child.SchDoc"] {
+        let top = schdoc(
+            &[
+                PAPER,
+                &format!("|RECORD=15|UNIQUEID=U|NAME=Unit|FILENAME={reference}"),
+            ],
+            &[],
+        );
+        let design = project(
+            &manifest("", &["B/Child.SchDoc", r"A\Child.SchDoc", "Top.SchDoc"]),
+            &[
+                ("B/Child.SchDoc", schdoc(&[PAPER], &[])),
+                ("Top.SchDoc", top),
+            ],
+        );
+        assert!(
+            design
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "altium.project.missing-document")
+        );
+        let sch = design.schematic.unwrap();
+        assert_eq!(sch.sheets[0].file_name, "B/Child.SchDoc", "{reference}");
+        assert_eq!(sch.instances.len(), 2);
+        assert!(
+            sch.instances
+                .iter()
+                .all(|i| i.parent.is_none() && i.symbol.is_none()),
+            "{reference}"
+        );
+    }
+}
+
+#[test]
+fn a_unique_manifest_basename_can_place_a_sheet_in_a_subdirectory() {
+    let top = schdoc(
+        &[
+            PAPER,
+            "|RECORD=15|UNIQUEID=U|NAME=Unit|FILENAME=Child.SchDoc",
+        ],
+        &[],
+    );
+    let design = project(
+        &manifest("", &[r"Lib\Child.SchDoc", "Top.SchDoc"]),
+        &[
+            ("Lib/Child.SchDoc", schdoc(&[PAPER], &[])),
+            ("Top.SchDoc", top),
+        ],
+    );
+    let sch = design.schematic.unwrap();
+    assert_eq!(sch.sheets[0].file_name, "Top.SchDoc");
+    let symbol = &sch.sheets[0].sheet_symbols[0];
+    assert_eq!(symbol.file_name, r"Lib\Child.SchDoc");
+    assert_eq!(symbol.file_text.as_ref().unwrap().text, "Child.SchDoc");
+    assert_eq!(sch.instances.len(), 2);
+    assert_eq!(sch.instances[1].parent, Some(0));
+    assert_eq!(sch.instances[1].sheet, 1);
+    assert_eq!(sch.instances[1].path, "/U");
+}
+
+#[test]
 fn a_sheet_symbol_naming_a_foreign_folder_still_finds_its_child() {
     // AL3: the child is listed first and its sheet symbol names `Lib\Child.SchDoc`, a folder
     // the project does not have. The unique base name still finds it, so the top sheet is the

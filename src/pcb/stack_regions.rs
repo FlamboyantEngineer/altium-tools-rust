@@ -57,13 +57,14 @@ fn profiles(props: &Props, rows: &[Row]) -> Vec<Profile> {
             .map(|row| props.get(&format!("{}{id}CONTEXT", row.context)))
             .collect();
         let has_context = contexts.iter().any(Option::is_some);
-        let members: Vec<_> = ["LAYERS", "LAYERIDS", "LAYER_IDS", "STACKLAYERS"]
-            .iter()
-            .find_map(|suffix| props.get(&format!("{prefix}{suffix}")))
-            .unwrap_or_default()
-            .split([',', ';'])
-            .filter_map(|value| value.trim().parse::<i64>().ok())
-            .collect();
+        let members: std::collections::HashSet<_> =
+            ["LAYERS", "LAYERIDS", "LAYER_IDS", "STACKLAYERS"]
+                .iter()
+                .find_map(|suffix| props.get(&format!("{prefix}{suffix}")))
+                .unwrap_or_default()
+                .split([',', ';'])
+                .filter_map(|value| value.trim().parse::<i64>().ok())
+                .collect();
         // Context flags are authoritative. Some documents instead enumerate
         // the physical layer IDs directly on the substack.
         if !has_context && members.is_empty() && ids.len() > 1 {
@@ -152,6 +153,14 @@ impl PcbReader<'_> {
         };
         self.board.thickness = primary.finished;
         if stacks.len() == 1 && !primary.flex {
+            // Even an unpartitioned board can omit stock laminates from
+            // its selected profile. Use the same rows for the renderer's
+            // foil depths and the thickness we just reported. The display
+            // configuration can supply colours for absent coating rows.
+            if primary.layers.len() != self.source_stack.len() {
+                self.board.stackup.clone_from(&primary.layers);
+                super::appearance::apply(&mut self.board, props);
+            }
             return;
         }
         self.board.stackup = primary.layers.clone();
@@ -183,7 +192,7 @@ impl PcbReader<'_> {
             if outline.segments.len() < 3 || outline.signed_area().abs() < 1.0 {
                 continue;
             }
-            let holes = (0..holes)
+            let holes = (0..usize::from(holes).min(c.remaining() / 4))
                 .map(|_| float_vertices(&mut c, &point))
                 .filter(|h| h.segments.len() >= 3)
                 .collect();

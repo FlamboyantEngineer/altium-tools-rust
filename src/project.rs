@@ -111,8 +111,8 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                 .get("DOCUMENTPATH")
                 .map(|s| s.trim())
                 .filter(|p| !p.is_empty())
-                // Match the path identity used by the loader and Schematic::build_instances.
-                && documents.insert(normal_path(path))
+                // Match the path identity used by the loader and SheetTargets.
+                && documents.insert(document_path(path).to_ascii_lowercase())
             {
                 out.documents.push(path.to_owned());
             }
@@ -150,7 +150,9 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                     }
                 } else if let Some(n) = numbered(k, "PARAMVARIATION") {
                     params.entry(n).or_default().0 = pipe_fields(val);
-                } else if let Some(n) = numbered(k, "PARAMDESIGNATOR") {
+                } else if let Some(n) = numbered(k, "PARAMDESIGNATOR")
+                    && !val.trim().is_empty()
+                {
                     params.entry(n).or_default().1 = Some(val.trim().to_owned());
                 }
             }
@@ -177,6 +179,27 @@ fn normal_path(path: &str) -> String {
     let mut name = path.replace('\\', "/");
     name.make_ascii_lowercase();
     name
+}
+
+/// Resolve relative document paths lexically, including for in-memory
+/// projects. A project may refer to a shared sheet in a sibling directory.
+/// Leave absolute Windows paths (including UNC shares) intact.
+fn document_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+        return path;
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|&p| p != "..") => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 /// Reads a project manifest in UTF-16 (with byte order mark), UTF-8 or Windows-1252.
@@ -307,88 +330,83 @@ fn apply_annotations(schematic: &mut Schematic, rows: &[Annotation]) {
     }
 }
 
-/// Resolve a sheet reference only against the project's declared documents. The
-/// revision folder disambiguates different managed copies sharing the same name.
-pub(super) fn sheet_target<'a>(
-    files: &'a [String],
-    parent: &str,
-    target: &str,
-    revision: &str,
-) -> Option<&'a str> {
-    let find = |name: &str| {
-        files
-            .iter()
-            .find(|d| d.replace('\\', "/").eq_ignore_ascii_case(name))
-            .map(String::as_str)
-    };
-    let path = target.trim().replace('\\', "/");
-    let base = path.rsplit('/').next()?;
-    if base.is_empty() {
-        return None;
-    }
-    let rev = revision.trim().trim_matches(['{', '}']);
-    if rev.len() == 36
-        && rev.bytes().enumerate().all(|(i, c)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                c == b'-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        })
-        && let Some(found) = find(&format!("Managed/Sheets/{rev}/{base}"))
-    {
-        return Some(found);
-    }
-    let parent = parent.replace('\\', "/");
-    if let Some((dir, _)) = parent.rsplit_once('/') {
-        let relative = format!("{dir}/{path}");
-        let mut parts = Vec::new();
-        for part in relative.split('/') {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    parts.pop()?;
-                }
-                _ => parts.push(part),
-            }
-        }
-        if let Some(found) = find(&parts.join("/")) {
-            return Some(found);
-        }
-    }
-    if let Some(root) = find(&path) {
-        return Some(root);
-    }
-    // A folder that matches nothing (`Lib\Child.SchDoc`, an absolute path from another
-    // machine) falls back to a base name that is unique in the project, as
-    // `Schematic::build_instances` does.
-    let mut options = files
-        .iter()
-        .filter(|d| file_part(d).eq_ignore_ascii_case(base));
-    let only = options.next()?;
-    options.next().is_none().then_some(only.as_str())
+/// Index document identities once. Ambiguous file names require a matching path.
+#[derive(Default)]
+pub(super) struct SheetTargets<'a> {
+    paths: HashMap<String, &'a str>,
+    names: HashMap<String, Option<&'a str>>,
 }
 
-/// Which sheets a sheet symbol of any sheet places. File names match as in
-/// `Schematic::build_instances`: `\` as `/`, without ASCII case, then by a base name that is
-/// unique among the sheets.
+impl<'a> SheetTargets<'a> {
+    fn new(files: &'a [String]) -> Self {
+        let mut targets = Self::default();
+        for file in files {
+            let path = document_path(file).to_ascii_lowercase();
+            targets
+                .names
+                .entry(file_part(&path).to_owned())
+                .and_modify(|value| *value = None)
+                .or_insert(Some(file));
+            targets.paths.insert(path, file);
+        }
+        targets
+    }
+
+    /// Resolve only declared documents. The revision folder disambiguates
+    /// different managed copies sharing the same name.
+    pub(super) fn resolve(&self, parent: &str, target: &str, revision: &str) -> Option<&'a str> {
+        let find = |name: &str| self.paths.get(name).copied();
+        let path = normal_path(target.trim());
+        let base = path.rsplit('/').next()?;
+        if base.is_empty() {
+            return None;
+        }
+        let rev = revision.trim().trim_matches(['{', '}']);
+        if rev.len() == 36
+            && rev.bytes().enumerate().all(|(i, c)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    c == b'-'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
+            })
+            && let Some(found) = find(&format!(
+                "managed/sheets/{}/{base}",
+                rev.to_ascii_lowercase()
+            ))
+        {
+            return Some(found);
+        }
+        if !path.starts_with('/')
+            && path.as_bytes().get(1) != Some(&b':')
+            && let Some((dir, _)) = normal_path(parent).rsplit_once('/')
+            && let Some(found) = find(&document_path(&format!("{dir}/{path}")))
+        {
+            return Some(found);
+        }
+        if let Some(root) = find(&document_path(&path)) {
+            return Some(root);
+        }
+        // A folder that matches nothing (`Lib\Child.SchDoc`, an absolute path from another
+        // machine) falls back to a base name that is unique in the manifest.
+        // A file which fails to load still participates in this decision.
+        self.names.get(base).copied().flatten()
+    }
+}
+
+/// `SheetTargets` has already resolved basename references against the full
+/// manifest. Only exact paths can now establish parentage among loaded sheets.
 fn placed_sheets(sheets: &[Sheet]) -> Vec<bool> {
-    let files: Vec<String> = sheets.iter().map(|s| normal_path(&s.file_name)).collect();
-    let find = |file: &str| {
-        let f = normal_path(file);
-        files.iter().position(|k| *k == f).or_else(|| {
-            let b = file_part(&f);
-            let mut hits = files.iter().enumerate().filter(|(_, k)| file_part(k) == b);
-            match (hits.next(), hits.next()) {
-                (Some((i, _)), None) => Some(i),
-                _ => None,
-            }
-        })
-    };
+    let paths: HashMap<_, _> = sheets
+        .iter()
+        .enumerate()
+        .filter(|(_, sheet)| !sheet.file_name.is_empty())
+        .map(|(index, sheet)| (normal_path(&sheet.file_name), index))
+        .collect();
     let mut placed = vec![false; sheets.len()];
     for sheet in sheets {
         for sym in &sheet.sheet_symbols {
-            if let Some(child) = find(&sym.file_name) {
+            if let Some(&child) = paths.get(&normal_path(&sym.file_name)) {
                 placed[child] = true;
             }
         }
@@ -486,7 +504,10 @@ fn pipe_fields(v: &str) -> BTreeMap<String, String> {
 /// diagnostics.
 pub fn read_project(path: &Path) -> Result<Design, Error> {
     let bytes = std::fs::read(path).map_err(Error::Io)?;
-    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -495,7 +516,7 @@ pub fn read_project(path: &Path) -> Result<Design, Error> {
         let exact: PathBuf = rel.split('/').collect();
         std::fs::read(dir.join(exact)).or_else(|e| {
             // Projects come from Windows, where names differ from the files in case only.
-            find_ignoring_case(&dir, rel)
+            find_ignoring_case(dir, rel)
                 .ok_or(e)
                 .and_then(std::fs::read)
                 .map_err(|e| e.to_string())
@@ -554,7 +575,8 @@ pub fn read_project_with_time(
     let indexed = format.eq_ignore_ascii_case("$Component_$ChannelIndex");
     let mut source_paths = Vec::new();
     let mut design = Design::new(SourceFormat::Altium, name);
-    design.variants = project.variants.clone();
+    design.variants = project.variants;
+    let targets = SheetTargets::new(&project.documents);
     let mut sheets = Vec::new();
     let mut ports: Vec<Vec<usize>> = Vec::new();
     let mut physical_names = Vec::new();
@@ -570,7 +592,7 @@ pub fn read_project_with_time(
         if !is_sch && !is_pcb && !is_annotation && !is_harness {
             continue;
         }
-        let rel = doc.replace('\\', "/");
+        let rel = document_path(doc);
         let data = match load(&rel) {
             Ok(d) => d,
             Err(e) => {
@@ -591,10 +613,17 @@ pub fn read_project_with_time(
             continue;
         }
         let result = if is_sch {
-            crate::sch::read_project_schdoc(doc, &data, &project.documents)
-                .map(|(d, facts)| (d, Some(facts)))
+            crate::sch::read_project_schdoc(doc, &data, &targets).map(|(d, facts)| (d, Some(facts)))
+        } else if design.board.is_some() {
+            // Keep missing-document diagnostics above, but never parse and
+            // inflate the models of a board that will be discarded.
+            design.diagnostics.push(Diagnostic::info(
+                "altium.project.extra-board",
+                format!("{doc} is a second PCB document; only the first is read"),
+            ));
+            continue;
         } else {
-            let paths = (indexed && design.board.is_none()).then_some(&mut source_paths);
+            let paths = indexed.then_some(&mut source_paths);
             crate::pcb::read_document(doc, &data, &params, paths).map(|d| (d, None))
         };
         match result {
@@ -605,15 +634,8 @@ pub fn read_project_with_time(
                         sheets.push(sheet);
                         ports.push(facts.as_ref().map(|f| f.ports.clone()).unwrap_or_default());
                     }
-                } else if let Some(b) = d.board {
-                    if design.board.is_none() {
-                        design.board = Some(b);
-                    } else {
-                        design.diagnostics.push(Diagnostic::info(
-                            "altium.project.extra-board",
-                            format!("{doc} is a second PCB document; only the first is read"),
-                        ));
-                    }
+                } else {
+                    design.board = d.board;
                 }
             }
             Err(e) => design.diagnostics.push(Diagnostic::error(
@@ -623,8 +645,7 @@ pub fn read_project_with_time(
         }
     }
     if !sheets.is_empty() {
-        // The top sheet is one that no sheet symbol places, matched the way
-        // `Schematic::build_instances` matches, so the two agree on the root.
+        // Select the top sheet using the same path match as the hierarchy.
         let placed = placed_sheets(&sheets);
         if let Some(top) = placed.iter().position(|&p| !p) {
             let t = sheets.remove(top);
@@ -653,7 +674,7 @@ pub fn read_project_with_time(
             labels_name_nets_before_power: !project.power_port_names_take_priority,
             ..Schematic::default()
         };
-        if let Err(message) = schematic.try_build_instances() {
+        if let Err(message) = schematic.try_build_instances_by_path() {
             design
                 .diagnostics
                 .push(Diagnostic::error("altium.sch.instance-limit", message));
@@ -1098,6 +1119,7 @@ mod tests {
         let project = parse_prjpcb(
             "[Document1]\nDocumentPath=Lib\\Child.SchDoc\n\
              [DeviceSheet1]\nDocumentPath=LIB/child.schdoc\n\
+             [Document3]\nDocumentPath=./Lib/old/../Child.SchDoc\n\
              [Document2]\nDocumentPath=Other/Child.SchDoc\n",
         );
         assert_eq!(
@@ -1107,9 +1129,43 @@ mod tests {
     }
 
     #[test]
-    fn placed_sheets_match_like_build_instances() {
-        // AL3: folders that differ, `\\` separators and case still find a unique base name;
-        // an ambiguous base name places nothing.
+    fn sheet_paths_resolve_against_the_parent_then_the_project() {
+        let files = [
+            r"..\Shared\Child.SchDoc".to_owned(),
+            "Sub/Child.SchDoc".to_owned(),
+            r"Managed\Sheets\abcdef00-0000-0000-0000-000000000000\Child.SchDoc".to_owned(),
+        ];
+        let targets = SheetTargets::new(&files);
+        let resolve = |target: &str| targets.resolve("Sub/Top.SchDoc", target, "");
+        assert_eq!(resolve("./child.schdoc"), Some(files[1].as_str()));
+        assert_eq!(
+            resolve("../../shared/child.schdoc"),
+            Some(files[0].as_str())
+        );
+        assert_eq!(resolve(r"..\Shared\child.schdoc"), Some(files[0].as_str()));
+        assert_eq!(resolve(r"C:\Old\Child.SchDoc"), None);
+        assert_eq!(
+            targets.resolve(
+                "Sub/Top.SchDoc",
+                "Child.SchDoc",
+                "{ABCDEF00-0000-0000-0000-000000000000}"
+            ),
+            Some(files[2].as_str())
+        );
+        assert_eq!(document_path(r"..\..\a\.\b\..\file"), "../../a/file");
+        assert_eq!(document_path(r"\\server\share\file"), "//server/share/file");
+    }
+
+    #[test]
+    fn an_empty_param_designator_keeps_the_inline_part() {
+        let project = parse_prjpcb(
+            "[ProjectVariant1]\nParamVariation1=Designator=U1|ParameterName=Value|VariantValue=XYZ\nParamDesignator1=\n",
+        );
+        assert_eq!(project.variants[0].parts["U1"].fields["Value"], "XYZ");
+    }
+
+    #[test]
+    fn placed_sheets_require_the_resolved_path() {
         let sheet = |file: &str, places: &[&str]| Sheet {
             file_name: file.to_owned(),
             sheet_symbols: places
@@ -1122,12 +1178,16 @@ mod tests {
             ..Default::default()
         };
         let sheets = [
-            sheet("Child.SchDoc", &[]),
-            sheet("Top.SchDoc", &["C:\\Old\\CHILD.schdoc", "x/Dup.SchDoc"]),
+            sheet("Lib/Child.SchDoc", &[]),
+            sheet(
+                "Top.SchDoc",
+                &["LIB\\CHILD.schdoc", "x/Dup.SchDoc", "missing/Other.SchDoc"],
+            ),
             sheet("a/Dup.SchDoc", &[]),
             sheet("b/Dup.SchDoc", &[]),
+            sheet("Other.SchDoc", &[]),
         ];
-        assert_eq!(placed_sheets(&sheets), [true, false, false, false]);
+        assert_eq!(placed_sheets(&sheets), [true, false, false, false, false]);
     }
 
     #[test]

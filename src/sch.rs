@@ -138,7 +138,8 @@ pub(crate) fn read_document(
     bytes: &[u8],
     at: &crate::DocumentTime,
 ) -> Result<Design, Error> {
-    let (mut design, _) = read_project_schdoc(file_name, bytes, &[])?;
+    let (mut design, _) =
+        read_project_schdoc(file_name, bytes, &crate::project::SheetTargets::default())?;
     if let Some(schematic) = &mut design.schematic {
         let params = crate::parameters::Parameters::new(&BTreeMap::new(), at);
         for sheet in &mut schematic.sheets {
@@ -159,7 +160,7 @@ pub(super) struct SheetFacts {
 pub(super) fn read_project_schdoc(
     file_name: &str,
     bytes: &[u8],
-    documents: &[String],
+    documents: &crate::project::SheetTargets<'_>,
 ) -> Result<(Design, SheetFacts), Error> {
     let utf8 = bytes.strip_prefix(b"\xef\xbb\xbf");
     let data = utf8.unwrap_or(bytes);
@@ -261,12 +262,9 @@ pub(super) fn read_project_schdoc(
             .iter()
             .filter(|p| p.int("RECORD") == Some(rec::SHEET_SYMBOL)),
     ) {
-        if let Some(resolved) = crate::project::sheet_target(
-            documents,
-            file_name,
-            &symbol.file_name,
-            record.str("REVISIONGUID"),
-        ) && resolved != symbol.file_name
+        if let Some(resolved) =
+            documents.resolve(file_name, &symbol.file_name, record.str("REVISIONGUID"))
+            && resolved != symbol.file_name
         {
             if symbol.file_text.is_none() {
                 let mut label = reader.text(record, symbol.file_name.clone(), symbol.position);
