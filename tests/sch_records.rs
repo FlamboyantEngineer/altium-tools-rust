@@ -1764,6 +1764,43 @@ fn net_labels_name_nets_ahead_of_power_ports_unless_the_project_says_otherwise()
 }
 
 #[test]
+fn ports_do_not_name_nets_unless_the_project_allows_it() {
+    // AS6-1: `AllowPortNetNames` and `NameNetsHierarchically` are off by default: a lone sheet
+    // and a project without the keys carry Altium's defaults, the keys switch them on.
+    let flags = |d: ecad_model::Design| {
+        let s = d.schematic.unwrap();
+        (s.ports_name_nets, s.higher_level_names_win)
+    };
+    assert_eq!(flags(design(&[PAPER])), (Some(false), Some(false)));
+    let doc = || schdoc(&[PAPER], &[]);
+    for (option, expected) in [
+        ("HierarchyMode=1", (Some(false), Some(false))),
+        (
+            "AllowPortNetNames=0\nNameNetsHierarchically=0",
+            (Some(false), Some(false)),
+        ),
+        ("AllowPortNetNames=1", (Some(true), Some(false))),
+        (
+            "AllowPortNetNames=T\nNameNetsHierarchically=0",
+            (Some(true), Some(false)),
+        ),
+        ("NameNetsHierarchically=1", (Some(false), Some(true))),
+        (
+            "AllowPortNetNames=1\nNameNetsHierarchically=1",
+            (Some(true), Some(true)),
+        ),
+    ] {
+        let d = project(&manifest(option, &["A.SchDoc"]), &[("A.SchDoc", doc())]);
+        assert_eq!(flags(d), expected, "{option}");
+    }
+    let prj =
+        altium_tools::parse_prjpcb("[Design]\nAllowPortNetNames=1\nNameNetsHierarchically=1\n");
+    assert!(prj.allow_port_net_names && prj.name_nets_hierarchically);
+    let prj = altium_tools::parse_prjpcb("[Design]\nAllowPortNetNames=0\n");
+    assert!(!prj.allow_port_net_names && !prj.name_nets_hierarchically);
+}
+
+#[test]
 fn pin_inside_and_outside_symbols_and_low_input_clocks() {
     use ecad_model::geometry::Shape;
     use ecad_model::schematic::PinDecoration;
@@ -1812,4 +1849,199 @@ fn transparent_solid_fills_are_half_opaque() {
     ]);
     assert_eq!(s.graphics[0].fill, Fill::Color(Color::rgba(255, 0, 0, 128)));
     assert_eq!(s.graphics[1].fill, Fill::Color(Color::rgb(255, 0, 0)));
+}
+
+#[test]
+fn bus_entries_get_no_junction_dot() {
+    // AS6-2: a bus entry ends inside its bus; Altium draws no dot there (KiCad's
+    // `AllowsExplicitJunction` refuses one too). A bus ending on the middle of another bus is a
+    // real fork and keeps its dot.
+    let line = |record: u8, a: (i32, i32), b: (i32, i32)| {
+        format!(
+            "|RECORD={record}|LOCATIONCOUNT=2|X1={}|Y1={}|X2={}|Y2={}",
+            a.0, a.1, b.0, b.1
+        )
+    };
+    let entry = |a: (i32, i32), b: (i32, i32)| {
+        format!(
+            "|RECORD=37|LOCATION.X={}|LOCATION.Y={}|CORNER.X={}|CORNER.Y={}",
+            a.0, a.1, b.0, b.1
+        )
+    };
+    let records = [
+        PAPER.to_owned(),
+        line(26, (470, 400), (470, 300)),
+        entry((470, 370), (480, 380)),
+        entry((470, 350), (480, 360)),
+        line(27, (480, 380), (520, 380)),
+        line(27, (480, 360), (520, 360)),
+    ];
+    let s = sheet(&records.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(s.bus_entries.len(), 2);
+    assert!(s.junctions.is_empty(), "{:?}", s.junctions);
+    let mut fork = records.to_vec();
+    fork.push(line(26, (470, 330), (400, 330)));
+    let s = sheet(&fork.iter().map(String::as_str).collect::<Vec<_>>());
+    let dots: Vec<Point> = s.junctions.iter().map(|j| j.position).collect();
+    assert_eq!(dots, [at(470.0, 330.0)]);
+}
+
+#[test]
+fn pin_ends_meet_wires_on_fractional_grids() {
+    // AS6-5: a pin's connection end is its location plus its length, summed before rounding as
+    // the wire end Altium stores there. Rounding the two apart misses the wire by 1 nm.
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=U|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.X_FRAC=10|LOCATION.Y=100|PINLENGTH=20|PINLENGTH_FRAC=30|NAME=A|DESIGNATOR=1",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=90|LOCATION.Y_FRAC=10|PINLENGTH=20|PINLENGTH_FRAC=30|PINCONGLOMERATE=3|NAME=B|DESIGNATOR=2",
+        "|RECORD=27|LOCATIONCOUNT=2|X1=120|X1_FRAC=40|Y1=100|X2=150|Y2=100",
+        "|RECORD=27|LOCATIONCOUNT=2|X1=100|Y1=69|Y1_FRAC=99980|X2=100|Y2=50",
+        // A port whose far end lands on a fractional wire end.
+        "|RECORD=18|NAME=P|LOCATION.X=200|LOCATION.X_FRAC=10|LOCATION.Y=200|WIDTH=20|WIDTH_FRAC=30|STYLE=3|IOTYPE=3",
+        "|RECORD=27|LOCATIONCOUNT=2|X1=220|X1_FRAC=40|Y1=200|X2=250|Y2=200",
+    ]);
+    let pins = &s.symbols[0].pins;
+    assert_eq!(pins[0].position, s.wires[0].points[0]);
+    assert_eq!(pins[1].position, s.wires[1].points[0]);
+    let port = s.labels.iter().find(|l| l.text.text == "P").unwrap();
+    assert_eq!(port.text.position, s.wires[2].points[0]);
+}
+
+#[test]
+fn a_pin_keeps_its_colour() {
+    // AS6-9: a pin's `COLOR` (BGR) reaches the model; absent is black like every Altium colour.
+    use ecad_model::geometry::Color;
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=U|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=100|PINLENGTH=10|NAME=A|DESIGNATOR=1|COLOR=16711680",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=110|PINLENGTH=10|NAME=B|DESIGNATOR=2",
+    ]);
+    let pins = &s.symbols[0].pins;
+    assert_eq!(pins[0].color, Some(Color::rgb(0, 0, 255)));
+    assert_eq!(pins[1].color, Some(Color::rgb(0, 0, 0)));
+}
+
+#[test]
+fn repeated_channels_are_bounded_per_sheet() {
+    // AS6-3: every `Repeat(X,0,1023)` symbol makes 1024 channels; their total per sheet is
+    // bounded, and the symbols past the budget stay single with one warning.
+    let mut rows = vec![PAPER.to_owned()];
+    for i in 0..10 {
+        let owner = rows.len();
+        rows.push(format!(
+            "|RECORD=15|LOCATION.X=600|LOCATION.Y=500|XSIZE=100|YSIZE=60|UNIQUEID=S{i}"
+        ));
+        rows.push(format!(
+            "|RECORD=32|OWNERINDEX={owner}|TEXT=Repeat(A{i},0,1023)"
+        ));
+        rows.push(format!("|RECORD=33|OWNERINDEX={owner}|TEXT=Child.SchDoc"));
+    }
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let d = project(
+        &manifest("", &["Top.SchDoc"]),
+        &[("Top.SchDoc", schdoc(&rows, &[]))],
+    );
+    let symbols = d.schematic.unwrap().sheets[0].sheet_symbols.len();
+    assert_eq!(symbols, 4 * 1024 + 6);
+    let limits = d
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "altium.sch.repeat-limit")
+        .count();
+    assert_eq!(limits, 1, "{:?}", d.diagnostics);
+}
+
+#[test]
+fn schlib_side_streams_ignore_entries_without_a_pin() {
+    // AS6-4: side stream entries for pin ordinals the symbol does not have are not inflated,
+    // and all side streams of a library share one inflate budget.
+    let wide_entry = |text: &str, size: usize| {
+        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut entry = u32::try_from(wide.len()).unwrap().to_le_bytes().to_vec();
+        entry.extend(&wide);
+        entry.resize(size.max(entry.len()), 0);
+        entry
+    };
+    let library = |side: &[u8]| {
+        let data = text_records(&[
+            "|RECORD=1|LIBREFERENCE=U",
+            "|RECORD=2|LOCATION.X=0|LOCATION.Y=0|PINLENGTH=10|NAME=cut|DESIGNATOR=1",
+        ]);
+        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        file.create_storage("/U").unwrap();
+        file.create_stream("/U/Data")
+            .unwrap()
+            .write_all(&data)
+            .unwrap();
+        file.create_stream("/U/PinWideText")
+            .unwrap()
+            .write_all(side)
+            .unwrap();
+        altium_tools::read_schlib("lib.SchLib", &file.into_inner().into_inner()).unwrap()
+    };
+    let limited = |d: &Design| {
+        d.diagnostics
+            .iter()
+            .any(|d| d.code == "altium.sch.pin-side-stream-limit")
+    };
+    // 100 MiB of entries for pins 1.. that do not exist: none is inflated, so none is charged.
+    let big = wide_entry("|NAME=ghost", 1_000_000);
+    let mut side = text_records(&["|HEADER=PinWideText|Weight=1"]);
+    let ghost = pin_side_record(1, &big);
+    for _ in 0..100 {
+        side.extend(&ghost);
+    }
+    side.extend(pin_side_record(0, &wide_entry("|NAME=Full", 0)));
+    let d = library(&side);
+    assert!(!limited(&d), "{:?}", d.diagnostics);
+    assert_eq!(d.symbols[0].pins[0].name, "Full");
+    // 100 MiB of entries for an existing pin run past the budget and are reported.
+    let mut side = text_records(&["|HEADER=PinWideText|Weight=1"]);
+    let real = pin_side_record(0, &big);
+    for _ in 0..100 {
+        side.extend(&real);
+    }
+    let d = library(&side);
+    assert!(limited(&d), "{:?}", d.diagnostics);
+}
+
+#[test]
+fn port_placement_does_not_scan_every_wire_per_port() {
+    // AS6-10: each port end is looked up in a per-sheet index, not checked against every wire,
+    // pin and label. 16 000 wires and ports took about 10 s in release when scanned (and far
+    // longer in a debug build); indexed they take well under a second.
+    const N: i32 = 16_000;
+    let mut rows = vec![PAPER.to_owned()];
+    for i in 0..N {
+        let y = 10 * i;
+        rows.push(format!(
+            "|RECORD=27|LOCATIONCOUNT=2|X1=100|Y1={y}|X2=150|Y2={y}"
+        ));
+    }
+    for i in 0..N {
+        let y = 10 * i;
+        rows.push(format!(
+            "|RECORD=18|NAME=P{i}|LOCATION.X=150|LOCATION.Y={y}|WIDTH=50|STYLE=3"
+        ));
+    }
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let bytes = schdoc(&rows, &[]);
+    let started = std::time::Instant::now();
+    let s = altium_tools::read_schdoc("test.SchDoc", &bytes)
+        .unwrap()
+        .schematic
+        .unwrap()
+        .sheets
+        .remove(0);
+    let elapsed = started.elapsed();
+    assert_eq!(s.labels.len(), usize::try_from(N).unwrap());
+    // Every port is wired at its low end only.
+    assert!(
+        s.labels
+            .iter()
+            .all(|l| l.text.visible && l.text.rotation.abs() < 1e-9)
+    );
+    assert!(elapsed.as_secs() < 10, "{elapsed:?}");
 }

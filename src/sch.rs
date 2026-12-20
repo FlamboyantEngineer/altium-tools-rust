@@ -26,6 +26,7 @@ use crate::props::{Props, snap_nm};
 mod artwork;
 mod directives;
 mod junctions;
+mod port_reach;
 
 /// Nanometres in one schematic unit (10 mil).
 const NM_PER_UNIT: f64 = 254_000.0;
@@ -272,9 +273,11 @@ pub(super) fn read_project_schdoc(
     sheet.file_name = file_name.to_owned();
     let mut schematic = Schematic {
         sheets: vec![sheet],
-        // A lone sheet has no project option: Altium's default, net labels name nets ahead
-        // of power ports (AS5-4).
+        // A lone sheet has no project option: Altium's defaults, net labels name nets ahead
+        // of power ports (AS5-4), ports do not name nets and lower-level names win (AS6-1).
         labels_name_nets_before_power: true,
+        ports_name_nets: Some(false),
+        higher_level_names_win: Some(false),
         ..Schematic::default()
     };
     if let Err(message) = schematic.try_build_instances() {
@@ -344,6 +347,10 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         .unwrap_or_default();
     report_unreadable_images(&mut design, failed);
     let storages = cf.root_storages();
+    let mut side = SideBudget {
+        left: MAX_PIN_SIDE_BYTES,
+        exhausted: false,
+    };
     for name in storages {
         let Some(data) = cf.stream(&format!("/{name}/Data")) else {
             continue;
@@ -352,11 +359,17 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         if records.first().and_then(|r| r.int("RECORD")) != Some(rec::COMPONENT) {
             continue;
         }
+        // Side stream entries are by pin ordinal; entries for pins that do not exist are not
+        // inflated (AS6-4).
+        let pin_count = records
+            .iter()
+            .filter(|r| r.int("RECORD") == Some(rec::PIN))
+            .count();
         // Binary pins hold whole 10 mil units; their fractions live in a side stream, by the
         // pin's ordinal among the symbol's pins.
         if let Some(fracs) = cf
             .stream(&format!("/{name}/PinFrac"))
-            .map(|d| pin_fracs(&d))
+            .map(|d| pin_fracs(&d, pin_count, &mut side))
         {
             let pins = records
                 .iter_mut()
@@ -374,7 +387,7 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         for stream in ["PinWideText", "PinSymbolLineWidth"] {
             let Some(props) = cf
                 .stream(&format!("/{name}/{stream}"))
-                .map(|d| pin_wide_props(&d))
+                .map(|d| pin_wide_props(&d, pin_count, &mut side))
             else {
                 continue;
             };
@@ -388,7 +401,7 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             }
         }
         if let Some(data) = cf.stream(&format!("/{name}/PinTextData")) {
-            let settings = pin_side_entries(&data, 64);
+            let settings = pin_side_entries(&data, 64, pin_count, &mut side);
             for (index, pin) in records
                 .iter_mut()
                 .filter(|r| r.int("RECORD") == Some(rec::PIN))
@@ -441,7 +454,27 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             design.symbols.push(sym);
         }
     }
+    if side.exhausted {
+        design.diagnostics.push(Diagnostic::warning(
+            "altium.sch.pin-side-stream-limit",
+            format!(
+                "pin side streams inflate past {} MiB; later pin texts, fractions and line \
+                 widths are ignored",
+                MAX_PIN_SIDE_BYTES >> 20
+            ),
+        ));
+    }
     Ok(design)
+}
+
+/// The most bytes the pin side streams of one library inflate to, together: far above real
+/// libraries, and it keeps a small file of highly compressed entries from asking for gigabytes.
+const MAX_PIN_SIDE_BYTES: usize = 64 << 20;
+
+/// What remains of [`MAX_PIN_SIDE_BYTES`] for a library, and whether an entry was refused.
+struct SideBudget {
+    left: usize,
+    exhausted: bool,
 }
 
 /// The most parts of one library symbol read into `other_units`; a hostile `PARTCOUNT` must
@@ -499,7 +532,14 @@ fn binary_pin(b: &[u8]) -> Props {
 /// The entries of a symbol's pin side stream (`PinFrac`, `PinWideText`,
 /// `PinSymbolLineWidth`, …) by pin ordinal: after a text header, records of `0xD0`, the pin
 /// ordinal as a short text, and a `u32`-sized zlib block, inflated up to `limit` bytes.
-fn pin_side_entries(data: &[u8], limit: usize) -> HashMap<usize, Vec<u8>> {
+/// Entries for ordinals at or past `pins` are skipped, and every inflate is charged to
+/// `budget`; once it is spent the remaining entries are skipped.
+fn pin_side_entries(
+    data: &[u8],
+    limit: usize,
+    pins: usize,
+    budget: &mut SideBudget,
+) -> HashMap<usize, Vec<u8>> {
     let mut out = HashMap::new();
     let mut c = Cursor::new(data);
     while c.remaining() >= 4 {
@@ -511,9 +551,22 @@ fn pin_side_entries(data: &[u8], limit: usize) -> HashMap<usize, Vec<u8>> {
         let Ok(index) = r.pascal_string().trim().parse::<usize>() else {
             continue;
         };
+        if index >= pins {
+            continue;
+        }
+        let allowed = limit.min(budget.left);
+        if allowed == 0 {
+            budget.exhausted = true;
+            break;
+        }
         let z = r.block();
-        if let Ok(bytes) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, limit) {
+        if let Ok(bytes) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, allowed) {
+            budget.left -= bytes.len().min(budget.left);
             out.insert(index, bytes);
+        } else {
+            // A failed inflate may have produced up to `allowed` bytes before failing.
+            budget.left -= allowed;
+            budget.exhausted |= allowed < limit;
         }
     }
     out
@@ -561,8 +614,8 @@ fn apply_pin_text(pin: &mut Props, bytes: &[u8]) {
 
 /// A symbol's `PinFrac` stream: per pin three `i32` fractions (x, y, length) in 1/100 000
 /// unit.
-fn pin_fracs(data: &[u8]) -> HashMap<usize, [i32; 3]> {
-    pin_side_entries(data, 64)
+fn pin_fracs(data: &[u8], pins: usize, budget: &mut SideBudget) -> HashMap<usize, [i32; 3]> {
+    pin_side_entries(data, 64, pins, budget)
         .into_iter()
         .filter_map(|(index, bytes)| {
             let mut v = Cursor::new(&bytes);
@@ -574,8 +627,8 @@ fn pin_fracs(data: &[u8]) -> HashMap<usize, [i32; 3]> {
 /// A symbol's `PinWideText` or `PinSymbolLineWidth` stream: per pin a `u32` byte length and
 /// that much UTF-16LE property text (`|NAME=…` with the full pin name that the binary pin
 /// record cuts at 255 bytes, `|SYMBOL_LINEWIDTH=1`, …).
-fn pin_wide_props(data: &[u8]) -> HashMap<usize, Props> {
-    pin_side_entries(data, 1 << 20)
+fn pin_wide_props(data: &[u8], pins: usize, budget: &mut SideBudget) -> HashMap<usize, Props> {
+    pin_side_entries(data, 1 << 20, pins, budget)
         .into_iter()
         .map(|(index, bytes)| {
             let mut v = Cursor::new(&bytes);
@@ -721,6 +774,30 @@ fn units(whole: i64, frac: i64) -> Coord {
     snap_nm(((whole as f64 + frac as f64 / 100_000.0) * NM_PER_UNIT).clamp(-LIMIT, LIMIT))
 }
 
+/// A length as its raw whole and `_FRAC` parts, unconverted.
+fn raw_len(p: &Props, key: &str) -> (i64, i64) {
+    (
+        p.int(key).unwrap_or(0),
+        with_key(key, "_FRAC", |k| p.int(k)).unwrap_or(0),
+    )
+}
+
+/// A coordinate that is a sum of record lengths, `(whole, frac)` each, scaled by `sign`
+/// (-1, 0 or 1). The parts are added before one rounding, as Altium stores the summed
+/// coordinate of the wire end that meets it; rounding each part apart can miss that wire end
+/// by a nanometre, and connectivity joins by exact point (AS6-5).
+fn units_sum(parts: &[((i64, i64), i64)]) -> Coord {
+    let (whole, frac) = parts
+        .iter()
+        .fold((0i64, 0i64), |(w, f), &((pw, pf), sign)| {
+            (
+                w.saturating_add(pw.saturating_mul(sign)),
+                f.saturating_add(pf.saturating_mul(sign)),
+            )
+        });
+    units(whole, frac)
+}
+
 /// `ORIENTATION` in degrees: quarter turns counter-clockwise.
 fn orientation(p: &Props) -> f64 {
     (p.int("ORIENTATION").unwrap_or(0).rem_euclid(4) * 90) as f64
@@ -822,6 +899,23 @@ fn width_of(code: i64) -> Coord {
         2 => mil(30.0),
         _ => mil(50.0),
     }
+}
+
+/// The drawn width of a bus by its `LINEWIDTH` code (0 smallest to 3 large). Altium draws a
+/// bus one step thicker than a wire of the same code, so a bus stands out from the wires
+/// it carries (AS6-7). ESTIMATE pending a measurement on an Altium screenshot: the values
+/// are 10/30/50/70 mil; correct them here once measured.
+const BUS_WIDTHS_MIL: [f64; 4] = [10.0, 30.0, 50.0, 70.0];
+
+fn bus_width(p: &Props) -> Coord {
+    // Same code mapping as `width_of`: unknown codes read as large.
+    let step = match p.int("LINEWIDTH").unwrap_or(0) {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 3,
+    };
+    mil(BUS_WIDTHS_MIL[step])
 }
 
 fn dash(p: &Props) -> Dash {
@@ -1221,7 +1315,12 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }
                 Placement::SheetSymbol(o) => {
                     if let Some(&slot) = sheet_slot.get(&o) {
-                        self.add_sheet_symbol_child(&mut sheet.sheet_symbols[slot], kind, p);
+                        self.add_sheet_symbol_child(
+                            &mut sheet.sheet_symbols[slot],
+                            &self.records[o],
+                            kind,
+                            p,
+                        );
                     }
                     continue;
                 }
@@ -1249,7 +1348,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }),
                 rec::BUS => sheet.buses.push(Wire {
                     points: points(p),
-                    stroke: stroke(p),
+                    stroke: Stroke {
+                        width: bus_width(p),
+                        ..stroke(p)
+                    },
                 }),
                 rec::BUS_ENTRY => sheet.bus_entries.push(Wire {
                     points: vec![pt(p, "LOCATION"), pt(p, "CORNER")],
@@ -1343,10 +1445,17 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             show_name(&mut sheet.texts[t].text, name, &sheet.title_block);
         }
         // Ports last: they connect at whichever end a wire, bus, pin or power port touches.
-        let non_ports = sheet.labels.len();
+        let mut reach = port_reach::PortReach::new(&sheet, sheet.labels.len());
         for i in ports {
             let records = self.records;
-            self.port(&mut sheet, &records[i], non_ports);
+            self.port(&mut sheet, &records[i], &mut reach);
+        }
+        if reach.exhausted {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.sch.port-reach-limit",
+                "too many diagonal wires and ports; some port ends were not joined to \
+                 diagonal wires",
+            ));
         }
         for (sym, footprint) in sheet.symbols.iter_mut().zip(footprints) {
             if let Some(model) = footprint {
@@ -1581,11 +1690,17 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let conglomerate = p.int("PINCONGLOMERATE").unwrap_or(0);
         let outward = ((conglomerate & 3) * 90) as f64;
         let length = len(p, "PINLENGTH");
-        let body = pt(p, "LOCATION");
-        let (sin, cos) = outward.to_radians().sin_cos();
-        let position = Point::from_f64(
-            body.x as f64 + length as f64 * cos,
-            body.y as f64 + length as f64 * sin,
+        // The connection end: body plus length, summed before rounding (AS6-5).
+        let (dx, dy) = match conglomerate & 3 {
+            0 => (1, 0),
+            1 => (0, 1),
+            2 => (-1, 0),
+            _ => (0, -1),
+        };
+        let reach = raw_len(p, "PINLENGTH");
+        let position = Point::new(
+            units_sum(&[(raw_len(p, "LOCATION.X"), 1), (reach, dx)]),
+            units_sum(&[(raw_len(p, "LOCATION.Y"), 1), (reach, dy)]),
         );
         let inner = p.int("SYMBOL_INNEREDGE").unwrap_or(0);
         let outer = p.int("SYMBOL_OUTEREDGE").unwrap_or(0);
@@ -1653,14 +1768,15 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             name_offset,
             name_size: size("NAME_CUSTOMFONTID"),
             number_size: size("DESIGNATOR_CUSTOMFONTID"),
-            color: None,
+            // Absent is explicit black, as for every other Altium colour (AS6-9).
+            color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
             // From the `PinSymbolLineWidth` side stream (AS6); absent: the pin's line.
             decoration_width: p.has("SYMBOL_LINEWIDTH").then(|| symbol_line_width(p)),
         }
     }
 
     /// Adds a sheet entry, name or file name to a sheet symbol.
-    fn add_sheet_symbol_child(&self, s: &mut SheetSymbol, kind: i64, p: &Props) {
+    fn add_sheet_symbol_child(&self, s: &mut SheetSymbol, owner: &Props, kind: i64, p: &Props) {
         match kind {
             rec::SHEET_NAME | rec::SHEET_FILE_NAME => {
                 let value = p.str("TEXT").to_owned();
@@ -1684,7 +1800,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }
             }
             rec::SHEET_ENTRY => {
-                let (position, rotation) = artwork::entry_anchor(s.position, s.size, p);
+                let (position, rotation) = artwork::entry_anchor(owner, p);
                 let mut text = self.text(p, p.str("NAME").to_owned(), position);
                 text.rotation = rotation;
                 text.style.color = Some(p.color("TEXTCOLOR").unwrap_or(artwork::BLACK));
@@ -1837,7 +1953,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             .collect();
         let mut label_text = self.text(p, p.str("TEXT").to_owned(), at);
         label_text.visible &= p.bool("SHOWNETNAME");
-        label_text.style.color = Some(p.color("TEXTCOLOR").unwrap_or(artwork::BLACK));
+        // A power port or off-sheet connector has no `TEXTCOLOR`: its name keeps the
+        // object's `COLOR`, like its glyph (AS6-6).
+        if let Some(color) = p.color("TEXTCOLOR") {
+            label_text.style.color = Some(color);
+        }
         sheet.labels.push(NetLabel {
             kind: if style == -1 {
                 LabelKind::Global
@@ -1852,46 +1972,22 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         });
     }
 
-    fn port(&mut self, sheet: &mut Sheet, p: &Props, non_ports: usize) {
+    fn port(&mut self, sheet: &mut Sheet, p: &Props, reach: &mut port_reach::PortReach) {
         let style = p.int("STYLE").unwrap_or(0);
         let vertical = (4..=7).contains(&style);
         let width = len(p, "WIDTH");
         let low = pt(p, "LOCATION");
+        // The far end, summed before rounding (AS6-5).
+        let along = |axis: &str| units_sum(&[(raw_len(p, axis), 1), (raw_len(p, "WIDTH"), 1)]);
         let high = if vertical {
-            Point::new(low.x, low.y + width)
+            Point::new(low.x, along("LOCATION.Y"))
         } else {
-            Point::new(low.x + width, low.y)
+            Point::new(along("LOCATION.X"), low.y)
         };
         // Altium joins a port end to any point of a wire, bus or harness and to a pin's hot
         // end, a sheet entry or a power port there (A4-2). Ports are read last, so all of
-        // those are known; the labels from `non_ports` on are ports and are not counted.
-        let touches = |at: Point| {
-            let near = |e: &Point| e.distance(at) < 1_000.0;
-            sheet
-                .wires
-                .iter()
-                .chain(&sheet.buses)
-                .chain(&sheet.harnesses)
-                .any(|w| {
-                    w.points.iter().any(near)
-                        || w.points.windows(2).any(|s| near_segment(at, s[0], s[1]))
-                })
-                || sheet
-                    .symbols
-                    .iter()
-                    .flat_map(|s| &s.pins)
-                    .any(|p| near(&p.position))
-                || sheet.harness_connectors.iter().any(|c| near(&c.position))
-                || sheet
-                    .sheet_symbols
-                    .iter()
-                    .flat_map(|s| &s.pins)
-                    .any(|p| near(&p.text.position))
-                || sheet.labels[..non_ports].iter().any(|l| {
-                    matches!(l.kind, LabelKind::Power | LabelKind::Global) && near(&l.text.position)
-                })
-        };
-        let (low_wired, high_wired) = (touches(low), touches(high));
+        // those are known and indexed once per sheet; other ports are not counted.
+        let (low_wired, high_wired) = (reach.touches(low), reach.touches(high));
         let at_high = !low_wired && high_wired;
         let mut text = self.text(
             p,

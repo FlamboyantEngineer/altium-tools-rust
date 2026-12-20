@@ -31,6 +31,13 @@ pub struct ProjectFile {
     /// `[Design] PowerPortNamesTakePriority`: a power port names its net ahead of a net label
     /// on it. Off (absent) is Altium's default: the net label wins (AS5-4).
     pub power_port_names_take_priority: bool,
+    /// `[Design] AllowPortNetNames` ("Allow Ports to Name Nets"): a port names its net when no
+    /// net label or power port does. Off (absent) is Altium's default: a port only connects.
+    pub allow_port_net_names: bool,
+    /// `[Design] NameNetsHierarchically` ("Higher Level Names Take Priority"): of two names on
+    /// different sheet levels, the higher one names the net. Off (absent) is Altium's default:
+    /// the lower one does.
+    pub name_nets_hierarchically: bool,
 }
 
 /// Altium's net identifier scope (`[Design] HierarchyMode`).
@@ -91,15 +98,19 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                     .map(|v| v.trim().to_owned())
                     .filter(|v| !v.is_empty())
             };
-            out.power_port_names_take_priority =
-                keys.get("POWERPORTNAMESTAKEPRIORITY").is_some_and(|v| {
-                    // A number, non-zero for on (as KiCad reads it), or T / TRUE.
+            // A number, non-zero for on (as KiCad reads it), or T / TRUE.
+            let flag = |key: &str| {
+                keys.get(key).is_some_and(|v| {
                     let v = v.trim();
                     v.parse::<i64>().map_or_else(
                         |_| v.eq_ignore_ascii_case("T") || v.eq_ignore_ascii_case("TRUE"),
                         |n| n != 0,
                     )
-                });
+                })
+            };
+            out.power_port_names_take_priority = flag("POWERPORTNAMESTAKEPRIORITY");
+            out.allow_port_net_names = flag("ALLOWPORTNETNAMES");
+            out.name_nets_hierarchically = flag("NAMENETSHIERARCHICALLY");
             out.channel_designator_format = text("CHANNELDESIGNATORFORMATSTRING");
             out.channel_room_separator = text("CHANNELROOMLEVELSEPERATOR");
         } else if ["DOCUMENT", "DEVICESHEET"].iter().any(|prefix| {
@@ -186,7 +197,7 @@ fn normal_path(path: &str) -> String {
 /// Leave absolute Windows paths (including UNC shares) intact.
 fn document_path(path: &str) -> String {
     let path = path.replace('\\', "/");
-    if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+    if is_absolute_document(&path) {
         return path;
     }
     let mut parts = Vec::new();
@@ -513,15 +524,39 @@ pub fn read_project(path: &Path) -> Result<Design, Error> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     Ok(read_project_with(&name, &bytes, |rel| {
-        let exact: PathBuf = rel.split('/').collect();
-        std::fs::read(dir.join(exact)).or_else(|e| {
+        std::fs::read(document_file(dir, rel)).or_else(|e| {
             // Projects come from Windows, where names differ from the files in case only.
-            find_ignoring_case(dir, rel)
+            // An absolute path is read as written: it does not live under `dir`.
+            (!is_absolute_document(rel))
+                .then(|| find_ignoring_case(dir, rel))
+                .flatten()
                 .ok_or(e)
                 .and_then(std::fs::read)
                 .map_err(|e| e.to_string())
         })
     }))
+}
+
+/// Whether a document path (after [`document_path`], `/` separators) is absolute: rooted
+/// (`/srv/x`, `//server/share/x`) or on a drive (`C:/x`). Altium writes such paths for
+/// documents on another drive or share than the project.
+fn is_absolute_document(rel: &str) -> bool {
+    rel.starts_with('/') || rel.as_bytes().get(1) == Some(&b':')
+}
+
+/// The file a project document path names: an absolute path as written (with Windows
+/// separators on Windows, so drive and UNC roots survive), else the path under `dir`.
+/// Rebuilding an absolute path from its `/`-separated parts would drop its root.
+fn document_file(dir: &Path, rel: &str) -> PathBuf {
+    if is_absolute_document(rel) {
+        if cfg!(windows) {
+            PathBuf::from(rel.replace('/', "\\"))
+        } else {
+            PathBuf::from(rel)
+        }
+    } else {
+        dir.join(rel.split('/').collect::<PathBuf>())
+    }
 }
 
 /// The file at `rel` (`/` separators) under `dir`, matching every name ASCII
@@ -667,11 +702,22 @@ pub fn read_project_with_time(
             params.sheet(sheet);
         }
         for sheet in &mut sheets {
-            expand_repeated_sheet_symbols(sheet);
+            if !expand_repeated_sheet_symbols(sheet) {
+                design.diagnostics.push(Diagnostic::warning(
+                    "altium.sch.repeat-limit",
+                    format!(
+                        "{}: more than {MAX_REPEATED_CHANNELS} repeated channels; the rest are \
+                         left as single sheet symbols",
+                        sheet.name
+                    ),
+                ));
+            }
         }
         let mut schematic = Schematic {
             sheets,
             labels_name_nets_before_power: !project.power_port_names_take_priority,
+            ports_name_nets: Some(project.allow_port_net_names),
+            higher_level_names_win: Some(project.name_nets_hierarchically),
             ..Schematic::default()
         };
         if let Err(message) = schematic.try_build_instances_by_path() {
@@ -790,14 +836,19 @@ fn fresh_id(reserved: &mut HashSet<String>, key: &str, next: &mut usize) -> Stri
 /// net label `Port<i>` is placed there. Other entries stay where they are and are shared by all
 /// channels. The first channel keeps the drawing; the copies draw nothing new (their texts are
 /// hidden and their shapes coincide with the first).
-fn expand_repeated_sheet_symbols(sheet: &mut Sheet) {
+///
+/// At most [`MAX_REPEATED_CHANNELS`] channels are made per sheet; a symbol that would pass that
+/// stays one sheet symbol with its name as written, and the result is false (AS6-3).
+fn expand_repeated_sheet_symbols(sheet: &mut Sheet) -> bool {
     if !sheet
         .sheet_symbols
         .iter()
         .any(|s| parse_repeat(&s.name).is_some())
     {
-        return;
+        return true;
     }
+    let mut budget = MAX_REPEATED_CHANNELS;
+    let mut within = true;
     let mut expanded = Vec::with_capacity(sheet.sheet_symbols.len());
     let mut hidden_labels = Vec::new();
     let mut reserved: HashSet<_> = sheet
@@ -811,6 +862,14 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) {
             expanded.push(symbol);
             continue;
         };
+        // `parse_repeat` keeps `last - first` below 1024, so this fits.
+        let count = (last - first + 1) as usize;
+        if count > budget {
+            within = false;
+            expanded.push(symbol);
+            continue;
+        }
+        budget -= count;
         for (k, index) in (first..=last).enumerate() {
             let mut channel = symbol.clone();
             channel.name = format!("{name}{index}");
@@ -866,7 +925,12 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) {
     }
     sheet.sheet_symbols = expanded;
     sheet.labels.extend(hidden_labels);
+    within
 }
+
+/// The most channels `Repeat(…)` sheet symbols make on one sheet: far above any real design,
+/// and it keeps a small hostile sheet from cloning its symbols a thousand times each.
+const MAX_REPEATED_CHANNELS: usize = 4096;
 
 /// Gives ports, net labels and power ports the reach the project's net identifier scope gives
 /// them, and returns the scope used (automatic resolved). `ports[i]` lists the port labels of
@@ -1113,6 +1177,83 @@ pub(crate) fn file_part(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AP6-2: an absolute document path keeps its root; a relative one stays under the
+    /// project folder.
+    #[test]
+    fn absolute_document_paths_are_read_as_written() {
+        let dir = Path::new("/proj/dir");
+        assert_eq!(
+            document_file(dir, "Sheets/Top.SchDoc"),
+            Path::new("/proj/dir/Sheets/Top.SchDoc")
+        );
+        assert_eq!(
+            document_file(dir, "../Top.SchDoc"),
+            dir.join("..").join("Top.SchDoc")
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                document_file(dir, "/srv/shared/Top.SchDoc"),
+                Path::new("/srv/shared/Top.SchDoc")
+            );
+            assert_eq!(
+                document_file(dir, "//server/share/Top.SchDoc"),
+                Path::new("//server/share/Top.SchDoc")
+            );
+            assert_eq!(
+                document_file(dir, "C:/Users/a/Top.SchDoc"),
+                Path::new("C:/Users/a/Top.SchDoc")
+            );
+        }
+        #[cfg(windows)]
+        {
+            let drive = document_file(Path::new("D:\\proj"), "C:/Users/a/Top.SchDoc");
+            assert_eq!(drive, Path::new("C:\\Users\\a\\Top.SchDoc"));
+            assert!(drive.is_absolute(), "{drive:?}");
+            let unc = document_file(Path::new("D:\\proj"), "//server/share/Top.SchDoc");
+            assert_eq!(unc, Path::new("\\\\server\\share\\Top.SchDoc"));
+            assert!(unc.is_absolute(), "{unc:?}");
+        }
+        // The normalised form that reaches the loader keeps the absolute spelling.
+        assert_eq!(
+            document_path("C:\\Users\\a\\Top.SchDoc"),
+            "C:/Users/a/Top.SchDoc"
+        );
+        assert_eq!(
+            document_path("\\\\server\\share\\x.SchDoc"),
+            "//server/share/x.SchDoc"
+        );
+    }
+
+    /// AP6-2: `read_project` reads a document named by an absolute path on disk.
+    #[test]
+    fn read_project_reads_an_absolute_document_path() {
+        let root = std::env::temp_dir().join(format!("altium-abs-{}", std::process::id()));
+        let (proj, shared) = (root.join("proj"), root.join("shared"));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let sheet = shared.join("Top.SchDoc");
+        std::fs::copy("tests/samples/simple.SchDoc", &sheet).unwrap();
+        let prj = proj.join("p.PrjPcb");
+        std::fs::write(
+            &prj,
+            format!("[Document1]\nDocumentPath={}\n", sheet.display()),
+        )
+        .unwrap();
+        let design = read_project(&prj);
+        let _ = std::fs::remove_dir_all(&root);
+        let design = design.unwrap();
+        assert!(
+            !design
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "altium.project.missing-document"),
+            "{:?}",
+            design.diagnostics
+        );
+        assert!(design.schematic.is_some(), "{:?}", design.diagnostics);
+    }
 
     #[test]
     fn project_paths_keep_the_first_spelling_of_each_document() {

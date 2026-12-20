@@ -17,6 +17,13 @@ fn schdoc_counts() {
     assert_eq!(s.symbols.iter().map(|s| s.pins.len()).sum::<usize>(), 9);
     assert_eq!(s.wires.len(), 9);
     assert_eq!(s.buses.len(), 1);
+    // AS6-7: the bus carries the same width code as the wires but is drawn thicker.
+    assert!(
+        s.buses[0].stroke.width > s.wires[0].stroke.width,
+        "{:?} {:?}",
+        s.buses[0].stroke,
+        s.wires[0].stroke
+    );
     assert_eq!(s.sheet_symbols.len(), 1);
     assert_eq!(s.images.len(), 1);
 }
@@ -85,6 +92,8 @@ fn schlib_symbols() {
     let first = pos.pins.iter().find(|p| p.number == "1").unwrap();
     // Binary pin: body end at (-10, 0), length 10, pointing right.
     assert_eq!(first.body_end().x, mil(-100.0));
+    // AS6-9: the binary pin's colour is kept; this library's pins are black.
+    assert_eq!(first.color, Some(ecad_model::geometry::Color::rgb(0, 0, 0)));
 }
 
 #[test]
