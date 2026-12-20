@@ -186,7 +186,7 @@ fn normal_path(path: &str) -> String {
 /// Leave absolute Windows paths (including UNC shares) intact.
 fn document_path(path: &str) -> String {
     let path = path.replace('\\', "/");
-    if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+    if is_absolute_document(&path) {
         return path;
     }
     let mut parts = Vec::new();
@@ -513,15 +513,39 @@ pub fn read_project(path: &Path) -> Result<Design, Error> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     Ok(read_project_with(&name, &bytes, |rel| {
-        let exact: PathBuf = rel.split('/').collect();
-        std::fs::read(dir.join(exact)).or_else(|e| {
+        std::fs::read(document_file(dir, rel)).or_else(|e| {
             // Projects come from Windows, where names differ from the files in case only.
-            find_ignoring_case(dir, rel)
+            // An absolute path is read as written: it does not live under `dir`.
+            (!is_absolute_document(rel))
+                .then(|| find_ignoring_case(dir, rel))
+                .flatten()
                 .ok_or(e)
                 .and_then(std::fs::read)
                 .map_err(|e| e.to_string())
         })
     }))
+}
+
+/// Whether a document path (after [`document_path`], `/` separators) is absolute: rooted
+/// (`/srv/x`, `//server/share/x`) or on a drive (`C:/x`). Altium writes such paths for
+/// documents on another drive or share than the project.
+fn is_absolute_document(rel: &str) -> bool {
+    rel.starts_with('/') || rel.as_bytes().get(1) == Some(&b':')
+}
+
+/// The file a project document path names: an absolute path as written (with Windows
+/// separators on Windows, so drive and UNC roots survive), else the path under `dir`.
+/// Rebuilding an absolute path from its `/`-separated parts would drop its root.
+fn document_file(dir: &Path, rel: &str) -> PathBuf {
+    if is_absolute_document(rel) {
+        if cfg!(windows) {
+            PathBuf::from(rel.replace('/', "\\"))
+        } else {
+            PathBuf::from(rel)
+        }
+    } else {
+        dir.join(rel.split('/').collect::<PathBuf>())
+    }
 }
 
 /// The file at `rel` (`/` separators) under `dir`, matching every name ASCII
@@ -1113,6 +1137,83 @@ pub(crate) fn file_part(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AP6-2: an absolute document path keeps its root; a relative one stays under the
+    /// project folder.
+    #[test]
+    fn absolute_document_paths_are_read_as_written() {
+        let dir = Path::new("/proj/dir");
+        assert_eq!(
+            document_file(dir, "Sheets/Top.SchDoc"),
+            Path::new("/proj/dir/Sheets/Top.SchDoc")
+        );
+        assert_eq!(
+            document_file(dir, "../Top.SchDoc"),
+            dir.join("..").join("Top.SchDoc")
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                document_file(dir, "/srv/shared/Top.SchDoc"),
+                Path::new("/srv/shared/Top.SchDoc")
+            );
+            assert_eq!(
+                document_file(dir, "//server/share/Top.SchDoc"),
+                Path::new("//server/share/Top.SchDoc")
+            );
+            assert_eq!(
+                document_file(dir, "C:/Users/a/Top.SchDoc"),
+                Path::new("C:/Users/a/Top.SchDoc")
+            );
+        }
+        #[cfg(windows)]
+        {
+            let drive = document_file(Path::new("D:\\proj"), "C:/Users/a/Top.SchDoc");
+            assert_eq!(drive, Path::new("C:\\Users\\a\\Top.SchDoc"));
+            assert!(drive.is_absolute(), "{drive:?}");
+            let unc = document_file(Path::new("D:\\proj"), "//server/share/Top.SchDoc");
+            assert_eq!(unc, Path::new("\\\\server\\share\\Top.SchDoc"));
+            assert!(unc.is_absolute(), "{unc:?}");
+        }
+        // The normalised form that reaches the loader keeps the absolute spelling.
+        assert_eq!(
+            document_path("C:\\Users\\a\\Top.SchDoc"),
+            "C:/Users/a/Top.SchDoc"
+        );
+        assert_eq!(
+            document_path("\\\\server\\share\\x.SchDoc"),
+            "//server/share/x.SchDoc"
+        );
+    }
+
+    /// AP6-2: `read_project` reads a document named by an absolute path on disk.
+    #[test]
+    fn read_project_reads_an_absolute_document_path() {
+        let root = std::env::temp_dir().join(format!("altium-abs-{}", std::process::id()));
+        let (proj, shared) = (root.join("proj"), root.join("shared"));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let sheet = shared.join("Top.SchDoc");
+        std::fs::copy("tests/samples/simple.SchDoc", &sheet).unwrap();
+        let prj = proj.join("p.PrjPcb");
+        std::fs::write(
+            &prj,
+            format!("[Document1]\nDocumentPath={}\n", sheet.display()),
+        )
+        .unwrap();
+        let design = read_project(&prj);
+        let _ = std::fs::remove_dir_all(&root);
+        let design = design.unwrap();
+        assert!(
+            !design
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "altium.project.missing-document"),
+            "{:?}",
+            design.diagnostics
+        );
+        assert!(design.schematic.is_some(), "{:?}", design.diagnostics);
+    }
 
     #[test]
     fn project_paths_keep_the_first_spelling_of_each_document() {
