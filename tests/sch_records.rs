@@ -1932,3 +1932,41 @@ fn schlib_side_streams_ignore_entries_without_a_pin() {
     let d = library(&side);
     assert!(limited(&d), "{:?}", d.diagnostics);
 }
+
+#[test]
+fn port_placement_does_not_scan_every_wire_per_port() {
+    // AS6-10: each port end is looked up in a per-sheet index, not checked against every wire,
+    // pin and label. 8000 wires and 8000 ports took seconds in release when scanned.
+    const N: i32 = 8000;
+    let mut rows = vec![PAPER.to_owned()];
+    for i in 0..N {
+        let y = 10 * i;
+        rows.push(format!(
+            "|RECORD=27|LOCATIONCOUNT=2|X1=100|Y1={y}|X2=150|Y2={y}"
+        ));
+    }
+    for i in 0..N {
+        let y = 10 * i;
+        rows.push(format!(
+            "|RECORD=18|NAME=P{i}|LOCATION.X=150|LOCATION.Y={y}|WIDTH=50|STYLE=3"
+        ));
+    }
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let bytes = schdoc(&rows, &[]);
+    let started = std::time::Instant::now();
+    let s = altium_tools::read_schdoc("test.SchDoc", &bytes)
+        .unwrap()
+        .schematic
+        .unwrap()
+        .sheets
+        .remove(0);
+    let elapsed = started.elapsed();
+    assert_eq!(s.labels.len(), usize::try_from(N).unwrap());
+    // Every port is wired at its low end only.
+    assert!(
+        s.labels
+            .iter()
+            .all(|l| l.text.visible && l.text.rotation.abs() < 1e-9)
+    );
+    assert!(elapsed.as_secs() < 15, "{elapsed:?}");
+}

@@ -26,6 +26,7 @@ use crate::props::{Props, snap_nm};
 mod artwork;
 mod directives;
 mod junctions;
+mod port_reach;
 
 /// Nanometres in one schematic unit (10 mil).
 const NM_PER_UNIT: f64 = 254_000.0;
@@ -1393,10 +1394,17 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             show_name(&mut sheet.texts[t].text, name, &sheet.title_block);
         }
         // Ports last: they connect at whichever end a wire, bus, pin or power port touches.
-        let non_ports = sheet.labels.len();
+        let mut reach = port_reach::PortReach::new(&sheet, sheet.labels.len());
         for i in ports {
             let records = self.records;
-            self.port(&mut sheet, &records[i], non_ports);
+            self.port(&mut sheet, &records[i], &mut reach);
+        }
+        if reach.exhausted {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.sch.port-reach-limit",
+                "too many diagonal wires and ports; some port ends were not joined to \
+                 diagonal wires",
+            ));
         }
         for (sym, footprint) in sheet.symbols.iter_mut().zip(footprints) {
             if let Some(model) = footprint {
@@ -1902,7 +1910,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         });
     }
 
-    fn port(&mut self, sheet: &mut Sheet, p: &Props, non_ports: usize) {
+    fn port(&mut self, sheet: &mut Sheet, p: &Props, reach: &mut port_reach::PortReach) {
         let style = p.int("STYLE").unwrap_or(0);
         let vertical = (4..=7).contains(&style);
         let width = len(p, "WIDTH");
@@ -1914,34 +1922,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         };
         // Altium joins a port end to any point of a wire, bus or harness and to a pin's hot
         // end, a sheet entry or a power port there (A4-2). Ports are read last, so all of
-        // those are known; the labels from `non_ports` on are ports and are not counted.
-        let touches = |at: Point| {
-            let near = |e: &Point| e.distance(at) < 1_000.0;
-            sheet
-                .wires
-                .iter()
-                .chain(&sheet.buses)
-                .chain(&sheet.harnesses)
-                .any(|w| {
-                    w.points.iter().any(near)
-                        || w.points.windows(2).any(|s| near_segment(at, s[0], s[1]))
-                })
-                || sheet
-                    .symbols
-                    .iter()
-                    .flat_map(|s| &s.pins)
-                    .any(|p| near(&p.position))
-                || sheet.harness_connectors.iter().any(|c| near(&c.position))
-                || sheet
-                    .sheet_symbols
-                    .iter()
-                    .flat_map(|s| &s.pins)
-                    .any(|p| near(&p.text.position))
-                || sheet.labels[..non_ports].iter().any(|l| {
-                    matches!(l.kind, LabelKind::Power | LabelKind::Global) && near(&l.text.position)
-                })
-        };
-        let (low_wired, high_wired) = (touches(low), touches(high));
+        // those are known and indexed once per sheet; other ports are not counted.
+        let (low_wired, high_wired) = (reach.touches(low), reach.touches(high));
         let at_high = !low_wired && high_wired;
         let mut text = self.text(
             p,
