@@ -136,6 +136,36 @@ fn simple_and_full_stack_bottom_pads_use_their_own_face() {
 }
 
 #[test]
+fn single_layer_inner_pads_use_their_own_stack_geometry() {
+    let pads = [stack(2, 0), stack(3, 1), stack(3, 2), stack(39, 2)].concat();
+    let board = read_stack(
+        &[("Pads6", &pads)],
+        b"|LAYER1NEXT=39|LAYER39NEXT=2|LAYER2NEXT=3|LAYER3NEXT=32|",
+    );
+    let [simple, middle, full, plane] = &board.pads[..] else {
+        panic!()
+    };
+    let point = |x, y| Point::new(x * MIL, y * MIL);
+    // Simple repeats the top. Three-layer mode uses the common middle
+    // face, including the offset rotated by the pad's 90-degree angle.
+    assert_eq!(simple.shape, PadShape::Rect);
+    assert_eq!(simple.position, point(110, 223));
+    assert_eq!(middle.size, Size::new(32 * MIL, 22 * MIL));
+    assert_eq!(middle.position, point(109, 216));
+    assert_eq!(full.copper.unwrap().from, Layer::Copper(3));
+    assert_eq!(full.shape, PadShape::Octagon);
+    assert_eq!(full.size, Size::new(30 * MIL, 30 * MIL));
+    assert_eq!(full.position, point(110, 220));
+    assert_eq!(plane.size, middle.size);
+    assert_eq!(plane.position, point(110, 220));
+    for pad in &board.pads {
+        assert_eq!(pad.mask, [false; 2]);
+        assert_eq!(pad.paste, [false; 2]);
+        assert!(pad.drill.is_none());
+    }
+}
+
+#[test]
 fn legacy_body_vertices_stay_in_board_coordinates() {
     let mut components = Vec::new();
     block(
@@ -613,6 +643,28 @@ fn bottom_model_offsets_use_the_flipped_frame() {
         bottom.local_to_board(local),
         bottom.position + Point::new(0, 10 * MIL)
     );
+}
+
+#[test]
+fn opposite_projection_survives_missing_model_angles() {
+    let board = step_bodies(&[
+        (
+            "|LAYER=TOP|ROTATION=45|",
+            "|MODEL.3D.DZ=10mil|BODYPROJECTION=1|",
+        ),
+        (
+            "|LAYER=BOTTOM|ROTATION=90|",
+            "|MODEL.3D.DZ=10mil|BODYPROJECTION=0|",
+        ),
+        ("|LAYER=BOTTOM|ROTATION=90|", "|MODEL.3D.DZ=10mil|"),
+    ]);
+    for component in &board.components[..2] {
+        let model = &component.models[0];
+        assert_eq!(model.offset.z, -(board.thickness + 10 * MIL));
+        assert!((model.rotation[0] - 180.).abs() < 1e-9);
+        assert!(model.rotation[2].abs() < 1e-9);
+    }
+    assert_eq!(board.components[2].models[0].offset.z, 10 * MIL);
 }
 
 #[test]

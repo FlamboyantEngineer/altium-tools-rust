@@ -99,7 +99,7 @@ impl<'a> Palette<'a> {
         Self { props, view, cache }
     }
 
-    pub(super) fn layer(&self, legacy: u8, source: Option<(usize, i64)>) -> Option<Color> {
+    pub(super) fn layer(&self, legacy: u8, source: Option<(&str, i64)>) -> Option<Color> {
         let key = config_key(legacy);
         self.view
             .get(&key)
@@ -110,9 +110,8 @@ impl<'a> Palette<'a> {
                     .and_then(color)
             })
             .or_else(|| {
-                source.and_then(|(index, id)| {
-                    explicit(self.props, &format!("V9_STACK_LAYER{index}_"))
-                        .or_else(|| self.cache.get(&id).copied())
+                source.and_then(|(prefix, id)| {
+                    explicit(self.props, prefix).or_else(|| self.cache.get(&id).copied())
                 })
             })
             .or_else(|| {

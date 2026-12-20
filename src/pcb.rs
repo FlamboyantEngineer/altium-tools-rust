@@ -551,6 +551,25 @@ impl ComponentVisibility {
     }
 }
 
+/// Physical stack and layer-cache rows can have gaps. Walk the actual
+/// indices in numeric order without probing up to an arbitrary upper bound.
+fn layer_rows(props: &Props, family: &str, suffix: &str) -> Vec<(usize, i64)> {
+    let mut rows: Vec<_> = props
+        .iter()
+        .filter_map(|(key, _)| {
+            let index = key.strip_prefix(family)?.strip_suffix(suffix)?;
+            if index.len() > 1 && index.starts_with('0')
+                || !index.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            Some((index.parse().ok()?, props.int(key)?))
+        })
+        .collect();
+    rows.sort_unstable_by_key(|&(i, _)| i);
+    rows
+}
+
 struct PcbReader<'d> {
     board: Board,
     origin: Point,
@@ -689,20 +708,15 @@ impl<'d> PcbReader<'d> {
         let mut indices = Vec::new();
         // AD 19+ stores the physical stack under `V9_STACK_LAYER<i>_`; older documents keep the
         // same ids under `LAYER_V8_<i>` (no underscore after the index).
-        let family = if (0..3).any(|i| p.has(&format!("V9_STACK_LAYER{i}_LAYERID"))) {
-            "V9_STACK_LAYER"
+        let rows = layer_rows(p, "V9_STACK_LAYER", "_LAYERID");
+        let (family, separator, rows) = if rows.is_empty() {
+            ("LAYER_V8_", "", layer_rows(p, "LAYER_V8_", "LAYERID"))
         } else {
-            "LAYER_V8_"
+            ("V9_STACK_LAYER", "_", rows)
         };
         let mut k = Keys::default();
-        for i in 0.. {
-            k.at(family, i, if family == "V9_STACK_LAYER" { "_" } else { "" });
-            let Some(id) = p.int(k.key("LAYERID")) else {
-                if i > 2 {
-                    break;
-                }
-                continue;
-            };
+        for (i, id) in rows {
+            k.at(family, i, separator);
             let name = p.str(k.key("NAME")).to_owned();
             let (group, index) = ((id >> 16) & 0xFF, id & 0xFFFF);
             let substance = p.str(k.key("DIELMATERIAL"));
@@ -801,13 +815,14 @@ impl<'d> PcbReader<'d> {
                 total += t;
             }
             let layer = legacy.and_then(|l| self.layer(l));
+            let context = format!("{family}{index}{separator}");
             // Keep the display list in physical order. Use the source ID for
             // the colour even when a plane and a signal layer trade places.
             if let (Some(layer), Some(native)) = (layer, legacy) {
                 self.board.layers.push(LayerInfo {
                     layer,
                     name: name.clone(),
-                    color: palette.layer(native, Some((index, id))),
+                    color: palette.layer(native, Some((&context, id))),
                 });
             }
             // Permittivity and loss tangent of dielectrics and coatings (`DIELCONST`,
@@ -816,12 +831,8 @@ impl<'d> PcbReader<'d> {
                 if index == usize::MAX || material == StackMaterial::Copper {
                     return None;
                 }
-                let key = if family == "V9_STACK_LAYER" {
-                    format!("V9_STACK_LAYER{index}_{key}")
-                } else {
-                    format!("LAYER_V8_{index}{key}")
-                };
-                p.float(&key).filter(|v| v.is_finite() && *v > 0.0)
+                p.float(&format!("{context}{key}"))
+                    .filter(|v| v.is_finite() && *v > 0.0)
             };
             let entry = StackEntry {
                 layer,
@@ -833,11 +844,7 @@ impl<'d> PcbReader<'d> {
                 loss_tangent: dielectric("DIELLOSSTANGENT"),
             };
             self.source_stack.push(stack_regions::Row {
-                context: if family == "V9_STACK_LAYER" {
-                    format!("V9_STACK_LAYER{index}_")
-                } else {
-                    format!("LAYER_V8_{index}_")
-                },
+                context,
                 id,
                 substance,
                 entry: entry.clone(),
@@ -848,14 +855,8 @@ impl<'d> PcbReader<'d> {
             self.board.thickness = total;
         }
         // Mechanical layer roles (assembly, courtyard, …) from the layer cache.
-        for i in 0..512 {
+        for (i, id) in layer_rows(p, "V9_CACHE_LAYER", "_LAYERID") {
             k.at("V9_CACHE_LAYER", i, "_");
-            let Some(id) = p.int(k.key("LAYERID")) else {
-                if i > 200 {
-                    break;
-                }
-                continue;
-            };
             if (id >> 16) & 0xFF != 2 {
                 continue;
             }
@@ -1375,6 +1376,21 @@ impl<'d> PcbReader<'d> {
                 break;
             }
             let b = blocks[0];
+            // An intact length prefix only guarantees a record boundary.
+            // Require the geometry itself before defaulting optional fields:
+            // a missing endpoint must never turn into copper to the origin.
+            let incomplete = match t {
+                kind::TRACK if b.len() < 33 => Some("track(s) without complete geometry"),
+                kind::ARC if b.len() < 45 => Some("arc(s) without complete geometry"),
+                kind::FILL if b.len() < 29 => Some("fill(s) without complete geometry"),
+                kind::PAD if blocks[4].len() < 49 => Some("pad(s) without complete geometry"),
+                kind::TEXT if b.len() < 25 => Some("text(s) without complete geometry"),
+                _ => None,
+            };
+            if let Some(what) = incomplete {
+                self.skip_unsupported(what, 1);
+                continue;
+            }
             match t {
                 kind::ARC => self.arc(b, fixed_component),
                 kind::TRACK => self.track(b, fixed_component),
@@ -1658,10 +1674,6 @@ impl<'d> PcbReader<'d> {
             };
             LayerSpan { from: l, to: l }
         };
-        let side = match copper.from {
-            Layer::Copper(u8::MAX) if !through => Side::Bottom,
-            _ => Side::Top,
-        };
         // Simple pads repeat the top face. Other stacks keep an offset for
         // each face in the unrotated pad frame, relative to the same hole.
         // `index` is Altium's pad-stack layer: 0 top, N for Mid-Layer N, 31 bottom. The record
@@ -1690,23 +1702,27 @@ impl<'d> PcbReader<'d> {
                 }),
             }
         };
-        let base = face(Some(if !through && mode != 0 && side == Side::Bottom {
-            31
+        // A single-layer pad may live on a buried signal layer. Select
+        // the same stack entry that a through pad uses on that foil.
+        let index_for = |layer: Layer, mid_index: Option<usize>| match layer {
+            Layer::TOP_COPPER => Some(0),
+            Layer::BOTTOM_COPPER => Some(31),
+            _ if mode == 1 => Some(1),
+            _ => mid_index,
+        };
+        let base = if through || mode == 0 || !copper.from.is_copper() {
+            face(Some(0))
         } else {
-            0
-        }));
+            let mid = (2..=31)
+                .contains(&layer_b)
+                .then(|| usize::from(layer_b - 1));
+            face(index_for(copper.from, mid))
+        };
         let hole_offset = base.offset;
         let mut layer_overrides = Vec::new();
         if through && mode != 0 {
             for &(layer, mid_index) in self.copper_faces.iter().skip(1) {
-                let index = if layer == Layer::BOTTOM_COPPER {
-                    Some(31)
-                } else if mode == 1 {
-                    Some(1)
-                } else {
-                    mid_index
-                };
-                let mut copper = face(index);
+                let mut copper = face(index_for(layer, mid_index));
                 if copper != base {
                     // PadCopper offsets are relative to the model's pad origin.
                     copper.offset = copper.offset - hole_offset;
@@ -2295,16 +2311,10 @@ impl<'d> PcbReader<'d> {
 
     fn region(&mut self, b: &[u8], fixed: Option<ComponentId>, shape_based: bool) {
         let (head, holes, props, mut c) = self.region_head(b, fixed);
-        let outline = if shape_based {
-            shape_vertices(&mut c, &|x, y| self.pt(x, y))
-        } else {
-            float_vertices(&mut c, &|x, y| self.pt(x, y))
+        let Some(poly) = region_polygon(&mut c, holes, shape_based, &|x, y| self.pt(x, y)) else {
+            self.skip_unsupported("region(s) without complete geometry", 1);
+            return;
         };
-        let holes: Vec<Contour> = (0..usize::from(holes).min(c.remaining() / 4))
-            .map(|_| float_vertices(&mut c, &|x, y| self.pt(x, y)))
-            .filter(|h| h.segments.len() >= 3)
-            .collect();
-        let poly = Polygon { outline, holes };
         let kind = props.int("KIND").unwrap_or(0);
         if props.bool("ISBOARDCUTOUT") || kind == 3 {
             self.board.cutouts.push(poly.outline);
@@ -2409,9 +2419,9 @@ impl<'d> PcbReader<'d> {
             return;
         };
         let outline = if shape_based {
-            shape_vertices(&mut c, &|x, y| self.pt(x, y))
+            shape_vertices(&mut c, &|x, y| self.pt(x, y)).unwrap_or_default()
         } else {
-            float_vertices(&mut c, &|x, y| self.pt(x, y))
+            float_vertices(&mut c, &|x, y| self.pt(x, y)).unwrap_or_default()
         };
         let model_type = props.int("MODEL.MODELTYPE").unwrap_or(0);
         let embedded = (model_type == 1)
@@ -2695,13 +2705,19 @@ fn body_rotation(props: &Props, angle: f64, side: Side, dz: Coord) -> ([f64; 3],
         props.float("MODEL.3D.ROTX").unwrap_or(0.0),
         props.float("MODEL.3D.ROTY").unwrap_or(0.0),
     );
-    if rotz.is_none() && rot2d.is_none() {
-        return ([rotx, roty, 0.0], dz, false);
-    }
-    let spin = rotz.unwrap_or(0.0) - rot2d.unwrap_or(0.0);
     let flipped = side == Side::Bottom;
     // Without the key the body sits on its component's side.
     let projected_bottom = props.int("BODYPROJECTION").map_or(flipped, |p| p == 1);
+    // Older records omit the absolute angle. Preserve footprint alignment
+    // while still honouring an explicit opposite-side projection.
+    if rotz.is_none() && rot2d.is_none() {
+        return if flipped == projected_bottom {
+            ([rotx, roty, 0.0], dz, false)
+        } else {
+            ([rotx + 180.0, -roty, 0.0].map(normalize_degrees), -dz, true)
+        };
+    }
+    let spin = rotz.unwrap_or(0.0) - rot2d.unwrap_or(0.0);
     let (rotation, z) = match (flipped, projected_bottom) {
         // Rz(θ)·Rz(r2) = Rz(spin).
         (false, false) => ([rotx, roty, spin - angle], dz),
@@ -2852,21 +2868,55 @@ pub fn build_contour(verts: &[(Point, Option<VertexArc>)]) -> Contour {
     }
 }
 
-fn float_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Contour {
-    let n = c.u32() as usize;
-    let pts: Vec<Point> = (0..n.min(1_000_000).min(c.remaining() / 16))
-        .map(|_| pt(c.f64().round() as i32, c.f64().round() as i32))
-        .collect();
-    Contour::from_points(&pts)
+/// The vertices and each of the hole rings must fit inside the record.
+/// Closing a partial contour would invent a straight edge, and keeping an
+/// outline after losing one of its holes could fill a copper clearance.
+fn region_polygon(
+    c: &mut Cursor<'_>,
+    holes: u16,
+    shape_based: bool,
+    pt: &dyn Fn(i32, i32) -> Point,
+) -> Option<Polygon> {
+    let outline = if shape_based {
+        shape_vertices(c, pt)?
+    } else {
+        float_vertices(c, pt)?
+    };
+    if outline.is_empty() || usize::from(holes) > c.remaining() / 4 {
+        return None;
+    }
+    let mut polygon = Polygon::simple(outline);
+    for _ in 0..holes {
+        let hole = float_vertices(c, pt)?;
+        if hole.segments.len() >= 3 {
+            polygon.holes.push(hole);
+        }
+    }
+    Some(polygon)
 }
 
-fn shape_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Contour {
+fn float_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Option<Contour> {
+    if c.remaining() < 4 {
+        return None;
+    }
     let n = c.u32() as usize;
-    let mut verts = Vec::with_capacity(n.min(c.remaining() / 37).min(1_000_000));
-    for _ in 0..=n.min(1_000_000) {
-        if c.remaining() < 37 {
-            break;
-        }
+    if n > 1_000_000 || n > c.remaining() / 16 {
+        return None;
+    }
+    let pts: Vec<Point> = (0..n)
+        .map(|_| pt(c.f64().round() as i32, c.f64().round() as i32))
+        .collect();
+    Some(Contour::from_points(&pts))
+}
+
+fn shape_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Option<Contour> {
+    let n = c.u32() as usize;
+    // There are n edges and one repeated closing vertex.
+    if n > 1_000_000 || n >= c.remaining() / 37 {
+        return None;
+    }
+    let mut verts = Vec::with_capacity(n + 1);
+    for _ in 0..=n {
         let round = c.u8() != 0;
         let v = pt(c.i32(), c.i32());
         let center = pt(c.i32(), c.i32());
@@ -2874,7 +2924,7 @@ fn shape_vertices(c: &mut Cursor<'_>, pt: &dyn Fn(i32, i32) -> Point) -> Contour
         let (sa, ea) = (c.f64(), c.f64());
         verts.push((v, round.then_some((center, radius, sa, ea))));
     }
-    build_contour(&verts)
+    Some(build_contour(&verts))
 }
 
 #[cfg(test)]
