@@ -63,6 +63,35 @@ fn hidden_net_is_a_parameter_of_one_pin() {
 }
 
 #[test]
+fn only_the_selected_pcb_implementation_maps_pins_to_pads() {
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=Device",
+        "|RECORD=44|OWNERINDEX=1",
+        "|RECORD=45|OWNERINDEX=2|MODELTYPE=PCBLIB|MODELNAME=Old",
+        "|RECORD=46|OWNERINDEX=3",
+        "|RECORD=47|OWNERINDEX=4|DESINTF=1|DESIMPCOUNT=1|DESIMP0=old",
+        "|RECORD=45|OWNERINDEX=2|MODELTYPE=PCBLIB|MODELNAME=Active|ISCURRENT=T",
+        "|RECORD=46|OWNERINDEX=6",
+        "|RECORD=47|OWNERINDEX=7|DESINTF=1|DESIMPCOUNT=2|DESIMP0=5|DESIMP1=7",
+        "|RECORD=47|OWNERINDEX=7|DESINTF=2|DESIMPCOUNT=2|DESIMP0=8",
+        "|RECORD=47|OWNERINDEX=7|DESINTF=3|DESIMPCOUNT=999999999|DESIMP0=9",
+        "|RECORD=45|OWNERINDEX=2|MODELTYPE=SIM|MODELNAME=Spice|ISCURRENT=T",
+        "|RECORD=46|OWNERINDEX=11",
+        "|RECORD=47|OWNERINDEX=12|DESINTF=1|DESIMPCOUNT=1|DESIMP0=sim",
+        "|RECORD=2|OWNERINDEX=1|DESIGNATOR=1",
+        "|RECORD=2|OWNERINDEX=1|DESIGNATOR=2",
+        "|RECORD=2|OWNERINDEX=1|DESIGNATOR=3",
+    ]);
+    let device = &s.symbols[0];
+    assert_eq!(device.footprint.as_deref(), Some("Active"));
+    assert_eq!(device.pins[0].number, "1");
+    assert_eq!(device.pins[0].pad_numbers(), ["5", "7"]);
+    assert_eq!(device.pins[1].pad_numbers(), ["2"]);
+    assert_eq!(device.pins[2].pad_numbers(), ["3"]);
+}
+
+#[test]
 fn only_parameters_owned_by_the_component_are_its_fields() {
     let s = sheet(&[
         PAPER,
@@ -1059,6 +1088,50 @@ fn canonical_title_fields_and_displayed_text_resolve_the_same_project_expression
 }
 
 #[test]
+fn component_expressions_resolve_once_across_fields_project_and_metadata() {
+    let doc = schdoc(
+        &[
+            PAPER,
+            "|RECORD=41|NAME=Part|TEXT=sheet",
+            "|RECORD=1|LIBREFERENCE=Switch|COMPONENTDESCRIPTION==LongName",
+            "|RECORD=34|OWNERINDEX=2|TEXT==Ref",
+            "|RECORD=41|OWNERINDEX=2|NAME=Comment|TEXT==LongName",
+            "|RECORD=41|OWNERINDEX=2|NAME=LongName|TEXT==part+'-'+Grade",
+            "|RECORD=41|OWNERINDEX=2|NAME=Part|TEXT=Local",
+            "|RECORD=41|OWNERINDEX=2|NAME=Ref|TEXT=U1",
+            "|RECORD=41|OWNERINDEX=2|NAME=Datasheet|TEXT=*",
+            "|RECORD=41|OWNERINDEX=2|NAME=ComponentLink10Description|TEXT=Datasheet",
+            "|RECORD=41|OWNERINDEX=2|NAME=ComponentLink10URL|TEXT=second.pdf",
+            "|RECORD=41|OWNERINDEX=2|NAME=componentlink2description|TEXT=Device Datasheet",
+            "|RECORD=41|OWNERINDEX=2|NAME=ComponentLink2Url|TEXT==Base+Part+'.pdf'",
+            "|RECORD=41|OWNERINDEX=2|NAME=A|TEXT==B",
+            "|RECORD=41|OWNERINDEX=2|NAME=B|TEXT==A",
+            "|RECORD=41|OWNERINDEX=2|NAME=Missing|TEXT==Part+Unknown",
+            "|RECORD=1|LIBREFERENCE=Another",
+            "|RECORD=41|OWNERINDEX=16|NAME=Comment|TEXT==Part",
+        ],
+        &[],
+    );
+    let manifest = "[Document1]\nDocumentPath=S.SchDoc\n[Parameter1]\nName=Grade\nValue=B\n\
+        [Parameter2]\nName=Base\nValue=https://example.com/\n";
+    let design = project(manifest, &[("S.SchDoc", doc)]);
+    let symbols = &design.schematic.as_ref().unwrap().sheets[0].symbols;
+    let s = &symbols[0];
+    assert_eq!(s.designator, "U1");
+    assert_eq!(s.value, "Local-B");
+    assert_eq!(s.fields[1].text.text, s.value);
+    for key in ["Comment", "LongName", "COMPONENTDESCRIPTION", "description"] {
+        assert_eq!(s.properties[key], s.value);
+    }
+    assert_eq!(s.properties["datasheet"], "https://example.com/Local.pdf");
+    assert_eq!(s.properties["Datasheet"], "*");
+    assert_eq!(s.properties["A"], "=B");
+    assert_eq!(s.properties["B"], "=A");
+    assert_eq!(s.properties["Missing"], "=Part+Unknown");
+    assert_eq!(symbols[1].value, "sheet");
+}
+
+#[test]
 fn canonical_title_block_and_property_keys() {
     let s = sheet(&[
         PAPER,
@@ -1174,6 +1247,30 @@ fn text_records(rows: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+fn schlib_pin_mapping_applies_to_every_unit_of_the_symbol() {
+    let data = text_records(&[
+        "|RECORD=1|LIBREFERENCE=U|PARTCOUNT=3",
+        "|RECORD=2|OWNERPARTID=1|DESIGNATOR=A",
+        "|RECORD=2|OWNERPARTID=2|DESIGNATOR=B",
+        "|RECORD=45|MODELTYPE=PCBLIB|MODELNAME=Dual",
+        "|RECORD=46|OWNERINDEX=3",
+        "|RECORD=47|OWNERINDEX=4|DESINTF=A|DESIMPCOUNT=1|DESIMP0=1",
+        "|RECORD=47|OWNERINDEX=4|DESINTF=B|DESIMPCOUNT=1|DESIMP0=4",
+    ]);
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    file.create_storage("/U").unwrap();
+    file.create_stream("/U/Data")
+        .unwrap()
+        .write_all(&data)
+        .unwrap();
+    let bytes = file.into_inner().into_inner();
+    let d = altium_tools::read_schlib("lib.SchLib", &bytes).unwrap();
+    let sym = &d.symbols[0];
+    assert_eq!(sym.pins[0].pad_numbers(), ["1"]);
+    assert_eq!(sym.other_units[0].pins[0].pad_numbers(), ["4"]);
+}
+
+#[test]
 fn schlib_pins_take_long_names_from_the_wide_text_stream() {
     // AS6 / R17: `PinWideText` holds, per pin ordinal, a u32 byte length and UTF-16LE property
     // text with the full name the binary pin record cuts (layout read from the pluots
@@ -1212,6 +1309,63 @@ fn schlib_pins_take_long_names_from_the_wide_text_stream() {
     let d = altium_tools::read_schlib("lib.SchLib", &bytes).unwrap();
     let names: Vec<&str> = d.symbols[0].pins.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["A", long.as_str()]);
+}
+
+#[test]
+fn schematic_library_images_use_exact_paths_then_only_unique_file_names() {
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let mut storage = text_records(&["|HEADER=Icon storage"]);
+    for (path, contents) in [
+        (r"C:\A\logo.png", "first"),
+        (r"C:\B\logo.png", "second"),
+        (r"C:\A\single.png", "unique"),
+        (r"C:\Bad\part.png", ""),
+        (r"C:\A\part.png", "other"),
+    ] {
+        let bytes = if contents.is_empty() {
+            vec![0]
+        } else {
+            miniz_oxide::deflate::compress_to_vec_zlib(contents.as_bytes(), 6)
+        };
+        let mut body = vec![0xD0, u8::try_from(path.len()).unwrap()];
+        body.extend(path.as_bytes());
+        body.extend(u32::try_from(bytes.len()).unwrap().to_le_bytes());
+        body.extend(bytes);
+        storage.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
+        storage.extend(body);
+    }
+    file.create_stream("/Storage")
+        .unwrap()
+        .write_all(&storage)
+        .unwrap();
+    file.create_storage("/U").unwrap();
+    let data = text_records(&[
+        "|RECORD=1|LIBREFERENCE=U|PARTCOUNT=3",
+        "|RECORD=30|FILENAME=c:/B/Logo.png",
+        "|RECORD=30|FILENAME=old/logo.png",
+        "|RECORD=30|FILENAME=single.png",
+        "|RECORD=30|FILENAME=C:/bad/part.png",
+    ]);
+    file.create_stream("/U/Data")
+        .unwrap()
+        .write_all(&data)
+        .unwrap();
+    let bytes = file.into_inner().into_inner();
+    let d = altium_tools::read_schlib("lib.SchLib", &bytes).unwrap();
+    let images = &d.symbols[0].images;
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0].data, b"second");
+    assert_eq!(images[1].data, b"unique");
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|d| d.code == "altium.sch.image-unreadable")
+    );
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|d| d.code == "altium.sch.image-ambiguous")
+    );
 }
 
 #[test]
