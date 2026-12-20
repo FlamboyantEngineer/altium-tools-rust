@@ -7,7 +7,7 @@ use i_overlay::float::single::SingleFloatOverlay;
 
 use super::{
     Board, Contour, Coord, Cursor, PcbReader, Point, Polygon, Props, StackEntry, StackMaterial,
-    float_vertices,
+    region_polygon,
 };
 
 pub(super) struct Row {
@@ -54,7 +54,16 @@ fn profiles(props: &Props, rows: &[Row]) -> Vec<Profile> {
     for (_, prefix, id) in &ids {
         let contexts: Vec<_> = rows
             .iter()
-            .map(|row| props.get(&format!("{}{id}CONTEXT", row.context)))
+            .map(|row| {
+                // V8 may separate the substack ID from the layer index
+                // even when ordinary row fields have no separator.
+                if row.context.starts_with("LAYER_V8_")
+                    && let Some(value) = props.get(&format!("{}_{id}CONTEXT", row.context))
+                {
+                    return Some(value);
+                }
+                props.get(&format!("{}{id}CONTEXT", row.context))
+            })
             .collect();
         let has_context = contexts.iter().any(Option::is_some);
         let members: std::collections::HashSet<_> =
@@ -188,15 +197,13 @@ impl PcbReader<'_> {
                 Point::new(snap(x), snap(y)) - self.origin
             };
             // `BoardRegions` always uses plain coordinate pairs, whatever `ISSHAPEBASED` says.
-            let outline = float_vertices(&mut c, &point);
-            if outline.segments.len() < 3 || outline.signed_area().abs() < 1.0 {
+            let Some(polygon) = region_polygon(&mut c, holes, false, &point) else {
+                self.skip_unsupported("board region(s) without complete geometry", 1);
+                continue;
+            };
+            if polygon.outline.segments.len() < 3 || polygon.outline.signed_area().abs() < 1.0 {
                 continue;
             }
-            let holes = (0..usize::from(holes).min(c.remaining() / 4))
-                .map(|_| float_vertices(&mut c, &point))
-                .filter(|h| h.segments.len() >= 3)
-                .collect();
-            let polygon = Polygon { outline, holes };
             let top = height(stack, primary);
             self.board.stack_regions.push(StackRegion {
                 name: props.str("NAME").to_owned(),

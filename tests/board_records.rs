@@ -338,6 +338,78 @@ fn v8_layer_keys_describe_the_stack_when_v9_keys_are_absent() {
 }
 
 #[test]
+fn v8_substack_contexts_accept_both_layer_id_separators() {
+    let props = concat!(
+        "|LAYERSUBSTACK_V8_0ID={R}|LAYERSUBSTACK_V8_0NAME=Rigid",
+        "|LAYERSUBSTACK_V8_1ID={F}|LAYERSUBSTACK_V8_1NAME=Flex|LAYERSUBSTACK_V8_1ISFLEX=TRUE",
+        "|LAYER_V8_1LAYERID=16777217|LAYER_V8_1COPTHICK=1mil",
+        "|LAYER_V8_2LAYERID=17039361|LAYER_V8_2DIELHEIGHT=10mil|LAYER_V8_2_{F}CONTEXT=1",
+        "|LAYER_V8_3LAYERID=17039362|LAYER_V8_3DIELHEIGHT=2mil|LAYER_V8_3{R}CONTEXT=1",
+        "|LAYER_V8_4LAYERID=16842751|LAYER_V8_4COPTHICK=1mil|",
+    );
+    let mut regions = Vec::new();
+    for (id, x) in [("R", 0.0), ("F", 10.0)] {
+        regions.extend(plain_region(
+            56,
+            &format!("|OBJECTKIND=BoardRegion|LAYERSTACKID={{{id}}}|"),
+            &square(x, 0.0, 10.0),
+            &[],
+        ));
+    }
+    let board = read_doc(&[("BoardRegions", &regions)], props)
+        .board
+        .unwrap();
+    assert_eq!(board.thickness, 12 * MIL);
+    let [rigid, flex] = &board.stack_regions[..] else {
+        panic!("both V8 substacks must be resolved");
+    };
+    assert_eq!(rigid.stack_name, "Rigid");
+    assert_eq!(rigid.top - rigid.bottom, 12 * MIL);
+    assert_eq!(flex.stack_name, "Flex");
+    assert_eq!(flex.top - flex.bottom, 4 * MIL);
+}
+
+#[test]
+fn sparse_stack_and_cache_indices_keep_their_physical_order() {
+    let props = concat!(
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER0_COPTHICK=1mil",
+        "|V9_STACK_LAYER2_LAYERID=65537|V9_STACK_LAYER2_COPTHICK=1mil",
+        "|V9_STACK_LAYER12_LAYERID=65535|V9_STACK_LAYER12_COPTHICK=1mil",
+        "|V9_STACK_LAYER9_LAYERID=262145|V9_STACK_LAYER9_DIELHEIGHT=15mil",
+        "|V9_STACK_LAYER10_LAYERID=2|V9_STACK_LAYER10_COPTHICK=1mil",
+        "|V9_CACHE_LAYER340_LAYERID=131075|V9_CACHE_LAYER340_MECHKIND=CourtyardTop",
+        "|V9_CACHE_LAYER340_NAME=Placement boundary|",
+    );
+    let tracks = [39, 2, 32, 59].map(|l| track(l, (0, 0), (10, 0))).concat();
+    let board = read_doc(&[("Tracks6", &tracks)], props).board.unwrap();
+    assert_eq!(board.copper_layer_count, 4);
+    assert_eq!(board.negative_planes, [Layer::Copper(1)]);
+    assert_eq!(board.thickness, 19 * MIL);
+    assert_eq!(
+        board.tracks.iter().map(|t| t.layer).collect::<Vec<_>>(),
+        [Layer::Copper(1), Layer::Copper(2), Layer::BOTTOM_COPPER]
+    );
+    assert_eq!(board.graphics[0].layer, Layer::Courtyard(Side::Top));
+}
+
+#[test]
+fn v8_stack_uses_native_colour_and_dielectric_keys_after_a_gap() {
+    let props = concat!(
+        "|LAYER_V8_1LAYERID=16777217|LAYER_V8_1LAYERCOLOR=#2468AC",
+        "|LAYER_V8_4LAYERID=17039361|LAYER_V8_4DIELHEIGHT=1mm|LAYER_V8_4DIELCONST=4.2",
+        "|LAYER_V8_7LAYERID=16842751|LAYER_V8_7NAME=Lower foil|",
+    );
+    let board = read_doc(&[], props).board.unwrap();
+    assert_eq!(board.thickness, 1_000_000);
+    assert_eq!(
+        board.layers[0].color,
+        Some(ecad_model::geometry::Color::rgb(0x24, 0x68, 0xac))
+    );
+    assert_eq!(board.layers[1].name, "Lower foil");
+    assert_eq!(board.stackup[1].dielectric_constant, Some(4.2));
+}
+
+#[test]
 fn the_legacy_layer_chain_is_followed_without_stack_ids() {
     // AP3 (b): only `LAYER<n>NEXT` links, top → plane 1 → mid 1 → bottom.
     let props = concat!(
@@ -744,6 +816,54 @@ fn via_mask_openings_follow_manual_expansions_from_the_hole_edge() {
             [None, Some(22)],
             [None, None],
         ]
+    );
+}
+
+#[test]
+fn short_payloads_do_not_connect_to_zero_or_fill_missing_clearances() {
+    // Every outer block fits its stream. Only the inner geometry is
+    // damaged, so the following record must remain readable.
+    let mut tracks = extend_record(&track(1, (50, 5), (70, 5)), 21, 0, &[]);
+    tracks.extend(track(1, (10, 10), (15, 10)));
+    let fills = extend_record(&fill(1, 0, (90, 10), (120, 20)), 21, 0, &[]);
+    let mut arcs = vec![1];
+    let mut arc = [0_u8; 25];
+    arc[0] = 1;
+    arc[21..25].copy_from_slice(&200_000_i32.to_le_bytes());
+    block(&mut arcs, &arc);
+    let mut pads = vec![2];
+    let mut main = [0_u8; 29];
+    main[0] = 74;
+    for payload in [&[1_u8, b'1'][..], &[], &[], &[], &main, &[]] {
+        block(&mut pads, payload);
+    }
+    let region = plain_region(1, "|KIND=0|", &square(0., 0., 50.), &[square(2., 2., 7.)]);
+    let mut regions = extend_record(&region, region.len() - 5 - 16, 0, &[]);
+    regions.extend(plain_region(1, "|KIND=0|", &square(60., 0., 10.), &[]));
+    let design = read_doc(
+        &[
+            ("Tracks6", &tracks),
+            ("Fills6", &fills),
+            ("Arcs6", &arcs),
+            ("Pads6", &pads),
+            ("Regions6", &regions),
+        ],
+        "|LAYER1NEXT=32|",
+    );
+    let board = design.board.unwrap();
+    assert_eq!(board.tracks.len(), 1);
+    assert_eq!(board.tracks[0].shape.bbox().min.x, 10 * MIL);
+    assert_eq!(board.graphics.len(), 0);
+    assert_eq!(board.pads.len(), 0);
+    assert_eq!(board.zones.len(), 1);
+    assert_eq!(board.zones[0].outline.bbox().width(), 10 * MIL);
+    assert_eq!(
+        design
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.contains("without complete geometry"))
+            .count(),
+        5
     );
 }
 
