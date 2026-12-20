@@ -85,6 +85,8 @@ fn schlib_symbols() {
     let first = pos.pins.iter().find(|p| p.number == "1").unwrap();
     // Binary pin: body end at (-10, 0), length 10, pointing right.
     assert_eq!(first.body_end().x, mil(-100.0));
+    // AS6-9: the binary pin's colour is kept; this library's pins are black.
+    assert_eq!(first.color, Some(ecad_model::geometry::Color::rgb(0, 0, 0)));
 }
 
 #[test]

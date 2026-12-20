@@ -1872,6 +1872,21 @@ fn pin_ends_meet_wires_on_fractional_grids() {
 }
 
 #[test]
+fn a_pin_keeps_its_colour() {
+    // AS6-9: a pin's `COLOR` (BGR) reaches the model; absent is black like every Altium colour.
+    use ecad_model::geometry::Color;
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=U|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=100|PINLENGTH=10|NAME=A|DESIGNATOR=1|COLOR=16711680",
+        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=110|PINLENGTH=10|NAME=B|DESIGNATOR=2",
+    ]);
+    let pins = &s.symbols[0].pins;
+    assert_eq!(pins[0].color, Some(Color::rgb(0, 0, 255)));
+    assert_eq!(pins[1].color, Some(Color::rgb(0, 0, 0)));
+}
+
+#[test]
 fn repeated_channels_are_bounded_per_sheet() {
     // AS6-3: every `Repeat(X,0,1023)` symbol makes 1024 channels; their total per sheet is
     // bounded, and the symbols past the budget stay single with one warning.

@@ -1746,7 +1746,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             name_offset,
             name_size: size("NAME_CUSTOMFONTID"),
             number_size: size("DESIGNATOR_CUSTOMFONTID"),
-            color: None,
+            // Absent is explicit black, as for every other Altium colour (AS6-9).
+            color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
             // From the `PinSymbolLineWidth` side stream (AS6); absent: the pin's line.
             decoration_width: p.has("SYMBOL_LINEWIDTH").then(|| symbol_line_width(p)),
         }
