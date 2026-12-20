@@ -344,6 +344,10 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         .unwrap_or_default();
     report_unreadable_images(&mut design, failed);
     let storages = cf.root_storages();
+    let mut side = SideBudget {
+        left: MAX_PIN_SIDE_BYTES,
+        exhausted: false,
+    };
     for name in storages {
         let Some(data) = cf.stream(&format!("/{name}/Data")) else {
             continue;
@@ -352,11 +356,17 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         if records.first().and_then(|r| r.int("RECORD")) != Some(rec::COMPONENT) {
             continue;
         }
+        // Side stream entries are by pin ordinal; entries for pins that do not exist are not
+        // inflated (AS6-4).
+        let pin_count = records
+            .iter()
+            .filter(|r| r.int("RECORD") == Some(rec::PIN))
+            .count();
         // Binary pins hold whole 10 mil units; their fractions live in a side stream, by the
         // pin's ordinal among the symbol's pins.
         if let Some(fracs) = cf
             .stream(&format!("/{name}/PinFrac"))
-            .map(|d| pin_fracs(&d))
+            .map(|d| pin_fracs(&d, pin_count, &mut side))
         {
             let pins = records
                 .iter_mut()
@@ -374,7 +384,7 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         for stream in ["PinWideText", "PinSymbolLineWidth"] {
             let Some(props) = cf
                 .stream(&format!("/{name}/{stream}"))
-                .map(|d| pin_wide_props(&d))
+                .map(|d| pin_wide_props(&d, pin_count, &mut side))
             else {
                 continue;
             };
@@ -388,7 +398,7 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             }
         }
         if let Some(data) = cf.stream(&format!("/{name}/PinTextData")) {
-            let settings = pin_side_entries(&data, 64);
+            let settings = pin_side_entries(&data, 64, pin_count, &mut side);
             for (index, pin) in records
                 .iter_mut()
                 .filter(|r| r.int("RECORD") == Some(rec::PIN))
@@ -441,7 +451,27 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             design.symbols.push(sym);
         }
     }
+    if side.exhausted {
+        design.diagnostics.push(Diagnostic::warning(
+            "altium.sch.pin-side-stream-limit",
+            format!(
+                "pin side streams inflate past {} MiB; later pin texts, fractions and line \
+                 widths are ignored",
+                MAX_PIN_SIDE_BYTES >> 20
+            ),
+        ));
+    }
     Ok(design)
+}
+
+/// The most bytes the pin side streams of one library inflate to, together: far above real
+/// libraries, and it keeps a small file of highly compressed entries from asking for gigabytes.
+const MAX_PIN_SIDE_BYTES: usize = 64 << 20;
+
+/// What remains of [`MAX_PIN_SIDE_BYTES`] for a library, and whether an entry was refused.
+struct SideBudget {
+    left: usize,
+    exhausted: bool,
 }
 
 /// The most parts of one library symbol read into `other_units`; a hostile `PARTCOUNT` must
@@ -499,7 +529,14 @@ fn binary_pin(b: &[u8]) -> Props {
 /// The entries of a symbol's pin side stream (`PinFrac`, `PinWideText`,
 /// `PinSymbolLineWidth`, …) by pin ordinal: after a text header, records of `0xD0`, the pin
 /// ordinal as a short text, and a `u32`-sized zlib block, inflated up to `limit` bytes.
-fn pin_side_entries(data: &[u8], limit: usize) -> HashMap<usize, Vec<u8>> {
+/// Entries for ordinals at or past `pins` are skipped, and every inflate is charged to
+/// `budget`; once it is spent the remaining entries are skipped.
+fn pin_side_entries(
+    data: &[u8],
+    limit: usize,
+    pins: usize,
+    budget: &mut SideBudget,
+) -> HashMap<usize, Vec<u8>> {
     let mut out = HashMap::new();
     let mut c = Cursor::new(data);
     while c.remaining() >= 4 {
@@ -511,9 +548,22 @@ fn pin_side_entries(data: &[u8], limit: usize) -> HashMap<usize, Vec<u8>> {
         let Ok(index) = r.pascal_string().trim().parse::<usize>() else {
             continue;
         };
+        if index >= pins {
+            continue;
+        }
+        let allowed = limit.min(budget.left);
+        if allowed == 0 {
+            budget.exhausted = true;
+            break;
+        }
         let z = r.block();
-        if let Ok(bytes) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, limit) {
+        if let Ok(bytes) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, allowed) {
+            budget.left -= bytes.len().min(budget.left);
             out.insert(index, bytes);
+        } else {
+            // A failed inflate may have produced up to `allowed` bytes before failing.
+            budget.left -= allowed;
+            budget.exhausted |= allowed < limit;
         }
     }
     out
@@ -561,8 +611,8 @@ fn apply_pin_text(pin: &mut Props, bytes: &[u8]) {
 
 /// A symbol's `PinFrac` stream: per pin three `i32` fractions (x, y, length) in 1/100 000
 /// unit.
-fn pin_fracs(data: &[u8]) -> HashMap<usize, [i32; 3]> {
-    pin_side_entries(data, 64)
+fn pin_fracs(data: &[u8], pins: usize, budget: &mut SideBudget) -> HashMap<usize, [i32; 3]> {
+    pin_side_entries(data, 64, pins, budget)
         .into_iter()
         .filter_map(|(index, bytes)| {
             let mut v = Cursor::new(&bytes);
@@ -574,8 +624,8 @@ fn pin_fracs(data: &[u8]) -> HashMap<usize, [i32; 3]> {
 /// A symbol's `PinWideText` or `PinSymbolLineWidth` stream: per pin a `u32` byte length and
 /// that much UTF-16LE property text (`|NAME=…` with the full pin name that the binary pin
 /// record cuts at 255 bytes, `|SYMBOL_LINEWIDTH=1`, …).
-fn pin_wide_props(data: &[u8]) -> HashMap<usize, Props> {
-    pin_side_entries(data, 1 << 20)
+fn pin_wide_props(data: &[u8], pins: usize, budget: &mut SideBudget) -> HashMap<usize, Props> {
+    pin_side_entries(data, 1 << 20, pins, budget)
         .into_iter()
         .map(|(index, bytes)| {
             let mut v = Cursor::new(&bytes);

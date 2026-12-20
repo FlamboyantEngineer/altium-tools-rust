@@ -1878,3 +1878,57 @@ fn repeated_channels_are_bounded_per_sheet() {
         .count();
     assert_eq!(limits, 1, "{:?}", d.diagnostics);
 }
+
+#[test]
+fn schlib_side_streams_ignore_entries_without_a_pin() {
+    // AS6-4: side stream entries for pin ordinals the symbol does not have are not inflated,
+    // and all side streams of a library share one inflate budget.
+    let wide_entry = |text: &str, size: usize| {
+        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut entry = u32::try_from(wide.len()).unwrap().to_le_bytes().to_vec();
+        entry.extend(&wide);
+        entry.resize(size.max(entry.len()), 0);
+        entry
+    };
+    let library = |side: &[u8]| {
+        let data = text_records(&[
+            "|RECORD=1|LIBREFERENCE=U",
+            "|RECORD=2|LOCATION.X=0|LOCATION.Y=0|PINLENGTH=10|NAME=cut|DESIGNATOR=1",
+        ]);
+        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        file.create_storage("/U").unwrap();
+        file.create_stream("/U/Data")
+            .unwrap()
+            .write_all(&data)
+            .unwrap();
+        file.create_stream("/U/PinWideText")
+            .unwrap()
+            .write_all(side)
+            .unwrap();
+        altium_tools::read_schlib("lib.SchLib", &file.into_inner().into_inner()).unwrap()
+    };
+    let limited = |d: &Design| {
+        d.diagnostics
+            .iter()
+            .any(|d| d.code == "altium.sch.pin-side-stream-limit")
+    };
+    // 100 MiB of entries for pins 1.. that do not exist: none is inflated, so none is charged.
+    let big = wide_entry("|NAME=ghost", 1_000_000);
+    let mut side = text_records(&["|HEADER=PinWideText|Weight=1"]);
+    let ghost = pin_side_record(1, &big);
+    for _ in 0..100 {
+        side.extend(&ghost);
+    }
+    side.extend(pin_side_record(0, &wide_entry("|NAME=Full", 0)));
+    let d = library(&side);
+    assert!(!limited(&d), "{:?}", d.diagnostics);
+    assert_eq!(d.symbols[0].pins[0].name, "Full");
+    // 100 MiB of entries for an existing pin run past the budget and are reported.
+    let mut side = text_records(&["|HEADER=PinWideText|Weight=1"]);
+    let real = pin_side_record(0, &big);
+    for _ in 0..100 {
+        side.extend(&real);
+    }
+    let d = library(&side);
+    assert!(limited(&d), "{:?}", d.diagnostics);
+}
