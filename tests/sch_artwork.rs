@@ -106,7 +106,7 @@ fn altium_saved_signal_port_matches_the_sheet_entry_hairline() {
     let entry = &sheet.sheet_symbols[0].pins[0];
     assert_eq!(port.text.position, at(100.0, 90.0));
     assert_eq!(entry.text.position, at(140.0, 90.0));
-    assert_eq!(entry.graphics[0].stroke.width, mil(5.0));
+    assert_eq!(entry.graphics[0].stroke.width, mil(2.0));
     assert_eq!(port.graphics[0].stroke, entry.graphics[0].stroke);
 }
 
@@ -183,8 +183,8 @@ fn power_circle_and_text_share_the_contact_owner_and_face_outward() {
     assert_eq!(
         circle.shape,
         Shape::Circle {
-            center: at(12.5, 40.0),
-            radius: mil(25.0)
+            center: at(13.0, 40.0),
+            radius: mil(30.0)
         }
     );
     let name = left.artwork_text().unwrap();
@@ -253,10 +253,16 @@ fn additional_list_harness_owns_entries_and_trunk_connects_to_port() {
     let port = &s.labels[0];
     assert_eq!(port.text.position, at(140.0, 490.0));
     assert_eq!(port.artwork_text().unwrap().position, at(110.0, 490.0));
+    // A soft shadow under a pale blue port with 45 degree ends.
     assert_eq!(
         port.graphics[0].fill,
-        Fill::Color(Color::rgb(227, 235, 250))
+        Fill::Color(Color::rgba(119, 132, 156, 64))
     );
+    assert_eq!(
+        port.graphics[1].fill,
+        Fill::Color(Color::rgb(213, 228, 255))
+    );
+    assert_eq!(port.graphics[1].stroke.width, mil(2.0));
 }
 
 #[test]
@@ -300,4 +306,94 @@ fn managed_sheet_revision_beats_duplicate_basename_and_repeated_placements_are_d
             .text,
         "Leaf.SchDoc"
     );
+}
+
+/// The corners of a port's outline (its last graphic) in schematic units of 10 mil.
+fn corners(graphic: &ecad_model::schematic::SchGraphic) -> Vec<(f64, f64)> {
+    let Shape::Polygon(poly) = &graphic.shape else {
+        panic!("not a polygon")
+    };
+    poly.outline
+        .segments
+        .iter()
+        .map(|s| {
+            let ecad_model::geometry::PathSegment::Line { to } = s else {
+                panic!("not a corner")
+            };
+            (to.x as f64 / 254_000.0, to.y as f64 / 254_000.0)
+        })
+        .collect()
+}
+
+#[test]
+fn port_arrows_follow_the_io_type_not_the_style() {
+    // Altium draws an unspecified port as a plain box, even with the "Left & Right" style.
+    let s = read(
+        &[
+            PAPER,
+            "|RECORD=18|NAME=VDD|LOCATION.X=20|LOCATION.Y=15|WIDTH=60|HEIGHT=10|STYLE=3|AREACOLOR=8454143",
+            "|RECORD=27|LOCATIONCOUNT=2|X1=80|Y1=15|X2=90|Y2=15|COLOR=255|LINEWIDTH=2",
+            "|RECORD=18|NAME=OUT|LOCATION.X=20|LOCATION.Y=45|WIDTH=60|HEIGHT=10|STYLE=0|IOTYPE=1",
+        ],
+        &[],
+    );
+    let vdd = &s.labels[0];
+    assert_eq!(vdd.text.position, at(80.0, 15.0));
+    let mut got = corners(vdd.graphics.last().unwrap());
+    got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(
+        got,
+        [(20.0, 10.0), (20.0, 20.0), (80.0, 10.0), (80.0, 20.0)]
+    );
+    assert_eq!(vdd.graphics[0].stroke.width, mil(2.0));
+    assert_eq!(vdd.graphics[0].fill, Fill::Color(Color::rgb(255, 255, 128)));
+    // An output port points away from its connection.
+    assert_eq!(corners(&s.labels[1].graphics[0]).len(), 5);
+}
+
+#[test]
+fn power_bar_stands_100_mil_from_its_connection() {
+    let s = read(
+        &[
+            PAPER,
+            "|RECORD=17|TEXT=GND|LOCATION.X=230|LOCATION.Y=40|STYLE=2|ORIENTATION=3|SHOWNETNAME=T",
+        ],
+        &[],
+    );
+    let gnd = &s.labels[0];
+    assert_eq!(
+        gnd.graphics[1].shape,
+        Shape::Line {
+            start: at(225.0, 30.0),
+            end: at(235.0, 30.0)
+        }
+    );
+    assert_eq!(gnd.graphics[0].stroke.width, mil(10.0));
+}
+
+#[test]
+fn harness_connector_uses_its_own_colours_and_one_brace() {
+    let s = read(
+        &[
+            PAPER,
+            "|RECORD=215|LOCATION.X=100|LOCATION.Y=100|XSIZE=60|YSIZE=70|PRIMARYCONNECTIONPOSITION=35|COLOR=13213327|AREACOLOR=16381942",
+            "|RECORD=216|OWNERINDEX=1|NAME=LED1|SIDE=1|DISTANCEFROMTOP=1|TEXTCOLOR=8388608",
+        ],
+        &[],
+    );
+    let body = &s.graphics[0];
+    assert_eq!(body.fill, Fill::Color(Color::rgb(246, 247, 249)));
+    assert!(body.stroke.is_none());
+    let brace = &s.graphics[1];
+    assert_eq!(brace.stroke.color, Some(Color::rgb(143, 158, 201)));
+    assert_eq!(brace.stroke.width, mil(10.0));
+    let dot = &s.graphics[2];
+    assert_eq!(
+        dot.shape,
+        Shape::Circle {
+            center: at(160.0, 90.0),
+            radius: mil(10.0)
+        }
+    );
+    assert_eq!(dot.fill, Fill::Color(Color::rgb(0, 0, 128)));
 }

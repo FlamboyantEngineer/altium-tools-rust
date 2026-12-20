@@ -1558,7 +1558,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 s.pins.push(NetLabel {
                     kind: LabelKind::SheetPin,
                     shape,
-                    graphics: vec![artwork::entry_flag(&text, p, shape)],
+                    graphics: artwork::entry_flag(&text, p, shape),
                     text,
                     length: Some(mil(150.0)),
                     parameters: harness_parameters(p),
@@ -1606,11 +1606,12 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 LabelShape::None
             }
             0 => {
-                shapes.push((line((0.0, 0.0), (50.0, 0.0)), false));
+                // Measured on Altium: a 40 mil stem into a 60 mil hairline ring.
+                shapes.push((line((0.0, 0.0), (40.0, 0.0)), false));
                 shapes.push((
                     Shape::Circle {
-                        center: local(75.0, 0.0),
-                        radius: mil(25.0),
+                        center: local(70.0, 0.0),
+                        radius: mil(30.0),
                     },
                     false,
                 ));
@@ -1667,8 +1668,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 LabelShape::Earth
             }
             _ => {
-                shapes.push((line((0.0, 0.0), (40.0, 0.0)), false));
-                shapes.push((line((40.0, -50.0), (40.0, 50.0)), false));
+                // Measured on Altium: the bar sits 100 mil from the connection.
+                shapes.push((line((0.0, 0.0), (100.0, 0.0)), false));
+                shapes.push((line((100.0, -50.0), (100.0, 50.0)), false));
                 LabelShape::PowerBar
             }
         };
@@ -1677,13 +1679,21 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             LabelShape::Ground | LabelShape::SignalGround => 90.0,
             LabelShape::Earth | LabelShape::None => 70.0,
             LabelShape::PowerArrow | LabelShape::PowerWave => 60.0,
-            _ => 50.0,
+            _ => 100.0,
         };
         let graphics = shapes
             .into_iter()
             .map(|(shape, solid)| SchGraphic {
+                // Altium draws the ring of a circle port as a hairline.
+                stroke: if matches!(shape, Shape::Circle { .. }) {
+                    Stroke {
+                        width: width_of(0),
+                        ..s
+                    }
+                } else {
+                    s
+                },
                 shape,
-                stroke: s,
                 fill: if solid {
                     s.color.map_or(Fill::Outline, Fill::Color)
                 } else {
@@ -1761,21 +1771,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             (true, true) => 270.0,
         };
         text.style.color = Some(p.color("TEXTCOLOR").unwrap_or(artwork::BLACK));
-        // Explicit styles fix which end has an arrow: the low end (left or bottom) or the high
-        // end. Without one, Altium draws the arrow from the port's electrical direction.
-        let shape = if matches!(style, 0 | 4) {
-            io_shape(p.int("IOTYPE").unwrap_or(0))
-        } else {
-            let (lo, hi) = (
-                matches!(style, 1 | 3 | 6 | 7),
-                matches!(style, 2 | 3 | 5 | 7),
-            );
-            if at_high {
-                arrow_shape(hi, lo)
-            } else {
-                arrow_shape(lo, hi)
-            }
-        };
+        // The arrows follow the I/O type, pointing away from the connected end for an output
+        // and towards it for an input; an unspecified port is a plain box whatever its style
+        // (Altium's port properties have no arrow style, only the I/O type).
+        let shape = io_shape(p.int("IOTYPE").unwrap_or(0));
         // Altium connects a port at both ends. The label is anchored at one end, so when wires
         // reach both, a hidden copy at the high end joins that wire to the same net (and gets
         // the same scope through `port_labels`).
@@ -1796,9 +1795,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         sheet.labels.push(NetLabel {
             kind: LabelKind::Global,
             shape,
-            graphics: artwork::port_flag(&text, p, shape, width)
-                .into_iter()
-                .collect(),
+            graphics: artwork::port_flag(&text, p, shape, width),
             text,
             length: Some(width),
             parameters: harness_parameters(p),
@@ -2139,15 +2136,6 @@ fn resolve_fields(sym: &mut SchSymbol) {
         });
     if let Some(d) = set(datasheet) {
         sym.properties.insert("datasheet".to_owned(), d);
-    }
-}
-
-fn arrow_shape(start: bool, end: bool) -> LabelShape {
-    match (start, end) {
-        (true, false) => LabelShape::Input,
-        (false, true) => LabelShape::Output,
-        (true, true) => LabelShape::Bidirectional,
-        (false, false) => LabelShape::Passive,
     }
 }
 
