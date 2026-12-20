@@ -4,13 +4,21 @@ use ecad_model::schematic::{HarnessConnector, HarnessEntry};
 
 use super::{
     Color, Contour, Coord, Dash, Fill, HAlign, LabelShape, Point, Polygon, Props, SchGraphic,
-    Shape, Sheet, SheetReader, Size, Stroke, Text, VAlign, len, mil, pt, rec, units,
+    Shape, Sheet, SheetReader, Size, Stroke, Text, VAlign, len, mil, pt, rec, units, width_of,
 };
 
 pub(super) const BLACK: Color = Color::rgb(0, 0, 0);
 const YELLOW: Color = Color::rgb(255, 255, 128);
 const HARNESS_FILL: Color = Color::rgb(227, 235, 250);
 const HARNESS_INK: Color = Color::rgb(71, 95, 139);
+/// A port on a signal harness, as Altium draws it: pale blue with a thin slate border.
+const HARNESS_PORT_FILL: Color = Color::rgb(213, 228, 255);
+const HARNESS_PORT_INK: Color = Color::rgb(113, 128, 155);
+/// The soft shadow Altium draws 10 mil below a harness port.
+const HARNESS_PORT_SHADOW: Color = Color::rgba(119, 132, 156, 64);
+/// A harness connector's brace and body when the record sets no colour.
+const CONNECTOR_INK: Color = Color::rgb(143, 158, 201);
+const CONNECTOR_FILL: Color = Color::rgb(246, 247, 249);
 
 /// Decode line breaks, field separators and escaped tildes once. In particular, "~~1" is literal "~1".
 pub(super) fn multiline(s: &str) -> String {
@@ -68,62 +76,64 @@ fn flag(
     width: Coord,
     half: Coord,
     entry: bool,
-) -> SchGraphic {
+) -> Vec<SchGraphic> {
     let harness = !p.str("HARNESSTYPE").trim().is_empty();
     let base = text.position;
     let at = |x: Coord, y: Coord| Point::new(base.x + x, base.y + y).rotated(base, text.rotation);
     let tip = if entry {
         mil(40.0)
+    } else if harness {
+        // Harness ports have 45 degree ends.
+        half.min(width / 2)
     } else {
         (2 * half - mil(20.0)).max(mil(40.0)).min(width / 2)
     };
     let (start, end) = match (entry, shape) {
-        (true, _) if harness => (true, true),
+        // Harness entries and ports point both ways, whatever their I/O type.
+        (_, _) if harness => (true, true),
         (true, LabelShape::Output) | (false, LabelShape::Input) => (true, false),
         (true, LabelShape::Input) | (false, LabelShape::Output) => (false, true),
         (_, LabelShape::Bidirectional | LabelShape::TriState) => (true, true),
         _ => (false, false),
     };
-    let outline = if !entry && !harness && p.int("STYLE") == Some(3) {
-        // A double-ended signal port has a shallow tongue at the connected end.
-        let notch = mil(20.0).min(width / 4).min(half / 2);
+    let a = if start { tip } else { 0 };
+    let b = if end { width - tip } else { width };
+    let mut outline = vec![at(a, half), at(b, half)];
+    if end {
+        outline.push(at(width, 0));
+    }
+    outline.extend([at(b, -half), at(a, -half)]);
+    if start {
+        outline.push(at(0, 0));
+    }
+    // Ports and sheet entries have a hairline border (Altium's "Smallest" by default).
+    let border = width_of(p.int("BORDERWIDTH").unwrap_or(0));
+    if entry && harness {
+        return vec![poly(&outline, HARNESS_INK, HARNESS_FILL, border)];
+    }
+    if harness {
+        let drop = mil(10.0);
+        let shadow: Vec<Point> = outline
+            .iter()
+            .map(|q| Point::new(q.x, q.y - drop))
+            .collect();
+        let mut under = poly(&shadow, HARNESS_PORT_SHADOW, HARNESS_PORT_SHADOW, 0);
+        under.stroke.width = -1;
         vec![
-            at(0, 0),
-            at(notch, notch),
-            at(notch, half),
-            at(width, half),
-            at(width, -half),
-            at(notch, -half),
-            at(notch, -notch),
+            under,
+            poly(&outline, HARNESS_PORT_INK, HARNESS_PORT_FILL, border),
         ]
     } else {
-        let a = if start { tip } else { 0 };
-        let b = if end { width - tip } else { width };
-        let mut vertices = vec![at(a, half), at(b, half)];
-        if end {
-            vertices.push(at(width, 0));
-        }
-        vertices.extend([at(b, -half), at(a, -half)]);
-        if start {
-            vertices.push(at(0, 0));
-        }
-        vertices
-    };
-    let (ink, fill) = if harness {
-        (HARNESS_INK, HARNESS_FILL)
-    } else {
-        (
+        vec![poly(
+            &outline,
             p.color("COLOR").unwrap_or(BLACK),
             p.color("AREACOLOR").unwrap_or(YELLOW),
-        )
-    };
-    // Signal ports and sheet entries have the same thin border. Keep the
-    // heavier outline on harness ports.
-    let stroke = mil(if harness && !entry { 10.0 } else { 5.0 });
-    poly(&outline, ink, fill, stroke)
+            border,
+        )]
+    }
 }
 
-pub(super) fn entry_flag(text: &Text, p: &Props, shape: LabelShape) -> SchGraphic {
+pub(super) fn entry_flag(text: &Text, p: &Props, shape: LabelShape) -> Vec<SchGraphic> {
     flag(text, p, shape, mil(150.0), mil(40.0), true)
 }
 
@@ -132,17 +142,13 @@ pub(super) fn port_flag(
     p: &Props,
     shape: LabelShape,
     width: Coord,
-) -> Option<SchGraphic> {
+) -> Vec<SchGraphic> {
     if width <= 0 {
-        return None;
+        return Vec::new();
     }
-    let shape = match p.int("STYLE") {
-        Some(0 | 4) => LabelShape::Passive,
-        _ => shape,
-    };
     let height = len(p, "HEIGHT");
     let half = if height > 0 { height / 2 } else { mil(50.0) };
-    Some(flag(text, p, shape, width, half, false))
+    flag(text, p, shape, width, half, false)
 }
 
 impl SheetReader<'_, '_> {
@@ -181,14 +187,17 @@ impl SheetReader<'_, '_> {
         curve(&mut points, xy(indent, span), xy(2 * indent, span));
         let mut body = points.clone();
         body.extend([xy(depth, span), xy(depth, 0)]);
-        sheet
-            .graphics
-            .push(poly(&body, HARNESS_FILL, HARNESS_FILL, mil(1.0)));
+        let ink = p.color("COLOR").unwrap_or(CONNECTOR_INK);
+        let fill = p.color("AREACOLOR").unwrap_or(CONNECTOR_FILL);
+        let mut body = poly(&body, fill, fill, 0);
+        body.stroke.width = -1;
+        sheet.graphics.push(body);
+        // One brace line, as wide as a medium wire's third (about 10 mil on screen).
         sheet.graphics.push(SchGraphic {
             shape: Shape::Polyline { points },
             stroke: Stroke {
-                width: mil(12.0),
-                color: Some(HARNESS_INK),
+                width: mil(10.0),
+                color: Some(ink),
                 dash: Dash::Solid,
                 ..Stroke::default()
             },
@@ -217,23 +226,25 @@ impl SheetReader<'_, '_> {
             match self.kind(i) {
                 rec::HARNESS_ENTRY => {
                     let (at, rotation) = entry_anchor(origin, size, child);
+                    let ink = child.color("TEXTCOLOR").unwrap_or(HARNESS_INK);
+                    // A 20 mil dot in the entry's colour marks where its wire lands.
                     sheet.graphics.push(SchGraphic {
                         shape: Shape::Circle {
                             center: at,
-                            radius: mil(16.0),
+                            radius: mil(10.0),
                         },
                         stroke: Stroke {
-                            width: mil(2.0),
-                            color: Some(HARNESS_INK),
+                            width: -1,
+                            color: Some(ink),
                             dash: Dash::Solid,
                             ..Stroke::default()
                         },
-                        fill: Fill::Color(HARNESS_INK),
+                        fill: Fill::Color(ink),
                     });
                     let pos = Point::new(at.x + mil(40.0), at.y).rotated(at, rotation);
                     let mut text = self.text(child, child.str("NAME").to_owned(), pos);
                     text.rotation = rotation;
-                    text.style.color = Some(child.color("TEXTCOLOR").unwrap_or(HARNESS_INK));
+                    text.style.color = Some(ink);
                     text.style.h_align = HAlign::Left;
                     text.style.v_align = VAlign::Middle;
                     sheet.texts.push(text);
