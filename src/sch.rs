@@ -273,9 +273,11 @@ pub(super) fn read_project_schdoc(
     sheet.file_name = file_name.to_owned();
     let mut schematic = Schematic {
         sheets: vec![sheet],
-        // A lone sheet has no project option: Altium's default, net labels name nets ahead
-        // of power ports (AS5-4).
+        // A lone sheet has no project option: Altium's defaults, net labels name nets ahead
+        // of power ports (AS5-4), ports do not name nets and lower-level names win (AS6-1).
         labels_name_nets_before_power: true,
+        ports_name_nets: Some(false),
+        higher_level_names_win: Some(false),
         ..Schematic::default()
     };
     if let Err(message) = schematic.try_build_instances() {

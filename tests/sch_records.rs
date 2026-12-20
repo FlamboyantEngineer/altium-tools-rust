@@ -1764,6 +1764,43 @@ fn net_labels_name_nets_ahead_of_power_ports_unless_the_project_says_otherwise()
 }
 
 #[test]
+fn ports_do_not_name_nets_unless_the_project_allows_it() {
+    // AS6-1: `AllowPortNetNames` and `NameNetsHierarchically` are off by default: a lone sheet
+    // and a project without the keys carry Altium's defaults, the keys switch them on.
+    let flags = |d: ecad_model::Design| {
+        let s = d.schematic.unwrap();
+        (s.ports_name_nets, s.higher_level_names_win)
+    };
+    assert_eq!(flags(design(&[PAPER])), (Some(false), Some(false)));
+    let doc = || schdoc(&[PAPER], &[]);
+    for (option, expected) in [
+        ("HierarchyMode=1", (Some(false), Some(false))),
+        (
+            "AllowPortNetNames=0\nNameNetsHierarchically=0",
+            (Some(false), Some(false)),
+        ),
+        ("AllowPortNetNames=1", (Some(true), Some(false))),
+        (
+            "AllowPortNetNames=T\nNameNetsHierarchically=0",
+            (Some(true), Some(false)),
+        ),
+        ("NameNetsHierarchically=1", (Some(false), Some(true))),
+        (
+            "AllowPortNetNames=1\nNameNetsHierarchically=1",
+            (Some(true), Some(true)),
+        ),
+    ] {
+        let d = project(&manifest(option, &["A.SchDoc"]), &[("A.SchDoc", doc())]);
+        assert_eq!(flags(d), expected, "{option}");
+    }
+    let prj =
+        altium_tools::parse_prjpcb("[Design]\nAllowPortNetNames=1\nNameNetsHierarchically=1\n");
+    assert!(prj.allow_port_net_names && prj.name_nets_hierarchically);
+    let prj = altium_tools::parse_prjpcb("[Design]\nAllowPortNetNames=0\n");
+    assert!(!prj.allow_port_net_names && !prj.name_nets_hierarchically);
+}
+
+#[test]
 fn pin_inside_and_outside_symbols_and_low_input_clocks() {
     use ecad_model::geometry::Shape;
     use ecad_model::schematic::PinDecoration;

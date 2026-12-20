@@ -31,6 +31,13 @@ pub struct ProjectFile {
     /// `[Design] PowerPortNamesTakePriority`: a power port names its net ahead of a net label
     /// on it. Off (absent) is Altium's default: the net label wins (AS5-4).
     pub power_port_names_take_priority: bool,
+    /// `[Design] AllowPortNetNames` ("Allow Ports to Name Nets"): a port names its net when no
+    /// net label or power port does. Off (absent) is Altium's default: a port only connects.
+    pub allow_port_net_names: bool,
+    /// `[Design] NameNetsHierarchically` ("Higher Level Names Take Priority"): of two names on
+    /// different sheet levels, the higher one names the net. Off (absent) is Altium's default:
+    /// the lower one does.
+    pub name_nets_hierarchically: bool,
 }
 
 /// Altium's net identifier scope (`[Design] HierarchyMode`).
@@ -91,15 +98,19 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                     .map(|v| v.trim().to_owned())
                     .filter(|v| !v.is_empty())
             };
-            out.power_port_names_take_priority =
-                keys.get("POWERPORTNAMESTAKEPRIORITY").is_some_and(|v| {
-                    // A number, non-zero for on (as KiCad reads it), or T / TRUE.
+            // A number, non-zero for on (as KiCad reads it), or T / TRUE.
+            let flag = |key: &str| {
+                keys.get(key).is_some_and(|v| {
                     let v = v.trim();
                     v.parse::<i64>().map_or_else(
                         |_| v.eq_ignore_ascii_case("T") || v.eq_ignore_ascii_case("TRUE"),
                         |n| n != 0,
                     )
-                });
+                })
+            };
+            out.power_port_names_take_priority = flag("POWERPORTNAMESTAKEPRIORITY");
+            out.allow_port_net_names = flag("ALLOWPORTNETNAMES");
+            out.name_nets_hierarchically = flag("NAMENETSHIERARCHICALLY");
             out.channel_designator_format = text("CHANNELDESIGNATORFORMATSTRING");
             out.channel_room_separator = text("CHANNELROOMLEVELSEPERATOR");
         } else if ["DOCUMENT", "DEVICESHEET"].iter().any(|prefix| {
@@ -705,6 +716,8 @@ pub fn read_project_with_time(
         let mut schematic = Schematic {
             sheets,
             labels_name_nets_before_power: !project.power_port_names_take_priority,
+            ports_name_nets: Some(project.allow_port_net_names),
+            higher_level_names_win: Some(project.name_nets_hierarchically),
             ..Schematic::default()
         };
         if let Err(message) = schematic.try_build_instances_by_path() {
