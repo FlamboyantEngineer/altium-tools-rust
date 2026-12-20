@@ -168,9 +168,10 @@ fn power_circle_and_text_share_the_contact_owner_and_face_outward() {
     let s = read(
         &[
             PAPER,
-            "|RECORD=17|TEXT=Return|LOCATION.X=20|LOCATION.Y=40|ORIENTATION=2|SHOWNETNAME=T",
+            "|RECORD=17|TEXT=Return|LOCATION.X=20|LOCATION.Y=40|ORIENTATION=2|SHOWNETNAME=T|COLOR=128",
             "|RECORD=17|TEXT=Supply|LOCATION.X=60|LOCATION.Y=40|SHOWNETNAME=T",
             "|RECORD=17|TEXT=Hidden|LOCATION.X=80|LOCATION.Y=40",
+            "|RECORD=17|TEXT=Away|LOCATION.X=100|LOCATION.Y=40|ISCROSSSHEETCONNECTOR=T|SHOWNETNAME=T|COLOR=255",
         ],
         &[],
     );
@@ -196,6 +197,14 @@ fn power_circle_and_text_share_the_contact_owner_and_face_outward() {
     assert_eq!(right.position, at(72.5, 40.0));
     assert_eq!(right.style.h_align, HAlign::Left);
     assert!(!s.labels[2].text.visible);
+    // AS6-6: with no `TEXTCOLOR`, the name has the object's `COLOR` (BGR), like its glyph;
+    // absent `COLOR` is black.
+    assert_eq!(left.text.style.color, Some(Color::rgb(128, 0, 0)));
+    assert_eq!(left.graphics[1].stroke.color, Some(Color::rgb(128, 0, 0)));
+    assert_eq!(s.labels[1].text.style.color, Some(Color::rgb(0, 0, 0)));
+    let away = &s.labels[3];
+    assert_eq!(away.kind, LabelKind::Global);
+    assert_eq!(away.text.style.color, Some(Color::rgb(255, 0, 0)));
 }
 
 #[test]

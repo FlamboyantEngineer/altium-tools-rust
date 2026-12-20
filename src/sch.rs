@@ -1931,7 +1931,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             .collect();
         let mut label_text = self.text(p, p.str("TEXT").to_owned(), at);
         label_text.visible &= p.bool("SHOWNETNAME");
-        label_text.style.color = Some(p.color("TEXTCOLOR").unwrap_or(artwork::BLACK));
+        // A power port or off-sheet connector has no `TEXTCOLOR`: its name keeps the
+        // object's `COLOR`, like its glyph (AS6-6).
+        if let Some(color) = p.color("TEXTCOLOR") {
+            label_text.style.color = Some(color);
+        }
         sheet.labels.push(NetLabel {
             kind: if style == -1 {
                 LabelKind::Global
