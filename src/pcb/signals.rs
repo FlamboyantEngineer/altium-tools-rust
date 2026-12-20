@@ -1,7 +1,8 @@
 //! Differential pairs (`DifferentialPairs6`), xSignals (`Board6` pin pairs, `SignalClasses`) and
 //! length rules (`Rules6`).
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use ecad_model::Board;
 use ecad_model::board::{
@@ -159,7 +160,7 @@ pub(super) fn read_rules(data: &[u8]) -> (bool, Vec<LengthRule>) {
         let priority = p.int("PRIORITY");
         let kind = match p.str("RULEKIND").trim().to_ascii_lowercase().as_str() {
             "soldermaskexpansion" => {
-                let scope = scope.trim();
+                let scope = ungroup(scope);
                 let priority = priority.unwrap_or(i64::MAX);
                 if enabled
                     && (scope.eq_ignore_ascii_case("All") || scope.eq_ignore_ascii_case("IsVia"))
@@ -231,14 +232,41 @@ fn signal_nets(board: &Board) -> HashMap<&str, Vec<NetId>> {
     out
 }
 
+/// Strip redundant grouping from an otherwise simple filter. A compound
+/// expression still fails the strict token or single-argument checks below.
+fn ungroup(mut scope: &str) -> &str {
+    scope = scope.trim();
+    while let Some(inner) = scope.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        scope = inner.trim();
+    }
+    scope
+}
+
 /// Only a single quoted argument is supported. Reject combined queries such as
 /// `InxSignal('A') Or InxSignal('B')` instead of reading the whole expression as a name.
-fn argument(scope: &str) -> Option<(&str, &str)> {
-    let (function, args) = scope.trim().split_once('(')?;
+fn argument(scope: &str) -> Option<(&str, Cow<'_, str>)> {
+    let (function, args) = ungroup(scope).split_once('(')?;
     let args = args.strip_suffix(')')?.trim();
     let q = args.chars().next()?;
+    if !matches!(q, '\'' | '"') {
+        return None;
+    }
     let name = args.strip_prefix(q)?.strip_suffix(q)?;
-    (matches!(q, '\'' | '"') && !name.contains(q)).then_some((function.trim_end(), name))
+    let function = function.trim_end();
+    if !name.contains(q) {
+        return Some((function, Cow::Borrowed(name)));
+    }
+    // A doubled delimiter escapes an embedded quote. Any unmatched
+    // delimiter closes the literal early and leaves unsupported tokens.
+    let mut decoded = String::with_capacity(name.len());
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        if c == q && chars.next() != Some(q) {
+            return None;
+        }
+        decoded.push(c);
+    }
+    Some((function, Cow::Owned(decoded)))
 }
 
 /// Resolve simple scopes while keeping the original query text. `All` and unsupported
@@ -264,6 +292,7 @@ pub(super) fn resolve_length_rules(
         let Some((function, name)) = argument(&rule.scope) else {
             continue;
         };
+        let name = name.as_ref();
         match function.to_ascii_lowercase().as_str() {
             "innet" => rule.nets.extend(nets.get(name)),
             "innetclass" if name == "All Nets" => rule.nets.extend(0..board.nets.len()),
@@ -294,11 +323,12 @@ pub(super) fn resolve_length_rules(
                     .extend(board.xsignals.iter().map(|x| x.name.clone()));
             }
             "inxsignalclass" => {
+                let mut seen = HashSet::new();
                 rule.xsignals.extend(
                     classes
                         .of(XSIGNAL_CLASS, name)
                         .iter()
-                        .filter(|s| signals.contains_key(s.as_str()))
+                        .filter(|s| signals.contains_key(s.as_str()) && seen.insert(s.as_str()))
                         .cloned(),
                 );
             }

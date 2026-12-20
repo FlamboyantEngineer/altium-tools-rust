@@ -403,6 +403,29 @@ fn rigid_flex_regions_share_a_foil_without_extending_the_rigid_coatings() {
 }
 
 #[test]
+fn a_single_rigid_profile_omits_unused_laminates_from_depth_and_thickness() {
+    let props = concat!(
+        "|V9_SUBSTACK0_ID={R}|V9_SUBSTACK0_LAYERIDS=1,262146,65535|",
+        "V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER0_COPTHICK=1mil|",
+        "V9_STACK_LAYER1_LAYERID=262145|V9_STACK_LAYER1_DIELHEIGHT=20mil|",
+        "V9_STACK_LAYER2_LAYERID=262146|V9_STACK_LAYER2_DIELHEIGHT=5mil|",
+        "V9_STACK_LAYER3_LAYERID=65535|V9_STACK_LAYER3_COPTHICK=1mil|",
+        "3DCONFIGURATION=CFG3D.TOPSOLDERMASKCOLOR=255|",
+    );
+    let board = read_stack(&[], props.as_bytes());
+    assert_eq!(board.thickness, 7 * MIL);
+    assert_eq!(
+        board.stackup.iter().map(|s| s.thickness).sum::<i64>(),
+        board.thickness
+    );
+    assert_eq!(board.stackup[0].layer, Some(Layer::SolderMask(Side::Top)));
+    assert_eq!(
+        board.stackup[0].color,
+        Some(ecad_model::geometry::Color::rgb(255, 0, 0))
+    );
+}
+
+#[test]
 fn a_single_flexible_profile_uses_the_routed_outline() {
     use ecad_model::layer::StackMaterial;
     let props = concat!(

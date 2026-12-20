@@ -92,6 +92,29 @@ fn plain_region(
 }
 
 #[test]
+fn a_shape_based_circle_is_not_a_pair_of_degenerate_corners() {
+    let mut record = region_head(1, 0);
+    block(&mut record, b"|KIND=0|");
+    // One arc and the explicit copy of vertex zero at the end.
+    record.extend(1_u32.to_le_bytes());
+    for _ in 0..2 {
+        record.push(1);
+        record.extend(100_000_i32.to_le_bytes());
+        record.extend([0; 12]);
+        record.extend(100_000_i32.to_le_bytes());
+        record.extend(0_f64.to_le_bytes());
+        record.extend(360_f64.to_le_bytes());
+    }
+    let mut stream = vec![11];
+    block(&mut stream, &record);
+    let board = read_board(&[("ShapeBasedRegions6", &stream)]);
+    let outline = &board.zones[0].fill[0].outline;
+    assert_eq!(outline.segments.len(), 1);
+    assert_eq!(outline.bbox().width(), 20 * MIL);
+    assert_eq!(outline.bbox().height(), 20 * MIL);
+}
+
+#[test]
 fn region_hole_count_is_read_at_offset_14() {
     // AP1: 300 holes do not fit a byte; the count sits in the u16 at offset 14.
     let holes: Vec<_> = (0..300)
@@ -148,6 +171,42 @@ fn keepout_region_excludes_its_holes_from_the_restricted_area() {
 }
 
 #[test]
+fn library_metadata_is_case_insensitive_and_uses_the_same_unicode_as_the_board() {
+    let mut data = Vec::new();
+    block(&mut data, b"FP");
+    data.extend(text(&TextRec::default(), "?"));
+    data.extend(text(
+        &TextRec {
+            wide_index: 1,
+            ..TextRec::default()
+        },
+        "fallback",
+    ));
+    let mut params = Vec::new();
+    block(&mut params, b"|PATTERN=Legacy|UNICODE__PATTERN=937,49|DESCRIPTION=?|UNICODE__DESCRIPTION=55357,56481,0|");
+    let mut wide = Vec::new();
+    block(
+        &mut wide,
+        b"|ENCODEDTEXT0=128161,937,0,|ENCODEDTEXT1=55357,65|",
+    );
+    let bytes = compound(&[
+        ("LIBRARY", &[]),
+        ("fileversioninfo", &[]),
+        ("FP", &data),
+        ("FP/Parameters", &params),
+        ("FP/WideStrings", &wide),
+    ]);
+    let design = altium_tools::read_pcblib("lib.PcbLib", &bytes).unwrap();
+    assert_eq!(design.footprints.len(), 1);
+    let fp = &design.footprints[0];
+    let c = &fp.components[0];
+    assert_eq!(c.footprint, "Ω1");
+    assert_eq!(c.properties["description"], "\u{1f4a1}");
+    assert_eq!(fp.texts[0].text.text, "\u{1f4a1}Ω");
+    assert_eq!(fp.texts[1].text.text, "fallback");
+}
+
+#[test]
 fn library_regions_and_bodies_use_plain_vertices() {
     // AP2: footprint streams in a PcbLib store `count` pairs of f64, not 37-byte vertices.
     let mut data = Vec::new();
@@ -198,8 +257,9 @@ fn board_regions_ignore_the_shape_based_property() {
         "|V9_SUBSTACK1_ID={F}|V9_SUBSTACK1_NAME=Flex|V9_SUBSTACK1_ISFLEX=TRUE",
         "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER0_COPTHICK=1mil|V9_STACK_LAYER0_{R}CONTEXT=0",
         "|V9_STACK_LAYER1_LAYERID=262145|V9_STACK_LAYER1_DIELHEIGHT=10mil|V9_STACK_LAYER1_{F}CONTEXT=1",
-        "|V9_STACK_LAYER2_LAYERID=262146|V9_STACK_LAYER2_DIELHEIGHT=2mil",
-        "|V9_STACK_LAYER3_LAYERID=65535|V9_STACK_LAYER3_COPTHICK=1mil|",
+        "|V9_STACK_LAYER2_LAYERID=65537|V9_STACK_LAYER2_COPTHICK=1mil|PLANE1NETNAME=GND",
+        "|V9_STACK_LAYER3_LAYERID=262146|V9_STACK_LAYER3_DIELHEIGHT=2mil",
+        "|V9_STACK_LAYER4_LAYERID=65535|V9_STACK_LAYER4_COPTHICK=1mil|",
     );
     let mut regions = Vec::new();
     for (id, x0) in [("R", 0.0), ("F", 10.0)] {
@@ -210,9 +270,17 @@ fn board_regions_ignore_the_shape_based_property() {
             &[],
         ));
     }
-    let board = read_doc(&[("BoardRegions", &regions)], props)
+    let mut nets = Vec::new();
+    block(&mut nets, b"|NAME=GND|");
+    let board = read_doc(&[("BoardRegions", &regions), ("Nets6", &nets)], props)
         .board
         .unwrap();
+    // Board6 has no perimeter. The plane must use the one recovered
+    // from the adjacent rigid and flexible regions.
+    assert_eq!(board.zones.len(), 1);
+    assert_eq!(board.zones[0].outline, board.outlines[0]);
+    assert_eq!(board.zones[0].net, Some(0));
+    assert_eq!(board.zones[0].outline.bbox().width(), 20 * MIL);
     assert_eq!(board.stack_regions.len(), 2);
     for region in &board.stack_regions {
         assert_eq!(region.polygon.outline.segments.len(), 4);
@@ -680,6 +748,44 @@ fn via_mask_openings_follow_manual_expansions_from_the_hole_edge() {
 }
 
 #[test]
+fn damaged_records_cannot_add_phantom_copper_or_drill_through_a_board() {
+    let mut tracks = track(1, (0, 0), (10, 0));
+    let mut broken = track(1, (20, 0), (30, 0));
+    broken.truncate(26);
+    tracks.extend(broken);
+    let mut vias = Vec::new();
+    for (from, to) in [(1, 2), (1, 33), (32, 32), (0, 0), (32, 1)] {
+        let mut v = via(0, 0, false, false, None);
+        v[5 + 29] = from;
+        v[5 + 30] = to;
+        vias.extend(v);
+    }
+    vias.push(3);
+    block(&mut vias, &[]);
+    let mut truncated = via(0, 0, false, false, None);
+    truncated.truncate(34);
+    vias.extend(truncated);
+    let design = read_doc(&[("Tracks6", &tracks), ("Vias6", &vias)], "|LAYER1NEXT=32|");
+    let board = design.board.unwrap();
+    assert_eq!(board.tracks.len(), 1);
+    assert_eq!(board.vias.len(), 2);
+    assert_eq!(board.vias[0].span, ecad_model::layer::LayerSpan::THROUGH);
+    assert_eq!(board.vias[1].span.from, Layer::BOTTOM_COPPER);
+    assert_eq!(
+        design
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "altium.pcb.truncated-record")
+            .count(),
+        2
+    );
+    assert!(design.diagnostics.iter().any(|d| {
+        d.message
+            .starts_with("3 via(s) with an invalid copper span")
+    }));
+}
+
+#[test]
 fn blind_and_buried_vias_open_only_the_mask_they_reach() {
     let mut vias = Vec::new();
     for (from, to, short) in [(1, 2, false), (2, 3, false), (32, 3, true)] {
@@ -1035,7 +1141,7 @@ fn extended_primitive_information_opens_mask_and_paste_over_copper() {
     for record in [
         "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Region|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=2mil|PASTEMASKEXPANSIONMODE=None|",
         "|PRIMITIVEINDEX=2|PRIMITIVEOBJECTID=Region|TYPE=Mask|SOLDERMASKEXPANSIONMODE=None|PASTEMASKEXPANSIONMODE=Manual|PASTEMASKEXPANSION_MANUAL=-1mil|",
-        "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Track|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=1mil|PASTEMASKEXPANSIONMODE=Manual|PASTEMASKEXPANSION_MANUAL=-1mil|",
+        "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=TRACK|TYPE=Mask|SOLDERMASKEXPANSIONMODE=MANUAL|SOLDERMASKEXPANSION_MANUAL=1mil|PASTEMASKEXPANSIONMODE=rule|PASTEMASKEXPANSION_MANUAL=-1mil|",
         "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Track|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=-5mil|",
         "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Fill|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=-1mil|",
         "|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Fill|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=-3mil|",
@@ -1597,6 +1703,7 @@ fn a_plane_without_a_split_takes_its_net_from_board6() {
     assert_eq!(zone.outline, board.outlines[0]);
     assert!(zone.fill.is_empty() && zone.keepout.is_none(), "{zone:?}");
     // "(No Net)" or a name that is no net adds nothing.
+    block(&mut nets, b"|NAME=(No Net)|");
     for name in ["(No Net)", "VCC"] {
         let props = format!("{PLANE_STACK}PLANE1NETNAME={name}|");
         let board = read_doc(&[("Nets6", &nets)], &props).board.unwrap();
@@ -1751,6 +1858,43 @@ fn diff_pairs_xsignals_length_rules_and_permittivity() {
 }
 
 #[test]
+fn grouped_rule_queries_accept_escaped_quotes_but_reject_combined_filters() {
+    let mut nets = Vec::new();
+    block(&mut nets, b"|NAME=CLK'1|");
+    block(&mut nets, b"|NAME=CLK\"2|");
+    let mut classes = Vec::new();
+    block(&mut classes, b"|NAME=G|KIND=10|M0=B|M1=A|M2=B|");
+    let rules = [
+        rule("|RULEKIND=Length|SCOPE1EXPRESSION=( (InNet('CLK''1')) )|"),
+        rule("|RULEKIND=Length|SCOPE1EXPRESSION=InNet(\"CLK\"\"2\")|"),
+        rule("|RULEKIND=Length|SCOPE1EXPRESSION=InNet('CLK'1')|"),
+        rule("|RULEKIND=Length|SCOPE1EXPRESSION=(InNet('CLK''1')) Or (InNet('A'))|"),
+        rule("|RULEKIND=Length|SCOPE1EXPRESSION=(InxSignalClass('G'))|"),
+        rule("|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=( IsVia )|SOLDERMASKFROMHOLE=T|"),
+    ]
+    .concat();
+    let board = read_doc(
+        &[
+            ("Nets6", &nets),
+            ("Rules6", &rules),
+            ("SignalClasses", &classes),
+            ("Vias6", &via(0, 2, false, false, None)),
+        ],
+        "|PINPAIRCOUNT=2|PINPAIRNAME0=A|PINPAIRNAME1=B|",
+    )
+    .board
+    .unwrap();
+    let r = &board.length_rules;
+    assert_eq!(r[0].nets, [0]);
+    assert_eq!(r[0].scope, "( (InNet('CLK''1')) )");
+    assert_eq!(r[1].nets, [1]);
+    assert_eq!(r[2].nets.len(), 0);
+    assert_eq!(r[3].nets.len(), 0);
+    assert_eq!(r[4].xsignals, ["B", "A"]);
+    assert_eq!(mask(&board), [[Some(14), Some(14)]]);
+}
+
+#[test]
 fn rule_resolution_preserves_scopes_and_matches_every_pad_of_a_pin() {
     let mut nets = Vec::new();
     block(&mut nets, b"|NAME=A|");
@@ -1808,6 +1952,33 @@ fn rule_resolution_preserves_scopes_and_matches_every_pad_of_a_pin() {
     }
     assert_eq!(r[3].nets, [1]);
     assert_eq!(mask(&board), [[Some(14), Some(14)]]);
+}
+
+#[test]
+fn project_uses_the_first_readable_board_without_importing_later_board_diagnostics() {
+    let manifest = b"[Document1]\nDocumentPath=missing.PcbDoc\n\
+        [Document2]\nDocumentPath=./Boards/old/../Main.PcbDoc\n\
+        [Document3]\nDocumentPath=Other.PcbDoc\n";
+    let mut props = Vec::new();
+    block(&mut props, b"|LAYER1NEXT=32|");
+    let design = altium_tools::read_project_with("Demo.PrjPcb", manifest, |name| match name {
+        "missing.PcbDoc" => Err("missing".to_owned()),
+        "Boards/Main.PcbDoc" => Ok(compound(&[("Board6", &props)])),
+        "Other.PcbDoc" => Ok(compound(&[("Board6", &props), ("Tracks6", &[255])])),
+        _ => panic!("unexpected path {name}"),
+    });
+    assert!(design.board.is_some());
+    assert_eq!(
+        design
+            .diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "altium.project.missing-document",
+            "altium.project.extra-board"
+        ]
+    );
 }
 
 #[test]
