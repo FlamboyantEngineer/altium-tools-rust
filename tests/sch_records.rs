@@ -1848,3 +1848,33 @@ fn bus_entries_get_no_junction_dot() {
     let dots: Vec<Point> = s.junctions.iter().map(|j| j.position).collect();
     assert_eq!(dots, [at(470.0, 330.0)]);
 }
+
+#[test]
+fn repeated_channels_are_bounded_per_sheet() {
+    // AS6-3: every `Repeat(X,0,1023)` symbol makes 1024 channels; their total per sheet is
+    // bounded, and the symbols past the budget stay single with one warning.
+    let mut rows = vec![PAPER.to_owned()];
+    for i in 0..10 {
+        let owner = rows.len();
+        rows.push(format!(
+            "|RECORD=15|LOCATION.X=600|LOCATION.Y=500|XSIZE=100|YSIZE=60|UNIQUEID=S{i}"
+        ));
+        rows.push(format!(
+            "|RECORD=32|OWNERINDEX={owner}|TEXT=Repeat(A{i},0,1023)"
+        ));
+        rows.push(format!("|RECORD=33|OWNERINDEX={owner}|TEXT=Child.SchDoc"));
+    }
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let d = project(
+        &manifest("", &["Top.SchDoc"]),
+        &[("Top.SchDoc", schdoc(&rows, &[]))],
+    );
+    let symbols = d.schematic.unwrap().sheets[0].sheet_symbols.len();
+    assert_eq!(symbols, 4 * 1024 + 6);
+    let limits = d
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "altium.sch.repeat-limit")
+        .count();
+    assert_eq!(limits, 1, "{:?}", d.diagnostics);
+}

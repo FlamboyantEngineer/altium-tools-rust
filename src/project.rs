@@ -691,7 +691,16 @@ pub fn read_project_with_time(
             params.sheet(sheet);
         }
         for sheet in &mut sheets {
-            expand_repeated_sheet_symbols(sheet);
+            if !expand_repeated_sheet_symbols(sheet) {
+                design.diagnostics.push(Diagnostic::warning(
+                    "altium.sch.repeat-limit",
+                    format!(
+                        "{}: more than {MAX_REPEATED_CHANNELS} repeated channels; the rest are \
+                         left as single sheet symbols",
+                        sheet.name
+                    ),
+                ));
+            }
         }
         let mut schematic = Schematic {
             sheets,
@@ -814,14 +823,19 @@ fn fresh_id(reserved: &mut HashSet<String>, key: &str, next: &mut usize) -> Stri
 /// net label `Port<i>` is placed there. Other entries stay where they are and are shared by all
 /// channels. The first channel keeps the drawing; the copies draw nothing new (their texts are
 /// hidden and their shapes coincide with the first).
-fn expand_repeated_sheet_symbols(sheet: &mut Sheet) {
+///
+/// At most [`MAX_REPEATED_CHANNELS`] channels are made per sheet; a symbol that would pass that
+/// stays one sheet symbol with its name as written, and the result is false (AS6-3).
+fn expand_repeated_sheet_symbols(sheet: &mut Sheet) -> bool {
     if !sheet
         .sheet_symbols
         .iter()
         .any(|s| parse_repeat(&s.name).is_some())
     {
-        return;
+        return true;
     }
+    let mut budget = MAX_REPEATED_CHANNELS;
+    let mut within = true;
     let mut expanded = Vec::with_capacity(sheet.sheet_symbols.len());
     let mut hidden_labels = Vec::new();
     let mut reserved: HashSet<_> = sheet
@@ -835,6 +849,14 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) {
             expanded.push(symbol);
             continue;
         };
+        // `parse_repeat` keeps `last - first` below 1024, so this fits.
+        let count = (last - first + 1) as usize;
+        if count > budget {
+            within = false;
+            expanded.push(symbol);
+            continue;
+        }
+        budget -= count;
         for (k, index) in (first..=last).enumerate() {
             let mut channel = symbol.clone();
             channel.name = format!("{name}{index}");
@@ -890,7 +912,12 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) {
     }
     sheet.sheet_symbols = expanded;
     sheet.labels.extend(hidden_labels);
+    within
 }
+
+/// The most channels `Repeat(…)` sheet symbols make on one sheet: far above any real design,
+/// and it keeps a small hostile sheet from cloning its symbols a thousand times each.
+const MAX_REPEATED_CHANNELS: usize = 4096;
 
 /// Gives ports, net labels and power ports the reach the project's net identifier scope gives
 /// them, and returns the scope used (automatic resolved). `ports[i]` lists the port labels of
