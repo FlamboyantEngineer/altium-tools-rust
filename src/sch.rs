@@ -178,7 +178,7 @@ pub(super) fn read_project_schdoc(
         // A text document: one record per line. Every later `HEADER` line starts a section
         // whose records count their indices afresh, like the binary `Additional` stream.
         let mut sections: Vec<Vec<Props>> = vec![Vec::new()];
-        let mut images = HashMap::new();
+        let mut images = EmbeddedImages::default();
         let mut budget = MAX_IMAGES;
         let mut lines = data.split(|&c| c == b'\n');
         if let Some(first) = lines.next() {
@@ -192,13 +192,14 @@ pub(super) fn read_project_schdoc(
             let record = parse(line);
             if record.has("BINARY") {
                 // Embedded files of a text document (the binary `Storage` stream's content).
-                match binary_storage(&record, budget) {
-                    Some((name, bytes)) => {
+                let image = binary_storage(&record, budget);
+                match &image {
+                    Some(bytes) => {
                         budget -= bytes.len();
-                        images.insert(name, bytes);
                     }
                     None => unreadable_images += 1,
                 }
+                images.insert(record.str("NAME"), image);
             } else if record.has("HEADER") {
                 sections.push(Vec::new());
             } else if let Some(last) = sections.last_mut() {
@@ -238,15 +239,7 @@ pub(super) fn read_project_schdoc(
     };
     let mut design = Design::new(SourceFormat::Altium, file_name);
     design.source.version = header_version(&header_text);
-    if unreadable_images > 0 {
-        design.diagnostics.push(Diagnostic::warning(
-            "altium.sch.image-unreadable",
-            format!(
-                "{unreadable_images} embedded image(s) are damaged or larger than {} MiB",
-                MAX_IMAGE >> 20
-            ),
-        ));
-    }
+    report_unreadable_images(&mut design, unreadable_images);
     let stem = std::path::Path::new(crate::project::file_part(file_name))
         .file_stem()
         .and_then(|s| s.to_str())
@@ -345,10 +338,11 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         .map(|d| sch_records(&d).into_iter().next().unwrap_or_default())
         .unwrap_or_default();
     design.source.version = header_version(header.str("HEADER"));
-    let (images, _) = cf
+    let (images, failed) = cf
         .stream("/Storage")
         .map(|s| storage(&s))
         .unwrap_or_default();
+    report_unreadable_images(&mut design, failed);
     let storages = cf.root_storages();
     for name in storages {
         let Some(data) = cf.stream(&format!("/{name}/Data")) else {
@@ -427,6 +421,7 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             Some(sym)
         };
         if let Some(mut sym) = read_part(1, &mut design.diagnostics) {
+            crate::parameters::Parameters::default().component(&mut sym);
             if sym.lib_id.is_empty() {
                 sym.lib_id.clone_from(&name);
             }
@@ -604,10 +599,70 @@ fn pin_wide_props(data: &[u8]) -> HashMap<usize, Props> {
 const MAX_IMAGE: usize = 64 << 20;
 const MAX_IMAGES: usize = 256 << 20;
 
+fn report_unreadable_images(design: &mut Design, failed: usize) {
+    if failed > 0 {
+        design.diagnostics.push(Diagnostic::warning(
+            "altium.sch.image-unreadable",
+            format!(
+                "{failed} embedded image(s) are damaged or larger than {} MiB",
+                MAX_IMAGE >> 20
+            ),
+        ));
+    }
+}
+
+/// Keep failed names too: a damaged file must not silently pick up a
+/// different drawing with the same basename.
+#[derive(Default)]
+struct EmbeddedImages {
+    paths: HashMap<String, Option<Vec<u8>>>,
+    names: HashMap<String, Option<String>>,
+}
+
+impl EmbeddedImages {
+    fn key(file: &str) -> String {
+        file.replace('\\', "/").to_ascii_lowercase()
+    }
+
+    fn insert(&mut self, file: &str, image: Option<Vec<u8>>) {
+        let key = Self::key(file);
+        if !self.paths.contains_key(&key) {
+            self.names
+                .entry(crate::project::file_part(&key).to_owned())
+                .and_modify(|v| *v = None)
+                .or_insert_with(|| Some(key.clone()));
+        }
+        let entry = self.paths.entry(key).or_default();
+        if image.is_some() {
+            *entry = image;
+        }
+    }
+
+    fn get(&self, file: &str) -> Option<&Vec<u8>> {
+        let key = Self::key(file);
+        self.paths
+            .get(&key)
+            .or_else(|| {
+                let path = self.names.get(crate::project::file_part(&key))?.as_ref()?;
+                self.paths.get(path)
+            })?
+            .as_ref()
+    }
+
+    fn ambiguous(&self, file: &str) -> bool {
+        let key = Self::key(file);
+        !self.paths.contains_key(&key)
+            && self
+                .names
+                .get(crate::project::file_part(&key))
+                .is_some_and(Option::is_none)
+    }
+}
+
 /// Embedded files from the `Storage` stream, by file name, and the number of entries that
 /// could not be inflated within the size limits.
-fn storage(data: &[u8]) -> (HashMap<String, Vec<u8>>, usize) {
-    let mut out = HashMap::new();
+fn storage(data: &[u8]) -> (EmbeddedImages, usize) {
+    let mut out = EmbeddedImages::default();
     let mut failed = 0;
     let mut budget = MAX_IMAGES;
     let mut c = Cursor::new(data);
@@ -628,22 +683,22 @@ fn storage(data: &[u8]) -> (HashMap<String, Vec<u8>>, usize) {
         let name = r.pascal_string();
         let size = r.u32() as usize;
         let z = r.bytes(size.min(r.remaining()));
-        match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, MAX_IMAGE.min(budget)) {
-            Ok(bytes) => {
-                budget -= bytes.len();
-                out.insert(name.to_ascii_lowercase(), bytes);
-            }
-            Err(_) => failed += 1,
+        let image =
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, MAX_IMAGE.min(budget)).ok();
+        match &image {
+            Some(bytes) => budget -= bytes.len(),
+            None => failed += 1,
         }
+        out.insert(&name, image);
     }
     (out, failed)
 }
 
 /// A `BINARY` storage record of a text document (KiCad's `ASCH_STORAGE_FILE`): `NAME` the
 /// file name, `DATA_LEN` the byte count and `DATA` the bytes in hexadecimal, a zlib stream like
-/// the binary `Storage` entries. Returns the lower-case name and the inflated bytes, or `None`
+/// the binary `Storage` entries. Returns the inflated bytes, or `None`
 /// when the hex does not match its length or the stream does not inflate within the limits.
-fn binary_storage(p: &Props, budget: usize) -> Option<(String, Vec<u8>)> {
+fn binary_storage(p: &Props, budget: usize) -> Option<Vec<u8>> {
     let hex = p.str("DATA").trim().as_bytes();
     let len = usize::try_from(p.int("DATA_LEN")?).ok()?;
     if hex.len() != len.checked_mul(2)? {
@@ -655,10 +710,7 @@ fn binary_storage(p: &Props, budget: usize) -> Option<(String, Vec<u8>)> {
         .iter()
         .map(|&[hi, lo]| Some((digit(hi)? * 16 + digit(lo)?) as u8))
         .collect::<Option<_>>()?;
-    let bytes =
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw, MAX_IMAGE.min(budget))
-            .ok()?;
-    Some((p.str("NAME").to_ascii_lowercase(), bytes))
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw, MAX_IMAGE.min(budget)).ok()
 }
 
 /// Converts a length in schematic units with its fraction. Altium keeps coordinates in 32 bits;
@@ -870,7 +922,7 @@ struct SheetReader<'a, 'd> {
     owners: Vec<Option<usize>>,
     /// Records owned directly by each record.
     children: Vec<Vec<usize>>,
-    images: &'a HashMap<String, Vec<u8>>,
+    images: &'a EmbeddedImages,
     fonts: Vec<Font>,
     system_font: usize,
     /// Show this part of every component, instead of its saved current part.
@@ -881,13 +933,14 @@ struct SheetReader<'a, 'd> {
     dropped: BTreeMap<i64, usize>,
     /// Linked images that the document does not embed.
     missing_images: Vec<String>,
+    ambiguous_images: Vec<String>,
     diagnostics: &'d mut Vec<Diagnostic>,
 }
 
 impl<'a, 'd> SheetReader<'a, 'd> {
     fn new(
         records: &'a [Props],
-        images: &'a HashMap<String, Vec<u8>>,
+        images: &'a EmbeddedImages,
         diagnostics: &'d mut Vec<Diagnostic>,
     ) -> Self {
         let kinds: Vec<i64> = records
@@ -921,6 +974,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             port_labels: Vec::new(),
             dropped: BTreeMap::new(),
             missing_images: Vec::new(),
+            ambiguous_images: Vec::new(),
             diagnostics,
         }
     }
@@ -941,17 +995,31 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let Some(o) = self.owner(i) else {
             return Placement::Sheet;
         };
+        if self.kind(i) == rec::IMPLEMENTATION {
+            // Implementations can belong to the component directly or
+            // through its implementation list. Both use the same selector.
+            if self.kind(o) == rec::COMPONENT {
+                return if self.visible_in_part(
+                    &self.records[i],
+                    rec::IMPLEMENTATION,
+                    &self.records[o],
+                ) {
+                    Placement::Footprint(o)
+                } else {
+                    Placement::Skip
+                };
+            }
+            if self.kind(o) == rec::IMPLEMENTATION_LIST
+                && let Some(c) = self.owner(o)
+                && self.kind(c) == rec::COMPONENT
+            {
+                return Placement::Footprint(c);
+            }
+        }
         match self.kind(o) {
             rec::COMPONENT => return Placement::Symbol(o),
             rec::SHEET_SYMBOL => return Placement::SheetSymbol(o),
             _ => {}
-        }
-        if self.kind(i) == rec::IMPLEMENTATION
-            && self.kind(o) == rec::IMPLEMENTATION_LIST
-            && let Some(c) = self.owner(o)
-            && self.kind(c) == rec::COMPONENT
-        {
-            return Placement::Footprint(c);
         }
         // Anything further below a component (pin parameters, model data) is not drawn.
         let mut cur = o;
@@ -1126,6 +1194,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             }
         }
         let mut ports = Vec::new();
+        let mut footprints = vec![None; sheet.symbols.len()];
         // Shown sheet parameters with SHOWNAME: (index in `sheet.texts`, parameter name).
         let mut named = Vec::new();
         for i in 0..self.records.len() {
@@ -1141,8 +1210,12 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     continue;
                 }
                 Placement::Footprint(ci) => {
-                    if let Some(&slot) = component_slot.get(&ci) {
-                        implementation(&mut sheet.symbols[slot], p);
+                    if let Some(&slot) = component_slot.get(&ci)
+                        && p.str("MODELTYPE").eq_ignore_ascii_case("PCBLIB")
+                        && !matches!(p.str("MODELNAME").trim(), "" | "*")
+                        && (p.bool("ISCURRENT") || footprints[slot].is_none())
+                    {
+                        footprints[slot] = Some(i);
                     }
                     continue;
                 }
@@ -1275,8 +1348,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             let records = self.records;
             self.port(&mut sheet, &records[i], non_ports);
         }
-        for sym in &mut sheet.symbols {
-            resolve_fields(sym);
+        for (sym, footprint) in sheet.symbols.iter_mut().zip(footprints) {
+            if let Some(model) = footprint {
+                self.apply_footprint(sym, model);
+            }
         }
         junctions::add_automatic(&mut sheet);
         self.report();
@@ -1291,6 +1366,16 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 format!(
                     "{count} record(s) of kind {kind} ({}) not shown",
                     rec::name(kind)
+                ),
+            ));
+        }
+        let ambiguous = std::mem::take(&mut self.ambiguous_images);
+        if !ambiguous.is_empty() {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.sch.image-ambiguous",
+                format!(
+                    "Multiple stored images match the file name of {}",
+                    ambiguous.join(", ")
                 ),
             ));
         }
@@ -1406,7 +1491,6 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     show_name: p.bool("SHOWNAME"),
                 });
             }
-            rec::IMPLEMENTATION => implementation(sym, p),
             // Images inside a symbol are in sheet coordinates like all symbol content.
             rec::IMAGE => sym.images.extend(self.image(p)),
             rec::IEEE_SYMBOL => match directives::ieee_symbol(p) {
@@ -1439,6 +1523,56 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             _ if rec::DRAWINGS.contains(&kind) => sym.graphics.extend(graphic(kind, p)),
             _ if rec::QUIET.contains(&kind) => {}
             _ => *self.dropped.entry(kind).or_default() += 1,
+        }
+    }
+
+    /// Only the selected PCB model's map applies, never a simulation model's
+    /// or an alternate footprint's. Wait for every pin, including those
+    /// recorded after the implementation list.
+    fn apply_footprint(&self, sym: &mut SchSymbol, model: usize) {
+        sym.footprint = Some(self.records[model].str("MODELNAME").to_owned());
+        let mut mapping = HashMap::new();
+        for &list in &self.children[model] {
+            if self.kind(list) != rec::MAP_DEFINER_LIST {
+                continue;
+            }
+            for &row in &self.children[list] {
+                if self.kind(row) != rec::MAP_DEFINER {
+                    continue;
+                }
+                let def = &self.records[row];
+                let pin = def.str("DESINTF").trim();
+                let Some(count) = def
+                    .int("DESIMPCOUNT")
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0 && n <= def.len())
+                else {
+                    continue;
+                };
+                if pin.is_empty() {
+                    continue;
+                }
+                // Missing entries invalidate this row. Do not silently
+                // assign a multi-pad pin to only a subset of its pads.
+                let pads: Option<Vec<_>> = (0..count)
+                    .map(|i| {
+                        def.get(&format!("DESIMP{i}"))
+                            .map(str::trim)
+                            .filter(|pad| !pad.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .collect();
+                if let Some(pads) = pads {
+                    mapping.insert(pin, pads);
+                }
+            }
+        }
+        for pin in &mut sym.pins {
+            if let Some(pads) = mapping.get(pin.number.trim())
+                && !(pads.len() == 1 && pads[0] == pin.number)
+            {
+                pin.pad_numbers.clone_from(pads);
+            }
         }
     }
 
@@ -2004,20 +2138,20 @@ impl<'a, 'd> SheetReader<'a, 'd> {
     /// An embedded image record; a linked image that the document does not embed is listed
     /// for one diagnostic.
     fn image(&mut self, p: &Props) -> Option<SchImage> {
+        // Extra library units keep pins and artwork only. Avoid copying a
+        // common image for every part just to discard it immediately.
+        if self.part_override.is_some_and(|part| part > 1) {
+            return None;
+        }
         let a = pt(p, "LOCATION");
         let b = pt(p, "CORNER");
         let file = p.str("FILENAME");
-        let key = file.to_ascii_lowercase();
-        let data = self.images.get(&key).cloned().or_else(|| {
-            // Storage keeps the full path; match on the file name alone too.
-            let base = crate::project::file_part(&key);
-            self.images
-                .iter()
-                .find(|(k, _)| crate::project::file_part(k) == base)
-                .map(|(_, v)| v.clone())
-        });
-        let Some(data) = data else {
-            self.missing_images.push(file.to_owned());
+        let Some(data) = self.images.get(file).cloned() else {
+            if self.images.ambiguous(file) {
+                self.ambiguous_images.push(file.to_owned());
+            } else {
+                self.missing_images.push(file.to_owned());
+            }
             return None;
         };
         Some(SchImage {
@@ -2044,15 +2178,6 @@ enum Placement {
     Skip,
 }
 
-/// Takes the footprint name from a PCB implementation (the current one wins).
-fn implementation(sym: &mut SchSymbol, p: &Props) {
-    if p.str("MODELTYPE").eq_ignore_ascii_case("PCBLIB")
-        && (p.bool("ISCURRENT") || sym.footprint.is_none())
-    {
-        sym.footprint = Some(p.str("MODELNAME").to_owned());
-    }
-}
-
 /// Writes a parameter shown with its name (`SHOWNAME=T`) the way Altium draws it,
 /// `Name: Value` (Altium knowledge base, "Component Parameter Name Appears with Value").
 ///
@@ -2074,69 +2199,6 @@ fn show_name(text: &mut String, name: &str, parameters: &BTreeMap<String, String
         None => text.as_str(),
     };
     *text = format!("{name}: {value}");
-}
-
-/// Fills the designator and value from fields, resolving `=Name` parameter references.
-fn resolve_fields(sym: &mut SchSymbol) {
-    let lookup: HashMap<String, String> = sym
-        .fields
-        .iter()
-        .filter(|f| !f.name.is_empty())
-        .map(|f| (f.name.to_ascii_uppercase(), f.text.text.clone()))
-        .collect();
-    for f in &mut sym.fields {
-        if let Some(name) = f.text.text.strip_prefix('=')
-            && let Some(v) = lookup.get(&name.trim().to_ascii_uppercase())
-        {
-            f.text.text.clone_from(v);
-        }
-    }
-    let field = |name: &str| {
-        sym.fields
-            .iter()
-            .find(|f| f.name.eq_ignore_ascii_case(name))
-            .map(|f| f.text.text.clone())
-    };
-    sym.value = field("Comment")
-        .or_else(|| field("Value"))
-        .unwrap_or_default();
-    if sym.designator.is_empty() {
-        sym.designator = field("Designator").unwrap_or_default();
-    }
-    for v in sym.properties.values_mut() {
-        if let Some(name) = v.strip_prefix('=')
-            && let Some(r) = lookup.get(&name.trim().to_ascii_uppercase())
-        {
-            v.clone_from(r);
-        }
-    }
-    // Canonical keys next to the tool's own.
-    let set = |v: Option<&String>| v.filter(|v| !v.is_empty() && *v != "*").cloned();
-    if let Some(d) = set(sym.properties.get("COMPONENTDESCRIPTION")) {
-        sym.properties.insert("description".to_owned(), d);
-    }
-    let datasheet = sym
-        .properties
-        .iter()
-        .find(|(k, _)| {
-            ["Datasheet", "Datasheet URL", "DatasheetURL"]
-                .iter()
-                .any(|n| k.eq_ignore_ascii_case(n))
-        })
-        .map(|(_, v)| v)
-        .or_else(|| {
-            // Component links: `ComponentLinkNURL` described as a datasheet.
-            sym.properties.iter().find_map(|(k, v)| {
-                let n = k.strip_prefix("ComponentLink")?.strip_suffix("URL")?;
-                sym.properties
-                    .get(&format!("ComponentLink{n}Description"))
-                    .filter(|d| d.to_ascii_lowercase().contains("datasheet"))
-                    .map(|_| v)
-            })
-        });
-    if let Some(d) = set(datasheet) {
-        sym.properties.insert("datasheet".to_owned(), d);
-    }
 }
 
 fn harness_parameters(p: &Props) -> BTreeMap<String, String> {

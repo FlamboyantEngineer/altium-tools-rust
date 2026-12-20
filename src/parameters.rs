@@ -5,18 +5,22 @@ use std::collections::{BTreeMap, HashMap};
 
 use ecad_model::{
     board::{Board, TextRole},
-    schematic::Sheet,
+    schematic::{SchSymbol, Sheet},
 };
 
 /// A document may use nested parameters. Bound both recursion and total
 /// substitutions, including exponential chains that expand to empty strings.
 const MAX_TEXT: usize = 65_536;
 
-pub(crate) struct Parameters {
+#[derive(Default)]
+pub(crate) struct Parameters<'a> {
     values: HashMap<String, String>,
+    // Component fields shadow document parameters without copying the
+    // entire project and title block for every placed part.
+    document: Option<&'a HashMap<String, String>>,
 }
 
-impl Parameters {
+impl Parameters<'_> {
     pub(crate) fn new(project: &BTreeMap<String, String>, at: &crate::DocumentTime) -> Self {
         let mut values: HashMap<String, String> = project
             .iter()
@@ -36,7 +40,10 @@ impl Parameters {
         for key in ["CURRENTTIME", "PRINT_TIME"] {
             values.insert(key.into(), time.clone());
         }
-        Self { values }
+        Self {
+            values,
+            document: None,
+        }
     }
 
     fn value(&self, key: &str, budget: &mut usize, depth: u8) -> Option<String> {
@@ -46,7 +53,11 @@ impl Parameters {
         *budget = budget.checked_sub(1)?;
         let key = key.trim().to_ascii_uppercase();
         // `*` is Altium's "not set" value and is printed as it is.
-        let raw = self.values.get(&key).filter(|s| !s.is_empty())?;
+        let raw = self
+            .values
+            .get(&key)
+            .or_else(|| self.document?.get(&key))
+            .filter(|s| !s.is_empty())?;
         if let Some(expr) = raw.strip_prefix('=') {
             self.expression(expr, budget, depth + 1)
         } else {
@@ -107,6 +118,7 @@ impl Parameters {
     pub(crate) fn sheet(&self, sheet: &mut Sheet) {
         let mut local = Self {
             values: self.values.clone(),
+            document: None,
         };
         for (key, value) in &sheet.title_block {
             if value.is_empty() {
@@ -136,13 +148,7 @@ impl Parameters {
             local.resolve(&mut t.text);
         }
         for sym in &mut sheet.symbols {
-            for f in &mut sym.fields {
-                local.resolve(&mut f.text.text);
-            }
-            for frame in &mut sym.text_boxes {
-                local.resolve(&mut frame.text.text);
-            }
-            local.resolve(&mut sym.value);
+            local.component(sym);
         }
         // Resolve the canonical fields with the same precedence, recursion
         // limits and clock as the sheet text. Keep the source parameters.
@@ -161,6 +167,89 @@ impl Parameters {
                 }
             }
         }
+    }
+
+    /// Resolve against a snapshot so forward references, concatenations and
+    /// cycles behave identically in fields, the BOM and canonical metadata.
+    pub(crate) fn component(&self, sym: &mut SchSymbol) {
+        let local = Parameters {
+            values: sym
+                .fields
+                .iter()
+                .filter(|f| !f.name.is_empty())
+                .map(|f| (f.name.to_ascii_uppercase(), f.text.text.clone()))
+                .collect(),
+            document: Some(&self.values),
+        };
+        for f in &mut sym.fields {
+            local.resolve(&mut f.text.text);
+        }
+        for frame in &mut sym.text_boxes {
+            local.resolve(&mut frame.text.text);
+        }
+        for value in sym.properties.values_mut() {
+            local.resolve(value);
+        }
+        let field = |name: &str| {
+            sym.fields
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(name))
+                .map(|f| f.text.text.clone())
+        };
+        sym.value = field("Comment")
+            .or_else(|| field("Value"))
+            .unwrap_or_default();
+        if sym.designator.is_empty() {
+            sym.designator = field("Designator").unwrap_or_default();
+        } else {
+            local.resolve(&mut sym.designator);
+        }
+        canonical_properties(sym);
+    }
+}
+
+/// Keep tool-specific keys alongside the canonical source facts. An empty
+/// datasheet placeholder must not hide a real component link.
+fn canonical_properties(sym: &mut SchSymbol) {
+    let usable = |value: &str| !matches!(value.trim(), "" | "*");
+    if let Some(description) = sym
+        .properties
+        .get("COMPONENTDESCRIPTION")
+        .filter(|v| usable(v))
+    {
+        sym.properties
+            .insert("description".to_owned(), description.clone());
+    }
+    let mut direct = None;
+    let mut links = BTreeMap::<u32, (bool, Option<&String>)>::new();
+    for (key, value) in &sym.properties {
+        if !usable(value) {
+            continue;
+        }
+        let key = key.to_ascii_uppercase();
+        if matches!(key.as_str(), "DATASHEET" | "DATASHEET URL" | "DATASHEETURL") {
+            direct = Some(value);
+            break;
+        }
+        if let Some(suffix) = key.strip_prefix("COMPONENTLINK") {
+            if let Some(index) = suffix.strip_suffix("URL").and_then(|n| n.parse().ok()) {
+                links.entry(index).or_default().1 = Some(value);
+            } else if let Some(index) = suffix
+                .strip_suffix("DESCRIPTION")
+                .and_then(|n| n.parse().ok())
+            {
+                links.entry(index).or_default().0 =
+                    value.to_ascii_lowercase().contains("datasheet");
+            }
+        }
+    }
+    let datasheet = direct.or_else(|| {
+        links
+            .into_values()
+            .find_map(|(is_sheet, url)| url.filter(|_| is_sheet))
+    });
+    if let Some(url) = datasheet {
+        sym.properties.insert("datasheet".to_owned(), url.clone());
     }
 }
 
