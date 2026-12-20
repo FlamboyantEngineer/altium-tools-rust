@@ -706,6 +706,68 @@ fn library_footprints_share_the_library_models() {
     assert!(std::sync::Arc::ptr_eq(first, second));
 }
 
+/// Points every `Data` stream entry of `size` bytes at `start` / `new_size`.
+fn repoint_data(bytes: &mut [u8], size: usize, start: u32, new_size: usize) -> usize {
+    let name: Vec<u8> = "Data\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut patched = 0;
+    for at in (512..bytes.len().saturating_sub(128)).step_by(128) {
+        let e = &mut bytes[at..at + 128];
+        if e.starts_with(&name)
+            && e[66] == 2
+            && e[120..124] == u32::try_from(size).unwrap().to_le_bytes()
+        {
+            e[116..120].copy_from_slice(&start.to_le_bytes());
+            e[120..124].copy_from_slice(&u32::try_from(new_size).unwrap().to_le_bytes());
+            patched += 1;
+        }
+    }
+    patched
+}
+
+fn data_start(bytes: &[u8], size: usize) -> u32 {
+    let name: Vec<u8> = "Data\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    (512..bytes.len() - 128)
+        .step_by(128)
+        .map(|at| &bytes[at..at + 128])
+        .find(|e| {
+            e.starts_with(&name)
+                && e[66] == 2
+                && e[120..124] == u32::try_from(size).unwrap().to_le_bytes()
+        })
+        .map(|e| u32::from_le_bytes(e[116..120].try_into().unwrap()))
+        .unwrap()
+}
+
+#[test]
+fn a_library_whose_footprints_share_one_data_stream_reads_it_once() {
+    // AP6-1: footprint storages whose `Data` entries all point at one large stream would copy
+    // and parse it once per footprint; output must stay bounded by the file's own bytes.
+    let footprint = |name: &[u8], tracks: i32| {
+        let mut data = Vec::new();
+        block(&mut data, name);
+        for i in 0..tracks {
+            data.extend(track(1, (0, i), (10, i)));
+        }
+        data
+    };
+    let a = footprint(b"A", 200);
+    let others: Vec<Vec<u8>> = (1..=8).map(|i| footprint(b"B", 200 + i)).collect();
+    let mut streams: Vec<(String, &[u8])> = vec![("A".to_owned(), &a)];
+    for (i, data) in others.iter().enumerate() {
+        streams.push((format!("F{i}"), data));
+    }
+    let named: Vec<(&str, &[u8])> = streams.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+    let mut bytes = compound(&named);
+    let start = data_start(&bytes, a.len());
+    for data in &others {
+        assert_eq!(repoint_data(&mut bytes, data.len(), start, a.len()), 1);
+    }
+    let design = altium_tools::read_pcblib("lib.PcbLib", &bytes).unwrap();
+    let tracks: usize = design.footprints.iter().map(|f| f.tracks.len()).sum();
+    assert_eq!(design.footprints.len(), 1);
+    assert_eq!(tracks, 200);
+}
+
 #[test]
 fn vertex_contours_always_close_on_their_start() {
     use altium_tools::pcb::build_contour;

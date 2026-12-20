@@ -46,7 +46,16 @@ pub struct Compound<'a> {
     /// Each entry under its parent storage, by upper-cased name: lookups are by name without
     /// case, and a library holds thousands of storages, so a scan per lookup is quadratic.
     index: HashMap<(usize, String), usize>,
+    /// Streams whose sector chain runs into sectors already owned by another directory entry.
+    /// A valid file never shares sectors, and reading a shared chain once per entry would let a
+    /// small file expand without bound (many footprints pointing at one large stream).
+    shared: Vec<bool>,
 }
+
+/// Owner marks for sectors that belong to the file's own structures, not to a directory entry.
+const DIRECTORY_OWNER: u32 = u32::MAX - 1;
+const MINI_FAT_OWNER: u32 = u32::MAX - 2;
+const NO_OWNER: u32 = u32::MAX;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
@@ -86,6 +95,7 @@ impl<'a> Compound<'a> {
             entries: Vec::new(),
             root_children: Vec::new(),
             index: HashMap::new(),
+            shared: Vec::new(),
         };
         // The FAT's sectors are listed in the header (109 ids) and then in a chain of DIFAT
         // sectors, each ending with the id of the next.
@@ -159,7 +169,41 @@ impl<'a> Compound<'a> {
             .collect();
         c.mini_stream = c.chain(mini_start, Some(mini_size))?;
         c.build_index();
+        c.mark_shared_chains(u32_at(data, 0x30), u32_at(data, 0x3C));
         Ok(c)
+    }
+
+    /// Walks the chain of every reachable stream once and marks the streams whose chain
+    /// reaches a sector already owned by another entry (or by the directory, the mini FAT or
+    /// the mini stream). The first owner in directory index order keeps the sector. This walks
+    /// table entries only, so its cost is linear in the number of sectors.
+    fn mark_shared_chains(&mut self, directory: u32, mini_fat: u32) {
+        let mut owners = vec![NO_OWNER; self.data.len() / self.sector_size];
+        let mut mini_owners = vec![NO_OWNER; self.mini_stream.len() / 64];
+        let regular = |owners: &mut [u32], start, limit, owner| {
+            walk_owned(owners, &self.fat, start, limit, self.sector_size, owner)
+        };
+        regular(&mut owners, directory, u64::MAX, DIRECTORY_OWNER);
+        regular(&mut owners, mini_fat, u64::MAX, MINI_FAT_OWNER);
+        if let Some(root) = self.entries.first() {
+            regular(&mut owners, root.start, root.size, 0);
+        }
+        let mut shared = vec![false; self.entries.len()];
+        let mut reachable: Vec<usize> = self.index.values().copied().collect();
+        reachable.sort_unstable();
+        for i in reachable {
+            let e = &self.entries[i];
+            if e.kind != STREAM {
+                continue;
+            }
+            let owner = i as u32;
+            shared[i] = if e.size < self.mini_cutoff {
+                !walk_owned(&mut mini_owners, &self.mini_fat, e.start, e.size, 64, owner)
+            } else {
+                !regular(&mut owners, e.start, e.size, owner)
+            };
+        }
+        self.shared = shared;
     }
 
     fn sector(&self, id: u32) -> io::Result<&'a [u8]> {
@@ -300,7 +344,7 @@ impl<'a> Compound<'a> {
             at = *self.index.get(&(at, fold(name)))?;
         }
         let e = &self.entries[at];
-        if e.kind != STREAM {
+        if e.kind != STREAM || self.shared.get(at).copied().unwrap_or(false) {
             return None;
         }
         if e.size < self.mini_cutoff {
@@ -309,6 +353,38 @@ impl<'a> Compound<'a> {
             self.chain(e.start, Some(e.size)).ok()
         }
     }
+}
+
+/// Stamps the sectors of the chain from `id`, up to `limit` bytes of `sector_len`-byte sectors,
+/// with `owner`. Returns false when a sector already belongs to another owner. A chain that
+/// loops back onto its own sectors or leaves the table stops here; reading it reports that.
+fn walk_owned(
+    owners: &mut [u32],
+    table: &[u32],
+    mut id: u32,
+    limit: u64,
+    sector_len: usize,
+    owner: u32,
+) -> bool {
+    let mut bytes = 0u64;
+    while id != END && id <= MAX_SECTOR && bytes < limit {
+        let Some(slot) = owners.get_mut(id as usize) else {
+            return true;
+        };
+        if *slot == owner {
+            return true;
+        }
+        if *slot != NO_OWNER {
+            return false;
+        }
+        *slot = owner;
+        bytes = bytes.saturating_add(sector_len as u64);
+        let Some(&next) = table.get(id as usize) else {
+            return true;
+        };
+        id = next;
+    }
+    true
 }
 
 /// The case-free form of an entry name: ASCII upper case, or Unicode upper case for other
@@ -391,6 +467,7 @@ mod tests {
             entries: Vec::new(),
             root_children: Vec::new(),
             index: HashMap::new(),
+            shared: Vec::new(),
         };
         assert!(c.chain(0, None).is_err());
         assert!(c.mini_chain(0, u64::MAX).is_err());
@@ -400,6 +477,59 @@ mod tests {
         assert!(c.mini_chain(0x0400_0000, 64).is_err());
         assert!(c.sector(4).is_err());
         assert_eq!(c.sector(2).unwrap().len(), 512);
+    }
+
+    /// Points the directory entry of every stream named `name` whose size is `size` at
+    /// `start` / `new_size`.
+    fn repoint(bytes: &mut [u8], name: &str, size: u32, start: u32, new_size: u32) {
+        let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for at in (512..bytes.len().saturating_sub(DIR_ENTRY_LEN)).step_by(DIR_ENTRY_LEN) {
+            let e = &mut bytes[at..at + DIR_ENTRY_LEN];
+            if e[..units.len()] == units[..] && e[66] == STREAM && u32_at(e, 120) == size {
+                e[116..120].copy_from_slice(&start.to_le_bytes());
+                e[120..124].copy_from_slice(&new_size.to_le_bytes());
+            }
+        }
+    }
+
+    fn start_of(bytes: &[u8], name: &str, size: u32) -> u32 {
+        let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        (512..bytes.len() - DIR_ENTRY_LEN)
+            .step_by(DIR_ENTRY_LEN)
+            .map(|at| &bytes[at..at + DIR_ENTRY_LEN])
+            .find(|e| e[..units.len()] == units[..] && e[66] == STREAM && u32_at(e, 120) == size)
+            .map(|e| u32_at(e, 116))
+            .unwrap()
+    }
+
+    /// AP6-1: two directory entries pointing at one chain would let a small file hand out the
+    /// same bytes once per entry. The first owner reads (as often as asked); the other is absent.
+    /// Both the regular sectors and the mini stream are covered.
+    #[test]
+    fn streams_sharing_a_sector_chain_are_refused() {
+        use std::io::Write as _;
+        for (len, label) in [(8000_usize, "regular"), (300, "mini")] {
+            let mut cf = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+            for (name, n) in [("/A", len), ("/B", len + 64), ("/C", len + 128)] {
+                cf.create_stream(name)
+                    .unwrap()
+                    .write_all(&vec![name.as_bytes()[1]; n])
+                    .unwrap();
+            }
+            let mut bytes = cf.into_inner().into_inner();
+            let size = len as u32;
+            let start = start_of(&bytes, "A", size);
+            repoint(&mut bytes, "B", size + 64, start, size);
+            let c = Compound::open(&bytes).unwrap();
+            assert_eq!(c.stream("/A"), Some(vec![b'A'; len]), "{label}");
+            assert_eq!(
+                c.stream("/A"),
+                Some(vec![b'A'; len]),
+                "{label}: second read"
+            );
+            assert_eq!(c.stream("/B"), None, "{label}");
+            assert_eq!(c.stream("/C"), Some(vec![b'C'; len + 128]), "{label}");
+        }
     }
 
     #[test]
