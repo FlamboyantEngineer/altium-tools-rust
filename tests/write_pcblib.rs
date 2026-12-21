@@ -1,5 +1,6 @@
 //! Writes footprints with [`altium_tools::write::pcblib`] and reads them back.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use altium_tools::write::{LibraryOptions, pcblib};
@@ -250,14 +251,14 @@ fn embedded_model_name_height_and_description() {
 fn output_is_a_valid_compound_file() {
     let (_, _, bytes) = round_trip();
     let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
-    let mut names: Vec<String> = cf
+    let names: Vec<_> = cf
         .walk()
         .filter(cfb::Entry::is_stream)
-        .map(|e| e.path().to_string_lossy().into_owned())
+        .map(|e| e.path().to_path_buf())
         .collect();
-    names.sort();
-    assert!(names.contains(&"/Library/Data".to_owned()), "{names:?}");
-    assert!(names.contains(&"/SectionKeys".to_owned()), "{names:?}");
+    for expected in ["/Library/Data", "/SectionKeys"] {
+        assert!(names.iter().any(|p| p == Path::new(expected)), "{names:?}");
+    }
     let mut data = Vec::new();
     std::io::Read::read_to_end(&mut cf.open_stream("/Library/Models/0").unwrap(), &mut data)
         .unwrap();
