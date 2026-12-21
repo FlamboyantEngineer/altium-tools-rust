@@ -42,6 +42,9 @@ pass a fixed `DocumentTime` to `read_any_at` or `read_project_with_time`.
 
 Test samples in `tests/samples` come from the Apache-2.0 `altium` crate; see `NOTICE.md`.
 
+To serialize a parsed design, depend on `ecad-model` directly with its default
+`serde` feature. The reader leaves that feature off.
+
 ## Building
 
 Use Rust 1.95 or newer and Python 3.11 or newer. Keep a sibling checkout of
