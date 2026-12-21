@@ -1,5 +1,5 @@
 //! Readers for Altium Designer files (`PcbDoc`, `PcbLib`) into the generic
-//! [`ecad_model`] design model.
+//! [`ecad_model`] design model, and a `PcbLib` footprint library writer ([`write`]).
 //!
 //! This is a clean-room implementation written from format observations and
 //! permissively licensed references. It is dual-licensed MIT OR Apache-2.0.
@@ -8,11 +8,13 @@
 
 pub mod binary;
 mod compound;
+mod compound_writer;
 mod parameters;
 pub mod pcb;
 pub mod project;
 pub mod props;
 pub mod sch;
+pub mod write;
 
 pub use pcb::{read_pcbdoc, read_pcblib};
 pub use project::{parse_prjpcb, read_project, read_project_with, read_project_with_time};

@@ -14,6 +14,12 @@ let design = altium_tools::read_any("board.PcbDoc", &std::fs::read(path)?)?;
 let project = altium_tools::read_project(std::path::Path::new("design.PrjPcb"))?;
 ```
 
+It also writes footprint libraries: `altium_tools::write::pcblib` turns footprints (one
+component per board, as the readers produce them) into a `.PcbLib` with pads, lines, arcs,
+regions and embedded STEP bodies. Pads Altium has no shape for (chamfered, trapezoid, custom)
+become a small pad plus exact copper, mask and paste regions. `examples/pcblib_roundtrip.rs`
+reads libraries, writes them again and compares.
+
 Open the project to include project parameters, physical designators from
 `.Annotation`, and signal harness connections across sheets. A hidden connector
 type still identifies its bundle. A hidden pin's `HiddenNetName` parameter overrides

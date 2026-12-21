@@ -1,0 +1,359 @@
+//! A small writer for OLE compound files (MS-CFB version 3, 512-byte sectors), the container
+//! of Altium's binary documents. It is the counterpart of [`crate::compound`]: streams are added
+//! by path, storages are created on the way, and [`Writer::finish`] lays the file out.
+//!
+//! Streams under 4096 bytes go to the mini stream, as the format requires. Siblings form a
+//! balanced binary tree in the format's name order, coloured so that it is a valid red-black
+//! tree (only the deepest, incomplete level is red).
+
+use std::cmp::Ordering;
+
+const SECTOR: usize = 512;
+const MINI_SECTOR: usize = 64;
+const MINI_CUTOFF: usize = 4096;
+const DIR_ENTRY_LEN: usize = 128;
+/// FAT entries per sector, and DIFAT entries per DIFAT sector (the last holds the next link).
+const PER_SECTOR: usize = SECTOR / 4;
+const HEADER_DIFAT: usize = 109;
+
+const FREE: u32 = 0xFFFF_FFFF;
+const END: u32 = 0xFFFF_FFFE;
+const FAT_SECT: u32 = 0xFFFF_FFFD;
+const DIFAT_SECT: u32 = 0xFFFF_FFFC;
+const NO_ENTRY: u32 = 0xFFFF_FFFF;
+
+const STORAGE: u8 = 1;
+const STREAM: u8 = 2;
+const ROOT: u8 = 5;
+const RED: u8 = 0;
+const BLACK: u8 = 1;
+
+struct Node {
+    name: String,
+    kind: u8,
+    children: Vec<usize>,
+    data: Vec<u8>,
+}
+
+/// Builds a compound file in memory.
+pub(crate) struct Writer {
+    nodes: Vec<Node>,
+}
+
+/// The format's sibling order: shorter names first, then by upper-cased UTF-16 code units.
+fn compare(a: &str, b: &str) -> Ordering {
+    let a: Vec<u16> = a.encode_utf16().collect();
+    let b: Vec<u16> = b.encode_utf16().collect();
+    a.len().cmp(&b.len()).then_with(|| {
+        let up = |c: &u16| {
+            char::from_u32(u32::from(*c)).map_or(*c, |ch| {
+                let mut u = ch.to_uppercase();
+                match (u.next(), u.next()) {
+                    (Some(one), None) => u16::try_from(u32::from(one)).unwrap_or(*c),
+                    _ => *c,
+                }
+            })
+        };
+        a.iter().map(up).cmp(b.iter().map(up))
+    })
+}
+
+impl Writer {
+    pub(crate) fn new() -> Self {
+        Self {
+            nodes: vec![Node {
+                name: "Root Entry".to_owned(),
+                kind: ROOT,
+                children: Vec::new(),
+                data: Vec::new(),
+            }],
+        }
+    }
+
+    /// The child of `parent` named `name` (without case), created as `kind` when missing.
+    fn child(&mut self, parent: usize, name: &str, kind: u8) -> usize {
+        if let Some(&found) = self.nodes[parent]
+            .children
+            .iter()
+            .find(|&&c| compare(&self.nodes[c].name, name) == Ordering::Equal)
+        {
+            return found;
+        }
+        self.nodes.push(Node {
+            name: name.to_owned(),
+            kind,
+            children: Vec::new(),
+            data: Vec::new(),
+        });
+        let id = self.nodes.len() - 1;
+        self.nodes[parent].children.push(id);
+        id
+    }
+
+    /// Adds (or replaces) the stream at `path`, such as `Library/Models/Data`. Names are at
+    /// most 31 UTF-16 code units; longer ones are cut.
+    pub(crate) fn add_stream(&mut self, path: &str, data: Vec<u8>) {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        let mut at = 0;
+        for (i, part) in parts.iter().enumerate() {
+            let name: String = cut_name(part);
+            let kind = if i + 1 == parts.len() {
+                STREAM
+            } else {
+                STORAGE
+            };
+            at = self.child(at, &name, kind);
+        }
+        self.nodes[at].data = data;
+    }
+
+    /// Lays out the file.
+    pub(crate) fn finish(self) -> Vec<u8> {
+        let nodes = self.nodes;
+        // Directory ids in depth-first order, the root first.
+        let mut order = Vec::with_capacity(nodes.len());
+        let mut stack = vec![0usize];
+        while let Some(n) = stack.pop() {
+            order.push(n);
+            for &c in nodes[n].children.iter().rev() {
+                stack.push(c);
+            }
+        }
+        let mut id_of = vec![0u32; nodes.len()];
+        for (i, &n) in order.iter().enumerate() {
+            id_of[n] = i as u32;
+        }
+        let mut left = vec![NO_ENTRY; nodes.len()];
+        let mut right = vec![NO_ENTRY; nodes.len()];
+        let mut child = vec![NO_ENTRY; nodes.len()];
+        let mut color = vec![BLACK; nodes.len()];
+        for (n, node) in nodes.iter().enumerate() {
+            if node.children.is_empty() {
+                continue;
+            }
+            let mut sorted = node.children.clone();
+            sorted.sort_by(|&a, &b| compare(&nodes[a].name, &nodes[b].name));
+            let depth = usize::BITS - sorted.len().leading_zeros();
+            let full = sorted.len() + 1 == 1 << depth;
+            let mut tree = Tree {
+                left: &mut left,
+                right: &mut right,
+                color: &mut color,
+                red_depth: if full { u32::MAX } else { depth - 1 },
+            };
+            let root = tree.build(&sorted, 0);
+            child[n] = root.map_or(NO_ENTRY, |r| id_of[r]);
+        }
+
+        // Stream placement: small streams in the mini stream, the rest in sectors.
+        let mut mini_stream = Vec::new();
+        let mut mini_fat: Vec<u32> = Vec::new();
+        let mut start = vec![END; nodes.len()];
+        let mut big: Vec<usize> = Vec::new();
+        for &n in &order {
+            let node = &nodes[n];
+            if node.kind != STREAM || node.data.is_empty() {
+                continue;
+            }
+            if node.data.len() < MINI_CUTOFF {
+                let first = mini_fat.len();
+                let count = node.data.len().div_ceil(MINI_SECTOR);
+                for i in 0..count {
+                    mini_fat.push(if i + 1 == count {
+                        END
+                    } else {
+                        (first + i + 1) as u32
+                    });
+                }
+                start[n] = first as u32;
+                mini_stream.extend_from_slice(&node.data);
+                mini_stream.resize(mini_fat.len() * MINI_SECTOR, 0);
+            } else {
+                big.push(n);
+            }
+        }
+        let sectors = |len: usize| len.div_ceil(SECTOR);
+        let dir_sectors = sectors(order.len() * DIR_ENTRY_LEN);
+        let mini_fat_sectors = sectors(mini_fat.len() * 4);
+        let mini_stream_sectors = sectors(mini_stream.len());
+        let data_sectors: usize = big.iter().map(|&n| sectors(nodes[n].data.len())).sum();
+        let used = dir_sectors + mini_fat_sectors + mini_stream_sectors + data_sectors;
+        let (mut fat_sectors, mut difat_sectors) = (0, 0);
+        loop {
+            let need = (used + fat_sectors + difat_sectors).div_ceil(PER_SECTOR);
+            let difat = need.saturating_sub(HEADER_DIFAT).div_ceil(PER_SECTOR - 1);
+            if need == fat_sectors && difat == difat_sectors {
+                break;
+            }
+            (fat_sectors, difat_sectors) = (need, difat);
+        }
+        let total = used + fat_sectors + difat_sectors;
+        let mut fat = vec![FREE; fat_sectors * PER_SECTOR];
+        let mut next = 0usize;
+        let mut chain = |fat: &mut Vec<u32>, count: usize| -> u32 {
+            if count == 0 {
+                return END;
+            }
+            let first = next;
+            for i in 0..count {
+                fat[first + i] = if i + 1 == count {
+                    END
+                } else {
+                    (first + i + 1) as u32
+                };
+            }
+            next += count;
+            first as u32
+        };
+        let dir_start = chain(&mut fat, dir_sectors);
+        let mini_fat_start = chain(&mut fat, mini_fat_sectors);
+        let mini_stream_start = chain(&mut fat, mini_stream_sectors);
+        for &n in &big {
+            start[n] = chain(&mut fat, sectors(nodes[n].data.len()));
+        }
+        let fat_ids: Vec<u32> = (used..used + fat_sectors).map(|s| s as u32).collect();
+        let difat_ids: Vec<u32> = (used + fat_sectors..total).map(|s| s as u32).collect();
+        for &s in &fat_ids {
+            fat[s as usize] = FAT_SECT;
+        }
+        for &s in &difat_ids {
+            fat[s as usize] = DIFAT_SECT;
+        }
+
+        let mut out = Vec::with_capacity(SECTOR * (total + 1));
+        // Header.
+        out.extend_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        out.extend_from_slice(&[0; 16]);
+        put16(&mut out, 0x003E);
+        put16(&mut out, 3);
+        put16(&mut out, 0xFFFE);
+        put16(&mut out, 9);
+        put16(&mut out, 6);
+        out.extend_from_slice(&[0; 6]);
+        put32(&mut out, 0); // directory sectors: always 0 in version 3
+        put32(&mut out, fat_sectors as u32);
+        put32(&mut out, dir_start);
+        put32(&mut out, 0);
+        put32(&mut out, MINI_CUTOFF as u32);
+        put32(&mut out, mini_fat_start);
+        put32(&mut out, mini_fat_sectors as u32);
+        put32(&mut out, difat_ids.first().copied().unwrap_or(END));
+        put32(&mut out, difat_sectors as u32);
+        for i in 0..HEADER_DIFAT {
+            put32(&mut out, fat_ids.get(i).copied().unwrap_or(FREE));
+        }
+        debug_assert_eq!(out.len(), SECTOR);
+
+        // Directory.
+        let mut dir = Vec::with_capacity(dir_sectors * SECTOR);
+        for &n in &order {
+            let node = &nodes[n];
+            let name: Vec<u16> = node.name.encode_utf16().collect();
+            let mut name_bytes = [0u8; 64];
+            for (i, c) in name.iter().enumerate() {
+                name_bytes[2 * i..2 * i + 2].copy_from_slice(&c.to_le_bytes());
+            }
+            dir.extend_from_slice(&name_bytes);
+            put16(&mut dir, ((name.len() + 1) * 2) as u16);
+            dir.push(node.kind);
+            dir.push(if n == 0 { BLACK } else { color[n] });
+            put32(&mut dir, if n == 0 { NO_ENTRY } else { left[n] });
+            put32(&mut dir, if n == 0 { NO_ENTRY } else { right[n] });
+            put32(&mut dir, child[n]);
+            dir.extend_from_slice(&[0; 16 + 4 + 8 + 8]);
+            let (first, size) = match node.kind {
+                ROOT if !mini_stream.is_empty() => (mini_stream_start, mini_stream.len()),
+                STREAM => (start[n], node.data.len()),
+                _ => (if node.kind == STORAGE { 0 } else { END }, 0),
+            };
+            put32(&mut dir, first);
+            put32(&mut dir, size as u32);
+            put32(&mut dir, 0);
+        }
+        // Unused entries in the last directory sector.
+        while dir.len() < dir_sectors * SECTOR {
+            dir.extend_from_slice(&[0; 64]);
+            put16(&mut dir, 0);
+            dir.push(0);
+            dir.push(RED);
+            put32(&mut dir, NO_ENTRY);
+            put32(&mut dir, NO_ENTRY);
+            put32(&mut dir, NO_ENTRY);
+            dir.extend_from_slice(&[0; DIR_ENTRY_LEN - 80]);
+        }
+        let push_sectors = |out: &mut Vec<u8>, data: &[u8]| {
+            out.extend_from_slice(data);
+            let pad = data.len().div_ceil(SECTOR) * SECTOR - data.len();
+            out.resize(out.len() + pad, 0);
+        };
+        push_sectors(&mut out, &dir);
+        let mut mf = Vec::with_capacity(mini_fat.len() * 4);
+        for v in &mini_fat {
+            put32(&mut mf, *v);
+        }
+        if !mf.is_empty() {
+            mf.resize(mini_fat_sectors * SECTOR, 0xFF);
+        }
+        push_sectors(&mut out, &mf);
+        push_sectors(&mut out, &mini_stream);
+        for &n in &big {
+            push_sectors(&mut out, &nodes[n].data);
+        }
+        for v in &fat {
+            put32(&mut out, *v);
+        }
+        for (i, _) in difat_ids.iter().enumerate() {
+            let from = HEADER_DIFAT + i * (PER_SECTOR - 1);
+            for k in 0..PER_SECTOR - 1 {
+                put32(&mut out, fat_ids.get(from + k).copied().unwrap_or(FREE));
+            }
+            put32(&mut out, difat_ids.get(i + 1).copied().unwrap_or(END));
+        }
+        debug_assert_eq!(out.len(), SECTOR * (total + 1));
+        out
+    }
+}
+
+/// A name cut to the format's 31 code units.
+fn cut_name(name: &str) -> String {
+    let mut units = 0;
+    name.chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= 31
+        })
+        .collect()
+}
+
+struct Tree<'a> {
+    left: &'a mut [u32],
+    right: &'a mut [u32],
+    color: &'a mut [u8],
+    red_depth: u32,
+}
+
+impl Tree<'_> {
+    /// Links `sorted` (node indices) into a balanced tree and returns its root. Links hold node
+    /// indices here and are turned into directory ids by the caller.
+    fn build(&mut self, sorted: &[usize], depth: u32) -> Option<usize> {
+        if sorted.is_empty() {
+            return None;
+        }
+        let mid = sorted.len() / 2;
+        let n = sorted[mid];
+        self.color[n] = if depth == self.red_depth { RED } else { BLACK };
+        let l = self.build(&sorted[..mid], depth + 1);
+        let r = self.build(&sorted[mid + 1..], depth + 1);
+        self.left[n] = l.map_or(NO_ENTRY, |v| v as u32);
+        self.right[n] = r.map_or(NO_ENTRY, |v| v as u32);
+        Some(n)
+    }
+}
+
+fn put16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
