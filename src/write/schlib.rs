@@ -235,7 +235,19 @@ impl Component {
                 }
             }
             for p in pins {
-                let (record, exact) = pin(p, unit);
+                // Altium joins pins whose ends meet, but leaves a hidden one unconnected
+                // unless it names a net. A pin under another is written visible, with only
+                // its name and number hidden.
+                let joined = p.hidden
+                    && p.hidden_net.is_none()
+                    && pins.iter().any(|q| !q.hidden && q.position == p.position);
+                let shown = Pin {
+                    hidden: false,
+                    show_name: false,
+                    show_number: false,
+                    ..p.clone()
+                };
+                let (record, exact) = pin(if joined { &shown } else { p }, unit);
                 // The record kind sits in the length's top byte: 1 is a binary pin.
                 super::put32(&mut self.data, record.len() as u32 | 1 << 24);
                 self.data.extend_from_slice(&record);

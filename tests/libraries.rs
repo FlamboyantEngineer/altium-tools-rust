@@ -113,6 +113,26 @@ fn a_written_symbol_library_reads_back() {
 }
 
 #[test]
+fn a_hidden_pin_under_another_stays_connected() {
+    let mut s = symbol("STACK");
+    let under = |number: &str, x: f64| Pin {
+        hidden: true,
+        ..pin(number, "OUT", x, 0.0, 180.0)
+    };
+    s.pins.extend([under("6", 15.24), under("7", 17.78)]);
+    let written = schlib(&[s], &SymbolLibraryOptions::default());
+    let d = read_schlib("t.SchLib", &written.bytes).unwrap();
+    let read = |n: &str| d.symbols[0].pins.iter().find(|p| p.number == n).unwrap();
+    let joined = read("6");
+    assert!(!joined.hidden && !joined.show_name && !joined.show_number);
+    assert_eq!(
+        (joined.position, joined.name.as_str()),
+        (read("2").position, "OUT")
+    );
+    assert!(read("7").hidden, "a hidden pin of its own");
+}
+
+#[test]
 fn adds_a_symbol_to_a_library_saved_by_altium() {
     let old = sample("simple.SchLib");
     let before = read_schlib("a", &old).unwrap();
