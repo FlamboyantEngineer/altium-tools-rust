@@ -40,6 +40,11 @@
 | **AT-LIM-2.15** | Designators for parts of repeated sheets | 1 000 000, and 128 MiB with their paths | `project::MAX_CHANNEL_DESIGNATORS`, `MAX_CHANNEL_DESIGNATOR_BYTES` |
 | **AT-LIM-2.16** | One such designator | 4096 bytes | `project::MAX_DESIGNATOR` |
 | **AT-LIM-2.17** | Documents of a project whose paths differ in case only | 4 | `project::MAX_SPELLINGS` |
+| **AT-LIM-2.20** | Values read and written to resolve all texts of a document or project | 64 MiB | `parameters::MAX_WORK` |
+| **AT-LIM-2.21** | Copied sheet symbols, entries and their drawing items of a project, 256 bytes of text counting as one more | 262 144 | `project::MAX_REPEATED_ITEMS` |
+| **AT-LIM-2.22** | Designators for parts of repeated sheets | 1 000 000, and 128 MiB with their paths | `project::MAX_CHANNEL_DESIGNATORS`, `MAX_CHANNEL_DESIGNATOR_BYTES` |
+| **AT-LIM-2.23** | One such designator | 4096 bytes | `project::MAX_DESIGNATOR` |
+| **AT-LIM-2.24** | Documents of a project whose paths differ in case only | 4 | `project::MAX_SPELLINGS` |
 
 The constants are private. What passes a limit is left out or reported as the area's file says; the
 model limit of sheet instances shows each sheet once instead.
@@ -65,7 +70,7 @@ messages are for people.
 | `altium.sch.image-missing` | info, warning | Images are linked, not embedded, or should be embedded and are not there |
 | `altium.sch.port-reach-limit` | warning | Limit AT-LIM-2.7 was reached |
 | `altium.sch.pin-side-stream-limit` | warning | Limit AT-LIM-2.4 was reached |
-| `altium.sch.repeat-limit` | warning | Limit AT-LIM-2.8, 2.14, 2.15 or 2.16 was reached |
+| `altium.sch.repeat-limit` | warning | Limit AT-LIM-2.8, 2.21, 2.22 or 2.23 was reached |
 | `altium.sch.instance-limit` | error | Limit AT-LIM-2.12 was reached |
 | `altium.sch.display-mode` | info | Symbols of a library have alternate display modes, which are not read |
 | `altium.project.missing-document` | warning | A document could not be loaded |
@@ -80,7 +85,7 @@ messages are for people.
 | `altium.sch.part-limit` | warning | Limit AT-LIM-2.5 or AT-LIM-2.14 was reached |
 | `altium.sch.junction-limit` | warning | Limit AT-LIM-2.13 was reached |
 | `altium.container.damaged-stream` | warning | Streams of the file are damaged, cut or hidden behind another of the same name |
-| `altium.text.limit` | warning | Limit AT-LIM-2.13 was reached |
+| `altium.text.limit` | warning | Limit AT-LIM-2.20 was reached |
 | `altium.project.missing-sheet` | warning | Sheet symbols name files that are not in the project |
 | `altium.project.variant-part` | info | Variants change parts that the design does not have |
 | `altium.project.empty` | warning | The project file has no section of a project |
