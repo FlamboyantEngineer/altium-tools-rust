@@ -166,12 +166,10 @@ pub(crate) fn with_damage(mut design: Design, bytes: &[u8]) -> Design {
 fn read_by_extension(file_name: &str, bytes: &[u8], at: &DocumentTime) -> Result<Design, Error> {
     let lower = file_name.to_ascii_lowercase();
     if lower.ends_with(".pcbdoc") {
-        pcb::read_document(
-            file_name,
-            bytes,
-            &parameters::Parameters::new(&std::collections::BTreeMap::new(), at),
-            None,
-        )
+        let params = parameters::Parameters::new(&std::collections::BTreeMap::new(), at);
+        let mut design = pcb::read_document(file_name, bytes, &params, None)?;
+        design.diagnostics.extend(params.limit());
+        Ok(design)
     } else if lower.ends_with(".pcblib") {
         read_pcblib(file_name, bytes)
     } else if lower.ends_with(".schdoc") || lower.ends_with(".schdot") {

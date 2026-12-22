@@ -223,6 +223,20 @@ pub fn to_windows_1252(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// `text` in upper case, by the rule of the container's names: only characters with a one-to-one
+/// upper-case form change. Two names of parameters or files with one result are one name.
+pub(crate) fn fold(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(one), None) if c <= '\u{ffff}' && one <= '\u{ffff}' => one,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
 /// Splits a stream of `u32` length-prefixed property records.
 pub fn records(data: &[u8]) -> Vec<Props> {
     raw_records(data)
@@ -320,6 +334,12 @@ mod tests {
         let p = Props::parse(b"|TEXT=caf\xe9|%UTF8%TEXT=caf\xe9|%UTF8%NAME=caf\xe9|");
         assert_eq!(p.str("TEXT"), "caf\u{e9}");
         assert_eq!(p.str("NAME"), "caf\u{fffd}");
+    }
+
+    #[test]
+    fn names_fold_one_to_one() {
+        assert_eq!(fold("Révision étage"), "RÉVISION ÉTAGE");
+        assert_eq!(fold("straße"), "STRAßE");
     }
 
     #[test]

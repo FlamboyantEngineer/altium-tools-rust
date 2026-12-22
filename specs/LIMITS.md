@@ -35,6 +35,7 @@
 | **AT-LIM-2.17** | Nets, xSignals and class names listed by the rules, pairs and signals of a board | 4 000 000 | `limits::MAX_NAMED` |
 | **AT-LIM-2.13** | Checks of wire ends and pins against directions of diagonal wires, per sheet | 4 194 304 | `junctions::MAX_DIRECTION_CHECKS` |
 | **AT-LIM-2.14** | Record bytes repeated for the parts of the symbols of a library | 64 MiB | `sch::MAX_REPEATED_BYTES` |
+| **AT-LIM-2.13** | Values read and written to resolve all texts of a document or project | 64 MiB | `parameters::MAX_WORK` |
 
 The constants are private. What passes a limit is left out or reported as the area's file says; the
 model limit of sheet instances shows each sheet once instead.
@@ -75,6 +76,7 @@ messages are for people.
 | `altium.sch.part-limit` | warning | Limit AT-LIM-2.5 or AT-LIM-2.14 was reached |
 | `altium.sch.junction-limit` | warning | Limit AT-LIM-2.13 was reached |
 | `altium.container.damaged-stream` | warning | Streams of the file are damaged, cut or hidden behind another of the same name |
+| `altium.text.limit` | warning | Limit AT-LIM-2.13 was reached |
 
 ## AT-LIM-4 Features and targets
 

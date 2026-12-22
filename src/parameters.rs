@@ -1,31 +1,103 @@
 //! Altium document expressions. Resolve display text after collecting the
 //! parameters, so the same values reach analysis, vector drawings and meshes.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use ecad_model::{
+    Diagnostic,
     board::{Board, TextRole},
     schematic::{SchSymbol, Sheet},
 };
 
+use crate::props::fold;
+
 /// A document may use nested parameters. Bound both recursion and total
 /// substitutions, including exponential chains that expand to empty strings.
 const MAX_TEXT: usize = 65_536;
+/// Lookups of parameters for one text, those inside the values included.
+const MAX_LOOKUPS: usize = 512;
+/// Levels of values inside values.
+const MAX_DEPTH: u8 = 16;
+/// Bytes read and written to resolve all texts of a document, or of a project. A text of a few
+/// bytes can print a parameter of 64 kB, and a file can hold very many such texts. Real designs
+/// need well under one megabyte.
+const MAX_WORK: usize = 64 << 20;
 
 #[derive(Default)]
 pub(crate) struct Parameters<'a> {
+    /// By folded name.
     values: HashMap<String, String>,
     // Component fields shadow document parameters without copying the
     // entire project and title block for every placed part.
     document: Option<&'a HashMap<String, String>>,
+    /// What each parameter resolved to, so that a long value is read once and not once per use.
+    known: RefCell<HashMap<String, Known>>,
+    /// Shared by everything resolved for one document or project.
+    allowance: Rc<Allowance>,
+}
+
+/// What is left of [`MAX_WORK`].
+struct Allowance {
+    left: Cell<usize>,
+    used_up: Cell<bool>,
+}
+
+impl Default for Allowance {
+    fn default() -> Self {
+        Self {
+            left: Cell::new(MAX_WORK),
+            used_up: Cell::new(false),
+        }
+    }
+}
+
+impl Allowance {
+    /// Takes `bytes`, or refuses, then and from then on, when less is left.
+    fn charge(&self, bytes: usize) -> bool {
+        if let Some(left) = self.left.get().checked_sub(bytes) {
+            self.left.set(left);
+            true
+        } else {
+            self.left.set(0);
+            self.used_up.set(true);
+            false
+        }
+    }
+}
+
+/// A resolved parameter with what it took, so that the limits of a text do not depend on what
+/// was resolved before it.
+struct Known {
+    text: Option<Rc<str>>,
+    lookups: usize,
+    /// Levels of values below this one.
+    levels: u8,
+}
+
+/// The progress of one text.
+struct Walk {
+    lookups_left: usize,
+    deepest: u8,
+    /// A limit was reached: the result says nothing about the parameter itself.
+    cut: bool,
+}
+
+impl Walk {
+    fn new() -> Self {
+        Self {
+            lookups_left: MAX_LOOKUPS,
+            deepest: 0,
+            cut: false,
+        }
+    }
 }
 
 impl Parameters<'_> {
     pub(crate) fn new(project: &BTreeMap<String, String>, at: &crate::DocumentTime) -> Self {
-        let mut values: HashMap<String, String> = project
-            .iter()
-            .map(|(k, v)| (k.to_ascii_uppercase(), v.clone()))
-            .collect();
+        let mut values: HashMap<String, String> =
+            project.iter().map(|(k, v)| (fold(k), v.clone())).collect();
         // Unreleased documents are not managed items. Altium prints an explicit
         // failure message for these built-ins rather than a value.
         for name in ["Item", "ItemRevision", "ItemAndRevision"] {
@@ -42,36 +114,86 @@ impl Parameters<'_> {
         }
         Self {
             values,
-            document: None,
+            ..Self::default()
         }
     }
 
-    fn value(&self, key: &str, budget: &mut usize, depth: u8) -> Option<String> {
-        if depth >= 16 {
+    /// The warning that texts were left as written because all of them together need too much.
+    pub(crate) fn limit(&self) -> Option<Diagnostic> {
+        self.allowance.used_up.get().then(|| {
+            Diagnostic::warning(
+                "altium.text.limit",
+                format!(
+                    "The computed texts need more than {} MiB; the rest are left as written",
+                    MAX_WORK >> 20
+                ),
+            )
+        })
+    }
+
+    /// Takes `bytes` from the document's allowance.
+    fn charge(&self, bytes: usize, walk: &mut Walk) -> Option<()> {
+        walk.cut |= !self.allowance.charge(bytes);
+        (!walk.cut).then_some(())
+    }
+
+    fn value(&self, key: &str, walk: &mut Walk, depth: u8) -> Option<Rc<str>> {
+        if depth >= MAX_DEPTH || walk.lookups_left == 0 {
+            walk.cut = true;
             return None;
         }
-        *budget = budget.checked_sub(1)?;
-        let key = key.trim().to_ascii_uppercase();
+        walk.lookups_left -= 1;
+        walk.deepest = walk.deepest.max(depth);
+        let key = fold(key.trim());
+        if let Some(known) = self.known.borrow().get(&key) {
+            // `value` never nests deeper than MAX_DEPTH, so this cannot overflow.
+            let deepest = depth + known.levels;
+            if deepest >= MAX_DEPTH || known.lookups > walk.lookups_left {
+                walk.cut = true;
+                return None;
+            }
+            walk.lookups_left -= known.lookups;
+            walk.deepest = walk.deepest.max(deepest);
+            return known.text.clone();
+        }
         // `*` is Altium's "not set" value and is printed as it is.
         let raw = self
             .values
             .get(&key)
             .or_else(|| self.document?.get(&key))
             .filter(|s| !s.is_empty())?;
-        if let Some(expr) = raw.strip_prefix('=') {
-            self.expression(expr, budget, depth + 1)
+        let before = walk.lookups_left;
+        let above = std::mem::replace(&mut walk.deepest, depth);
+        let text = if let Some(expr) = raw.strip_prefix('=') {
+            self.expression(expr, walk, depth + 1).map(Rc::from)
+        } else if raw.len() <= MAX_TEXT {
+            self.charge(raw.len(), walk)?;
+            Some(Rc::from(raw.as_str()))
         } else {
-            (raw.len() <= MAX_TEXT).then(|| raw.clone())
+            None
+        };
+        if !walk.cut {
+            self.known.borrow_mut().insert(
+                key,
+                Known {
+                    text: text.clone(),
+                    lookups: before - walk.lookups_left,
+                    levels: walk.deepest - depth,
+                },
+            );
         }
+        walk.deepest = walk.deepest.max(above);
+        text
     }
 
     /// Concatenation accepts quoted literal fragments, including doubled
     /// apostrophes, and unquoted parameter names. Never partially evaluate a
     /// malformed expression or silently erase an unavailable parameter.
-    fn expression(&self, expr: &str, budget: &mut usize, depth: u8) -> Option<String> {
+    fn expression(&self, expr: &str, walk: &mut Walk, depth: u8) -> Option<String> {
         if expr.len() > MAX_TEXT {
             return None;
         }
+        self.charge(expr.len(), walk)?;
         let mut rest = expr.trim();
         let mut text = String::new();
         loop {
@@ -93,7 +215,9 @@ impl Parameters<'_> {
                 if key.is_empty() {
                     return None;
                 }
-                text.push_str(&self.value(key, budget, depth)?);
+                let value = self.value(key, walk, depth)?;
+                self.charge(value.len(), walk)?;
+                text.push_str(&value);
                 rest = &rest[end..];
             }
             if text.len() > MAX_TEXT {
@@ -107,9 +231,8 @@ impl Parameters<'_> {
     }
 
     fn resolve(&self, text: &mut String) {
-        let mut budget = 512;
         if let Some(expr) = text.strip_prefix('=')
-            && let Some(result) = self.expression(expr, &mut budget, 0)
+            && let Some(result) = self.expression(expr, &mut Walk::new(), 0)
         {
             *text = result;
         }
@@ -118,13 +241,14 @@ impl Parameters<'_> {
     pub(crate) fn sheet(&self, sheet: &mut Sheet) {
         let mut local = Self {
             values: self.values.clone(),
-            document: None,
+            allowance: Rc::clone(&self.allowance),
+            ..Self::default()
         };
         for (key, value) in &sheet.title_block {
             if value.is_empty() {
                 continue;
             }
-            let key = key.to_ascii_uppercase();
+            let key = fold(key);
             // An unset (`*`) sheet parameter defers to a project value of the same name.
             if value == "*" {
                 local.values.entry(key).or_insert_with(|| value.clone());
@@ -160,7 +284,7 @@ impl Parameters<'_> {
             ("SheetNumber", "sheet_number"),
             ("SheetTotal", "sheet_count"),
         ] {
-            if let Some(value) = local.value(name, &mut 512, 0) {
+            if let Some(value) = local.value(name, &mut Walk::new(), 0) {
                 let value = value.trim();
                 if !value.is_empty() && value != "*" {
                     sheet.title_block.insert(canonical.into(), value.into());
@@ -177,9 +301,11 @@ impl Parameters<'_> {
                 .fields
                 .iter()
                 .filter(|f| !f.name.is_empty())
-                .map(|f| (f.name.to_ascii_uppercase(), f.text.text.clone()))
+                .map(|f| (fold(&f.name), f.text.text.clone()))
                 .collect(),
             document: Some(&self.values),
+            known: RefCell::default(),
+            allowance: Rc::clone(&self.allowance),
         };
         for f in &mut sym.fields {
             local.resolve(&mut f.text.text);
@@ -256,6 +382,8 @@ fn canonical_properties(sym: &mut SchSymbol) {
 /// Resolve PCB text once physical designators are known. Library footprints
 /// have no document parameters and keep their component placeholders.
 pub(crate) fn board_texts(board: &mut Board, file: &str, params: Option<&Parameters>) {
+    let own = Allowance::default();
+    let allowance = params.map_or(&own, |p| &p.allowance);
     for item in &mut board.texts {
         let text = &mut item.text.text;
         let component = item
@@ -274,7 +402,9 @@ pub(crate) fn board_texts(board: &mut Board, file: &str, params: Option<&Paramet
                 }
                 _ => None,
             };
-            if let Some(value) = value {
+            if let Some(value) = value
+                && allowance.charge(value.len())
+            {
                 text.clone_from(value);
             }
         }
@@ -284,7 +414,7 @@ pub(crate) fn board_texts(board: &mut Board, file: &str, params: Option<&Paramet
         if text.len() > MAX_TEXT || !text.contains('.') {
             continue;
         }
-        let mut budget = 512;
+        let mut walk = Walk::new();
         let mut lookup = |key: &str| {
             let value = match key.trim().to_ascii_uppercase().as_str() {
                 "DESIGNATOR" => component?.designator.as_str(),
@@ -297,14 +427,18 @@ pub(crate) fn board_texts(board: &mut Board, file: &str, params: Option<&Paramet
                     .as_str(),
                 "PCB_FILE_NAME" => file,
                 "PCB_FILE_NAME_NO_PATH" => crate::project::file_part(file),
-                _ => return params?.value(key, &mut budget, 0),
+                _ => {
+                    return params?
+                        .value(key, &mut walk, 0)
+                        .filter(|v| allowance.charge(v.len()));
+                }
             };
-            (value.len() <= MAX_TEXT).then(|| value.to_owned())
+            (value.len() <= MAX_TEXT && allowance.charge(value.len())).then(|| Rc::from(value))
         };
         if let Some(key) = text.trim().strip_prefix('.')
             && let Some(v) = lookup(key)
         {
-            *text = v;
+            *text = v.to_string();
             continue;
         }
         // PCB special strings may also be embedded as '.Name' in
@@ -403,5 +537,74 @@ mod tests {
                 "=ProjectTitle",
             ]
         );
+    }
+
+    #[test]
+    fn names_match_without_case_beyond_ascii() {
+        let p = Parameters::new(
+            &[("R\u{e9}vision".into(), "B".into())].into(),
+            &crate::DocumentTime::now(),
+        );
+        let mut t = "=R\u{c9}VISION".to_owned();
+        p.resolve(&mut t);
+        assert_eq!(t, "B");
+    }
+
+    /// The limits of one text hold whatever was resolved before it.
+    #[test]
+    fn limits_do_not_depend_on_what_is_known() {
+        // Pn needs n levels below it, and Dn twice the lookups of the one before: 513 and more lookups from D9.
+        let mut values: BTreeMap<String, String> = (1..20)
+            .map(|i| (format!("P{i}"), format!("=P{}", i - 1)))
+            .collect();
+        values.insert("P0".into(), "x".into());
+        values.insert("D0".into(), "x".into());
+        for i in 1..10 {
+            values.insert(format!("D{i}"), format!("=D{0}+D{0}", i - 1));
+        }
+        let at = crate::DocumentTime::now();
+        for order in [1, -1] {
+            let p = Parameters::new(&values, &at);
+            for i in 0..20 {
+                let i = if order > 0 { i } else { 19 - i };
+                let mut t = format!("=P{i}");
+                p.resolve(&mut t);
+                assert_eq!(t == "x", i <= 15, "{order} P{i}: {t}");
+                if i < 10 {
+                    let mut t = format!("=D{i}");
+                    p.resolve(&mut t);
+                    assert_eq!(!t.starts_with('='), i <= 8, "{order} D{i}: {t}");
+                }
+            }
+        }
+    }
+
+    /// A long value printed by very many board texts.
+    #[test]
+    fn board_texts_share_one_allowance() {
+        let long = "x".repeat(60_000);
+        let p = Parameters::new(&[("LONG".into(), long)].into(), &crate::DocumentTime::now());
+        let mut board = Board::default();
+        for text in ["=Long", ".Long", "a '.Long'"].iter().cycle().take(3000) {
+            board.texts.push(ecad_model::board::BoardText {
+                layer: ecad_model::layer::Layer::TOP_COPPER,
+                text: ecad_model::geometry::Text {
+                    text: (*text).to_owned(),
+                    position: ecad_model::geometry::Point::default(),
+                    rotation: 0.0,
+                    style: ecad_model::geometry::TextStyle::default(),
+                    visible: true,
+                },
+                component: None,
+                role: TextRole::Plain,
+                knockout: false,
+                frame: None,
+            });
+        }
+        board_texts(&mut board, "a.PcbDoc", Some(&p));
+        let size: usize = board.texts.iter().map(|t| t.text.text.len()).sum();
+        assert!(size <= MAX_WORK + 3000 * 16, "{size}");
+        assert!(size > MAX_WORK / 4, "{size}");
+        assert_eq!(p.limit().unwrap().code, "altium.text.limit");
     }
 }

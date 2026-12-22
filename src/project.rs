@@ -803,6 +803,7 @@ pub fn read_project_with_time(
         ));
         design.schematic = Some(schematic);
     }
+    design.diagnostics.extend(params.limit());
     design
 }
 
