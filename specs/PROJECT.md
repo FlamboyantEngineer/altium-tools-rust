@@ -1,0 +1,77 @@
+# Projects (`.PrjPcb`)
+
+Entry points: `read_project` (from disk), `read_project_with` and `read_project_with_time` (any file
+source), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alone).
+
+## AT-PRJ-1 Project file
+
+- **AT-PRJ-1.1** The file is INI text in UTF-16 with a byte order mark, UTF-8, or else Windows-1252.
+  Section and key names match without regard to case.
+- **AT-PRJ-1.2** `[Document<n>]` and `[DeviceSheet<n>]` name documents by `DocumentPath`, as written.
+  Paths that mean the same file count once.
+- **AT-PRJ-1.3** `[Parameter<n>]` gives project parameters.
+- **AT-PRJ-1.4** `[Design]` gives the net scope (`HierarchyMode`), net naming options, the channel
+  designator format and the room separator.
+- **AT-PRJ-1.5** Unknown sections and keys are ignored.
+
+## AT-PRJ-2 Documents
+
+- **AT-PRJ-2.1** Documents ending in `.SchDoc`, `.SchDot`, `.PcbDoc`, `.Annotation` and `.Harness` are
+  read. Others are ignored, libraries included.
+- **AT-PRJ-2.2** The loader gets paths with `/` separators and `.` and `..` resolved. Paths on a drive
+  or share stay absolute.
+- **AT-PRJ-2.3** `read_project` tries a path as written and then, for relative paths, without regard
+  to ASCII case.
+- **AT-PRJ-2.4** A document that does not load is reported (`altium.project.missing-document`), one
+  that does not parse too (`altium.project.document`). The rest of the project is still read.
+- **AT-PRJ-2.5** The first board is `Design::board`. Later ones are reported and not read.
+- **AT-PRJ-2.6** The first sheet that no sheet symbol places becomes the first sheet of the schematic.
+- **AT-PRJ-2.7** A sheet symbol finds its child by revision folder, by path relative to its sheet, by
+  path from the project, then by a base name that is unique in the project.
+- **AT-PRJ-2.8** `read_project` fails only when the project file itself cannot be read.
+
+## AT-PRJ-3 Net naming
+
+- **AT-PRJ-3.1** Scopes are 0 automatic, 1 flat, 2 hierarchical, 3 global, 4 strict hierarchical.
+  Automatic is hierarchical when a sheet symbol has entries, else flat when there are ports, else
+  global. The scope used is reported.
+- **AT-PRJ-3.2** In the hierarchical scopes, ports of a placed sheet are `Hierarchical` labels. In
+  strict hierarchical, power ports are `Local`. In global, named net labels are `Global`, except
+  harness groups `{…}`.
+- **AT-PRJ-3.3** By default a net label names a net ahead of a power port, ports do not name nets, and
+  the name on the lower sheet level wins. `PowerPortNamesTakePriority`, `AllowPortNetNames` and
+  `NameNetsHierarchically` turn these around.
+
+## AT-PRJ-4 Channels
+
+- **AT-PRJ-4.1** A sheet placed more than once has one instance per placement.
+- **AT-PRJ-4.2** A sheet symbol named `Repeat(Name, First, Last)` becomes one symbol per index, up to
+  1024 per symbol and 4096 per sheet (`altium.sch.repeat-limit`). The entry `Repeat(Port)` joins
+  the parent net `Port<i>`.
+- **AT-PRJ-4.3** Designators per instance follow the format, by default `$Component_$RoomName`.
+  Fields are `$Component`, `$ComponentPrefix`, `$ComponentIndex`, `$RoomName`, `$ChannelPrefix`,
+  `$ChannelIndex` and `$ChannelAlpha`. Nested rooms join with `_` or the project's separator.
+- **AT-PRJ-4.4** With `$Component_$ChannelIndex` the instance is named by its index. The index comes
+  from the placed board when that gives each instance of the sheet a different one, else from the
+  order of the instances.
+- **AT-PRJ-4.5** An `.Annotation` document gives physical designators by unique id path, which replace
+  the computed ones.
+
+## AT-PRJ-5 Harness types
+
+- **AT-PRJ-5.1** A sheet entry with an unknown harness type takes the type of the child port when a
+  `.Harness` file declares that type and the child's connector has the same members. The saved type
+  stays in `SourceHarnessType` (`altium.project.harness-type`).
+- **AT-PRJ-5.2** Conflicting declarations, or a `.Harness` file that does not load, prevent this.
+
+## AT-PRJ-6 Variants
+
+- **AT-PRJ-6.1** Each `[ProjectVariant<n>]` is a `Variant` named by its description, else its section
+  name.
+- **AT-PRJ-6.2** `Variation<n>` with `Kind=1` marks a part as not fitted. An alternate part gives
+  library reference, library, footprint and other fields, for kinds 0 and 2.
+- **AT-PRJ-6.3** `ParamVariation<n>` with `ParamDesignator<n>` gives parameter values of a part.
+
+## Known gaps
+
+- Project groups, output jobs, constraints and the list of libraries are not read.

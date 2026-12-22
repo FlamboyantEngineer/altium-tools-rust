@@ -23,4 +23,5 @@ cargo clean against shared outputs. No automatic retries after a safety error.
 - Wait for conflicting builds to finish. Investigate unknown files, locked
   outputs and redirects before retrying. Never bypass a failed cleanup or
   clean a sibling target. Keep verification reports outside `target`.
+- A behaviour change updates its spec ([specs/](specs/README.md)) in the same pull request.
 - Keep Altium documents, libraries, examples, expected hashes and `tests/samples` read-only. Run sample comparisons in memory. Discard generated comparison data even when parsing or comparison fails.
