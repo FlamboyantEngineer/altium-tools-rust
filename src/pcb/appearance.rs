@@ -35,15 +35,22 @@ fn finish(props: &Props) -> Option<&str> {
         }
     }
     // A single board-wide finish cannot describe conflicting per-layer values.
-    let mut names = props.iter().filter_map(|(key, value)| {
-        let value = value.trim();
-        (key.starts_with("V9_STACK_LAYER")
-            && (key.ends_with("_SURFACEFINISH") || key.ends_with("_SURFACE_FINISH"))
-            && !value.is_empty())
-        .then_some(value)
-    });
-    let name = names.next()?;
-    names.all(|n| n.eq_ignore_ascii_case(name)).then_some(name)
+    // The first layer's spelling counts, whatever the order of the map.
+    let mut names: Vec<_> = props
+        .iter()
+        .filter(|(key, _)| {
+            key.starts_with("V9_STACK_LAYER")
+                && (key.ends_with("_SURFACEFINISH") || key.ends_with("_SURFACE_FINISH"))
+        })
+        .map(|(key, value)| (key.len(), key, value.trim()))
+        .filter(|(_, _, value)| !value.is_empty())
+        .collect();
+    names.sort_unstable();
+    let (_, _, name) = *names.first()?;
+    names
+        .iter()
+        .all(|(_, _, n)| n.eq_ignore_ascii_case(name))
+        .then_some(name)
 }
 
 pub(super) fn apply(board: &mut Board, props: &Props) {

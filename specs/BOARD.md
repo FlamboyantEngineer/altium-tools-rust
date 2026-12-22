@@ -49,14 +49,15 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
   of rows that are not copper. The oldest chain form has neither.
 - **AT-PCB-3.8** Named mechanical layers take their role from `MECHKIND` in `V9_CACHE_LAYER<n>_`:
   assembly becomes `Fabrication`, courtyard `Courtyard`, glue points `Adhesive`, board shape or
-  board outline `BoardOutline`. Any other is `Mechanical(n)`.
+  board outline `BoardOutline`. Any other is `Mechanical(n)`. Files without these keys name them in
+  the mechanical rows of `LAYER_V8_<n>`, else in the enabled ones of `LAYER57` to `LAYER72`.
 - **AT-PCB-3.9** Mechanical layers above 255 are not supported. The layers and what is on them are
   reported.
 - **AT-PCB-3.10** Drill guide and drill drawing map to `Drill`. Multi-Layer means every copper layer.
 - **AT-PCB-3.11** Layer colours come from the saved 2D view, then the layer's own colour keys, then
   Altium's defaults.
 - **AT-PCB-3.12** The surface finish and the 3D colours of copper, solder mask and silkscreen are read
-  when the file has them. Finishes that differ per layer give no board finish.
+  when the file has them. Finishes that differ per layer (other than in case) give no board finish.
 
 ## AT-PCB-4 Rigid-flex
 

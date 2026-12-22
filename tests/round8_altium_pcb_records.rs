@@ -628,3 +628,68 @@ fn many_substacks_cannot_copy_every_layer() {
     let rows: usize = board.stack_regions.iter().map(|r| r.layers.len()).sum();
     assert!(rows < 400_000, "{rows}");
 }
+
+#[test]
+fn old_files_keep_the_names_of_mechanical_layers() {
+    // AP8-14: without `V9_CACHE_LAYER` keys the names are in one of two older families.
+    let texts = [
+        text(57, None, ".Layer_Name", None),
+        text(58, None, ".Layer_Name", None),
+    ]
+    .concat();
+    let read = |props: &str| {
+        let board = board(&[("Texts6", &texts)], props);
+        let of = |i: usize| {
+            let text = &board.texts[i];
+            let info = board.layers.iter().find(|l| l.layer == text.layer);
+            let color = info.and_then(|l| l.color).map(|c| (c.r, c.g, c.b));
+            (text.layer, text.text.text.clone(), color)
+        };
+        (of(0), of(1))
+    };
+    let (one, two) = read(concat!(
+        "|LAYER_V8_0NAME=Top Layer|LAYER_V8_0LAYERID=16777217",
+        "|LAYER_V8_1NAME=Bottom Layer|LAYER_V8_1LAYERID=16842751",
+        "|LAYER_V8_2NAME=Top Assembly|LAYER_V8_2LAYERID=16908289|LAYER_V8_2MECHKIND=AssemblyTop",
+        "|LAYER_V8_2COLOR=255|LAYER_V8_3NAME=Notes|LAYER_V8_3LAYERID=16908290|",
+    ));
+    assert_eq!(
+        (one.0, one.1.as_str()),
+        (Layer::Fabrication(Side::Top), "Top Assembly")
+    );
+    assert_eq!(one.2, Some((255, 0, 0)));
+    assert_eq!((two.0, two.1.as_str()), (Layer::Mechanical(2), "Notes"));
+
+    let (one, two) = read(concat!(
+        "|LAYER1NAME=Top Layer|LAYER1NEXT=32|LAYER32NAME=Bottom Layer",
+        "|LAYER57NAME=Board Notes|LAYER57MECHENABLED=TRUE|LAYER57COLOR=65280",
+        "|LAYER58NAME=Mechanical 2|LAYER58MECHENABLED=FALSE|",
+    ));
+    assert_eq!(
+        (one.0, one.1.as_str()),
+        (Layer::Mechanical(1), "Board Notes")
+    );
+    assert_eq!(one.2, Some((0, 255, 0)));
+    assert_eq!(
+        (two.0, two.1.as_str()),
+        (Layer::Mechanical(2), ".Layer_Name")
+    );
+}
+
+#[test]
+fn values_repeated_per_layer_do_not_depend_on_the_order_of_a_map() {
+    // AP8-15.
+    let props = concat!(
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535",
+        "|V9_STACK_LAYER2_SURFACEFINISH=ENIG|V9_STACK_LAYER10_SURFACEFINISH=Enig",
+        "|V9_CACHE_LAYER2_LAYERID=16908289|V9_CACHE_LAYER2_COLOR=1|V9_CACHE_LAYER2_NAME=M",
+        "|V9_CACHE_LAYER10_LAYERID=16908289|V9_CACHE_LAYER10_COLOR=2|",
+    );
+    for _ in 0..30 {
+        let board = board(&[], props);
+        assert_eq!(board.finish.as_deref(), Some("ENIG"));
+        let layers = &board.layers;
+        let mechanical = layers.iter().find(|l| l.layer == Layer::Mechanical(1));
+        assert_eq!(mechanical.unwrap().color.unwrap().r, 2);
+    }
+}

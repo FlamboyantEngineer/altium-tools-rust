@@ -1075,8 +1075,25 @@ impl<'d> PcbReader<'d> {
             self.board.thickness = total;
         }
         // Mechanical layer roles (assembly, courtyard, …) from the layer cache.
-        for (i, id) in layer_rows(p, "V9_CACHE_LAYER", "_LAYERID") {
-            k.at("V9_CACHE_LAYER", i, "_");
+        // Older files name them in the rows of the version 8 stack, the oldest under the native
+        // layer numbers.
+        let mut cached = (
+            "V9_CACHE_LAYER",
+            "_",
+            layer_rows(p, "V9_CACHE_LAYER", "_LAYERID"),
+        );
+        if cached.2.is_empty() {
+            cached = ("LAYER_V8_", "", layer_rows(p, "LAYER_V8_", "LAYERID"));
+            if !cached.2.iter().any(|(_, id)| (id >> 16) & 0xFF == 2) {
+                let native = (legacy::MECH1..=legacy::MECH16)
+                    .filter(|&b| p.bool(k.at("LAYER", b, "").key("MECHENABLED")))
+                    .map(|b| (usize::from(b), (2 << 16) + i64::from(b - legacy::MECH1 + 1)));
+                cached = ("LAYER", "", native.collect());
+            }
+        }
+        let (family, separator, rows) = cached;
+        for (i, id) in rows {
+            k.at(family, i, separator);
             if (id >> 16) & 0xFF != 2 {
                 continue;
             }
