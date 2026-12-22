@@ -115,13 +115,28 @@ fn unicode_twins(props: &[(&str, &str, &str)]) -> Vec<(String, String)> {
     out
 }
 
+/// The FNV-1a hash of `seed`, which the ids are made from.
+fn hash(seed: &str) -> u64 {
+    seed.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// An id of eight capital letters, the same for the same `seed`.
+fn unique_id(seed: &str) -> String {
+    let mut h = hash(seed);
+    (0..8)
+        .map(|_| {
+            let c = char::from(b'A' + (h % 26) as u8);
+            h = (h / 26) ^ (h << 40);
+            c
+        })
+        .collect()
+}
+
 /// A deterministic GUID-shaped id from text (Altium only needs ids to be unique in the file).
 fn guid(seed: &str) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in seed.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
+    let mut h = hash(seed);
     let mut next = || {
         h = h.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = h;
@@ -1180,11 +1195,8 @@ pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {
     let mut fh = Vec::new();
     block(&mut fh, &pascal("PCB 6.0 Binary Library File"));
     fh.extend_from_slice(&5.01f64.to_le_bytes());
-    // Eight capital letters that tell this library from others, made from its names.
-    let id = guid(&listed.join("/"));
-    let id = id.chars().filter_map(|c| c.to_digit(16)).take(8);
-    let id: String = id.map(|d| char::from(b'A' + d as u8)).collect();
-    block(&mut fh, &pascal(&id));
+    // The id that tells this library from others, made from its names.
+    block(&mut fh, &pascal(&unique_id(&listed.join("/"))));
     cf.add_stream("FileHeader", fh);
 
     let mut data = Vec::new();

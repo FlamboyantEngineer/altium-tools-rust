@@ -32,7 +32,9 @@ impl std::fmt::Display for UpdateError {
 
 impl std::error::Error for UpdateError {}
 
-/// The name `symbol` has in a library: its `lib_id` without a library prefix.
+/// The name `symbol` has in a library: its `lib_id` without a library prefix such as KiCad's
+/// `Device:`. A symbol read from an Altium file, known by its `Designator` field, keeps the
+/// whole name, since a colon is part of it there.
 pub fn symbol_name(symbol: &SchSymbol) -> &str {
     schlib::symbol_name(symbol)
 }
@@ -110,7 +112,7 @@ pub fn add_symbol(
         })
         .ok_or(UpdateError::NotLibrary(WHAT))?
         .to_vec();
-    let name = symbol_name(symbol);
+    let name = &super::clean(symbol_name(symbol));
     // A symbol is known by its component record; the storage name may be cut.
     let records = |data: &[u8]| crate::props::raw_records(data).count();
     let mut old = None;
@@ -131,17 +133,17 @@ pub fn add_symbol(
     if old.is_some() && !replace {
         return Err(UpdateError::Exists(name.to_owned()));
     }
-    let component = schlib::Component::new(symbol);
+    let component = schlib::Component::new(symbol, name);
     let gained = component.records as i64 - old.as_ref().map_or(0, |(_, n)| *n as i64);
-    let header =
-        schlib::updated_header(&header, symbol, gained).ok_or(UpdateError::NotLibrary(WHAT))?;
+    let header = schlib::updated_header(&header, symbol, name, gained)
+        .ok_or(UpdateError::NotLibrary(WHAT))?;
     streams.set_stream("FileHeader", header);
     let storage = if let Some((storage, _)) = old {
         streams.clear_storage(&storage);
         storage
     } else {
         let storage = new_names(&streams, &SCHLIB_ENTRIES).give(name);
-        if storage != name {
+        if storage != *name {
             let mut keys: Vec<(String, String)> = Vec::new();
             if let Some(data) = streams.stream("SectionKeys") {
                 let p = blocks(data).first().map(|b| Props::parse(b));

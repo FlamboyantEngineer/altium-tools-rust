@@ -23,8 +23,11 @@ reads libraries, writes them again and compares.
 `write::schlib` writes `.SchLib` symbol libraries, with the footprint each symbol uses.
 `write::add_symbol` and `write::add_footprint` add one item to a library that exists, or
 replace the one of the same name, and copy everything else byte for byte. Names are compared
-without case. What cannot be written (free texts, holes outside pads, model scale and others)
-is reported in the returned diagnostics. A footprint name outside Windows-1252 is listed with
+without case. What cannot be written (a footprint's free texts and holes outside pads, a
+symbol's images and text boxes, model scale and others) is reported in the returned
+diagnostics. A symbol named like an earlier one in the same call gets a `~1` suffix. Symbol
+names lose a KiCad library prefix (`Device:R`); names read from an Altium file are kept whole,
+since a colon can be part of them. A footprint name outside Windows-1252 is listed with
 `_` for the characters Altium's lists cannot hold, and kept in full in the footprint's record.
 
 Open the project to include project parameters, physical designators from

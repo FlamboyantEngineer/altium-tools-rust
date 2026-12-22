@@ -16,9 +16,11 @@ use ecad_model::board::{
     Board, BoardText, Component, Drill, Graphic, Hole, Model3d, ModelFormat, ModelSource, Pad,
     TextRole,
 };
-use ecad_model::geometry::{Contour, Point, Polygon, Shape, Size, Stroke, Text, TextStyle};
+use ecad_model::geometry::{
+    Contour, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text, TextStyle, VAlign,
+};
 use ecad_model::layer::{Layer, LayerSpan, Side};
-use ecad_model::schematic::{Pin, SchSymbol};
+use ecad_model::schematic::{Field, FieldRole, Pin, SchGraphic, SchSymbol};
 
 const MM: i64 = 1_000_000;
 
@@ -379,6 +381,273 @@ fn a_pin_off_the_sheet_stops_at_its_edge() {
     let read = read_schlib("t.SchLib", &written.bytes).unwrap();
     let x = read.symbols[0].pins[0].position.x;
     assert!(x < -8_000 * MM, "{x}");
+}
+
+fn messages(written: &Written) -> Vec<&str> {
+    let messages = written.diagnostics.iter().map(|d| &d.message[..]);
+    messages.collect()
+}
+
+fn field(name: &str, role: FieldRole, text: &str, at: i64) -> Field {
+    Field {
+        name: name.into(),
+        text: Text {
+            text: text.into(),
+            position: Point::new(at * 254_000, 0),
+            rotation: 0.0,
+            style: TextStyle::default(),
+            visible: true,
+        },
+        role,
+        show_name: false,
+    }
+}
+
+#[test]
+fn symbols_saved_by_altium_keep_their_fields_and_texts() {
+    let before = read_schlib("a", &sample("simple.SchLib")).unwrap();
+    let written = schlib(&before.symbols, &SymbolLibraryOptions::default());
+    let after = read_schlib("a", &written.bytes).unwrap();
+    assert_eq!(after.symbols.len(), before.symbols.len());
+    let mut texts = Vec::new();
+    for old in &before.symbols {
+        let new = after.symbols.iter().find(|s| s.lib_id == old.lib_id);
+        let new = new.unwrap();
+        let name = &old.lib_id;
+        assert_eq!(new.properties, old.properties, "{name}");
+        assert_eq!((&new.designator, &new.value), (&old.designator, &old.value));
+        // Everything but the font, which is the library's first.
+        let fields = |s: &SchSymbol| {
+            let mut fields: Vec<_> = s
+                .fields
+                .iter()
+                .map(|f| {
+                    let t = &f.text;
+                    let place = (t.position.x, t.position.y, t.rotation as i32);
+                    let look = format!("{:?}", (t.style.h_align, t.style.v_align, t.style.color));
+                    (f.name.clone(), t.text.clone(), place, t.visible, look)
+                })
+                .collect();
+            fields.sort();
+            fields
+        };
+        assert_eq!(fields(new), fields(old), "{name}");
+        texts.extend(new.fields.iter().filter(|f| f.name.is_empty()));
+    }
+    let mut texts: Vec<_> = texts.iter().map(|f| &f.text.text[..]).collect();
+    texts.sort_unstable();
+    assert_eq!(texts, ["Fruit Module", "Test Text String"]);
+    let images: Vec<_> = messages(&written)
+        .into_iter()
+        .filter(|m| !m.contains("pin(s) moved"))
+        .collect();
+    assert_eq!(images.len(), 2, "{images:?}");
+    assert!(
+        images
+            .iter()
+            .all(|m| m.ends_with(": 1 image(s) not written"))
+    );
+}
+
+#[test]
+fn an_altium_symbol_keeps_the_colon_in_its_name() {
+    let mut s = symbol("LM358:A");
+    assert_eq!(
+        symbol_names(&schlib(&[s.clone()], &SymbolLibraryOptions::default()).bytes),
+        ["A"]
+    );
+    s.fields = vec![field("Designator", FieldRole::Reference, "U?", 0)];
+    s.footprint = Some("SO:8".into());
+    let library = add_symbol(&symbols(&["A"]).bytes, &s, true).unwrap().bytes;
+    let read = read_schlib("a", &library).unwrap();
+    assert_eq!(symbol_names(&library), ["A", "LM358:A"]);
+    let read = read.symbols.iter().find(|s| s.lib_id == "LM358:A").unwrap();
+    assert_eq!(read.footprint.as_deref(), Some("SO:8"));
+    // Read back, it is written and found under the same name again.
+    let again = schlib(std::slice::from_ref(read), &SymbolLibraryOptions::default());
+    assert_eq!(symbol_names(&again.bytes), ["LM358:A"]);
+    assert_eq!(
+        add_symbol(&library, read, false).unwrap_err(),
+        UpdateError::Exists("LM358:A".into())
+    );
+}
+
+#[test]
+fn parameters_are_written_once_under_their_own_names() {
+    let read_one = |s: SchSymbol| {
+        let written = schlib(&[s], &SymbolLibraryOptions::default());
+        let read = read_schlib("a", &written.bytes).unwrap();
+        (read.symbols[0].clone(), written)
+    };
+    let names =
+        |s: &SchSymbol| -> Vec<String> { s.fields.iter().map(|f| f.name.clone()).collect() };
+    // Altium: a parameter called Value stands beside the comment.
+    let mut s = symbol("A");
+    s.fields = vec![
+        field("Designator", FieldRole::Reference, "*", 1),
+        field("Value", FieldRole::Value, "10k", 2),
+        field("Comment", FieldRole::Value, "RES", 3),
+    ];
+    s.designator = "*".into();
+    s.value = "RES".into();
+    s.properties = [
+        ("COMPONENTDESCRIPTION", "A part"),
+        ("Comment", "RES"),
+        ("ComponentLink1Description", "Datasheet"),
+        ("ComponentLink1URL", "http://x"),
+        ("DESIGNITEMID", "ID-1"),
+        ("Description", "A parameter"),
+        ("Value", "10k"),
+        ("datasheet", "http://x"),
+        ("description", "A part"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .into();
+    let (read, written) = read_one(s.clone());
+    assert!(messages(&written).is_empty(), "{:?}", messages(&written));
+    assert_eq!(read.properties, s.properties);
+    assert_eq!((&read.designator[..], &read.value[..]), ("*", "RES"));
+    let place = |name: &str| {
+        let f = read.fields.iter().find(|f| f.name == name).unwrap();
+        (f.text.position.x / 254_000, f.text.visible)
+    };
+    assert_eq!(place("Designator"), (1, true));
+    assert_eq!(place("Value"), (2, true));
+    assert_eq!(place("Comment"), (3, true));
+    let comments = names(&read).iter().filter(|n| *n == "Comment").count();
+    assert_eq!(comments, 1);
+
+    // KiCad: the value is the comment, so a field of that name has no place.
+    let mut s = symbol("B");
+    s.value = "10k".into();
+    s.fields = vec![field("Reference", FieldRole::Reference, "R", 1)];
+    s.properties = [
+        ("Comment", "thin film"),
+        ("Datasheet", "http://x"),
+        ("Value", "10k"),
+        ("datasheet", "http://x"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .into();
+    let (read, written) = read_one(s);
+    assert_eq!(names(&read), ["Designator", "Comment", "Datasheet"]);
+    assert_eq!(read.value, "10k");
+    assert_eq!(
+        messages(&written),
+        ["B: 1 field(s) with a name Altium reserves (Designator, Comment) not written"]
+    );
+}
+
+#[test]
+fn what_a_symbol_loses_is_reported_and_its_texts_are_written() {
+    let mut s = symbol("PARTS");
+    s.position = Point::new(MM, 0);
+    s.graphics.push(SchGraphic {
+        shape: Shape::Polygon(Polygon {
+            outline: square(4 * MM),
+            holes: vec![square(MM), square(2 * MM)],
+        }),
+        stroke: Stroke::default(),
+        fill: Fill::Background,
+    });
+    let mut label = field("", FieldRole::Other, "two\nlines", 4);
+    label.text.rotation = 90.0;
+    label.text.style.h_align = HAlign::Center;
+    label.text.style.v_align = VAlign::Top;
+    let mut hidden = field("", FieldRole::Other, "hidden", 4);
+    hidden.text.visible = false;
+    s.fields = vec![label, hidden];
+    let written = schlib(&[s], &SymbolLibraryOptions::default());
+    assert_eq!(
+        messages(&written),
+        [
+            "PARTS: 1 line break(s) in texts not written",
+            "PARTS: 1 placement(s) other than the origin (items stay where they are) not written",
+            "PARTS: 2 polygon hole(s) not written",
+        ]
+    );
+    let read = read_schlib("a", &written.bytes).unwrap();
+    let texts: Vec<_> = read.symbols[0]
+        .fields
+        .iter()
+        .filter(|f| f.name.is_empty())
+        .collect();
+    assert_eq!(texts.len(), 1);
+    let t = &texts[0].text;
+    assert_eq!(
+        (&t.text[..], t.position.x, t.rotation),
+        ("two lines", 4 * 254_000, 90.0)
+    );
+    assert_eq!(
+        (t.style.h_align, t.style.v_align),
+        (HAlign::Center, VAlign::Top)
+    );
+}
+
+#[test]
+fn symbols_of_one_name_are_all_reachable() {
+    let written = symbols(&["Device:R", "Other:R", "R~1", "R"]);
+    let names = ["R", "R~1", "R~2", "R~3"];
+    assert_eq!(symbol_names(&written.bytes), names);
+    assert_eq!(
+        messages(&written),
+        [
+            "R: another symbol of this name is written as R~2",
+            "R: another symbol of this name is written as R~3"
+        ]
+    );
+    assert!(
+        written
+            .diagnostics
+            .iter()
+            .all(|d| d.code == "altium.lib.name-changed")
+    );
+    let (streams, _) = contents(&written.bytes);
+    let header = String::from_utf8_lossy(&streams["/FileHeader"]).into_owned();
+    for (i, name) in ["R", "R~2", "R~1", "R~3"].iter().enumerate() {
+        assert!(header.contains(&format!("|LibRef{i}={name}|")), "{header}");
+    }
+    for name in names {
+        let taken = add_symbol(&written.bytes, &symbol(name), false).unwrap_err();
+        assert_eq!(taken, UpdateError::Exists(name.into()));
+    }
+    // A bar ends a field in the lists, so it is written, and looked for, as a space.
+    let library = symbols(&["A|B"]).bytes;
+    assert_eq!(
+        add_symbol(&library, &symbol("A|B"), false).unwrap_err(),
+        UpdateError::Exists("A B".into())
+    );
+}
+
+#[test]
+fn the_weight_counts_the_header_as_altium_does() {
+    let check = |(streams, _): Contents| {
+        let mut records = 1;
+        for (_, data) in streams.iter().filter(|(path, _)| path.ends_with("/Data")) {
+            let mut data = &data[..];
+            while let Some((len, rest)) = data.split_first_chunk::<4>() {
+                // The top byte is the record's kind.
+                let len = u32::from_le_bytes(*len) & 0x00FF_FFFF;
+                data = &rest[len as usize..];
+                records += 1;
+            }
+        }
+        let header = String::from_utf8_lossy(&streams["/FileHeader"]).into_owned();
+        assert!(
+            header.contains(&format!("|Weight={records}|")),
+            "{records}: {header}"
+        );
+    };
+    let old = sample("simple.SchLib");
+    check(saved_contents(&old));
+    check(contents(
+        &add_symbol(&old, &symbol("NEW"), false).unwrap().bytes,
+    ));
+    let fresh = symbols(&["A", "B"]).bytes;
+    check(contents(&fresh));
+    check(contents(
+        &add_symbol(&fresh, &symbol("A"), true).unwrap().bytes,
+    ));
 }
 
 fn square(half: i64) -> Contour {

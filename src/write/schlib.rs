@@ -4,15 +4,22 @@
 //! them in. A symbol names its footprint through an implementation record, so Altium finds the
 //! footprint by name in the installed or project libraries. A simulation model works the same way: its
 //! text goes into an `.mdl` (`.model`) or `.ckt` (`.subckt`) file of that name in the project.
+//!
+//! Every text uses the library's first font. Images, text boxes and polygon holes are not
+//! written, and symbols are written where they are; each is reported.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use ecad_model::Diagnostic;
-use ecad_model::geometry::{Color, Coord, Fill, HAlign, Point, Shape, TextStyle, VAlign};
-use ecad_model::schematic::{Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, SimModel};
+use ecad_model::geometry::{Color, Coord, Fill, HAlign, Point, Shape, Text, TextStyle, VAlign};
+use ecad_model::schematic::{
+    FieldRole, Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, SimModel,
+};
 
-use super::{Written, bezier_points, block, puti};
+use super::{Written, bezier_points, block, clean, puti, spelled, unique_id};
 use crate::compound_writer::{StorageNames, Writer, same_name};
+use crate::props::to_windows_1252;
 
 /// Options for [`schlib`].
 #[derive(Debug, Clone, Default)]
@@ -56,7 +63,7 @@ impl Record {
         self.0.push(b'=');
         // Altium keeps a bar inside a value as a broken bar, which it saves as 0x8E.
         let bar = |b: u8| if b == 0xA6 { 0x8E } else { b };
-        self.0.extend(windows_1252(&value).0.into_iter().map(bar));
+        self.0.extend(to_windows_1252(&value).into_iter().map(bar));
         self
     }
 
@@ -92,38 +99,6 @@ impl Record {
     }
 }
 
-fn clean(value: &str) -> String {
-    value.replace(['|', '\0', '\r', '\n'], " ")
-}
-
-/// `text` in Windows-1252, and whether every character has a place there.
-fn windows_1252(text: &str) -> (Vec<u8>, bool) {
-    let mut all = true;
-    let bytes = text
-        .chars()
-        .map(|c| match c {
-            '\0'..='\u{7f}' | '\u{a0}'..='\u{ff}' => c as u8,
-            // Greek mu and the ohm and kelvin signs' lookalikes that parts lists use.
-            '\u{3bc}' => 0xB5,
-            '€' => 0x80,
-            '…' => 0x85,
-            '‘' => 0x91,
-            '’' => 0x92,
-            '“' => 0x93,
-            '”' => 0x94,
-            '•' => 0x95,
-            '–' => 0x96,
-            '—' => 0x97,
-            '™' => 0x99,
-            _ => {
-                all = false;
-                b'?'
-            }
-        })
-        .collect();
-    (bytes, all)
-}
-
 /// Altium marks an overbar with a backslash after each character; the model uses `~{…}`.
 fn overbar(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
@@ -142,33 +117,36 @@ fn overbar(name: &str) -> String {
     out
 }
 
-/// An id of eight capital letters, the same for the same `seed`.
-fn unique_id(seed: &str) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in seed.bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-    }
-    (0..8)
-        .map(|_| {
-            let c = char::from(b'A' + (h % 26) as u8);
-            h = (h / 26) ^ (h << 40);
-            c
-        })
-        .collect()
+/// Whether `s` was read from an Altium file: that reader calls the designator field
+/// `Designator`, KiCad's calls it `Reference`.
+fn from_altium(s: &SchSymbol) -> bool {
+    let mut fields = s.fields.iter();
+    fields
+        .find(|f| f.role == FieldRole::Reference)
+        .is_some_and(|f| f.name == "Designator")
 }
 
-/// The name a symbol gets in a library: without a KiCad library prefix.
+/// `name` without a KiCad library prefix. In Altium's own names a colon is a character like
+/// any other.
+fn bare<'a>(s: &SchSymbol, name: &'a str) -> &'a str {
+    match name.rsplit_once(':') {
+        Some((_, rest)) if !from_altium(s) => rest,
+        _ => name,
+    }
+}
+
+/// The name a symbol gets in a library.
 pub(super) fn symbol_name(s: &SchSymbol) -> &str {
-    let name = s
-        .lib_id
-        .rsplit_once(':')
-        .map_or(s.lib_id.as_str(), |(_, n)| n);
+    let name = bare(s, &s.lib_id);
     // A storage and the lists need a name.
     if name.is_empty() { "Unnamed" } else { name }
 }
 
+/// The description in Altium's component record.
+const COMPONENT_DESCRIPTION: &str = "COMPONENTDESCRIPTION";
+
 fn description(s: &SchSymbol) -> &str {
-    ["Description", "description"]
+    [COMPONENT_DESCRIPTION, "Description", "description"]
         .iter()
         .find_map(|k| s.properties.get(*k))
         .map_or("", String::as_str)
@@ -180,17 +158,33 @@ pub(super) struct Component {
     /// Records in `data`.
     pub records: usize,
     pub diagnostics: Vec<Diagnostic>,
+    /// What was left out, and how often.
+    skipped: BTreeMap<&'static str, usize>,
 }
 
 impl Component {
-    pub fn new(symbol: &SchSymbol) -> Self {
+    /// Writes `symbol` under `name`.
+    pub fn new(symbol: &SchSymbol, name: &str) -> Self {
         let mut out = Self {
             data: Vec::new(),
             records: 0,
             diagnostics: Vec::new(),
+            skipped: BTreeMap::new(),
         };
-        out.write(symbol);
+        out.write(symbol, name);
+        for (what, n) in &out.skipped {
+            out.diagnostics.push(Diagnostic::warning(
+                "altium.lib.not-written",
+                format!("{name}: {n} {what} not written"),
+            ));
+        }
         out
+    }
+
+    fn skip(&mut self, what: &'static str, n: usize) {
+        if n > 0 {
+            *self.skipped.entry(what).or_default() += n;
+        }
     }
 
     fn text(&mut self, r: Record) {
@@ -200,8 +194,14 @@ impl Component {
         self.records += 1;
     }
 
-    fn write(&mut self, s: &SchSymbol) {
-        let name = symbol_name(s);
+    fn write(&mut self, s: &SchSymbol, name: &str) {
+        self.skip("image(s)", s.images.len());
+        self.skip("text box(es)", s.text_boxes.len());
+        let turned = s.rotation.rem_euclid(360.0) != 0.0 || s.mirror_x || s.mirror_y;
+        self.skip(
+            "placement(s) other than the origin (items stay where they are)",
+            usize::from(turned || s.position != Point::ZERO),
+        );
         let mut units = vec![(s.unit.max(1), &s.graphics, &s.pins)];
         units.extend(s.other_units.iter().map(|u| (u.unit, &u.graphics, &u.pins)));
         units.sort_by_key(|u| u.0);
@@ -210,6 +210,9 @@ impl Component {
         let mut r = Record::new(1).with("LibReference", name);
         if !description(s).is_empty() {
             r = r.with("ComponentDescription", description(s));
+        }
+        if let Some(id) = s.properties.get("DESIGNITEMID") {
+            r = r.with("DesignItemId", id);
         }
         self.text(
             r.with("PartCount", parts + 1)
@@ -230,17 +233,29 @@ impl Component {
         let mut index = 0;
         let mut rounded = 0;
         for (unit, graphics, pins) in units {
+            let mut drawings: Vec<Record> = graphics.iter().map(graphic).collect();
             for g in graphics {
-                for r in graphic(g) {
-                    let id = unique_id(&format!("{name}/{index}"));
-                    let r = r
-                        .with("IsNotAccesible", "T")
-                        .with("IndexInSheet", index)
-                        .with("OwnerPartId", unit)
-                        .with("UniqueID", id);
-                    self.text(r);
-                    index += 1;
+                if let Shape::Polygon(p) = &g.shape {
+                    self.skip("polygon hole(s)", p.holes.len());
                 }
+            }
+            if unit == s.unit.max(1) {
+                // Texts of the body are fields without a name.
+                let texts = s.fields.iter().filter(|f| f.name.is_empty());
+                for t in texts.map(|f| &f.text).filter(|t| t.visible) {
+                    self.skip("line break(s) in texts", t.text.matches('\n').count());
+                    drawings.push(placed(Record::new(4), t).with("Text", &t.text));
+                }
+            }
+            for r in drawings {
+                let id = unique_id(&format!("{name}/{index}"));
+                let r = r
+                    .with("IsNotAccesible", "T")
+                    .with("IndexInSheet", index)
+                    .with("OwnerPartId", unit)
+                    .with("UniqueID", id);
+                self.text(r);
+                index += 1;
             }
             for p in pins {
                 // Altium joins pins whose ends meet, but leaves a hidden one unconnected
@@ -273,62 +288,72 @@ impl Component {
                 ),
             ));
         }
-        self.fields(s);
-        self.implementations(s);
+        self.fields(s, name);
+        self.implementations(s, name);
     }
 
-    fn fields(&mut self, s: &SchSymbol) {
-        let name = symbol_name(s);
+    fn fields(&mut self, s: &SchSymbol, name: &str) {
         let field = |key: &str| s.fields.iter().find(|f| f.name == key).map(|f| &f.text);
         let place = |r: Record, key: &str| {
-            let r = r
-                .with("IndexInSheet", -1)
-                .with("OwnerPartId", -1)
-                .with("Color", TEXT_COLOR)
-                .with("FontID", 1);
+            let r = r.with("IndexInSheet", -1).with("OwnerPartId", -1);
             match field(key) {
-                Some(t) => {
-                    let r = r.point("Location", t.position);
-                    let r = match justification(&t.style) {
-                        0 => r,
-                        j => r.with("Justification", j),
-                    };
-                    if t.visible {
-                        r
-                    } else {
-                        r.with("IsHidden", "T")
-                    }
-                }
-                None => r.with("IsHidden", "T"),
+                Some(t) if t.visible => placed(r, t),
+                Some(t) => placed(r, t).with("IsHidden", "T"),
+                None => r
+                    .with("Color", TEXT_COLOR)
+                    .with("FontID", 1)
+                    .with("IsHidden", "T"),
             }
         };
-        let designator = if s.designator.ends_with('?') {
+        let altium = from_altium(s);
+        let (reference, value) = if altium {
+            ("Designator", "Comment")
+        } else {
+            ("Reference", "Value")
+        };
+        // `*` is Altium's "not set".
+        let designator = if s.designator.ends_with(['?', '*']) {
             s.designator.clone()
         } else {
             format!("{}?", s.designator)
         };
         self.text(
-            place(Record::new(34), "Reference")
+            place(Record::new(34), reference)
                 .with("Text", designator)
                 .with("Name", "Designator")
                 .with("ReadOnlyState", 1)
                 .with("UniqueID", unique_id(&format!("{name}/Designator"))),
         );
         self.text(
-            place(Record::new(41), "Value")
+            place(Record::new(41), value)
                 .with("Text", &s.value)
                 .with("Name", "Comment")
                 .with("UniqueID", unique_id(&format!("{name}/Comment"))),
         );
         for (key, value) in &s.properties {
-            // The description is part of the component record; the ki_ keys are KiCad's own.
-            if value.is_empty()
-                || matches!(
-                    key.as_str(),
-                    "Reference" | "Value" | "Footprint" | "Description" | "description"
-                )
-                || key.starts_with("ki_")
-            {
+            let same_elsewhere = || s.properties.iter().any(|(k, v)| k != key && v == value);
+            let known = match key.as_str() {
+                // What the Altium reader takes from the component record, and the canonical
+                // copies readers make.
+                COMPONENT_DESCRIPTION
+                | "description"
+                | "DESIGNITEMID"
+                | "SOURCELIBRARYNAME"
+                | "LIBRARYPATH" => true,
+                "datasheet" => same_elsewhere(),
+                "Description" => !s.properties.contains_key(COMPONENT_DESCRIPTION),
+                "Reference" | "Value" | "Footprint" => !altium,
+                // The ki_ keys are KiCad's own.
+                _ => key.starts_with("ki_"),
+            };
+            if known || value.is_empty() {
+                continue;
+            }
+            // Altium has one of each, written above.
+            let own = [("Designator", &s.designator), ("Comment", &s.value)];
+            if let Some((_, written)) = own.iter().find(|(n, _)| key.eq_ignore_ascii_case(n)) {
+                let what = "field(s) with a name Altium reserves (Designator, Comment)";
+                self.skip(what, usize::from(*written != value));
                 continue;
             }
             self.text(
@@ -341,11 +366,11 @@ impl Component {
     }
 
     /// The list of models: the footprint and the simulation model, each current for its type.
-    fn implementations(&mut self, s: &SchSymbol) {
+    fn implementations(&mut self, s: &SchSymbol, name: &str) {
         let list = self.records;
         self.text(Record::new(44));
         if let Some(footprint) = s.footprint.as_deref().filter(|f| !f.is_empty()) {
-            let footprint = footprint.rsplit_once(':').map_or(footprint, |(_, n)| n);
+            let footprint = bare(s, footprint);
             let own = self.records;
             self.text(
                 Record::new(45)
@@ -357,16 +382,13 @@ impl Component {
                     .with("ModelDatafileEntity0", footprint)
                     .with("ModelDatafileKind0", "PCBLib")
                     .with("IsCurrent", "T")
-                    .with(
-                        "UniqueID",
-                        unique_id(&format!("{}/footprint", symbol_name(s))),
-                    ),
+                    .with("UniqueID", unique_id(&format!("{name}/footprint"))),
             );
             self.text(Record::new(46).with("OwnerIndex", own));
             self.text(Record::new(48).with("OwnerIndex", own));
         }
         if let Some(m) = &s.simulation {
-            self.simulation(m, list, symbol_name(s));
+            self.simulation(m, list, name);
         }
     }
 
@@ -483,12 +505,27 @@ fn justification(s: &TextStyle) -> u8 {
     h + 3 * v
 }
 
+/// Adds the place and look of a text.
+fn placed(r: Record, t: &Text) -> Record {
+    let r = r.point("Location", t.position);
+    let r = match justification(&t.style) {
+        0 => r,
+        j => r.with("Justification", j),
+    };
+    let r = match (t.rotation.rem_euclid(360.0) / 90.0).round() as u8 % 4 {
+        0 => r,
+        quarter => r.with("Orientation", quarter),
+    };
+    r.with("Color", t.style.color.map_or(TEXT_COLOR, color))
+        .with("FontID", 1)
+}
+
 fn color(c: Color) -> u32 {
     u32::from(c.b) << 16 | u32::from(c.g) << 8 | u32::from(c.r)
 }
 
-/// The records of one body graphic, without their place in the symbol.
-fn graphic(g: &SchGraphic) -> Vec<Record> {
+/// The record of one body graphic, without its place in the symbol.
+fn graphic(g: &SchGraphic) -> Record {
     let line = g.stroke.color.map_or(BODY_LINE, color);
     let style = |r: Record| {
         // Altium's line widths: smallest, small, medium and large.
@@ -514,7 +551,7 @@ fn graphic(g: &SchGraphic) -> Vec<Record> {
             .with("StartAngle", format!("{from:.3}"))
             .with("EndAngle", format!("{to:.3}"))
     };
-    vec![match &g.shape {
+    match &g.shape {
         Shape::Line { start, end } => style(Record::new(13))
             .point("Location", *start)
             .point("Corner", *end),
@@ -588,7 +625,7 @@ fn graphic(g: &SchGraphic) -> Vec<Record> {
             }
         }
         Shape::Bezier { points } => polyline(&bezier_points(points)),
-    }]
+    }
 }
 
 /// The binary pin record, and whether it holds the pin exactly.
@@ -642,8 +679,8 @@ fn pin(p: &Pin, unit: u32) -> (Vec<u8>, bool) {
     }
     out.extend_from_slice(&p.color.map_or(0, color).to_le_bytes());
     for text in [overbar(&p.name), p.number.clone()] {
-        let (mut bytes, all) = windows_1252(&clean(&text));
-        exact &= all && bytes.len() <= 255;
+        let mut bytes = to_windows_1252(&clean(&text));
+        exact &= spelled(&text) && bytes.len() <= 255;
         bytes.truncate(255);
         out.push(bytes.len() as u8);
         out.extend_from_slice(&bytes);
@@ -654,24 +691,42 @@ fn pin(p: &Pin, unit: u32) -> (Vec<u8>, bool) {
 }
 
 /// Writes a library of `symbols`, each as [`crate::sch::read_schlib`] reads it: at the origin,
-/// showing its first unit, the others in `other_units`.
+/// showing its first unit, the others in `other_units`. The library knows symbols by name, so
+/// a symbol named like an earlier one gets a `~1` suffix, which is reported.
 pub fn schlib(symbols: &[SchSymbol], options: &SymbolLibraryOptions) -> Written {
     let mut cf = Writer::new();
     let mut diagnostics = Vec::new();
     let mut taken = StorageNames::new(super::SCHLIB_ENTRIES);
     let mut keys = Vec::new();
     let mut list = Record::default().with("CompCount", symbols.len());
-    let mut weight = 0;
-    for (i, s) in symbols.iter().enumerate() {
-        let name = symbol_name(s);
-        let storage = taken.give(name);
-        let c = Component::new(s);
+    // Altium counts the header too.
+    let mut weight = 1;
+    // Every name asked for, with the suffix to try when it is asked for again.
+    let names = symbols.iter().map(|s| clean(symbol_name(s)));
+    let mut used: HashMap<String, usize> = names.clone().map(|n| (n, 0)).collect();
+    for (i, (s, wanted)) in symbols.iter().zip(names).enumerate() {
+        let mut n = used.get(&wanted).copied().unwrap_or(0);
+        let mut name = wanted.clone();
+        while n > 0 && used.contains_key(&name) {
+            name = format!("{wanted}~{n}");
+            n += 1;
+        }
+        used.insert(name.clone(), 1);
+        used.insert(wanted.clone(), n.max(1));
+        if name != wanted {
+            diagnostics.push(Diagnostic::warning(
+                "altium.lib.name-changed",
+                format!("{wanted}: another symbol of this name is written as {name}"),
+            ));
+        }
+        let storage = taken.give(&name);
+        let c = Component::new(s, &name);
         weight += c.records;
-        list = entry(list, i, s);
+        list = entry(list, i, s, &name);
         diagnostics.extend(c.diagnostics);
         cf.add_stream(&format!("{storage}/Data"), c.data);
         if storage != name {
-            keys.push((name.to_owned(), storage));
+            keys.push((name, storage));
         }
     }
     let id = if options.unique_id.is_empty() {
@@ -705,9 +760,9 @@ pub fn schlib(symbols: &[SchSymbol], options: &SymbolLibraryOptions) -> Written 
     }
 }
 
-/// Adds symbol number `i` to a header's component list.
-fn entry(r: Record, i: usize, s: &SchSymbol) -> Record {
-    let r = r.with(&format!("LibRef{i}"), symbol_name(s));
+/// Adds symbol number `i`, called `name`, to a header's component list.
+fn entry(r: Record, i: usize, s: &SchSymbol, name: &str) -> Record {
+    let r = r.with(&format!("LibRef{i}"), name);
     let r = match description(s) {
         "" => r,
         d => r.with(&format!("CompDescr{i}"), d),
@@ -730,14 +785,18 @@ pub(super) fn section_keys(keys: &[(String, String)]) -> Vec<u8> {
     out
 }
 
-/// The library header `old` with `symbol` added to its component list, or in the place of the
-/// entry of the same name. `records` is how many records the library gained.
-pub(super) fn updated_header(old: &[u8], symbol: &SchSymbol, records: i64) -> Option<Vec<u8>> {
+/// The library header `old` with `symbol` added to its component list as `name`, or in the
+/// place of the entry of the same name. `records` is how many records the library gained.
+pub(super) fn updated_header(
+    old: &[u8],
+    symbol: &SchSymbol,
+    name: &str,
+    records: i64,
+) -> Option<Vec<u8>> {
     let len = u32::from_le_bytes(old.get(..4)?.try_into().ok()?) as usize;
     let text = old.get(4..4 + len)?;
     let rest = &old[4 + len..];
     let text = text.strip_suffix(b"\0").unwrap_or(text);
-    let name = symbol_name(symbol);
     let props: Vec<(&[u8], &[u8])> = text
         .split(|&b| b == b'|')
         .filter(|p| !p.is_empty())
@@ -785,7 +844,7 @@ pub(super) fn updated_header(old: &[u8], symbol: &SchSymbol, records: i64) -> Op
     if number("CompCount").is_none() {
         out = out.with("CompCount", count.max(place + 1));
     }
-    out = entry(out, place, symbol);
+    out = entry(out, place, symbol, name);
     out.0.push(0);
     let mut bytes = Vec::new();
     block(&mut bytes, &out.0);
