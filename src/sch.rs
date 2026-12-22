@@ -182,6 +182,9 @@ pub(super) struct SheetFacts {
     /// Indices into `Sheet::labels` of the labels made from ports (as opposed to off-sheet
     /// connectors, which are global labels too).
     pub ports: Vec<usize>,
+    /// Indices into `Sheet::texts` of the texts that only a project may resolve, with the
+    /// expression that gives each one with its name and the values of its own directive.
+    pub open_texts: Vec<(usize, String)>,
 }
 
 pub(super) fn read_project_schdoc(
@@ -302,6 +305,7 @@ fn read_sheet_document(
     reader.report();
     let facts = SheetFacts {
         ports: std::mem::take(&mut reader.port_labels),
+        open_texts: std::mem::take(&mut reader.open_texts),
     };
     for (symbol, record) in sheet.sheet_symbols.iter_mut().zip(
         records
@@ -1176,6 +1180,8 @@ struct SheetReader<'a, 'd> {
     part_override: Option<i64>,
     /// Indices into `Sheet::labels` of the labels made from ports.
     port_labels: Vec<usize>,
+    /// See `SheetFacts::open_texts`.
+    open_texts: Vec<(usize, String)>,
     /// Records skipped because the reader cannot show them, by kind and what they are. Parts
     /// of a library symbol share records, so each is kept by its index and counted once.
     dropped: BTreeMap<(i64, &'static str), BTreeSet<usize>>,
@@ -1228,6 +1234,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             system_font: 1,
             part_override: None,
             port_labels: Vec::new(),
+            open_texts: Vec::new(),
             dropped: BTreeMap::new(),
             pin_maps: HashMap::new(),
             at: crate::DocumentTime {
@@ -1768,9 +1775,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
     }
 
     /// Puts the computed texts in place once every parameter of the sheet is known. One that
-    /// cannot be resolved here keeps the text of the file: a project may still know it, and
-    /// an expression nobody can resolve must show as written.
-    fn compute(&self, sheet: &mut Sheet, computed: Vec<Computed>) {
+    /// cannot be resolved here keeps the text of the file, since an expression nobody can
+    /// resolve must show as written; `open_texts` holds it for a project, which may know it.
+    fn compute(&mut self, sheet: &mut Sheet, computed: Vec<Computed>) {
         if computed.is_empty() {
             return;
         }
@@ -1791,6 +1798,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         for (c, tried) in computed.into_iter().zip(trial.texts) {
             if !c.text.starts_with('=') || tried.text != c.text {
                 sheet.texts[c.index].text = c.text;
+            } else {
+                self.open_texts.push((c.index, c.text));
             }
         }
     }

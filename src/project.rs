@@ -798,7 +798,7 @@ pub fn read_project_with_time(
     // Whether a sheet or board is missing here, so that parts can be too.
     let mut incomplete = false;
     let mut sheets = Vec::new();
-    let mut ports: Vec<Vec<usize>> = Vec::new();
+    let mut facts: Vec<crate::sch::SheetFacts> = Vec::new();
     let mut physical_names = Vec::new();
     let mut harnesses = harness::Definitions::default();
     let mut missing_harness = false;
@@ -843,12 +843,12 @@ pub fn read_project_with_time(
             crate::pcb::read_document(doc, &data, &params, paths).map(|d| (d, None))
         };
         match result {
-            Ok((mut d, facts)) => {
+            Ok((mut d, mut known)) => {
                 design.diagnostics.append(&mut d.diagnostics);
                 if let Some(s) = d.schematic {
                     for sheet in s.sheets {
                         sheets.push(sheet);
-                        ports.push(facts.as_ref().map(|f| f.ports.clone()).unwrap_or_default());
+                        facts.push(known.take().unwrap_or_default());
                     }
                 } else {
                     design.board = d.board;
@@ -890,18 +890,30 @@ pub fn read_project_with_time(
         if let Some(top) = placed.iter().position(|&p| !p) {
             let t = sheets.remove(top);
             sheets.insert(0, t);
-            let p = ports.remove(top);
-            ports.insert(0, p);
+            let f = facts.remove(top);
+            facts.insert(0, f);
         }
         // Project parameters answer special strings that the sheet itself does not define.
-        for sheet in &mut sheets {
+        for (sheet, facts) in sheets.iter_mut().zip(&facts) {
             let mut own: HashSet<String> = sheet.title_block.keys().map(|k| fold(k)).collect();
             for (name, value) in &project.parameters {
                 if own.insert(fold(name)) {
                     sheet.title_block.insert(name.clone(), value.clone());
                 }
             }
+            let written: Vec<String> = facts
+                .open_texts
+                .iter()
+                .map(|(i, named)| std::mem::replace(&mut sheet.texts[*i].text, named.clone()))
+                .collect();
             params.sheet(sheet);
+            // What the project does not know either shows as the file has it.
+            for ((i, named), written) in facts.open_texts.iter().zip(written) {
+                let text = &mut sheet.texts[*i].text;
+                if text == named {
+                    *text = written;
+                }
+            }
         }
         for sheet in &mut sheets {
             if !expand_repeated_sheet_symbols(sheet, &mut copies) {
@@ -920,7 +932,7 @@ pub fn read_project_with_time(
                 .diagnostics
                 .push(Diagnostic::error("altium.sch.instance-limit", message));
         }
-        let scope = apply_net_scope(&mut schematic, &ports, project.net_scope);
+        let scope = apply_net_scope(&mut schematic, &facts, project.net_scope);
         if !missing_harness {
             let resolved = harnesses.resolve(&mut schematic);
             if resolved > 0 {
@@ -1314,12 +1326,16 @@ const MAX_DESIGNATOR: usize = 4096;
 /// Gives ports, net labels and power ports the reach the project's net identifier scope gives
 /// them, and returns the scope used (automatic resolved). `ports[i]` lists the port labels of
 /// sheet `i`.
-fn apply_net_scope(schematic: &mut Schematic, ports: &[Vec<usize>], scope: NetScope) -> NetScope {
+fn apply_net_scope(
+    schematic: &mut Schematic,
+    facts: &[crate::sch::SheetFacts],
+    scope: NetScope,
+) -> NetScope {
     let has_entries = schematic
         .sheets
         .iter()
         .any(|s| s.sheet_symbols.iter().any(|x| !x.pins.is_empty()));
-    let has_ports = ports.iter().any(|p| !p.is_empty());
+    let has_ports = facts.iter().any(|f| !f.ports.is_empty());
     let scope = match scope {
         NetScope::Automatic if has_entries => NetScope::Hierarchical,
         NetScope::Automatic if has_ports => NetScope::Flat,
@@ -1336,7 +1352,7 @@ fn apply_net_scope(schematic: &mut Schematic, ports: &[Vec<usize>], scope: NetSc
     }
     for (i, sheet) in schematic.sheets.iter_mut().enumerate() {
         if hierarchical && placed[i] {
-            for &l in ports.get(i).map_or(&[][..], Vec::as_slice) {
+            for &l in facts.get(i).map_or(&[][..], |f| &f.ports) {
                 if let Some(label) = sheet.labels.get_mut(l) {
                     label.kind = LabelKind::Hierarchical;
                 }

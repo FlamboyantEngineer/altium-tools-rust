@@ -88,3 +88,57 @@ fn the_title_block_holds_the_resolved_document_number_and_author() {
     assert_eq!(sheet.title_block["DocumentNumber"], "=Prefix+'-7'");
     assert_eq!(sheet.texts[0].text, "B");
 }
+
+/// A text that only the project can answer, its date among them, has the name of its parameter
+/// too, and the values of its own directive.
+#[test]
+fn a_project_names_the_texts_that_it_resolves() {
+    let rows = [
+        "|RECORD=41|NAME=It's|TEXT==Client|LOCATION.X=10|LOCATION.Y=10|SHOWNAME=T",
+        "|RECORD=41|NAME=Printed|TEXT==CurrentDate|LOCATION.X=10|LOCATION.Y=20|SHOWNAME=T",
+        "|RECORD=41|NAME=Plain|TEXT==Client|LOCATION.X=10|LOCATION.Y=30",
+        "|RECORD=41|NAME=Open|TEXT==Nobody|LOCATION.X=10|LOCATION.Y=40|SHOWNAME=T",
+        "|RECORD=43|NAME=PS|LOCATION.X=1|LOCATION.Y=1",
+        "|RECORD=41|OWNERINDEX=5|NAME=P|TEXT==Q+Client|LOCATION.X=10|LOCATION.Y=50|SHOWNAME=T",
+        "|RECORD=41|OWNERINDEX=5|NAME=R|TEXT==Q+Nobody|LOCATION.X=10|LOCATION.Y=60",
+        "|RECORD=41|OWNERINDEX=5|NAME=Q|TEXT=own |ISHIDDEN=T",
+    ];
+    let bytes = sheet(&rows.map(str::to_owned));
+    let at = altium_tools::DocumentTime {
+        date: "1/2/2026".into(),
+        time: "1:02:03 AM".into(),
+    };
+    // Two sheets, the second of which is the top: what is known of a sheet moves with it.
+    let top = sheet(&[
+        "|RECORD=15|LOCATION.X=100|LOCATION.Y=100|XSIZE=10|YSIZE=10".to_owned(),
+        "|RECORD=33|OWNERINDEX=1|TEXT=A.SchDoc".to_owned(),
+        "|RECORD=4|TEXT=top".to_owned(),
+    ]);
+    let design = altium_tools::read_project_with_time(
+        "p.PrjPcb",
+        b"[Document1]\nDocumentPath=A.SchDoc\n[Document2]\nDocumentPath=T.SchDoc\n\
+          [Parameter1]\nName=Client\nValue=ACME\n",
+        &at,
+        |name| {
+            Ok(if name == "A.SchDoc" {
+                bytes.clone()
+            } else {
+                top.clone()
+            })
+        },
+    );
+    let sheets = &design.schematic.as_ref().unwrap().sheets;
+    assert_eq!(sheets[0].texts[0].text, "top");
+    let texts: Vec<&str> = sheets[1].texts.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "It's: ACME",
+            "Printed: 1/2/2026",
+            "ACME",
+            "=Nobody",
+            "P: own ACME",
+            "=Q+Nobody",
+        ]
+    );
+}

@@ -23,8 +23,9 @@ Altium prints computed text: `=Title` on sheets, `.Designator` on boards.
   `company`, `sheet_number`, `sheet_count`, `document_number` and `drawn_by` in the title block,
   unless blank or `*`.
 - **AT-TXT-1.8** A parameter shown with its name on a sheet (`SHOWNAME`) reads `Name: Value`, with the
-  resolved value. The value of a parameter set's parameter looks in the set first. An expression the
-  document cannot resolve alone stays without the name: a project may still resolve it.
+  resolved value. The value of a parameter set's parameter looks in the set first. In a project
+  the project's parameters, date and time count too. An expression that nothing resolves stays as
+  written, without the name.
 
 ## AT-TXT-2 Component values
 
