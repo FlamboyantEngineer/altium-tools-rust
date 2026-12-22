@@ -20,8 +20,11 @@ Altium's binary documents are OLE compound files (MS-CFB) that hold streams of r
 - **AT-CF-1.6** A FAT that claims more sectors than the file has fails before memory is reserved.
 - **AT-CF-1.7** An entry with the name of an earlier one of its storage, or with a `/` in its name, is
   not read and is reported with the same code. So one storage is not read once per entry.
-- **AT-CF-1.8** A library or board with a stream that is damaged or cut, or with two entries of one
-  name in a storage, is not changed or added to: writing it again would hide the damage.
+- **AT-CF-1.8** A library or board with a stream that is damaged or cut, with a broken list of
+  entries, or with two entries of one name in a storage, is not changed or added to: writing it
+  again would hide the damage.
+- **AT-CF-1.9** A directory link that leaves the directory, comes to an entry again or leads to one that
+  is no storage or stream ends its branch. The storage is reported with the same code.
 
 ## AT-CF-2 Writing compound files
 

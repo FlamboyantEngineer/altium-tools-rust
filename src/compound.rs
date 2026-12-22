@@ -57,6 +57,8 @@ pub struct Compound<'a> {
     /// Entries that no path reaches: another entry of their storage has the name, or it holds a
     /// slash, which the format forbids.
     hidden: Vec<usize>,
+    /// Storages whose list of entries is broken, so that some of theirs are missing.
+    broken: Vec<usize>,
 }
 
 /// What the sector chain of a stream gives.
@@ -159,6 +161,7 @@ impl<'a> Compound<'a> {
             index: HashMap::new(),
             states: Vec::new(),
             hidden: Vec::new(),
+            broken: Vec::new(),
         };
         // The FAT's sectors are listed in the header (109 ids) and then in a chain of DIFAT
         // sectors, each ending with the id of the next.
@@ -380,22 +383,29 @@ impl<'a> Compound<'a> {
 
     /// The children of storage `parent`, in directory order (the in-order walk of its
     /// red-black tree). An entry already in `seen` ends that branch: in a valid file each
-    /// entry has one parent, and in a broken one this keeps all walks together linear.
-    fn walk_children(&self, parent: usize, seen: &mut [bool]) -> Vec<usize> {
+    /// entry has one parent, and in a broken one this keeps all walks together linear. Also
+    /// tells whether every link led to a storage or stream of its own.
+    fn walk_children(&self, parent: usize, seen: &mut [bool]) -> (Vec<usize>, bool) {
         let mut out = Vec::new();
         let mut stack = Vec::new();
+        let mut whole = true;
         let mut id = self.entries.get(parent).map_or(NO_ENTRY, |e| e.child);
         loop {
-            while id != NO_ENTRY
-                && let Some(entry) = self.entries.get(id as usize)
-                && !seen[id as usize]
-            {
-                seen[id as usize] = true;
+            while id != NO_ENTRY {
+                let Some(entry) = self
+                    .entries
+                    .get(id as usize)
+                    .filter(|_| !std::mem::replace(&mut seen[id as usize], true))
+                else {
+                    whole = false;
+                    break;
+                };
+                whole &= matches!(entry.kind, STORAGE | STREAM);
                 stack.push(id as usize);
                 id = entry.left;
             }
             let Some(i) = stack.pop() else {
-                return out;
+                return (out, whole);
             };
             out.push(i);
             id = self.entries[i].right;
@@ -409,7 +419,10 @@ impl<'a> Compound<'a> {
         let mut index = HashMap::new();
         let mut storages = vec![0];
         while let Some(parent) = storages.pop() {
-            let children = self.walk_children(parent, &mut seen);
+            let (children, whole) = self.walk_children(parent, &mut seen);
+            if !whole {
+                self.broken.push(parent);
+            }
             for &i in &children {
                 // The first entry of a name in directory order wins.
                 let name = &self.entries[i].name;
@@ -440,10 +453,13 @@ impl<'a> Compound<'a> {
     }
 
     /// A writer that holds everything in this file: every storage and stream, with the class
-    /// ids and times of the storages. `None` when a stream cannot be read in full or two entries
-    /// of one storage have the same name, since writing the rest would lose data, and writing
+    /// ids and times of the storages. `None` when a stream cannot be read in full, a storage's
+    /// list of entries is broken or two entries of one storage have the same name, since writing the rest would lose data, and writing
     /// what a damaged stream gives would make the damage look like good data.
     pub fn to_writer(&self) -> Option<Writer> {
+        if !self.broken.is_empty() {
+            return None;
+        }
         let mut out = Writer::new();
         out.set_root_meta(self.entries.first()?.meta);
         let mut storages = vec![(0, Writer::ROOT)];
@@ -511,7 +527,12 @@ impl<'a> Compound<'a> {
         for &i in &self.hidden {
             hidden.add(|| path(i));
         }
+        let mut broken = Listed::default();
+        for &i in &self.broken {
+            broken.add(|| path(i));
+        }
         let parts: Vec<String> = [
+            (broken, "missing from the storage(s)"),
             (unreadable, "damaged and not read"),
             (cut, "cut short by the end of the file"),
             (
@@ -664,6 +685,7 @@ mod tests {
             index: HashMap::new(),
             states: Vec::new(),
             hidden: Vec::new(),
+            broken: Vec::new(),
         };
         assert!(c.chain(0, None).is_err());
         assert!(c.mini_chain(0, u64::MAX).is_err());
@@ -841,5 +863,51 @@ mod tests {
         assert_eq!(c.stream("/A"), Some(vec![b'A'; 512]));
         assert!(c.stream("/B").is_none());
         assert!(c.damage().unwrap().message.ends_with(": B"));
+    }
+
+    /// AT-CF-1.9: a directory link that leaves the directory, comes back or leads to an empty
+    /// entry hides what is behind it.
+    #[test]
+    fn a_broken_directory_link_is_reported_and_not_written_again() {
+        use std::io::Write as _;
+        let mut cf = new_v3();
+        cf.create_storage("/S").unwrap();
+        for name in ["/S/A", "/S/B", "/S/C"] {
+            cf.create_stream(name).unwrap().write_all(b"x").unwrap();
+        }
+        let good = cf.into_inner().into_inner();
+        let entry = |name: &str| {
+            let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let dir = (u32_at(&good, 0x30) as usize + 1) * 512;
+            (dir..good.len())
+                .step_by(DIR_ENTRY_LEN)
+                .find(|&at| good[at..].starts_with(&units) && good[at + units.len()] == 0)
+                .unwrap()
+        };
+        let storage = entry("S");
+        let own = u32_at(&good, storage + 76);
+        for (at, link) in [
+            (storage + 76, 0x00FF_FFF0),
+            (storage + 76, 0),
+            (entry("A") + 68, own),
+            (entry("C") + 72, 77),
+        ] {
+            let mut bytes = good.clone();
+            bytes[at..at + 4].copy_from_slice(&link.to_le_bytes());
+            let c = Compound::open(&bytes).unwrap();
+            let damage = c.damage().expect("a report");
+            assert!(
+                damage.message.contains("storage(s): S"),
+                "{}",
+                damage.message
+            );
+            assert!(c.to_writer().is_none(), "{at} {link:x}");
+        }
+        // An entry of no known kind.
+        let mut bytes = good.clone();
+        bytes[entry("B") + 66] = 0;
+        let c = Compound::open(&bytes).unwrap();
+        assert!(c.damage().is_some());
+        assert!(c.to_writer().is_none());
     }
 }
