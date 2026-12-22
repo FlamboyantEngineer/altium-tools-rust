@@ -1,19 +1,26 @@
-//! Readers for Altium Designer files (`PcbDoc`, `PcbLib`) into the generic
-//! [`ecad_model`] design model, and writers for `PcbLib` footprint and `SchLib` symbol
-//! libraries ([`write`]).
+//! Readers for Altium Designer files into the generic [`ecad_model`] design model, and writers
+//! for libraries.
+//!
+//! - Reads boards (`PcbDoc`), footprint libraries (`PcbLib`), schematic sheets (`SchDoc`),
+//!   symbol libraries (`SchLib`) and projects (`PrjPcb`): [`read_any`], [`read_project`].
+//! - Writes `PcbLib` and `SchLib` libraries and adds items to existing ones: [`mod@write`].
+//!
+//! The default feature `clock` reads the local date and time for the documents that print them
+//! ([`DocumentTime::now`]). Without it, the readers that take no [`DocumentTime`] leave those
+//! fields as written, such as `=CurrentDate`.
 //!
 //! This is a clean-room implementation written from format observations and
 //! permissively licensed references. It is dual-licensed MIT OR Apache-2.0.
 
 #![forbid(unsafe_code)]
 
-pub mod binary;
+mod binary;
 mod compound;
 mod compound_writer;
 mod parameters;
 pub mod pcb;
 pub mod project;
-pub mod props;
+mod props;
 pub mod sch;
 pub mod write;
 
@@ -46,6 +53,7 @@ pub struct DocumentTime {
 
 impl DocumentTime {
     /// Snapshot the local clock once for all documents in a project.
+    #[cfg(feature = "clock")]
     pub fn now() -> Self {
         let now = jiff::ZonedDateTime::now();
         let hour = now.hour();
@@ -58,6 +66,15 @@ impl DocumentTime {
                 now.second(),
                 if hour < 12 { "AM" } else { "PM" }
             ),
+        }
+    }
+
+    /// Stands in for the clock: a field without a value stays as the document has it.
+    #[cfg(not(feature = "clock"))]
+    pub(crate) fn now() -> Self {
+        Self {
+            date: String::new(),
+            time: String::new(),
         }
     }
 }
@@ -87,7 +104,7 @@ pub fn read_any_at(file_name: &str, bytes: &[u8], at: &DocumentTime) -> Result<D
     }
 }
 
-/// Errors returned by the readers.
+/// Errors returned by the readers. Adding to a library has its own, [`write::UpdateError`].
 #[derive(Debug)]
 pub enum Error {
     /// The file is not an OLE compound document.

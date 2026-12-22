@@ -12,9 +12,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Everything runs on Linux. Windows runs the tests alone, for the paths that projects saved
+  # there have (drives, network shares).
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
+      # The sample files must have the bytes that were committed.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
       # The repositories use SHA-256 objects, which plain `git clone` handles; check out by
       # hand rather than with actions/checkout.
       - name: Check out this repository
@@ -37,27 +49,37 @@ jobs:
           git clone --depth 1 --branch "$BRANCH" "$url" pcb-viewer-rust \
             || git clone --depth 1 --branch dev "$url" pcb-viewer-rust \
             || git clone --depth 1 "$url" pcb-viewer-rust
-      # pcb-viewer-rust's workspace includes ecad-egui, which needs rusty-components next to it:
-      # the branch with the same name when there is one, otherwise its development branch.
-      - name: Check out rusty-components next to it
-        env:
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-        run: |
-          url="https://github.com/FlamboyantEngineer/rusty-components.git"
-          git clone --depth 1 --branch "$BRANCH" "$url" rusty-components \
-            || git clone --depth 1 --branch dev "$url" rusty-components
-
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned, so that a new compiler's lints do not fail an unrelated change. Bump it on
+      # purpose, together with the fixes its lints ask for.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: clippy, rustfmt
-      - name: Format
+          targets: wasm32-unknown-unknown
+      - name: Test on Windows
+        if: runner.os == 'Windows'
         working-directory: altium-tools-rust
-        run: cargo fmt --all --check
+        run: python scripts/clean-build.py test --locked
+      - name: Format
+        if: runner.os == 'Linux'
+        working-directory: altium-tools-rust
+        # Not --all: that reads pcb-viewer-rust's workspace too, which needs more repositories.
+        run: cargo fmt --check
       - name: Check cleanup behavior on disposable workspaces
+        if: runner.os == 'Linux'
         working-directory: altium-tools-rust
         run: python3 scripts/test_clean_build.py
-      - name: Lint and test the reader in one clean build
+      - name: Lint and test the reader in one clean build, without the clock and for wasm too
+        if: runner.os == 'Linux'
         working-directory: altium-tools-rust
         run: >-
           python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings
+          ::: clippy --locked --no-default-features -- -D warnings
           ::: test --locked
+          ::: check --locked --target wasm32-unknown-unknown
+      # The oldest compiler Cargo.toml promises (rust-version).
+      - name: Check with the declared rust-version
+        if: runner.os == 'Linux'
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 check --locked --manifest-path altium-tools-rust/Cargo.toml --target-dir "$RUNNER_TEMP/msrv"

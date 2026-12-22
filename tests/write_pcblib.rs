@@ -244,7 +244,9 @@ fn embedded_model_name_height_and_description() {
     };
     assert_eq!(name, "test.step");
     assert_eq!(&data[..], b"ISO-10303-21; ... END-ISO-10303-21;");
-    assert_eq!(m.rotation, [0.0, 0.0, 90.0]);
+    for (got, want) in m.rotation.iter().zip([0.0, 0.0, 90.0]) {
+        assert!((got - want).abs() < 1e-9, "{:?}", m.rotation);
+    }
 }
 
 #[test]

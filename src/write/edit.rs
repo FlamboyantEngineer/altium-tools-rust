@@ -12,16 +12,26 @@ use ecad_model::board::{Board, ModelSource, Pad, PadShape};
 use ecad_model::geometry::{Coord, Point, Shape};
 use ecad_model::schematic::{Pin, SchGraphic, SchSymbol};
 
-use super::schlib::{self, Component, Record};
-use super::update::{Streams, UpdateError, blocks, models, pascal_text};
-use super::{LibraryOptions, Written, block, clean, kind, mil, pascal, put32, storage_name};
-use crate::props::{Props, raw_records};
+use super::schlib::{Component, Record};
+use super::update::{UpdateError, blocks, find_footprint, models, open, pascal_text, root_names};
+use super::{
+    PCBLIB_ENTRIES, Parts, SCHLIB_ENTRIES, Written, block, clean, footprint_name, kind, mil,
+    pascal, place, put32, schlib, unicode_twins,
+};
+use crate::compound_writer::{StorageNames, Writer};
+use crate::props::{Props, raw_records, to_windows_1252, windows_1252};
 
 const SYMBOLS: &str = "Altium symbol library (.SchLib)";
 const FOOTPRINTS: &str = "Altium footprint library (.PcbLib)";
 
 fn unsupported<T>(why: impl Into<String>) -> Result<T, UpdateError> {
     Err(UpdateError::Unsupported(why.into()))
+}
+
+/// The names a storage that is now `own` can take in `library`.
+fn free_names(library: &Writer, own: &str, reserved: &[&'static str]) -> StorageNames {
+    let others = library.root_names().filter(|n| *n != own);
+    StorageNames::new(others.chain(reserved.iter().copied()))
 }
 
 /// Tells whether two items have something in common.
@@ -542,7 +552,7 @@ impl Symbol {
         };
         if before.footprint != after.footprint {
             let name = after.footprint.as_deref().unwrap_or_default();
-            let name = name.rsplit_once(':').map_or(name, |(_, n)| n);
+            let name = schlib::bare(after, name);
             let all = of_type(self, "PCBLIB");
             let current = |&&i: &&usize| self.records[i].props().bool("ISCURRENT");
             let place = all.iter().find(current).or(all.first()).copied();
@@ -579,9 +589,9 @@ impl Symbol {
 }
 
 /// The storage of the symbol called `name`.
-fn symbol_storage(streams: &Streams, name: &str) -> Option<String> {
-    streams.storages().into_iter().find(|s| {
-        let data = streams.get(&format!("{s}/Data"));
+fn symbol_storage(streams: &Writer, name: &str) -> Option<String> {
+    root_names(streams).into_iter().find(|s| {
+        let data = streams.stream(&format!("{s}/Data"));
         let first = data.and_then(|d| raw_records(d).next());
         first.is_some_and(|(_, r)| Props::parse(r).str("LIBREFERENCE") == name)
     })
@@ -604,11 +614,11 @@ pub fn update_symbol(
     let missing = || UpdateError::Missing(name.to_owned());
     let before = design.symbols.iter().find(|s| s.lib_id == name);
     let before = before.ok_or_else(missing)?;
-    let mut streams = Streams::read(library, SYMBOLS)?;
+    let mut streams = open(library, SYMBOLS)?;
     let mut storage = symbol_storage(&streams, name).ok_or_else(missing)?;
-    let new_name = schlib::symbol_name(after).to_owned();
+    let new_name = clean(schlib::symbol_name(after));
     let data = format!("{storage}/Data");
-    let mut symbol = Symbol::read(streams.get(&data).ok_or_else(bad)?);
+    let mut symbol = Symbol::read(streams.stream(&data).ok_or_else(bad)?);
     let count = symbol.records.len();
 
     let mut old_units = vec![(before.unit.max(1), &before.pins, &before.graphics)];
@@ -662,7 +672,7 @@ pub fn update_symbol(
         .enumerate()
         .all(|(i, o)| o.is_none_or(|o| o == i))
         && order.iter().flatten().count()
-            == Symbol::read(streams.get(&data).ok_or_else(bad)?)
+            == Symbol::read(streams.stream(&data).ok_or_else(bad)?)
                 .pins
                 .iter()
                 .flatten()
@@ -681,18 +691,18 @@ pub fn update_symbol(
             let place = order.iter().position(|o| *o == Some(old));
             place.filter(|_| !gone.contains(&old))
         };
-        let Some(old) = streams.get(&path) else {
+        let Some(old) = streams.stream(&path) else {
             continue;
         };
         match renumbered(old, new_ordinal) {
-            Some(new) => streams.set(&path, new),
+            Some(new) => streams.set_stream(&path, new),
             None => streams.remove(&path),
         }
     }
-    streams.set(&data, joined(&symbol.records));
+    streams.set_stream(&data, joined(&symbol.records));
 
     let gained = symbol.records.len() as i64 - count as i64;
-    let header = streams.get("FileHeader").ok_or_else(bad)?.to_vec();
+    let header = streams.stream("FileHeader").ok_or_else(bad)?.to_vec();
     let described = SchSymbol {
         properties: [(
             "Description".to_owned(),
@@ -712,11 +722,14 @@ pub fn update_symbol(
         {
             return Err(UpdateError::Exists(new_name));
         }
-        streams.rename(&mut storage, &new_name);
+        let new = free_names(&streams, &storage, &SCHLIB_ENTRIES).give(&new_name);
+        streams.rename(&storage, &new);
+        storage = new;
         set_symbol_keys(&mut streams, name, Some((&new_name, &storage)));
     }
-    let header = schlib::updated_header(&header, name, &described, gained).ok_or_else(bad)?;
-    streams.set("FileHeader", header);
+    let header =
+        schlib::updated_header(&header, &described, &new_name, name, gained).ok_or_else(bad)?;
+    streams.set_stream("FileHeader", header);
 
     let mut diagnostics = Vec::new();
     if symbol.rounded > 0 {
@@ -737,12 +750,13 @@ pub fn update_symbol(
 
 /// Rewrites a symbol library's list of names that are not their storage's: without `old`, and
 /// with the new name and storage when they differ.
-fn set_symbol_keys(streams: &mut Streams, old: &str, new: Option<(&str, &str)>) {
+fn set_symbol_keys(streams: &mut Writer, old: &str, new: Option<(&str, &str)>) {
     let mut keys = Vec::new();
-    if let Some(data) = streams.get("SectionKeys") {
+    if let Some(data) = streams.stream("SectionKeys") {
         let p = blocks(data).first().map(|b| Props::parse(b));
         let p = p.unwrap_or_default();
-        for i in 0..p.int("KEYCOUNT").unwrap_or(0) {
+        // The count comes from the file; the record cannot list more than its keys.
+        for i in 0..p.int("KEYCOUNT").unwrap_or(0).min(p.len() as i64) {
             keys.push((
                 p.str(&format!("LIBREF{i}")).to_owned(),
                 p.str(&format!("SECTIONKEY{i}")).to_owned(),
@@ -756,7 +770,7 @@ fn set_symbol_keys(streams: &mut Streams, old: &str, new: Option<(&str, &str)>) 
     if keys.is_empty() {
         streams.remove("SectionKeys");
     } else if count != keys.len() || long.is_some() {
-        streams.set("SectionKeys", schlib::section_keys(&keys));
+        streams.set_stream("SectionKeys", schlib::section_keys(&keys));
     }
 }
 
@@ -766,15 +780,15 @@ fn set_symbol_keys(streams: &mut Streams, old: &str, new: Option<(&str, &str)>) 
 /// When there is no such symbol.
 pub fn remove_symbol(library: &[u8], name: &str) -> Result<Vec<u8>, UpdateError> {
     let bad = || UpdateError::NotLibrary(SYMBOLS);
-    let mut streams = Streams::read(library, SYMBOLS)?;
+    let mut streams = open(library, SYMBOLS)?;
     let storage = symbol_storage(&streams, name);
     let storage = storage.ok_or_else(|| UpdateError::Missing(name.to_owned()))?;
-    let data = streams.get(&format!("{storage}/Data")).ok_or_else(bad)?;
+    let data = streams.stream(&format!("{storage}/Data")).ok_or_else(bad)?;
     let records = raw_records(data).count() as i64;
-    let header = streams.get("FileHeader").ok_or_else(bad)?;
+    let header = streams.stream("FileHeader").ok_or_else(bad)?;
     let header = schlib::shorter_header(header, name, records).ok_or_else(bad)?;
-    streams.set("FileHeader", header);
-    streams.remove(&format!("{storage}/"));
+    streams.set_stream("FileHeader", header);
+    streams.remove(&storage);
     set_symbol_keys(&mut streams, name, None);
     Ok(streams.finish())
 }
@@ -816,17 +830,6 @@ fn primitives(data: &[u8]) -> Option<(Vec<u8>, Vec<Primitive>)> {
     Some((name, out))
 }
 
-/// The primitives [`super::pcblib`] writes for a board.
-fn written(board: &Board) -> Result<(Vec<Primitive>, Streams, Vec<Diagnostic>), UpdateError> {
-    let bad = || UpdateError::NotLibrary(FOOTPRINTS);
-    let single = super::pcblib(std::slice::from_ref(board), &LibraryOptions::default());
-    let streams = Streams::read(&single.bytes, FOOTPRINTS)?;
-    let storage = streams.storages().into_iter().find(|s| s != "Library");
-    let data = streams.get(&format!("{}/Data", storage.ok_or_else(bad)?));
-    let (_, primitives) = data.and_then(primitives).ok_or_else(bad)?;
-    Ok((primitives, streams, single.diagnostics))
-}
-
 /// The one record of a pad drawn by one.
 fn pad_record(board: &Board, pad: &Pad) -> Result<Primitive, UpdateError> {
     let plain = !matches!(
@@ -843,7 +846,9 @@ fn pad_record(board: &Board, pad: &Pad) -> Result<Primitive, UpdateError> {
         for c in &mut alone.components {
             c.models.clear();
         }
-        let (mut records, _, _) = written(&alone)?;
+        let name = footprint_name(&alone, 0);
+        let made = Parts::new(&alone, &name, (name.clone(), name.clone()), 0);
+        let (_, mut records) = primitives(&made.data).ok_or(UpdateError::NotLibrary(FOOTPRINTS))?;
         if records.len() == 1 && records[0].kind == kind::PAD {
             return Ok(records.remove(0));
         }
@@ -938,8 +943,8 @@ fn renumber_ids(data: &[u8], order: &[Option<usize>]) -> (Vec<u8>, u32) {
 }
 
 /// The names in `Library/Data` and where their list starts.
-fn footprint_names(streams: &Streams) -> Option<(usize, Vec<String>, usize)> {
-    let data = streams.get("Library/Data")?;
+fn footprint_names(streams: &Writer) -> Option<(usize, Vec<String>, usize)> {
+    let data = streams.stream("Library/Data")?;
     let setup = blocks(data).first().map_or(0, |b| b.len() + 4);
     let (count, rest) = data.get(setup..)?.split_first_chunk::<4>()?;
     let names = blocks(rest);
@@ -949,7 +954,7 @@ fn footprint_names(streams: &Streams) -> Option<(usize, Vec<String>, usize)> {
 }
 
 /// Changes a footprint's name in the library's lists, or removes it from them.
-fn set_footprint_name(streams: &mut Streams, old: &str, new: Option<(&str, &str)>) -> Option<()> {
+fn set_footprint_name(streams: &mut Writer, old: &str, new: Option<(&str, &str)>) -> Option<()> {
     let (setup, names, end) = footprint_names(streams)?;
     let names: Vec<&str> = names
         .iter()
@@ -961,17 +966,17 @@ fn set_footprint_name(streams: &mut Streams, old: &str, new: Option<(&str, &str)
             }
         })
         .collect();
-    let mut data = streams.get("Library/Data")?.to_vec();
+    let mut data = streams.stream("Library/Data")?.to_vec();
     let mut list = Vec::new();
     put32(&mut list, names.len() as u32);
     for n in &names {
         block(&mut list, &pascal(n));
     }
     data.splice(setup..end, list);
-    streams.set("Library/Data", data);
+    streams.set_stream("Library/Data", data);
 
     let mut keys: Vec<(String, String)> = Vec::new();
-    if let Some(sk) = streams.get("SectionKeys").and_then(|d| d.get(4..)) {
+    if let Some(sk) = streams.stream("SectionKeys").and_then(|d| d.get(4..)) {
         for pair in blocks(sk).as_chunks::<2>().0 {
             keys.push((pascal_text(pair[0]), pascal_text(pair[1])));
         }
@@ -990,15 +995,18 @@ fn set_footprint_name(streams: &mut Streams, old: &str, new: Option<(&str, &str)
             block(&mut sk, &pascal(full));
             block(&mut sk, &pascal(storage));
         }
-        streams.set("SectionKeys", sk);
+        streams.set_stream("SectionKeys", sk);
     }
     Some(())
 }
 
 /// Changes the footprint's line of the table of contents, or removes it.
-fn set_contents(streams: &mut Streams, old: &str, new: Option<&[(&str, String)]>) {
+fn set_contents(streams: &mut Writer, old: &str, new: Option<&[(&str, String)]>) {
     const PATH: &str = "Library/ComponentParamsTOC/Data";
-    let Some(text) = streams.get(PATH).and_then(|d| blocks(d).first().copied()) else {
+    let Some(text) = streams
+        .stream(PATH)
+        .and_then(|d| blocks(d).first().copied())
+    else {
         return;
     };
     let mut out = Vec::new();
@@ -1022,24 +1030,7 @@ fn set_contents(streams: &mut Streams, old: &str, new: Option<&[(&str, String)]>
     }
     let mut data = Vec::new();
     block(&mut data, &out);
-    streams.set(PATH, data);
-}
-
-/// The footprint called `name` and its storage.
-fn footprint_storage(streams: &Streams, name: &str) -> Option<String> {
-    streams.storages().into_iter().find(|s| {
-        !s.eq_ignore_ascii_case("Library")
-            && streams
-                .get(&format!("{s}/Data"))
-                .and_then(|d| blocks_first(d))
-                .is_some_and(|b| pascal_text(b) == name)
-    })
-}
-
-/// The first block of `data`, without splitting the rest.
-fn blocks_first(data: &[u8]) -> Option<&[u8]> {
-    let (len, rest) = data.split_first_chunk::<4>()?;
-    rest.get(..u32::from_le_bytes(*len) as usize)
+    streams.set_stream(PATH, data);
 }
 
 fn described(b: &Board) -> &str {
@@ -1070,9 +1061,9 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
     if before.graphics != after.graphics || before.texts != after.texts {
         return unsupported("the drawings of an Altium footprint cannot change in place");
     }
-    let mut streams = Streams::read(library, FOOTPRINTS)?;
-    let mut storage = footprint_storage(&streams, name).ok_or_else(missing)?;
-    let data = streams.get(&format!("{storage}/Data")).ok_or_else(bad)?;
+    let mut streams = open(library, FOOTPRINTS)?;
+    let (mut storage, mut listed) = find_footprint(&streams, name).ok_or_else(missing)?;
+    let data = streams.stream(&format!("{storage}/Data")).ok_or_else(bad)?;
     let (mut own_name, mut records) = primitives(data).ok_or_else(bad)?;
     let mut order: Vec<Option<usize>> = (0..records.len()).map(Some).collect();
     let mut diagnostics = Vec::new();
@@ -1117,8 +1108,10 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
         };
         let embedded =
             |m: &&ecad_model::board::Model3d| matches!(m.source, ModelSource::Embedded { .. });
-        let (bodies, mut made, notes) = written(&only)?;
-        diagnostics.extend(notes.into_iter().filter(|d| d.message.contains("3D model")));
+        let own = (storage.clone(), listed.clone());
+        let mut made = Parts::new(&only, name, own, 0);
+        let notes = std::mem::take(&mut made.diagnostics).into_iter();
+        diagnostics.extend(notes.filter(|d| d.message.contains("3D model")));
         let old_models = old.models.iter().filter(embedded).count();
         let holds_model = |r: &Primitive| {
             r.kind == kind::BODY
@@ -1133,12 +1126,9 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
             return unsupported("the footprint's 3D models could not be matched with the file");
         }
         removed.extend(found);
-        models(&mut streams, &mut made, Some(&storage));
-        // The ids of the models may have changed to be unique.
-        let made_storage = made.storages().into_iter().find(|s| s != "Library");
-        let made_data = made.get(&format!("{}/Data", made_storage.ok_or_else(bad)?));
-        let (_, made_records) = made_data.and_then(primitives).ok_or_else(bad)?;
-        debug_assert_eq!(made_records.len(), bodies.len());
+        // This can change the ids of the models, to be unique.
+        models(&mut streams, &mut made);
+        let (_, made_records) = primitives(&made.data).ok_or_else(bad)?;
         for r in made_records.into_iter().filter(|r| r.kind == kind::BODY) {
             records.push(r);
             order.push(None);
@@ -1150,20 +1140,19 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
         order.remove(at);
     }
 
-    let new_name = if new.footprint.is_empty() {
-        name
-    } else {
-        &new.footprint
+    let new_name = &match clean(&new.footprint) {
+        n if n.is_empty() => name.to_owned(),
+        n => n,
     };
+    let old_listed = listed.clone();
+    let mut new_storage = storage.clone();
     if new_name != name {
-        let (_, names, _) = footprint_names(&streams).ok_or_else(bad)?;
-        if names
-            .iter()
-            .any(|n| n != name && n.eq_ignore_ascii_case(new_name))
-        {
-            return Err(UpdateError::Exists(new_name.to_owned()));
+        if find_footprint(&streams, new_name).is_some_and(|(s, _)| s != storage) {
+            return Err(UpdateError::Exists(new_name.clone()));
         }
-        own_name = pascal(new_name);
+        let mut names = free_names(&streams, &storage, &PCBLIB_ENTRIES);
+        (new_storage, listed) = place(new_name, &mut names);
+        own_name = pascal(&listed);
     }
     let mut out = Vec::new();
     block(&mut out, &own_name);
@@ -1175,16 +1164,16 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
     }
     let kept = order.iter().flatten().copied();
     let untouched = kept.eq(0..order.len());
-    streams.set(&format!("{storage}/Data"), out);
+    streams.set_stream(&format!("{storage}/Data"), out);
     if !untouched {
         let count = records.len() as u32;
-        streams.set(&format!("{storage}/Header"), count.to_le_bytes().to_vec());
+        streams.set_stream(&format!("{storage}/Header"), count.to_le_bytes().to_vec());
         for list in [
             "UniqueIDPrimitiveInformation",
             "ExtendedPrimitiveInformation",
         ] {
             let path = format!("{storage}/{list}/Data");
-            if let Some(old) = streams.get(&path) {
+            if let Some(old) = streams.stream(&path) {
                 // The second list counts each kind on its own.
                 let by_kind = list.starts_with("Extended");
                 if by_kind && !old.is_empty() {
@@ -1196,9 +1185,9 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
                     );
                 }
                 let (new, count) = renumber_ids(old, &order);
-                streams.set(&path, new);
+                streams.set_stream(&path, new);
                 let header = format!("{storage}/{list}/Header");
-                streams.set(&header, count.to_le_bytes().to_vec());
+                streams.set_stream(&header, count.to_le_bytes().to_vec());
             }
         }
     }
@@ -1206,13 +1195,18 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
     // The name, description and height, in the footprint and in the library's lists.
     let mut params = Vec::new();
     let mut contents = Vec::new();
+    let mut twins = Vec::new();
     if new_name != name {
-        params.push(("PATTERN", clean(new_name)));
-        contents.push(("Name", clean(new_name)));
+        params.push(("PATTERN", listed.clone()));
+        contents.push(("Name", listed.clone()));
+        twins.push(("PATTERN", listed.as_str(), new_name.as_str()));
     }
+    let text = clean(described(after));
+    let plain = windows_1252(&to_windows_1252(&text));
     if described(before) != described(after) {
-        params.push(("DESCRIPTION", clean(described(after))));
-        contents.push(("Description", clean(described(after))));
+        params.push(("DESCRIPTION", plain.clone()));
+        contents.push(("Description", plain.clone()));
+        twins.push(("DESCRIPTION", &plain, &text));
     }
     if old.height != new.height {
         let height = mil(new.height.unwrap_or(0));
@@ -1224,20 +1218,26 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
     }
     let path = format!("{storage}/Parameters");
     if !params.is_empty()
-        && let Some(old) = streams.get(&path)
+        && let Some(old) = streams.stream(&path)
         && let Some(mut r) = Symbol::read(old).records.into_iter().next()
     {
         for (key, value) in &params {
             r.set(key, Some(value));
+            r.set(&format!("UNICODE__{key}"), None);
         }
-        streams.set(&path, joined(&[r]));
+        for (key, value) in unicode_twins(&twins) {
+            r.set(&key, Some(&value));
+        }
+        streams.set_stream(&path, joined(&[r]));
     }
     if !contents.is_empty() {
-        set_contents(&mut streams, name, Some(&contents));
+        set_contents(&mut streams, &old_listed, Some(&contents));
     }
     if new_name != name {
-        streams.rename(&mut storage, new_name);
-        set_footprint_name(&mut streams, name, Some((new_name, &storage))).ok_or_else(bad)?;
+        streams.rename(&storage, &new_storage);
+        storage = new_storage;
+        let new = Some((listed.as_str(), storage.as_str()));
+        set_footprint_name(&mut streams, &old_listed, new).ok_or_else(bad)?;
     }
     Ok(Written {
         bytes: streams.finish(),
@@ -1251,33 +1251,17 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
 /// # Errors
 /// When there is no such footprint.
 pub fn remove_footprint(library: &[u8], name: &str) -> Result<Vec<u8>, UpdateError> {
-    let mut streams = Streams::read(library, FOOTPRINTS)?;
-    let storage = footprint_storage(&streams, name);
-    let storage = storage.ok_or_else(|| UpdateError::Missing(name.to_owned()))?;
-    if streams
-        .get("Library/Models/Data")
-        .is_some_and(|d| !d.is_empty())
-    {
-        models(&mut streams, &mut Streams::default(), Some(&storage));
-    }
-    streams.remove(&format!("{storage}/"));
-    set_footprint_name(&mut streams, name, None).ok_or(UpdateError::NotLibrary(FOOTPRINTS))?;
-    set_contents(&mut streams, name, None);
+    let mut streams = open(library, FOOTPRINTS)?;
+    let found = find_footprint(&streams, name);
+    let (storage, listed) = found.ok_or_else(|| UpdateError::Missing(name.to_owned()))?;
+    // Nothing takes the place of its models.
+    let own = (storage.clone(), listed.clone());
+    models(
+        &mut streams,
+        &mut Parts::new(&Board::default(), name, own, 0),
+    );
+    streams.remove(&storage);
+    set_footprint_name(&mut streams, &listed, None).ok_or(UpdateError::NotLibrary(FOOTPRINTS))?;
+    set_contents(&mut streams, &listed, None);
     Ok(streams.finish())
-}
-
-impl Streams {
-    /// Moves a storage to the one a new name gets.
-    fn rename(&mut self, storage: &mut String, name: &str) {
-        let mut taken = self.storages();
-        taken.retain(|s| s != storage);
-        let new = storage_name(name, &mut taken);
-        let prefix = format!("{storage}/");
-        for (path, _) in &mut self.0 {
-            if let Some(rest) = path.strip_prefix(&prefix) {
-                *path = format!("{new}/{rest}");
-            }
-        }
-        *storage = new;
-    }
 }

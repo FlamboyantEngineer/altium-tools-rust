@@ -16,9 +16,13 @@
 //! - Embedded STEP models as 3D bodies on mechanical 13 whose outline is the assembly outline
 //!   (or the pads' extent).
 //!
-//! Texts are not written (and not reported): Altium adds the designator and comment from the
-//! component. Every other item kind that is left out is reported once per footprint in the
+//! The designator and comment texts are not written (and not reported): Altium adds them from
+//! the component. Every other item kind that is left out is reported once per footprint in the
 //! returned diagnostics.
+//!
+//! Altium lists footprints in Windows-1252. A name outside it is listed with `_` for the
+//! characters that do not fit, which is reported, and kept in full in the footprint's own
+//! record.
 //!
 //! Records follow the layouts the reader in [`crate::pcb`] parses; bytes the reader does not
 //! interpret (thermal-relief defaults, pad-stack tails) are copied from a pad saved by Altium
@@ -37,12 +41,18 @@ use std::fmt::Write as _;
 
 use ecad_model::Diagnostic;
 use ecad_model::board::{
-    Board, Graphic, Model3d, ModelFormat, ModelSource, Pad, PadCopper, PadKind, PadShape,
+    Board, Graphic, Model3d, ModelFormat, ModelSource, Pad, PadCopper, PadKind, PadShape, TextRole,
 };
-use ecad_model::geometry::{BBox, Contour, Coord, Point, Shape, normalize_degrees};
+use ecad_model::geometry::{BBox, Contour, Coord, Point, Polygon, Shape, normalize_degrees};
 use ecad_model::layer::{Layer, Side};
 
-use crate::compound_writer::Writer;
+use crate::compound_writer::{StorageNames, Writer};
+use crate::props::{to_windows_1252, windows_1252, windows_1252_byte};
+
+/// Root entries of a `.PcbLib` that are not footprints.
+const PCBLIB_ENTRIES: [&str; 4] = ["Library", "FileHeader", "SectionKeys", "FileVersionInfo"];
+/// Root entries of a `.SchLib` that are not symbols.
+const SCHLIB_ENTRIES: [&str; 3] = ["FileHeader", "Storage", "SectionKeys"];
 
 /// Options for [`pcblib`].
 #[derive(Debug, Clone, Default)]
@@ -56,7 +66,8 @@ pub struct LibraryOptions {
 pub struct Written {
     /// The library file.
     pub bytes: Vec<u8>,
-    /// One warning per kind of item that was left out or approximated.
+    /// One warning per kind of item that was left out or approximated, in the codes
+    /// `altium.lib.not-written`, `altium.lib.name-changed` and `altium.lib.pin-rounded`.
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -85,23 +96,49 @@ fn mil(nm: Coord) -> String {
 
 /// A property value without the record separators.
 fn clean(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| match c {
-            '|' | '\0' | '\r' | '\n' => ' ',
-            c if c.is_ascii() => c,
-            _ => '?',
+    value.replace(['|', '\0', '\r', '\n'], " ")
+}
+
+/// `UNICODE__` twins, which readers prefer, of the properties written as something else than
+/// their full value: `(key, written, full)`. They hold UTF-16 code units with commas between,
+/// and `UNICODE=EXISTS` announces them.
+fn unicode_twins(props: &[(&str, &str, &str)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = props
+        .iter()
+        .filter(|(_, written, full)| windows_1252(&to_windows_1252(written)) != *full)
+        .map(|(k, _, full)| {
+            let units: Vec<String> = full.encode_utf16().map(|u| u.to_string()).collect();
+            (format!("UNICODE__{k}"), units.join(","))
+        })
+        .collect();
+    if !out.is_empty() {
+        out.insert(0, ("UNICODE".to_owned(), "EXISTS".to_owned()));
+    }
+    out
+}
+
+/// The FNV-1a hash of `seed`, which the ids are made from.
+fn hash(seed: &str) -> u64 {
+    seed.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// An id of eight capital letters, the same for the same `seed`.
+fn unique_id(seed: &str) -> String {
+    let mut h = hash(seed);
+    (0..8)
+        .map(|_| {
+            let c = char::from(b'A' + (h % 26) as u8);
+            h = (h / 26) ^ (h << 40);
+            c
         })
         .collect()
 }
 
 /// A deterministic GUID-shaped id from text (Altium only needs ids to be unique in the file).
 fn guid(seed: &str) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in seed.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
+    let mut h = hash(seed);
     let mut next = || {
         h = h.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = h;
@@ -136,22 +173,23 @@ fn block(out: &mut Vec<u8>, data: &[u8]) {
 
 /// A Pascal string: one length byte and up to 255 bytes of text.
 fn pascal(text: &str) -> Vec<u8> {
-    let bytes: Vec<u8> = clean(text).bytes().take(255).collect();
+    let mut bytes = to_windows_1252(&clean(text));
+    bytes.truncate(255);
     let mut out = vec![bytes.len() as u8];
     out.extend_from_slice(&bytes);
     out
 }
 
 /// A property record: `|K=V|K=V` and a terminating NUL, length prefixed.
-fn props_block(out: &mut Vec<u8>, props: &[(&str, String)], leading_bar: bool) {
+fn props_block<K: AsRef<str>>(out: &mut Vec<u8>, props: &[(K, String)], leading_bar: bool) {
     let mut s = String::new();
     for (i, (k, v)) in props.iter().enumerate() {
         if leading_bar || i > 0 {
             s.push('|');
         }
-        let _ = write!(s, "{k}={v}");
+        let _ = write!(s, "{}={v}", k.as_ref());
     }
-    let mut data = s.into_bytes();
+    let mut data = to_windows_1252(&s);
     data.push(0);
     block(out, &data);
 }
@@ -233,7 +271,9 @@ struct Footprint<'a> {
     data: Vec<u8>,
     count: u32,
     skipped: BTreeMap<&'static str, usize>,
-    name: String,
+    /// Pad numbers and model names with characters that were replaced.
+    changed: usize,
+    name: &'a str,
 }
 
 impl Footprint<'_> {
@@ -305,17 +345,22 @@ impl Footprint<'_> {
         }
     }
 
-    /// A filled region of `points` (holes are not needed by the footprints written here).
-    fn region(&mut self, layer: Layer, points: &[Point]) {
+    /// A filled region.
+    fn region(&mut self, layer: Layer, polygon: &Polygon) {
         let (Some((legacy, _)), Some(name)) = (layer_ids(layer), layer_name(layer)) else {
             self.skip("region(s) on layers Altium libraries have no slot for");
+            return;
+        };
+        let Ok(holes) = u16::try_from(polygon.holes.len()) else {
+            self.skip("region(s) with more than 65535 holes");
             return;
         };
         self.data.push(kind::REGION);
         let mut r = Vec::new();
         head(&mut r, legacy, FLAGS);
         r.push(0);
-        r.extend_from_slice(&[0; 4]);
+        r.extend_from_slice(&holes.to_le_bytes());
+        r.extend_from_slice(&[0; 2]);
         props_block(
             &mut r,
             &[
@@ -330,7 +375,9 @@ impl Footprint<'_> {
             ],
             false,
         );
-        vertices(&mut r, points);
+        for ring in std::iter::once(&polygon.outline).chain(&polygon.holes) {
+            vertices(&mut r, &ring.flatten(1_000.0));
+        }
         block(&mut self.data, &r);
         self.count += 1;
     }
@@ -341,34 +388,32 @@ impl Footprint<'_> {
             return;
         };
         let width = g.stroke.width.max(0);
-        let fill = |shape: &Shape| -> Vec<Vec<Point>> {
-            match shape {
-                Shape::Polygon(p) => vec![p.outline.flatten(1_000.0)],
-                Shape::Circle { center, radius } => {
-                    vec![Contour::circle(*center, *radius).flatten(1_000.0)]
-                }
-                Shape::Rect {
-                    min,
-                    max,
-                    corner_radius,
-                } => vec![Contour::rounded_rect(*min, *max, *corner_radius).flatten(1_000.0)],
-                _ => Vec::new(),
+        let area = match &g.shape {
+            _ if !g.filled => None,
+            Shape::Polygon(p) => Some(p.clone()),
+            Shape::Circle { center, radius } => {
+                Some(Polygon::simple(Contour::circle(*center, *radius)))
             }
+            Shape::Rect {
+                min,
+                max,
+                corner_radius,
+            } => Some(Polygon::simple(Contour::rounded_rect(
+                *min,
+                *max,
+                *corner_radius,
+            ))),
+            _ => None,
         };
-        if g.filled {
-            let polygons = fill(&g.shape);
-            if !polygons.is_empty() {
-                for p in polygons {
-                    self.region(g.layer, &p);
-                }
-                if width > 0 {
-                    // The outline stroke widens the filled shape by half its width.
-                    let mut unfilled = g.clone();
-                    unfilled.filled = false;
-                    self.graphic(&unfilled);
-                }
-                return;
+        if let Some(area) = area {
+            self.region(g.layer, &area);
+            if width > 0 {
+                // The outline stroke widens the filled shape by half its width.
+                let mut unfilled = g.clone();
+                unfilled.filled = false;
+                self.graphic(&unfilled);
             }
+            return;
         }
         if g.stroke.width < 0 {
             return;
@@ -418,15 +463,9 @@ impl Footprint<'_> {
                     self.outline(ids, hole, width);
                 }
             }
-            Shape::Ellipse { .. } | Shape::Bezier { .. } => {
-                let points = match &g.shape {
-                    Shape::Bezier { points } => bezier_points(points),
-                    _ => fill(&g.shape).into_iter().next().unwrap_or_default(),
-                };
-                if points.is_empty() {
-                    self.skip("ellipse(s)");
-                }
-                for pair in points.windows(2) {
+            Shape::Ellipse { .. } => self.skip("ellipse(s)"),
+            Shape::Bezier { points } => {
+                for pair in bezier_points(points).windows(2) {
                     self.track(ids, pair[0], pair[1], width);
                 }
             }
@@ -442,18 +481,17 @@ impl Footprint<'_> {
                 offset: Point::ZERO,
             };
             for polygon in pad.placed_polygons(&face, 0) {
-                let points = polygon.outline.flatten(1_000.0);
                 if pad.paste[0] {
-                    self.region(Layer::SolderPaste(Side::Top), &points);
+                    self.region(Layer::SolderPaste(Side::Top), &polygon);
                 }
                 if pad.paste[1] {
-                    self.region(Layer::SolderPaste(Side::Bottom), &points);
+                    self.region(Layer::SolderPaste(Side::Bottom), &polygon);
                 }
                 if pad.mask[0] {
-                    self.region(Layer::SolderMask(Side::Top), &points);
+                    self.region(Layer::SolderMask(Side::Top), &polygon);
                 }
                 if pad.mask[1] {
-                    self.region(Layer::SolderMask(Side::Bottom), &points);
+                    self.region(Layer::SolderMask(Side::Bottom), &polygon);
                 }
             }
             return;
@@ -518,11 +556,23 @@ impl Footprint<'_> {
             set(face + 4, iu(size.height));
         }
         set(45, drill.map_or(0, |d| iu(d.diameter)));
-        let hidden_paste = -iu(pad.size.width.max(pad.size.height));
+        let hidden_paste = iu(pad.size.width.max(pad.size.height)).saturating_neg();
+        let face = PadCopper {
+            shape: pad.shape.clone(),
+            size: pad.size,
+            offset: Point::ZERO,
+        };
+        let (paste_x, paste_y) = pad.paste_margins(&face);
         let (paste_mode, paste) = if custom || (!through && !pad.paste[0] && !pad.paste[1]) {
             (2u8, hidden_paste)
+        } else if pad.paste_margin.is_none() && (paste_x, paste_y) == (0, 0) {
+            (1, 0)
         } else {
-            pad.paste_margin.map_or((1, 0), |m| (2, iu(m)))
+            // Altium has one margin for both axes. The smaller one never adds paste.
+            if paste_x != paste_y {
+                self.skip("different paste margin(s) for width and height (smaller one used)");
+            }
+            (2, iu(paste_x.min(paste_y)))
         };
         let (mask_mode, mask) = pad.mask_margin.map_or((1, 40_000), |m| (2, iu(m)));
         set(86, paste);
@@ -568,6 +618,7 @@ impl Footprint<'_> {
         debug_assert_eq!(s.len(), 651);
 
         self.data.push(kind::PAD);
+        self.changed += usize::from(!fits(&pad.number));
         block(&mut self.data, &pascal(&pad.number));
         block(&mut self.data, &[0]);
         block(&mut self.data, &pascal("|&|0"));
@@ -577,11 +628,6 @@ impl Footprint<'_> {
         self.count += 1;
 
         if custom {
-            let face = PadCopper {
-                shape: pad.shape.clone(),
-                size: pad.size,
-                offset: Point::ZERO,
-            };
             let sides: Vec<Side> = [Side::Top, Side::Bottom]
                 .into_iter()
                 .filter(|s| {
@@ -599,16 +645,16 @@ impl Footprint<'_> {
                     Layer::BOTTOM_COPPER
                 };
                 for p in pad.placed_polygons(&face, 0) {
-                    self.region(foil, &p.outline.flatten(1_000.0));
+                    self.region(foil, &p);
                 }
                 if pad.mask[i] {
                     for p in pad.placed_polygons(&face, pad.mask_margin.unwrap_or(0)) {
-                        self.region(Layer::SolderMask(side), &p.outline.flatten(1_000.0));
+                        self.region(Layer::SolderMask(side), &p);
                     }
                 }
                 if pad.paste[i] && !through {
-                    for p in pad.placed_polygons(&face, pad.paste_margin.unwrap_or(0)) {
-                        self.region(Layer::SolderPaste(side), &p.outline.flatten(1_000.0));
+                    for p in pad.placed_polygons_per_axis(&face, paste_x, paste_y) {
+                        self.region(Layer::SolderPaste(side), &p);
                     }
                 }
             }
@@ -724,36 +770,21 @@ fn vertices(out: &mut Vec<u8>, points: &[Point]) {
     }
 }
 
+/// Whether Windows-1252 can spell `text`.
+fn spelled(text: &str) -> bool {
+    text.chars().all(|c| windows_1252_byte(c).is_some())
+}
+
+/// Whether Altium's lists can hold `name`: Windows-1252, and at most 255 bytes of it.
+fn fits(name: &str) -> bool {
+    spelled(name) && name.chars().count() <= 255
+}
+
 /// The checksum Altium stores beside an embedded model. Altium's own algorithm is not
 /// documented; this is a stable 32-bit sum of the bytes, which readers do not check.
 fn model_checksum(data: &[u8]) -> i32 {
     data.iter()
         .fold(0u32, |a, &b| a.wrapping_mul(31).wrapping_add(u32::from(b))) as i32
-}
-
-/// A storage name: at most 31 characters, no characters compound files reserve, unique without
-/// case among `taken`.
-fn storage_name(name: &str, taken: &mut Vec<String>) -> String {
-    let base: String = name
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '!' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .collect();
-    let mut candidate: String = base.chars().take(31).collect();
-    let mut n = 1;
-    while taken
-        .iter()
-        .any(|t| t.eq_ignore_ascii_case(&candidate) || candidate.eq_ignore_ascii_case("Library"))
-    {
-        let suffix = format!("~{n}");
-        candidate = base.chars().take(31 - suffix.len()).collect::<String>() + &suffix;
-        n += 1;
-    }
-    taken.push(candidate.clone());
-    candidate
 }
 
 /// The library's layer setup: a two-layer stack and the mechanical layers footprints use
@@ -896,44 +927,78 @@ fn mech_role(n: u32, roles: [bool; 4]) -> (String, &'static str) {
     }
 }
 
-/// Writes `footprints` into a `.PcbLib`. Each board holds one footprint, as the readers make
-/// them; its first component names it ([`Component::footprint`], else the designator) and gives
-/// its height and description.
-///
-/// [`Component::footprint`]: ecad_model::board::Component::footprint
-pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {
-    let mut cf = Writer::new();
-    let mut diagnostics = Vec::new();
-    let mut taken = Vec::new();
-    let mut names = Vec::new();
-    let mut toc = String::new();
-    let mut models: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut section_keys: Vec<(String, String)> = Vec::new();
+/// One footprint as the streams and list entries a library holds for it.
+struct Parts {
+    storage: String,
+    /// The name in the library's lists; the same as in the footprint's records unless
+    /// Windows-1252 cannot spell it.
+    listed: String,
+    /// Records of the `Data` stream.
+    count: u32,
+    data: Vec<u8>,
+    parameters: Vec<u8>,
+    /// The line in the library's table of contents.
+    contents: Vec<u8>,
+    /// Record and zlib stream of each embedded model.
+    models: Vec<(Vec<u8>, Vec<u8>)>,
+    diagnostics: Vec<Diagnostic>,
+}
 
-    for (fi, board) in footprints.iter().enumerate() {
-        let component = board.components.first();
-        let name = component
-            .map(|c| {
-                if c.footprint.is_empty() {
-                    c.designator.clone()
-                } else {
-                    c.footprint.clone()
-                }
-            })
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| format!("Footprint {}", fi + 1));
-        let storage = storage_name(&name, &mut taken);
-        if storage != name {
-            section_keys.push((name.clone(), storage.clone()));
+/// The name of the footprint `board` holds, which is number `index` of its library.
+fn footprint_name(board: &Board, index: usize) -> String {
+    let name = board.components.first().map(|c| {
+        if c.footprint.is_empty() {
+            &c.designator
+        } else {
+            &c.footprint
         }
+    });
+    match name.filter(|n| !n.is_empty()) {
+        Some(name) => clean(name),
+        None => format!("Footprint {}", index + 1),
+    }
+}
+
+/// Where the footprint `name` goes and what the library's lists call it. A name they cannot
+/// hold is listed under its storage's name, which is unique and spelled in Windows-1252.
+fn place(name: &str, names: &mut StorageNames) -> (String, String) {
+    if fits(name) {
+        return (names.give(name), name.to_owned());
+    }
+    let plain: String = name
+        .chars()
+        .map(|c| {
+            if windows_1252_byte(c).is_some() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let storage = names.give(&plain);
+    (storage.clone(), storage)
+}
+
+impl Parts {
+    /// Writes the footprint `name`. `first_model` counts the library's models before it.
+    fn new(
+        board: &Board,
+        name: &str,
+        (storage, listed): (String, String),
+        first_model: usize,
+    ) -> Self {
+        let component = board.components.first();
+        let mut diagnostics = Vec::new();
+        let mut models = Vec::new();
         let mut fp = Footprint {
             board,
             data: Vec::new(),
             count: 0,
             skipped: BTreeMap::new(),
-            name: name.clone(),
+            changed: 0,
+            name,
         };
-        block(&mut fp.data, &pascal(&name));
+        block(&mut fp.data, &pascal(&listed));
         for (i, pad) in board.pads.iter().enumerate() {
             fp.pad(pad, i);
         }
@@ -960,56 +1025,93 @@ pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {
                 fp.skip("keep-out zone(s)");
                 continue;
             }
-            let pieces: Vec<&Contour> = if z.fill.is_empty() {
-                vec![&z.outline]
-            } else {
-                z.fill.iter().map(|p| &p.outline).collect()
-            };
-            for c in pieces {
-                fp.region(z.layer, &c.flatten(1_000.0));
+            if z.fill.is_empty() {
+                fp.region(
+                    z.layer,
+                    &Polygon {
+                        outline: z.outline.clone(),
+                        holes: z.holes.clone(),
+                    },
+                );
+            }
+            for p in &z.fill {
+                fp.region(z.layer, p);
             }
         }
-        if !board.vias.is_empty() {
-            *fp.skipped.entry("via(s)").or_default() += board.vias.len();
+        let texts = board.texts.iter().filter(|t| t.role == TextRole::Plain);
+        for (what, n) in [
+            ("via(s)", board.vias.len()),
+            ("text(s)", texts.count()),
+            ("hole(s) outside pads", board.holes.len()),
+            (
+                "board outline(s) or cut-out(s)",
+                board.outlines.len() + board.cutouts.len(),
+            ),
+        ] {
+            if n > 0 {
+                fp.skipped.insert(what, n);
+            }
+        }
+        if component.is_some_and(|c| {
+            c.position != Point::ZERO
+                || normalize_degrees(c.rotation) != 0.0
+                || c.side == Side::Bottom
+        }) {
+            fp.skip("component placement(s) other than the origin (items stay where they are)");
         }
         let height = component.and_then(|c| c.height).unwrap_or(0);
         for model in component.map_or(&[][..], |c| &c.models[..]) {
-            match (&model.source, model.format) {
-                (
-                    ModelSource::Embedded {
-                        name: model_name,
-                        data,
-                    },
-                    ModelFormat::Step,
-                ) => {
-                    let id = guid(&format!("{name}/model/{}", models.len()));
-                    let checksum = model_checksum(data);
-                    let file = if model_name.is_empty() {
-                        format!("{name}.step")
-                    } else {
-                        model_name.clone()
-                    };
-                    let height = if height > 0 { height } else { 1 };
-                    fp.body(model, &id, &file, checksum, height);
-                    let mut record = String::new();
-                    let _ = write!(
-                        record,
-                        "EMBED=TRUE|MODELSOURCE=Undefined|ID={id}|ROTX={:.3}|ROTY={:.3}|ROTZ={:.3}|DZ=0|CHECKSUM={checksum}|NAME={}",
-                        normalize_degrees(model.rotation[0]),
-                        normalize_degrees(model.rotation[1]),
-                        normalize_degrees(model.rotation[2]),
-                        clean(&file)
-                    );
-                    models.push((record, data.to_vec()));
-                }
-                _ => fp.skip("3D model(s) that are not embedded STEP files"),
+            let (
+                ModelSource::Embedded {
+                    name: model_name,
+                    data,
+                },
+                ModelFormat::Step,
+            ) = (&model.source, model.format)
+            else {
+                fp.skip("3D model(s) that are not embedded STEP files");
+                continue;
+            };
+            if model.scale.iter().any(|&s| (s - 1.0).abs() > 1e-9) {
+                fp.skip("3D model scale(s) (written at full size)");
             }
+            let id = guid(&format!("{name}/model/{}", first_model + models.len()));
+            let checksum = model_checksum(data);
+            let file = if model_name.is_empty() {
+                format!("{name}.step")
+            } else {
+                clean(model_name)
+            };
+            fp.changed += usize::from(!spelled(&file));
+            fp.body(model, &id, &file, checksum, height.max(1));
+            let [x, y, z] = model.rotation.map(normalize_degrees);
+            let mut record = to_windows_1252(&format!(
+                "EMBED=TRUE|MODELSOURCE=Undefined|ID={id}|ROTX={x:.3}|ROTY={y:.3}|ROTZ={z:.3}|DZ=0|CHECKSUM={checksum}|NAME={file}"
+            ));
+            record.push(0);
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(data, 6);
+            models.push((record, packed));
         }
         for (what, n) in &fp.skipped {
             diagnostics.push(Diagnostic::warning(
                 "altium.lib.not-written",
                 format!("{name}: {n} {what} not written"),
             ));
+        }
+        if listed != name || fp.changed > 0 {
+            let mut message = format!("{name}: ");
+            if listed != name {
+                let _ = write!(message, "the library lists this footprint as {listed}");
+            }
+            if fp.changed > 0 {
+                let separator = if listed == name { "" } else { "; " };
+                let _ = write!(
+                    message,
+                    "{separator}{} pad number(s) or model name(s) shortened or with replaced characters",
+                    fp.changed
+                );
+            }
+            diagnostics.push(Diagnostic::warning("altium.lib.name-changed", message));
         }
         let description = component
             .and_then(|c| {
@@ -1019,39 +1121,84 @@ pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {
             })
             .map(|d| clean(d))
             .unwrap_or_default();
-        let _ = write!(
-            toc,
-            "Name={}|Pad Count={}|Height={}|Description={description}\r\n",
-            clean(&name),
+        let contents = to_windows_1252(&format!(
+            "Name={listed}|Pad Count={}|Height={}|Description={description}\r\n",
             board.pads.iter().filter(|p| p.copper.is_some()).count(),
             mil(height).trim_end_matches("mil")
-        );
-        let mut header = Vec::new();
-        put32(&mut header, fp.count);
-        cf.add_stream(&format!("{storage}/Header"), header);
-        cf.add_stream(&format!("{storage}/Data"), fp.data);
+        ));
+        let mut parameters = vec![
+            ("PATTERN".to_owned(), listed.clone()),
+            ("HEIGHT".to_owned(), mil(height)),
+            ("DESCRIPTION".to_owned(), description.clone()),
+            ("ITEMGUID".to_owned(), String::new()),
+            ("REVISIONGUID".to_owned(), String::new()),
+        ];
+        parameters.extend(unicode_twins(&[
+            ("PATTERN", &listed, name),
+            ("DESCRIPTION", &description, &description),
+        ]));
         let mut params = Vec::new();
-        props_block(
-            &mut params,
-            &[
-                ("PATTERN", clean(&name)),
-                ("HEIGHT", mil(height)),
-                ("DESCRIPTION", description),
-                ("ITEMGUID", String::new()),
-                ("REVISIONGUID", String::new()),
-            ],
-            true,
-        );
-        cf.add_stream(&format!("{storage}/Parameters"), params);
-        cf.add_stream(&format!("{storage}/WideStrings"), vec![1, 0, 0, 0, 0]);
-        names.push(name);
+        props_block(&mut params, &parameters, true);
+        Self {
+            storage,
+            listed,
+            count: fp.count,
+            data: fp.data,
+            parameters: params,
+            contents,
+            models,
+            diagnostics,
+        }
+    }
+
+    /// Puts the footprint's own streams into its storage.
+    fn store(&mut self, cf: &mut Writer) {
+        let storage = &self.storage;
+        for (stream, data) in [
+            ("Header", self.count.to_le_bytes().to_vec()),
+            ("Data", std::mem::take(&mut self.data)),
+            ("Parameters", std::mem::take(&mut self.parameters)),
+            ("WideStrings", vec![1, 0, 0, 0, 0]),
+        ] {
+            cf.add_stream(&format!("{storage}/{stream}"), data);
+        }
+    }
+}
+
+/// Writes `footprints` into a `.PcbLib`. Each board holds one footprint, as the readers make
+/// them; its first component names it ([`Component::footprint`], else the designator) and gives
+/// its height and description.
+///
+/// [`Component::footprint`]: ecad_model::board::Component::footprint
+pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {
+    let mut cf = Writer::new();
+    let mut diagnostics = Vec::new();
+    let mut names = StorageNames::new(PCBLIB_ENTRIES);
+    let mut listed: Vec<String> = Vec::new();
+    let mut contents = Vec::new();
+    let mut models = Vec::new();
+    let mut section_keys: Vec<(String, String)> = Vec::new();
+
+    for (i, board) in footprints.iter().enumerate() {
+        let name = footprint_name(board, i);
+        let place = place(&name, &mut names);
+        let mut parts = Parts::new(board, &name, place, models.len());
+        parts.store(&mut cf);
+        if parts.storage != parts.listed {
+            section_keys.push((parts.listed.clone(), parts.storage));
+        }
+        listed.push(parts.listed);
+        contents.extend(parts.contents);
+        models.extend(parts.models);
+        diagnostics.extend(parts.diagnostics);
     }
 
     // File header: format name, version 5.01, eight-character id.
     let mut fh = Vec::new();
     block(&mut fh, &pascal("PCB 6.0 Binary Library File"));
     fh.extend_from_slice(&5.01f64.to_le_bytes());
-    block(&mut fh, &pascal("PKGFORGE"));
+    // The id that tells this library from others, made from its names.
+    block(&mut fh, &pascal(&unique_id(&listed.join("/"))));
     cf.add_stream("FileHeader", fh);
 
     let mut data = Vec::new();
@@ -1070,18 +1217,19 @@ pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {
         uses(Layer::Courtyard(Side::Top)),
         uses(Layer::Courtyard(Side::Bottom)),
     ]));
-    let mut bytes = text.into_bytes();
+    let mut bytes = to_windows_1252(&text);
     bytes.push(0);
     block(&mut data, &bytes);
-    put32(&mut data, names.len() as u32);
-    for n in &names {
+    put32(&mut data, listed.len() as u32);
+    for n in &listed {
         block(&mut data, &pascal(n));
     }
     cf.add_stream("Library/Header", 1u32.to_le_bytes().to_vec());
     cf.add_stream("Library/Data", data);
 
     let mut toc_data = Vec::new();
-    block(&mut toc_data, toc.as_bytes());
+    contents.push(0);
+    block(&mut toc_data, &contents);
     cf.add_stream(
         "Library/ComponentParamsTOC/Header",
         1u32.to_le_bytes().to_vec(),
@@ -1089,19 +1237,14 @@ pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {
     cf.add_stream("Library/ComponentParamsTOC/Data", toc_data);
 
     let mut model_data = Vec::new();
-    for (i, (record, bytes)) in models.iter().enumerate() {
-        let mut r = record.clone().into_bytes();
-        r.push(0);
-        block(&mut model_data, &r);
-        cf.add_stream(
-            &format!("Library/Models/{i}"),
-            miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6),
-        );
-    }
     cf.add_stream(
         "Library/Models/Header",
         (models.len() as u32).to_le_bytes().to_vec(),
     );
+    for (i, (record, packed)) in models.into_iter().enumerate() {
+        block(&mut model_data, &record);
+        cf.add_stream(&format!("Library/Models/{i}"), packed);
+    }
     cf.add_stream("Library/Models/Data", model_data);
     cf.add_stream("Library/EmbeddedFonts", vec![0; 4]);
 

@@ -4,9 +4,12 @@
 use ecad_model::board::Board;
 use ecad_model::schematic::SchSymbol;
 
-use super::{LibraryOptions, Written, block, pascal, put32, schlib, storage_name};
+use super::{
+    PCBLIB_ENTRIES, Parts, SCHLIB_ENTRIES, Written, block, footprint_name, pascal, place, schlib,
+};
+use crate::binary::Cursor;
 use crate::compound::Compound;
-use crate::compound_writer::Writer;
+use crate::compound_writer::{StorageNames, Writer, same_name};
 use crate::props::Props;
 
 /// Why nothing was added.
@@ -35,74 +38,29 @@ impl std::fmt::Display for UpdateError {
 
 impl std::error::Error for UpdateError {}
 
-/// The name `symbol` has in a library: its `lib_id` without a library prefix.
+/// The name `symbol` has in a library: its `lib_id` without a library prefix such as KiCad's
+/// `Device:`. A symbol read from an Altium file, known by its `Designator` field, keeps the
+/// whole name, since a colon is part of it there.
 pub fn symbol_name(symbol: &SchSymbol) -> &str {
     schlib::symbol_name(symbol)
 }
 
-/// Every stream of a library being changed.
-#[derive(Default)]
-pub(super) struct Streams(pub(super) Vec<(String, Vec<u8>)>);
+/// Opens the library `bytes` for changing.
+pub(super) fn open(bytes: &[u8], what: &'static str) -> Result<Writer, UpdateError> {
+    Compound::open(bytes)
+        .ok()
+        .and_then(|cf| cf.to_writer())
+        .ok_or(UpdateError::NotLibrary(what))
+}
 
-impl Streams {
-    pub(super) fn read(bytes: &[u8], what: &'static str) -> Result<Self, UpdateError> {
-        let cf = Compound::open(bytes).map_err(|_| UpdateError::NotLibrary(what))?;
-        cf.stream_paths()
-            .into_iter()
-            .map(|p| {
-                let data = cf.stream(&p).ok_or(UpdateError::NotLibrary(what))?;
-                Ok((p, data))
-            })
-            .collect::<Result<_, _>>()
-            .map(Self)
-    }
+/// The names of every entry at the root of `library`.
+pub(super) fn root_names(library: &Writer) -> Vec<String> {
+    library.root_names().map(str::to_owned).collect()
+}
 
-    pub(super) fn get(&self, path: &str) -> Option<&[u8]> {
-        self.0
-            .iter()
-            .find(|(p, _)| p.eq_ignore_ascii_case(path))
-            .map(|(_, d)| d.as_slice())
-    }
-
-    pub(super) fn set(&mut self, path: &str, data: Vec<u8>) {
-        match self
-            .0
-            .iter_mut()
-            .find(|(p, _)| p.eq_ignore_ascii_case(path))
-        {
-            Some((_, d)) => *d = data,
-            None => self.0.push((path.to_owned(), data)),
-        }
-    }
-
-    /// Removes the streams under `prefix`, which ends in `/`.
-    pub(super) fn remove(&mut self, prefix: &str) {
-        self.0.retain(|(p, _)| {
-            !p.get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        });
-    }
-
-    /// Names of the storages at the root.
-    pub(super) fn storages(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for (p, _) in &self.0 {
-            if let Some((head, _)) = p.split_once('/')
-                && !out.iter().any(|n| n == head)
-            {
-                out.push(head.to_owned());
-            }
-        }
-        out
-    }
-
-    pub(super) fn finish(self) -> Vec<u8> {
-        let mut w = Writer::new();
-        for (path, data) in self.0 {
-            w.add_stream(&path, data);
-        }
-        w.finish()
-    }
+/// Storage names for a new item of `library`.
+fn new_names(library: &Writer, reserved: &[&'static str]) -> StorageNames {
+    StorageNames::new(library.root_names().chain(reserved.iter().copied()))
 }
 
 /// Splits a run of `u32`-prefixed blocks.
@@ -118,10 +76,27 @@ pub(super) fn blocks(mut data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// Appends an item of `per` blocks to the list at `at`: a `u32` count and the items' blocks.
+/// What follows the list stays behind it. `None` when the list is damaged.
+fn append(data: &mut Vec<u8>, at: usize, per: usize, item: &[&[u8]]) -> Option<()> {
+    let (count, list) = data.get(at..)?.split_first_chunk::<4>()?;
+    let count = u32::from_le_bytes(*count);
+    let listed = blocks(list);
+    let listed = listed.get(..(count as usize).checked_mul(per)?)?;
+    let end = at + 4 + listed.iter().map(|b| b.len() + 4).sum::<usize>();
+    let more = count.checked_add(1)?;
+    let mut entry = Vec::new();
+    for text in item {
+        block(&mut entry, text);
+    }
+    data.splice(end..end, entry);
+    data.splice(at..at + 4, more.to_le_bytes());
+    Some(())
+}
+
 /// The text of a Pascal string.
 pub(super) fn pascal_text(b: &[u8]) -> String {
-    let n = b.first().map_or(0, |&n| usize::from(n));
-    crate::props::windows_1252(b.get(1..=n).unwrap_or_default())
+    Cursor::new(b).pascal_string()
 }
 
 /// Adds `symbol` to the `.SchLib` library `library`. A symbol of the same name is replaced when
@@ -135,26 +110,26 @@ pub fn add_symbol(
     replace: bool,
 ) -> Result<Written, UpdateError> {
     const WHAT: &str = "Altium symbol library (.SchLib)";
-    let mut streams = Streams::read(library, WHAT)?;
+    let mut streams = open(library, WHAT)?;
     let header = streams
-        .get("FileHeader")
+        .stream("FileHeader")
         .filter(|h| {
             h.windows(9).any(|w| w == b"Schematic") && h.windows(7).any(|w| w == b"Library")
         })
         .ok_or(UpdateError::NotLibrary(WHAT))?
         .to_vec();
-    let name = symbol_name(symbol);
+    let name = &super::clean(symbol_name(symbol));
     // A symbol is known by its component record; the storage name may be cut.
     let records = |data: &[u8]| crate::props::raw_records(data).count();
     let mut old = None;
-    for storage in streams.storages() {
-        let Some(data) = streams.get(&format!("{storage}/Data")) else {
+    for storage in root_names(&streams) {
+        let Some(data) = streams.stream(&format!("{storage}/Data")) else {
             continue;
         };
         let first = crate::props::raw_records(data).next();
         let found = first.is_some_and(|(_, r)| {
             let p = Props::parse(r);
-            p.str("LIBREFERENCE").eq_ignore_ascii_case(name)
+            same_name(p.str("LIBREFERENCE"), name)
         });
         if found {
             old = Some((storage, records(data)));
@@ -164,34 +139,35 @@ pub fn add_symbol(
     if old.is_some() && !replace {
         return Err(UpdateError::Exists(name.to_owned()));
     }
-    let component = schlib::Component::new(symbol);
+    let component = schlib::Component::new(symbol, name);
     let gained = component.records as i64 - old.as_ref().map_or(0, |(_, n)| *n as i64);
-    let header = schlib::updated_header(&header, name, symbol, gained)
+    let header = schlib::updated_header(&header, symbol, name, name, gained)
         .ok_or(UpdateError::NotLibrary(WHAT))?;
-    streams.set("FileHeader", header);
+    streams.set_stream("FileHeader", header);
     let storage = if let Some((storage, _)) = old {
-        streams.remove(&format!("{storage}/"));
+        streams.clear_storage(&storage);
         storage
     } else {
-        let storage = storage_name(name, &mut streams.storages());
-        if storage != name {
+        let storage = new_names(&streams, &SCHLIB_ENTRIES).give(name);
+        if storage != *name {
             let mut keys: Vec<(String, String)> = Vec::new();
-            if let Some(data) = streams.get("SectionKeys") {
+            if let Some(data) = streams.stream("SectionKeys") {
                 let p = blocks(data).first().map(|b| Props::parse(b));
                 let p = p.unwrap_or_default();
-                for i in 0..p.int("KEYCOUNT").unwrap_or(0) {
-                    keys.push((
-                        p.str(&format!("LIBREF{i}")).to_owned(),
-                        p.str(&format!("SECTIONKEY{i}")).to_owned(),
-                    ));
+                // The count comes from the file; the record cannot list more than its keys.
+                for i in 0..p.int("KEYCOUNT").unwrap_or(0).min(p.len() as i64) {
+                    if let Some(name) = p.get(&format!("LIBREF{i}")) {
+                        let storage = p.str(&format!("SECTIONKEY{i}"));
+                        keys.push((name.to_owned(), storage.to_owned()));
+                    }
                 }
             }
             keys.push((name.to_owned(), storage.clone()));
-            streams.set("SectionKeys", schlib::section_keys(&keys));
+            streams.set_stream("SectionKeys", schlib::section_keys(&keys));
         }
         storage
     };
-    streams.set(&format!("{storage}/Data"), component.data);
+    streams.set_stream(&format!("{storage}/Data"), component.data);
     Ok(Written {
         bytes: streams.finish(),
         diagnostics: component.diagnostics,
@@ -210,125 +186,116 @@ pub fn add_footprint(
     replace: bool,
 ) -> Result<Written, UpdateError> {
     const WHAT: &str = "Altium footprint library (.PcbLib)";
-    let bad = UpdateError::NotLibrary(WHAT);
-    let mut streams = Streams::read(library, WHAT)?;
-    let single = super::pcblib(std::slice::from_ref(footprint), &LibraryOptions::default());
-    let mut new = Streams::read(&single.bytes, WHAT)?;
-    let new_storage = new
-        .storages()
-        .into_iter()
-        .find(|s| s != "Library")
-        .ok_or(bad.clone())?;
+    let bad = || UpdateError::NotLibrary(WHAT);
+    let mut streams = open(library, WHAT)?;
+    let name = footprint_name(footprint, 0);
 
     // Library/Data: the layer setup, then the footprint names.
-    let data = streams.get("Library/Data").ok_or(bad.clone())?;
-    let setup = blocks(data).first().map_or(0, |b| b.len() + 4);
-    let (count, names) = data
-        .get(setup..)
-        .and_then(|d| d.split_first_chunk::<4>())
-        .ok_or(bad.clone())?;
-    let count = u32::from_le_bytes(*count);
-    let new_data = new.get("Library/Data").ok_or(bad.clone())?;
-    let name = blocks(new_data).first().map_or(0, |b| b.len() + 8);
-    let name = blocks(&new_data[name..])
-        .first()
-        .map(|b| pascal_text(b))
-        .ok_or(bad.clone())?;
-    let listed = blocks(names)
-        .into_iter()
-        .take(count as usize)
-        .any(|b| pascal_text(b).eq_ignore_ascii_case(&name));
-    if listed && !replace {
+    let mut data = streams.stream("Library/Data").ok_or_else(bad)?.to_vec();
+    let setup = blocks(&data).first().map_or(0, |b| b.len() + 4);
+    let is_listed = |data: &[u8], name: &str| {
+        let list = data.get(setup + 4..).unwrap_or_default();
+        blocks(list)
+            .into_iter()
+            .any(|b| same_name(&pascal_text(b), name))
+    };
+    let old = find_footprint(&streams, &name);
+    if !replace && (old.is_some() || is_listed(&data, &name)) {
         return Err(UpdateError::Exists(name));
     }
-
-    // Names too long for a storage are listed with the storage they got.
-    let mut keys: Vec<(String, String)> = Vec::new();
-    if let Some(sk) = streams.get("SectionKeys").and_then(|d| d.get(4..)) {
-        for pair in blocks(sk).as_chunks::<2>().0 {
-            keys.push((pascal_text(pair[0]), pascal_text(pair[1])));
-        }
-    }
-    let mut storage = None;
-    if listed {
-        let old = keys
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(&name))
-            .map_or_else(|| storage_name(&name, &mut Vec::new()), |(_, s)| s.clone());
-        if streams.get(&format!("{old}/Data")).is_none() {
-            return Err(bad);
-        }
-        storage = Some(old);
-    } else {
-        let mut data = data.to_vec();
-        data[setup..setup + 4].copy_from_slice(&(count + 1).to_le_bytes());
-        // The names end the stream; anything after them stays there.
-        let len: usize = blocks(names)
-            .iter()
-            .take(count as usize)
-            .map(|b| b.len() + 4)
-            .sum();
-        let mut entry = Vec::new();
-        block(&mut entry, &pascal(&name));
-        let at = setup + 4 + len;
-        data.splice(at..at, entry);
-        streams.set("Library/Data", data);
-    }
-
-    models(&mut streams, &mut new, storage.as_deref());
-    let storage = storage.unwrap_or_else(|| {
-        let storage = storage_name(&name, &mut streams.storages());
-        if storage != name {
-            keys.push((name.clone(), storage.clone()));
-            let mut sk = Vec::new();
-            put32(&mut sk, keys.len() as u32);
-            for (full, storage) in &keys {
-                block(&mut sk, &pascal(full));
-                block(&mut sk, &pascal(storage));
+    let (storage, listed) = match old {
+        Some(old) => old,
+        // Listed, but its storage is missing.
+        None if is_listed(&data, &name) => return Err(bad()),
+        None => {
+            let (storage, listed) = place(&name, &mut new_names(&streams, &PCBLIB_ENTRIES));
+            // Names that are not their storage's are listed with it. The other pairs stay as
+            // they are, in bytes.
+            if storage != listed {
+                let mut keys = match streams.stream("SectionKeys") {
+                    Some(keys) => keys.to_vec(),
+                    None => vec![0; 4],
+                };
+                append(&mut keys, 0, 2, &[&pascal(&listed), &pascal(&storage)]).ok_or_else(bad)?;
+                streams.set_stream("SectionKeys", keys);
             }
-            streams.set("SectionKeys", sk);
+            append(&mut data, setup, 1, &[&pascal(&listed)]).ok_or_else(bad)?;
+            streams.set_stream("Library/Data", data);
+            (storage, listed)
         }
-        storage
-    });
-    contents_list(&mut streams, &new, &name);
-    move_storage(&mut streams, new, &new_storage, &storage);
+    };
+
+    let mut parts = Parts::new(footprint, &name, (storage, listed), 0);
+    models(&mut streams, &mut parts);
+    contents_list(&mut streams, &parts);
+    streams.clear_storage(&parts.storage);
+    parts.store(&mut streams);
     Ok(Written {
         bytes: streams.finish(),
-        diagnostics: single.diagnostics,
+        diagnostics: parts.diagnostics,
     })
 }
 
-/// Puts the streams of `new`'s storage `from` at `to`, in place of what is there.
-fn move_storage(streams: &mut Streams, new: Streams, from: &str, to: &str) {
-    streams.remove(&format!("{to}/"));
-    let prefix = format!("{from}/");
-    for (path, data) in new.0 {
-        if let Some(rest) = path.strip_prefix(&prefix) {
-            streams.0.push((format!("{to}/{rest}"), data));
+/// The storage of the footprint `name` and what the library's lists call it.
+pub(super) fn find_footprint(library: &Writer, name: &str) -> Option<(String, String)> {
+    let keys: Vec<String> = library
+        .stream("SectionKeys")
+        .and_then(|d| d.get(4..))
+        .map(|d| blocks(d).into_iter().map(pascal_text).collect())
+        .unwrap_or_default();
+    let long_name = |storage: &str| {
+        let mut pairs = keys.as_chunks::<2>().0.iter();
+        pairs.find_map(|[name, key]| same_name(key, storage).then(|| name.clone()))
+    };
+    for storage in root_names(library) {
+        // The footprint's own record has the full name, as the lists may not.
+        if PCBLIB_ENTRIES.iter().any(|n| same_name(n, &storage))
+            || library.stream(&format!("{storage}/Data")).is_none()
+        {
+            continue;
+        }
+        let record = library.stream(&format!("{storage}/Parameters"));
+        let record = record.and_then(|d| blocks(d).first().copied());
+        let record = record.map(Props::parse).unwrap_or_default();
+        let listed = record.get("PATTERN").filter(|n| !n.is_empty());
+        let listed = match listed {
+            Some(listed) => listed.to_owned(),
+            None => long_name(&storage).unwrap_or_else(|| storage.clone()),
+        };
+        let full = crate::pcb::unicode_value(&record, "PATTERN").filter(|n| !n.is_empty());
+        if same_name(full.as_deref().unwrap_or(&listed), name) {
+            return Some((storage, listed));
         }
     }
+    None
 }
 
-/// Brings the footprint's line of the library's table of contents up to date.
-fn contents_list(streams: &mut Streams, new: &Streams, name: &str) {
+/// Brings the footprint's line of the library's table of contents up to date. The list is text
+/// that ends in a NUL.
+fn contents_list(library: &mut Writer, parts: &Parts) {
     const PATH: &str = "Library/ComponentParamsTOC/Data";
-    let line = new.get(PATH).and_then(|d| blocks(d).first().copied());
     // Libraries of older Altium versions have no table of contents.
-    let (Some(old), Some(line)) = (streams.get(PATH), line) else {
+    let Some(old) = library.stream(PATH) else {
         return;
     };
-    let old = blocks(old).first().copied().unwrap_or_default();
+    let text = blocks(old).first().copied().unwrap_or_default();
+    let tail = old.get(4 + text.len()..).unwrap_or_default().to_vec();
+    let text: Vec<u8> = text.iter().copied().filter(|&b| b != 0).collect();
     let mut out = Vec::new();
-    for l in old.split_inclusive(|&b| b == b'\n') {
-        let named = Props::parse(&[b"|", l.trim_ascii_end()].concat());
-        if !named.str("NAME").eq_ignore_ascii_case(name) {
-            out.extend_from_slice(l);
+    for line in text.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let named = Props::parse(&[b"|", line].concat());
+        if !line.is_empty() && !same_name(named.str("NAME"), &parts.listed) {
+            out.extend_from_slice(line);
+            out.extend_from_slice(b"\r\n");
         }
     }
-    out.extend_from_slice(line);
+    out.extend_from_slice(&parts.contents);
+    out.push(0);
     let mut data = Vec::new();
     block(&mut data, &out);
-    streams.set(PATH, data);
+    data.extend(tail);
+    library.set_stream(PATH, data);
 }
 
 /// The id in a model record, such as `{0B98D05C-…}`.
@@ -349,69 +316,65 @@ fn replace_all(data: &mut [u8], from: &[u8], to: &[u8]) {
     }
 }
 
-/// Adds the new footprint's models to the library's store, without those only the replaced
-/// footprint used. Models are numbered, so the store is written again.
-pub(super) fn models(streams: &mut Streams, new: &mut Streams, replaced: Option<&str>) {
-    const LIST: &str = "Library/Models/Data";
-    let store = |s: &Streams| -> Vec<(Vec<u8>, Vec<u8>)> {
-        blocks(s.get(LIST).unwrap_or_default())
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, record)| {
-                let data = s.get(&format!("Library/Models/{i}"))?;
-                Some((record.to_vec(), data.to_vec()))
-            })
-            .collect()
-    };
-    let mut kept = store(streams);
-    if let Some(old) = replaced {
-        let own = format!("{old}/Data");
+/// Adds the new footprint's models to the library's store, without those only the footprint it
+/// replaces used. Models are numbered, so the store is written again.
+pub(super) fn models(library: &mut Writer, parts: &mut Parts) {
+    const STORE: &str = "Library/Models";
+    let list = format!("{STORE}/Data");
+    let mut kept: Vec<(Vec<u8>, Vec<u8>)> = blocks(library.stream(&list).unwrap_or_default())
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, record)| {
+            let data = library.stream(&format!("{STORE}/{i}"))?;
+            Some((record.to_vec(), data.to_vec()))
+        })
+        .collect();
+    let before = kept.len();
+    if let Some(replaced) = library.stream(&format!("{}/Data", parts.storage)) {
         let used_by_others = |id: &str| {
-            streams.0.iter().any(|(p, d)| {
-                p.ends_with("/Data")
-                    && !p.eq_ignore_ascii_case(&own)
-                    && !p.starts_with("Library/")
-                    && contains(d, id)
+            library.root_names().any(|n| {
+                !same_name(n, &parts.storage)
+                    && library
+                        .stream(&format!("{n}/Data"))
+                        .is_some_and(|d| !same_name(n, "Library") && contains(d, id))
             })
         };
-        let data = streams.get(&own).unwrap_or_default();
         kept.retain(|(record, _)| {
             let id = model_id(record);
-            !contains(data, &id) || used_by_others(&id)
+            !contains(replaced, &id) || used_by_others(&id)
         });
+    }
+    if parts.models.is_empty() && kept.len() == before {
+        return;
     }
     // The new footprint's ids come from its name; a copy of an earlier footprint of that name
     // may still use them for its own model, and then the new one needs another id.
-    for (record, data) in store(new) {
-        let id = model_id(&record);
-        let clashes = |id: &str| {
-            kept.iter()
-                .any(|(r, d)| model_id(r) == id && (*r != record || *d != data))
-        };
+    for (record, data) in &mut parts.models {
+        let id = model_id(record);
         let mut fresh = id.clone();
-        while clashes(&fresh) {
+        while kept
+            .iter()
+            .any(|(r, d)| model_id(r) == fresh && (r != record || d != data))
+        {
             fresh = super::guid(&fresh);
         }
         if fresh != id {
-            for (_, d) in &mut new.0 {
-                replace_all(d, id.as_bytes(), fresh.as_bytes());
-            }
+            replace_all(record, id.as_bytes(), fresh.as_bytes());
+            replace_all(&mut parts.data, id.as_bytes(), fresh.as_bytes());
         }
     }
-    for (record, data) in store(new) {
-        if !kept.iter().any(|(r, _)| *r == record) {
-            kept.push((record, data));
+    for model in std::mem::take(&mut parts.models) {
+        if !kept.iter().any(|(r, _)| *r == model.0) {
+            kept.push(model);
         }
     }
-    streams.remove("Library/Models/");
-    let mut list = Vec::new();
-    for (i, (record, data)) in kept.iter().enumerate() {
-        block(&mut list, record);
-        streams.set(&format!("Library/Models/{i}"), data.clone());
+    library.clear_storage(STORE);
+    let count = (kept.len() as u32).to_le_bytes().to_vec();
+    library.set_stream(&format!("{STORE}/Header"), count);
+    let mut records = Vec::new();
+    for (i, (record, data)) in kept.into_iter().enumerate() {
+        block(&mut records, &record);
+        library.set_stream(&format!("{STORE}/{i}"), data);
     }
-    streams.set(
-        "Library/Models/Header",
-        (kept.len() as u32).to_le_bytes().to_vec(),
-    );
-    streams.set(LIST, list);
+    library.set_stream(&list, records);
 }

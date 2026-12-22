@@ -1,12 +1,13 @@
 //! A small writer for OLE compound files (MS-CFB version 3, 512-byte sectors), the container
 //! of Altium's binary documents. It is the counterpart of [`crate::compound`]: streams are added
-//! by path, storages are created on the way, and [`Writer::finish`] lays the file out.
+//! by path, storages are created on the way, and [`Writer::finish`] lays the file out. An
+//! existing file becomes a writer with [`crate::compound::Compound::to_writer`].
 //!
 //! Streams under 4096 bytes go to the mini stream, as the format requires. Siblings form a
 //! balanced binary tree in the format's name order, coloured so that it is a valid red-black
 //! tree (only the deepest, incomplete level is red).
 
-use std::cmp::Ordering;
+use std::collections::HashMap;
 
 const SECTOR: usize = 512;
 const MINI_SECTOR: usize = 64;
@@ -28,83 +29,237 @@ const ROOT: u8 = 5;
 const RED: u8 = 0;
 const BLACK: u8 = 1;
 
+/// Bytes of a directory entry from its class id to its times: class id, state bits, created,
+/// modified. They are copied from file to file and mean nothing here.
+pub(crate) const META_LEN: usize = 36;
+/// Most UTF-16 code units in an entry's name.
+const MAX_NAME: usize = 31;
+
 struct Node {
     name: String,
     kind: u8,
+    meta: [u8; META_LEN],
     children: Vec<usize>,
     data: Vec<u8>,
 }
 
-/// Builds a compound file in memory.
-pub(crate) struct Writer {
-    nodes: Vec<Node>,
+/// What the format compares names by: the length in UTF-16 code units, then the units in upper
+/// case. Two names with one key are one entry, and siblings are ordered by it.
+pub(crate) type NameKey = (usize, Vec<u16>);
+
+/// The [`NameKey`] of `name`. Only one-to-one upper-case forms count, as in the format.
+pub(crate) fn name_key(name: &str) -> NameKey {
+    let up = |c: u16| {
+        let mut upper = char::from_u32(u32::from(c))?.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(one), None) => u16::try_from(u32::from(one)).ok(),
+            _ => None,
+        }
+    };
+    let key: Vec<u16> = name.encode_utf16().map(|c| up(c).unwrap_or(c)).collect();
+    (key.len(), key)
 }
 
-/// The format's sibling order: shorter names first, then by upper-cased UTF-16 code units.
-fn compare(a: &str, b: &str) -> Ordering {
-    let a: Vec<u16> = a.encode_utf16().collect();
-    let b: Vec<u16> = b.encode_utf16().collect();
-    a.len().cmp(&b.len()).then_with(|| {
-        let up = |c: &u16| {
-            char::from_u32(u32::from(*c)).map_or(*c, |ch| {
-                let mut u = ch.to_uppercase();
-                match (u.next(), u.next()) {
-                    (Some(one), None) => u16::try_from(u32::from(one)).unwrap_or(*c),
-                    _ => *c,
-                }
+/// Whether two names are the same without regard to case, by the rule of the container. Items
+/// are compared by it too, so that no two of them can want one storage.
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    a == b || name_key(a) == name_key(b)
+}
+
+/// Hands out storage names that differ from each other and from the format's own entries.
+pub(crate) struct StorageNames {
+    /// Each name in use, with the suffix to try next when it is asked for again.
+    used: HashMap<NameKey, usize>,
+    /// The names handed out, in order.
+    pub given: Vec<String>,
+}
+
+impl StorageNames {
+    /// Starts with the names in `reserved` in use.
+    pub(crate) fn new<'a>(reserved: impl IntoIterator<Item = &'a str>) -> Self {
+        Self {
+            used: reserved.into_iter().map(|n| (name_key(n), 1)).collect(),
+            given: Vec::new(),
+        }
+    }
+
+    /// A storage name for the item `name`: without the characters compound files reserve, cut
+    /// to the format's length, and with a `~1` suffix when that is taken.
+    pub(crate) fn give(&mut self, name: &str) -> String {
+        let base: String = name
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '!' => '_',
+                c if c.is_control() => '_',
+                c => c,
             })
-        };
-        a.iter().map(up).cmp(b.iter().map(up))
-    })
+            .collect();
+        let mut candidate = cut_name(&base, MAX_NAME);
+        let first = name_key(&candidate);
+        if let Some(&next) = self.used.get(&first) {
+            let mut n = next;
+            loop {
+                let suffix = format!("~{n}");
+                candidate = cut_name(&base, MAX_NAME - suffix.len()) + &suffix;
+                n += 1;
+                if !self.used.contains_key(&name_key(&candidate)) {
+                    break;
+                }
+            }
+            self.used.insert(first, n);
+        }
+        self.used.insert(name_key(&candidate), 1);
+        self.given.push(candidate.clone());
+        candidate
+    }
+}
+
+/// Builds a compound file in memory.
+pub(crate) struct Writer {
+    /// The root first. Entries that were cleared stay, without a parent.
+    nodes: Vec<Node>,
+    /// Each entry under its parent, by name.
+    index: HashMap<(usize, NameKey), usize>,
 }
 
 impl Writer {
+    /// The root storage's number.
+    pub(crate) const ROOT: usize = 0;
+
     pub(crate) fn new() -> Self {
         Self {
             nodes: vec![Node {
                 name: "Root Entry".to_owned(),
                 kind: ROOT,
+                meta: [0; META_LEN],
                 children: Vec::new(),
                 data: Vec::new(),
             }],
+            index: HashMap::new(),
         }
     }
 
-    /// The child of `parent` named `name` (without case), created as `kind` when missing.
-    fn child(&mut self, parent: usize, name: &str, kind: u8) -> usize {
-        if let Some(&found) = self.nodes[parent]
-            .children
-            .iter()
-            .find(|&&c| compare(&self.nodes[c].name, name) == Ordering::Equal)
-        {
-            return found;
-        }
+    /// Adds a storage, or a stream when there is `data`, under `parent` and returns its number.
+    /// `None` when `parent` has an entry of this name.
+    pub(crate) fn add(
+        &mut self,
+        parent: usize,
+        name: &str,
+        meta: [u8; META_LEN],
+        data: Option<Vec<u8>>,
+    ) -> Option<usize> {
+        let name = cut_name(name, MAX_NAME);
+        let id = self.nodes.len();
+        match self.index.entry((parent, name_key(&name))) {
+            std::collections::hash_map::Entry::Occupied(_) => return None,
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(id),
+        };
         self.nodes.push(Node {
-            name: name.to_owned(),
-            kind,
+            name,
+            kind: if data.is_some() { STREAM } else { STORAGE },
+            meta,
             children: Vec::new(),
-            data: Vec::new(),
+            data: data.unwrap_or_default(),
         });
-        let id = self.nodes.len() - 1;
         self.nodes[parent].children.push(id);
-        id
+        Some(id)
     }
 
-    /// Adds (or replaces) the stream at `path`, such as `Library/Models/Data`. Names are at
-    /// most 31 UTF-16 code units; longer ones are cut.
+    /// Sets the class id, state bits and times of the root storage.
+    pub(crate) fn set_root_meta(&mut self, meta: [u8; META_LEN]) {
+        self.nodes[Self::ROOT].meta = meta;
+    }
+
+    fn find(&self, path: &str) -> Option<usize> {
+        path.split('/').try_fold(Self::ROOT, |at, part| {
+            self.index.get(&(at, name_key(part))).copied()
+        })
+    }
+
+    /// The bytes of the stream at `path`, such as `Library/Models/Data`.
+    pub(crate) fn stream(&self, path: &str) -> Option<&[u8]> {
+        let node = &self.nodes[self.find(path)?];
+        (node.kind == STREAM).then_some(node.data.as_slice())
+    }
+
+    /// Names of the entries at the root.
+    pub(crate) fn root_names(&self) -> impl Iterator<Item = &str> {
+        let root = &self.nodes[Self::ROOT];
+        root.children.iter().map(|&c| self.nodes[c].name.as_str())
+    }
+
+    /// Adds the stream at `path`, which is new: two items must never share one.
     pub(crate) fn add_stream(&mut self, path: &str, data: Vec<u8>) {
-        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-        let mut at = 0;
-        for (i, part) in parts.iter().enumerate() {
-            let name: String = cut_name(part);
-            let kind = if i + 1 == parts.len() {
-                STREAM
-            } else {
+        debug_assert!(self.find(path).is_none(), "{path} is written twice");
+        self.set_stream(path, data);
+    }
+
+    /// Adds the stream at `path`, or replaces it.
+    pub(crate) fn set_stream(&mut self, path: &str, data: Vec<u8>) {
+        let mut at = Self::ROOT;
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let kind = if parts.peek().is_some() {
                 STORAGE
+            } else {
+                STREAM
             };
-            at = self.child(at, &name, kind);
+            let found = self.index.get(&(at, name_key(part))).copied();
+            let added = || (kind == STREAM).then(Vec::new);
+            let Some(entry) = found.or_else(|| self.add(at, part, [0; META_LEN], added())) else {
+                return;
+            };
+            at = entry;
+            // A damaged library can hold a stream where a storage belongs, or the reverse.
+            if self.nodes[at].kind != kind {
+                self.clear(at);
+                self.nodes[at].kind = kind;
+            }
         }
         self.nodes[at].data = data;
+    }
+
+    /// Removes everything in the storage at `path`, which itself stays.
+    pub(crate) fn clear_storage(&mut self, path: &str) {
+        if let Some(at) = self.find(path) {
+            self.clear(at);
+        }
+    }
+
+    /// Removes the entry at `path` with everything in it.
+    pub(crate) fn remove(&mut self, path: &str) {
+        let Some(at) = self.find(path) else { return };
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = if parent.is_empty() {
+            Some(Self::ROOT)
+        } else {
+            self.find(parent)
+        };
+        let Some(parent) = parent.filter(|_| at != Self::ROOT) else {
+            return;
+        };
+        self.clear(at);
+        self.index.remove(&(parent, name_key(name)));
+        self.nodes[parent].children.retain(|&c| c != at);
+    }
+
+    /// Gives the root's entry `old` the name `new`, which no other entry has.
+    pub(crate) fn rename(&mut self, old: &str, new: &str) {
+        let Some(at) = self.index.remove(&(Self::ROOT, name_key(old))) else {
+            return;
+        };
+        debug_assert!(self.find(new).is_none(), "{new} is taken");
+        self.index.insert((Self::ROOT, name_key(new)), at);
+        self.nodes[at].name = new.to_owned();
+    }
+
+    fn clear(&mut self, at: usize) {
+        self.nodes[at].data = Vec::new();
+        for c in std::mem::take(&mut self.nodes[at].children) {
+            let key = name_key(&self.nodes[c].name);
+            self.index.remove(&(at, key));
+            self.nodes[c].data = Vec::new();
+        }
     }
 
     /// Lays out the file.
@@ -132,7 +287,7 @@ impl Writer {
                 continue;
             }
             let mut sorted = node.children.clone();
-            sorted.sort_by(|&a, &b| compare(&nodes[a].name, &nodes[b].name));
+            sorted.sort_by_cached_key(|&c| name_key(&nodes[c].name));
             let depth = usize::BITS - sorted.len().leading_zeros();
             let full = sorted.len() + 1 == 1 << depth;
             let mut tree = Tree {
@@ -267,7 +422,7 @@ impl Writer {
             put32(&mut dir, if n == 0 { NO_ENTRY } else { left[n] });
             put32(&mut dir, if n == 0 { NO_ENTRY } else { right[n] });
             put32(&mut dir, child[n]);
-            dir.extend_from_slice(&[0; 16 + 4 + 8 + 8]);
+            dir.extend_from_slice(&node.meta);
             let (first, size) = match node.kind {
                 ROOT if !mini_stream.is_empty() => (mini_stream_start, mini_stream.len()),
                 STREAM => (start[n], node.data.len()),
@@ -321,13 +476,13 @@ impl Writer {
     }
 }
 
-/// A name cut to the format's 31 code units.
-fn cut_name(name: &str) -> String {
+/// A name cut to `most` UTF-16 code units.
+fn cut_name(name: &str, most: usize) -> String {
     let mut units = 0;
     name.chars()
         .take_while(|c| {
             units += c.len_utf16();
-            units <= 31
+            units <= most
         })
         .collect()
 }
