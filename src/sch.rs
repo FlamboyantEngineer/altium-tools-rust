@@ -171,6 +171,7 @@ pub(crate) fn read_document(
         for sheet in &mut schematic.sheets {
             params.sheet(sheet);
         }
+        design.diagnostics.extend(params.limit());
     }
     Ok(design)
 }
@@ -211,6 +212,7 @@ fn read_sheet_document(
         Props::parse
     };
     let mut unreadable_images = 0;
+    let mut damage = None;
     let mut header_text = String::new();
     let (records, images) = if data
         .get(..8)
@@ -255,12 +257,19 @@ fn read_sheet_document(
         (records, images)
     } else {
         let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+        damage = cf.damage();
         let header = cf
             .stream("/FileHeader")
             .ok_or(Error::MissingStream("FileHeader"))?;
+        if is_pcb_header(&header) {
+            return Err(Error::Unsupported);
+        }
         let mut records = sch_records(&header);
         if !records.is_empty() {
             header_text = records.remove(0).str("HEADER").to_owned();
+        }
+        if header_kind(&header_text) == Some(HeaderKind::Library) {
+            return Err(Error::Unsupported);
         }
         if let Some(extra) = cf.stream("/Additional") {
             let mut more = sch_records(&extra);
@@ -280,6 +289,7 @@ fn read_sheet_document(
     };
     let mut design = Design::new(SourceFormat::Altium, file_name);
     design.source.version = header_version(&header_text);
+    design.diagnostics.extend(damage);
     report_unreadable_images(&mut design, unreadable_images);
     let stem = std::path::Path::new(crate::project::file_part(file_name))
         .file_stem()
@@ -344,6 +354,34 @@ fn near_segment(p: Point, a: Point, b: Point) -> bool {
     (px - t * dx).hypot(py - t * dy) < 1_000.0
 }
 
+/// Boards and footprint libraries have a `FileHeader` too: a text such as `PCB 6.0 Binary File`
+/// and no records.
+fn is_pcb_header(data: &[u8]) -> bool {
+    // Some versions write it with 16-bit characters.
+    let start: Vec<u8> = data.iter().copied().take(64).filter(|&c| c != 0).collect();
+    start.windows(4).any(|w| w == b"PCB ")
+}
+
+/// What a schematic header says the file is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderKind {
+    Sheet,
+    Library,
+}
+
+/// `None` when the header names neither.
+fn header_kind(header: &str) -> Option<HeaderKind> {
+    let header = header.to_ascii_lowercase();
+    match (
+        header.contains("schematic capture"),
+        header.contains("library"),
+    ) {
+        (true, false) => Some(HeaderKind::Sheet),
+        (false, true) => Some(HeaderKind::Library),
+        _ => None,
+    }
+}
+
 /// Extract the format version from a schematic header.
 fn header_version(header: &str) -> Option<String> {
     let at = header.to_ascii_lowercase().rfind("version ")?;
@@ -373,7 +411,8 @@ fn append_additional(records: &mut Vec<Props>, mut more: Vec<Props>) {
 ///
 /// # Errors
 ///
-/// Fails when the bytes are not a compound file.
+/// Fails when the bytes are not a compound file or hold no symbol library, or when
+/// its `FileHeader` is that of another kind of file.
 ///
 /// # Examples
 ///
@@ -387,12 +426,27 @@ fn append_additional(records: &mut Vec<Props>, mut more: Vec<Props>) {
 /// ```
 pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    // Another kind of file. A missing or damaged header does not stop reading the symbols.
+    let symbols = || {
+        let mut storages = cf.root_storages().into_iter();
+        storages.any(|name| cf.has(&format!("/{name}/Data")))
+    };
+    if !cf.has("/FileHeader") && !symbols() {
+        return Err(Error::MissingStream("FileHeader"));
+    }
+    if cf.stream("/FileHeader").is_some_and(|h| is_pcb_header(&h)) {
+        return Err(Error::Unsupported);
+    }
     let mut design = Design::new(SourceFormat::Altium, file_name);
+    design.diagnostics.extend(cf.damage());
     // The library header carries the font table, like a sheet record.
     let header = cf
         .stream("/FileHeader")
         .map(|d| sch_records(&d).into_iter().next().unwrap_or_default())
         .unwrap_or_default();
+    if header_kind(header.str("HEADER")) == Some(HeaderKind::Sheet) {
+        return Err(Error::Unsupported);
+    }
     design.source.version = header_version(header.str("HEADER"));
     let (images, failed) = cf
         .stream("/Storage")
@@ -400,6 +454,8 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         .unwrap_or_default();
     report_unreadable_images(&mut design, failed);
     let storages = cf.root_storages();
+    // One allowance for the texts of all symbols.
+    let params = crate::parameters::Parameters::default();
     let mut with_modes = 0;
     let mut repeats = MAX_REPEATED_BYTES;
     let (mut parts_left_out, mut short_symbols) = (0u64, 0);
@@ -493,7 +549,7 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
                 u64::from(sym.unit_count.saturating_sub(1)) - sym.other_units.len() as u64;
             parts_left_out += left_out;
             short_symbols += usize::from(left_out > 0);
-            crate::parameters::Parameters::default().component(&mut sym);
+            params.component(&mut sym);
             if sym.lib_id.is_empty() {
                 sym.lib_id.clone_from(&name);
             }
@@ -511,6 +567,7 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             ),
         ));
     }
+    design.diagnostics.extend(params.limit());
     if with_modes > 0 {
         design.diagnostics.push(Diagnostic::info(
             "altium.sch.display-mode",

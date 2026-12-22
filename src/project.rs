@@ -843,8 +843,7 @@ pub fn read_project_with_time(
             crate::pcb::read_document(doc, &data, &params, paths).map(|d| (d, None))
         };
         match result {
-            Ok((d, facts)) => {
-                let mut d = crate::with_damage(d, &data);
+            Ok((mut d, facts)) => {
                 design.diagnostics.append(&mut d.diagnostics);
                 if let Some(s) = d.schematic {
                     for sheet in s.sheets {

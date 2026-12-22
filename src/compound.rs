@@ -465,6 +465,19 @@ impl<'a> Compound<'a> {
         Some(out)
     }
 
+    /// Whether the file has an entry at `path`, readable or not.
+    pub fn has(&self, path: &str) -> bool {
+        self.find(path).is_some()
+    }
+
+    fn find(&self, path: &str) -> Option<usize> {
+        let mut at = 0;
+        for name in path.split('/').filter(|n| !n.is_empty()) {
+            at = *self.index.get(&(at, name_key(name)))?;
+        }
+        Some(at)
+    }
+
     /// What is wrong with the streams and storages of the file, as one warning that names them.
     /// [`Compound::stream`] answers `None` both for a stream that is absent, which is normal,
     /// and for one that is damaged; this tells them apart.
@@ -521,11 +534,7 @@ impl<'a> Compound<'a> {
     /// Reads the stream at `path`, such as `/Board6/Data`. Names match without regard to
     /// case, as in the format. `None` when it is absent or damaged, see [`Compound::damage`].
     pub fn stream(&self, path: &str) -> Option<Vec<u8>> {
-        let mut at = 0;
-        for name in path.split('/').filter(|n| !n.is_empty()) {
-            at = *self.index.get(&(at, name_key(name)))?;
-        }
-        self.read(at)
+        self.read(self.find(path)?)
     }
 
     /// Reads the stream of directory entry `at`.

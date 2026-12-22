@@ -94,7 +94,9 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         &std::collections::BTreeMap::new(),
         &crate::DocumentTime::now(),
     );
-    read_document(file_name, bytes, &params, None)
+    let mut design = read_document(file_name, bytes, &params, None)?;
+    design.diagnostics.extend(params.limit());
+    Ok(design)
 }
 
 pub(crate) fn read_document(
@@ -137,6 +139,7 @@ pub(crate) fn read_with_places(
         .stream("/Board6/Data")
         .ok_or(Error::MissingStream("Board6"))?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
+    design.diagnostics.extend(cf.damage());
     let mut details = pcb_records(&board_props).into_iter();
     let mut board_props = details.next().unwrap_or_default();
     // Display settings may be stored in separate Board6 records.
@@ -254,7 +257,7 @@ pub(crate) fn read_with_places(
 ///
 /// # Errors
 ///
-/// Fails when the bytes are not a compound file.
+/// Fails when the bytes are not a compound file or hold no footprint library.
 ///
 /// # Examples
 ///
@@ -272,7 +275,22 @@ pub(crate) fn read_with_places(
 /// ```
 pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    // Another kind of file. Footprints without the library's own data are still read.
+    let footprints = || {
+        let mut storages = cf.root_storages().into_iter();
+        storages.any(|name| cf.has(&format!("/{name}/Data")))
+    };
+    let schematic = || {
+        let header = cf.stream("/FileHeader").unwrap_or_default();
+        header
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"|HEADER="))
+    };
+    if !cf.has("/Library/Data") && (cf.has("/Board6") || schematic() || !footprints()) {
+        return Err(Error::MissingStream("Library/Data"));
+    }
     let mut design = Design::new(SourceFormat::Altium, file_name);
+    design.diagnostics.extend(cf.damage());
     let library_props = cf
         .stream("/Library/Data")
         .map(|d| pcb_records(&d).into_iter().next().unwrap_or_default())

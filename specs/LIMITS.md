@@ -7,7 +7,12 @@
   Projects need `read_project`.
 - **AT-LIM-1.2** `Error::NotCompound` means that the container cannot be opened,
   `Error::MissingStream` that a required stream is missing, `Error::Io` that `read_project` could not
-  read the project file.
+  read the project file. The required streams are `Board6/Data` of a board and `FileHeader`
+  of a sheet. A symbol library needs `FileHeader` and a footprint library `Library/Data`, unless there
+  are items to read without it. In libraries these streams may be damaged, which is reported. A
+  `FileHeader` that says another kind of file, such as a sheet opened as a symbol library, is
+  `Error::Unsupported`, and a board or schematic opened as a footprint library is
+  `Error::MissingStream`.
 - **AT-LIM-1.3** Damage inside a document is reported as a diagnostic where the format allows reading
   on.
 - **AT-LIM-1.4** The crate has no `unsafe` code.
@@ -40,6 +45,8 @@
 | **AT-LIM-2.15** | Designators for parts of repeated sheets | 1 000 000, and 128 MiB with their paths | `project::MAX_CHANNEL_DESIGNATORS`, `MAX_CHANNEL_DESIGNATOR_BYTES` |
 | **AT-LIM-2.16** | One such designator | 4096 bytes | `project::MAX_DESIGNATOR` |
 | **AT-LIM-2.17** | Documents of a project whose paths differ in case only | 4 | `project::MAX_SPELLINGS` |
+| **AT-LIM-2.18** | Checks of wire ends and pins against directions of diagonal wires, per sheet | 4 194 304 | `junctions::MAX_DIRECTION_CHECKS` |
+| **AT-LIM-2.19** | Record bytes repeated for the parts of the symbols of a library | 64 MiB | `sch::MAX_REPEATED_BYTES` |
 | **AT-LIM-2.20** | Values read and written to resolve all texts of a document or project | 64 MiB | `parameters::MAX_WORK` |
 | **AT-LIM-2.21** | Copied sheet symbols, entries and their drawing items of a project, 256 bytes of text counting as one more | 262 144 | `project::MAX_REPEATED_ITEMS` |
 | **AT-LIM-2.22** | Designators for parts of repeated sheets | 1 000 000, and 128 MiB with their paths | `project::MAX_CHANNEL_DESIGNATORS`, `MAX_CHANNEL_DESIGNATOR_BYTES` |
@@ -89,6 +96,9 @@ messages are for people.
 | `altium.project.missing-sheet` | warning | Sheet symbols name files that are not in the project |
 | `altium.project.variant-part` | info | Variants change parts that the design does not have |
 | `altium.project.empty` | warning | The project file has no section of a project |
+| `altium.pcb.size-limit` | warning | One of the limits AT-LIM-2.1 and AT-LIM-2.13 to 2.17 was reached: what is past it is left out, or left unresolved (texts, rules, class lists) |
+| `altium.sch.part-limit` | warning | Limit AT-LIM-2.5 or AT-LIM-2.19 was reached |
+| `altium.sch.junction-limit` | warning | Limit AT-LIM-2.18 was reached |
 
 ## AT-LIM-4 Features and targets
 
