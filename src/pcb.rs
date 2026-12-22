@@ -206,7 +206,7 @@ pub(crate) fn read_with_places(
     } else {
         r.read_primitives(&bodies, None, true);
     }
-    crate::parameters::board_texts(&mut r.board, file_name, Some(params));
+    r.resolve_texts(file_name, Some(params));
     r.read_stack_regions(&board_props, &read("BoardRegions"));
     // A rigid-flex document may acquire its first usable perimeter from
     // BoardRegions. Unsplit planes inherit that final routed outline.
@@ -333,7 +333,7 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         let skip = header.len() + 4;
         // Library footprints store region and body vertices as plain coordinate pairs.
         r.read_primitives(&data[skip.min(data.len())..], Some(0), false);
-        crate::parameters::board_texts(&mut r.board, file_name, None);
+        r.resolve_texts(file_name, None);
         r.finish_through_bodies();
         // Once for the whole library.
         library.square_holes += std::mem::take(&mut r.square_holes);
@@ -632,6 +632,20 @@ struct PolygonInfo {
     pour_index: i32,
 }
 
+/// A visible barcode text (font type 2) that waits for its special strings.
+struct Barcode {
+    /// One text per layer: `.Layer_Name` differs between them.
+    texts: Vec<BoardText>,
+    /// Width and height of the record's rectangle.
+    size: (Coord, Coord),
+    /// The rectangle's margin at the sides, and above and below.
+    margin: (Coord, Coord),
+    /// Code 128 instead of Code 39.
+    code128: bool,
+    /// The rectangle is filled and the bars are left open.
+    inverted: bool,
+}
+
 /// Only these two component flags are needed after reading `Components6`.
 struct ComponentVisibility {
     designator: bool,
@@ -683,6 +697,8 @@ struct PcbReader<'d> {
     models: HashMap<String, EmbeddedModel>,
     component_visibility: Vec<ComponentVisibility>,
     polygons: Vec<PolygonInfo>,
+    /// Barcode texts, drawn once their special strings are known.
+    barcodes: Vec<Barcode>,
     /// Model net of each `Nets6` record (`None` for a net without a name).
     net_map: Vec<Option<NetId>>,
     /// Manual or rule mask and paste expansions of tracks, arcs, fills and regions from
@@ -785,6 +801,7 @@ impl<'d> PcbReader<'d> {
             models: HashMap::new(),
             component_visibility: Vec::new(),
             polygons: Vec::new(),
+            barcodes: Vec::new(),
             dropped: std::collections::BTreeMap::new(),
             unsupported: std::collections::BTreeMap::new(),
             through_bodies: Vec::new(),
@@ -1987,16 +2004,6 @@ impl<'d> PcbReader<'d> {
             .cloned()
             .unwrap_or_else(|| Cursor::new(s).pascal_string());
         content = content.replace("\r\n", "\n");
-        if font_kind == 2 {
-            self.barcode(
-                b,
-                &content,
-                &layers,
-                (position, rotation, mirrored),
-                component,
-            );
-            return;
-        }
         let role = if is_designator {
             TextRole::Designator
         } else if is_comment {
@@ -2055,21 +2062,41 @@ impl<'d> PcbReader<'d> {
             (TextRole::Value, Some(ci)) => self.component_visibility[ci].comment,
             _ => true,
         };
-        for layer in layers {
-            self.board.texts.push(BoardText {
-                layer,
-                text: Text {
-                    text: content.clone(),
-                    position,
-                    rotation,
-                    style: style.clone(),
-                    visible,
-                },
-                role,
-                component,
-                knockout: inverted,
-                frame,
-            });
+        let texts = layers.into_iter().map(|layer| BoardText {
+            layer,
+            text: Text {
+                text: content.clone(),
+                position,
+                rotation,
+                style: style.clone(),
+                visible,
+            },
+            role,
+            component,
+            knockout: inverted,
+            frame,
+        });
+        if font_kind != 2 {
+            self.board.texts.extend(texts);
+        } else if visible {
+            let barcode = Barcode::new(b, texts.collect());
+            self.barcodes.push(barcode);
+        }
+    }
+
+    /// Resolves the special strings of the texts, then those of the barcodes, and draws the
+    /// barcodes.
+    fn resolve_texts(&mut self, file: &str, params: Option<&crate::parameters::Parameters>) {
+        crate::parameters::board_texts(&mut self.board, file, params);
+        for mut barcode in std::mem::take(&mut self.barcodes) {
+            // The board lends its component names, layers and parameters to these texts too.
+            std::mem::swap(&mut self.board.texts, &mut barcode.texts);
+            crate::parameters::board_texts(&mut self.board, file, params);
+            std::mem::swap(&mut self.board.texts, &mut barcode.texts);
+            let drawn = barcode.texts.iter().filter(|t| self.barcode(&barcode, t));
+            if drawn.count() < barcode.texts.len() {
+                self.skip_unsupported("barcode(s) with text the symbology cannot encode", 1);
+            }
         }
     }
 
@@ -2216,41 +2243,35 @@ impl<'d> PcbReader<'d> {
         true
     }
 
-    /// Draws a barcode text (font type 2) as filled bars (AP5-2): Code 39 (byte 157 = 0) or
-    /// Code 128 (1) of the text, filling the record's rectangle (`i32` 124/128, corner at the
-    /// text position, turned and mirrored with the text) less the margin (`i32` 145/149) on
-    /// each side. Byte 159 inverts it: the rectangle is filled and the bars are left open.
-    /// Text the symbology cannot encode is skipped and reported.
-    fn barcode(
-        &mut self,
-        b: &[u8],
-        content: &str,
-        layers: &[Layer],
-        (position, rotation, mirrored): (Point, f64, bool),
-        component: Option<ComponentId>,
-    ) {
-        let mut c = Cursor::new(b);
-        let mut length = |at: usize| {
-            c.seek(at);
-            units(i64::from(c.i32()))
-        };
-        let size = (length(124), length(128));
-        let margin = (length(145), length(149));
-        let kind = b.get(157).copied().unwrap_or(0);
-        let inverted = b.get(159).is_some_and(|&v| v != 0);
-        let modules = if kind == 1 {
-            barcode::code128(content)
+    /// Draws one text of a barcode as filled bars (AP5-2) that fill the record's rectangle,
+    /// turned and mirrored with the text, less the margin on each side. `false` when the
+    /// symbology cannot encode the text.
+    fn barcode(&mut self, barcode: &Barcode, item: &BoardText) -> bool {
+        let Text {
+            text,
+            position,
+            rotation,
+            style,
+            ..
+        } = &item.text;
+        let &Barcode {
+            size,
+            margin,
+            inverted,
+            ..
+        } = barcode;
+        let modules = if barcode.code128 {
+            barcode::code128(text)
         } else {
-            barcode::code39(content)
+            barcode::code39(text)
         };
         let Some(modules) = modules.filter(|_| size.0 > 0 && size.1 > 0) else {
-            self.skip_unsupported("barcode(s) with text the symbology cannot encode", 1);
-            return;
+            return false;
         };
         // The frame's own axes, as the drawing places a text frame: mirrored, then turned.
         let (sin, cos) = rotation.to_radians().sin_cos();
         let local = |x: f64, y: f64| {
-            let x = if mirrored { -x } else { x };
+            let x = if style.mirrored { -x } else { x };
             Point::from_f64(
                 position.x as f64 + cos * x - sin * y,
                 position.y as f64 + sin * x + cos * y,
@@ -2265,19 +2286,18 @@ impl<'d> PcbReader<'d> {
                 outline: corners(&polygon[0]),
                 holes: polygon[1..].iter().map(|h| corners(h)).collect(),
             };
-            for &layer in layers {
-                self.board.graphics.push(Graphic {
-                    clear: false,
-                    keepout: None,
-                    layer,
-                    shape: Shape::Polygon(polygon.clone()),
-                    stroke: Stroke::default(),
-                    filled: true,
-                    component,
-                    net: None,
-                });
-            }
+            self.board.graphics.push(Graphic {
+                clear: false,
+                keepout: None,
+                layer: item.layer,
+                shape: Shape::Polygon(polygon),
+                stroke: Stroke::default(),
+                filled: true,
+                component: item.component,
+                net: None,
+            });
         }
+        true
     }
 
     fn fill(&mut self, b: &[u8], fixed: Option<ComponentId>) {
@@ -2651,6 +2671,25 @@ impl<'d> PcbReader<'d> {
             }
         };
         self.board.components[component].models.push(model);
+    }
+}
+
+impl Barcode {
+    /// Reads the barcode fields of a text record: the rectangle (`i32` 124/128), the margin
+    /// (`i32` 145/149), the code (byte 157: 0 Code 39, 1 Code 128) and the inversion (byte 159).
+    fn new(b: &[u8], texts: Vec<BoardText>) -> Self {
+        let mut c = Cursor::new(b);
+        let mut length = |at: usize| {
+            c.seek(at);
+            units(i64::from(c.i32()))
+        };
+        Self {
+            texts,
+            size: (length(124), length(128)),
+            margin: (length(145), length(149)),
+            code128: b.get(157) == Some(&1),
+            inverted: b.get(159).is_some_and(|&v| v != 0),
+        }
     }
 }
 

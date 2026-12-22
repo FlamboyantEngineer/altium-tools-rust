@@ -182,3 +182,107 @@ fn names_that_look_alike_in_windows_1252_stay_apart() {
     assert_eq!(board.zones[0].net, Some(1), "the plane's net");
     assert_eq!(board.layers[0].name, "Верх");
 }
+
+/// A 252-byte text record. `role` is the byte that marks a comment (40) or designator (41);
+/// `barcode` makes it a 200 by 50 mil barcode: 0 Code 39, 1 Code 128.
+fn text(layer: u8, role: Option<usize>, content: &str, barcode: Option<u8>) -> Vec<u8> {
+    let mut b = vec![0; 252];
+    b[..13].copy_from_slice(&head(layer, 0xFFFF, 0xFFFF, 0));
+    b[21..25].copy_from_slice(&600_000_i32.to_le_bytes());
+    b[36..40].copy_from_slice(&100_000_i32.to_le_bytes());
+    if let Some(role) = role {
+        b[role] = 1;
+    }
+    if let Some(kind) = barcode {
+        b[124..128].copy_from_slice(&2_000_000_i32.to_le_bytes());
+        b[128..132].copy_from_slice(&500_000_i32.to_le_bytes());
+        b[157] = kind;
+        b[160] = 2;
+    }
+    let mut out = vec![5];
+    block(&mut out, &b);
+    let mut s = vec![u8::try_from(content.len()).unwrap()];
+    s.extend(content.as_bytes());
+    block(&mut out, &s);
+    out
+}
+
+#[test]
+fn barcodes_hold_the_text_of_special_strings() {
+    // AP8-2: a scanner must not read `.Designator`.
+    let parts = blocks(&["|SOURCEDESIGNATOR=R1|SOURCECOMMENT=10K|"]);
+    let bars = |content: &str, role, kind| {
+        let texts = text(33, role, content, Some(kind));
+        let design = doc(&[("Components6", &parts), ("Texts6", &texts)], TWO);
+        assert_eq!(reports(&design), Vec::<String>::new(), "{content}");
+        let board = design.board.unwrap();
+        assert_eq!(board.texts.len(), 0);
+        let shapes = board.graphics.iter().map(|g| g.shape.clone());
+        shapes.collect::<Vec<_>>()
+    };
+    for kind in [0, 1] {
+        let want = bars("R1", None, kind);
+        assert!(want.len() > 10, "{}", want.len());
+        assert_eq!(bars(".Designator", None, kind), want);
+        assert_eq!(bars("", Some(41), kind), want);
+        assert_eq!(bars(".Comment", None, kind), bars("10K", None, kind));
+        assert_eq!(
+            bars("'.Designator'-A", None, kind),
+            bars("R1-A", None, kind)
+        );
+    }
+    let file = bars("Demo Board.PcbDoc", None, 1);
+    assert_eq!(bars(".PCB_File_Name", None, 1), file);
+
+    // Each copy of a Multi-Layer barcode has its own layer name.
+    let props = "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER0_NAME=A|V9_STACK_LAYER1_LAYERID=65535\
+                 |V9_STACK_LAYER1_NAME=BOTTOM|";
+    let texts = text(74, None, ".Layer_Name", Some(0));
+    let board = board(&[("Texts6", &texts)], props);
+    let on = |layer| board.graphics.iter().filter(|g| g.layer == layer).count();
+    assert_eq!(on(Layer::TOP_COPPER), 15);
+    assert_eq!(on(Layer::BOTTOM_COPPER), 40);
+}
+
+#[test]
+fn barcodes_resolve_project_parameters() {
+    let texts = text(33, None, "=Serial", Some(0));
+    let props = blocks(&[TWO]);
+    let file = compound(&[("Board6", &props), ("Texts6", &texts)]);
+    let project = b"[Document1]\nDocumentPath=a.PcbDoc\n[Parameter1]\nName=Serial\nValue=A7\n";
+    let design = altium_tools::read_project_with("a.PrjPcb", project, |_| Ok(file.clone()));
+    // Two characters, start and stop: five bars each.
+    assert_eq!(design.board.unwrap().graphics.len(), 20);
+}
+
+#[test]
+fn a_library_barcode_keeps_component_placeholders() {
+    let mut data = Vec::new();
+    block(&mut data, b"FP");
+    data.extend(text(33, None, ".Designator", Some(1)));
+    data.extend(text(33, None, ".Designator", Some(0)));
+    let file = compound(&[("FP", &data)]);
+    let design = altium_tools::read_pcblib("a.PcbLib", &file).unwrap();
+    // Eleven characters, start and check with three bars each, and the stop's four.
+    assert_eq!(design.footprints[0].graphics.len(), 43);
+    assert!(
+        reported(
+            &design,
+            "1 barcode(s) with text the symbology cannot encode"
+        ),
+        "{:?}",
+        reports(&design)
+    );
+}
+
+#[test]
+fn a_barcode_follows_the_rules_of_designator_strings() {
+    // AP8-8: a barcode is a font. The string still names the part, and stays hidden with it.
+    for (shown, bars) in [("FALSE", 0), ("TRUE", 20)] {
+        let parts = blocks(&[&format!("|SOURCEDESIGNATOR=R1|NAMEON={shown}|")]);
+        let texts = text(33, Some(41), "R7", Some(0));
+        let board = board(&[("Components6", &parts), ("Texts6", &texts)], TWO);
+        assert_eq!(board.graphics.len(), bars, "NAMEON={shown}");
+        assert_eq!(board.components[0].designator, "R7");
+    }
+}

@@ -157,7 +157,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
   justification.
 - **AT-PCB-11.4** Text on Multi-Layer is repeated on every copper layer.
 - **AT-PCB-11.5** Barcodes become filled bars: Code 39 (capitals, digits and `-. $/+%`) or Code 128
-  set B. Text that the code cannot hold is skipped and reported.
+  set B. Special strings resolve first (AT-PCB-11.1), and AT-PCB-5.2 and AT-PCB-11.6 hold for
+  barcodes too. Text that the code cannot hold is skipped and reported.
 - **AT-PCB-11.6** Designator and comment strings follow the component's visibility: designators show
   unless `NAMEON` is off, comments hide unless `COMMENTON` is on.
 
