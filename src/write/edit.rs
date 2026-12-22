@@ -102,7 +102,8 @@ fn moved_pin(a: &Pin, b: &Pin) -> bool {
 
 // ---------------------------------------------------------------- symbols
 
-/// One record of properties, or a binary one: its kind byte and its bytes.
+/// One record of properties, or a binary one: its kind byte and its bytes. A record of
+/// properties is changed with [`Raw::set`] only, which keeps what is known of it.
 #[derive(Clone)]
 pub(crate) struct Raw {
     pub(crate) kind: u32,
@@ -141,7 +142,8 @@ impl Raw {
         if key.eq_ignore_ascii_case("RECORD") {
             self.record = value.and_then(|v| v.parse().ok());
         }
-        let text = self.body.strip_suffix(b"\0").unwrap_or(&self.body);
+        // The record ends at its first NUL. What a file has behind it must not come into force.
+        let text = self.body.split(|&b| b == 0).next().unwrap_or_default();
         let twin = format!("%UTF8%{key}");
         let named = |field: &[u8], key: &str| {
             let at = field.iter().position(|&b| b == b'=');

@@ -1366,7 +1366,8 @@ pub(super) fn updated_header(
     let len = u32::from_le_bytes(old.get(..4)?.try_into().ok()?) as usize;
     let text = old.get(4..4 + len)?;
     let rest = &old[4 + len..];
-    let text = text.strip_suffix(b"\0").unwrap_or(text);
+    // The record ends at its first NUL. What a file has behind it must not come into force.
+    let text = text.split(|&b| b == 0).next().unwrap_or_default();
     let props: Vec<(&[u8], &[u8])> = text
         .split(|&b| b == b'|')
         .filter(|p| !p.is_empty())
@@ -1487,14 +1488,13 @@ pub(super) fn shorter_header(old: &[u8], name: &str, records: i64) -> Option<Vec
     let len = u32::from_le_bytes(old.get(..4)?.try_into().ok()?) as usize;
     let text = old.get(4..4 + len)?;
     let rest = &old[4 + len..];
+    // As in `updated_header`.
+    let text = text.split(|&b| b == 0).next().unwrap_or_default();
     let parsed = crate::props::Props::parse(text);
     let count = usize::try_from(parsed.int("COMPCOUNT")?).ok()?;
     let place = (0..count.min(parsed.len())).find(|i| parsed.str(&format!("LIBREF{i}")) == name)?;
     let mut out = Record::default();
-    for field in text
-        .split(|&b| b == b'|' || b == 0)
-        .filter(|f| !f.is_empty())
-    {
+    for field in text.split(|&b| b == b'|').filter(|f| !f.is_empty()) {
         let at = field.iter().position(|&b| b == b'=').unwrap_or(field.len());
         let (key, value) = field.split_at(at);
         // The numbered keys of the symbols after it move down.
@@ -1508,7 +1508,7 @@ pub(super) fn shorter_header(old: &[u8], name: &str, records: i64) -> Option<Vec
             .ok()
             .and_then(|n| n.parse().ok());
         if key.eq_ignore_ascii_case(b"Weight") {
-            let weight = parsed.int("WEIGHT").unwrap_or(0) - records;
+            let weight = parsed.int("WEIGHT").unwrap_or(0).saturating_sub(records);
             out = out.with("Weight", weight.max(0));
             continue;
         }

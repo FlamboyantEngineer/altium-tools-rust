@@ -162,6 +162,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   renames the current one.
 - **AT-WR-5.11** The changed item is read again and compared with what was asked. A name or pads that
   differ without a report are `UpdateError::Unsupported`; other differences are reported.
+- **AT-WR-5.12** A record of properties ends at its first NUL (AT-CF-3.1). A record that is written again
+  loses what the file has behind it, which no reader sees.
 
 ## Known gaps
 
