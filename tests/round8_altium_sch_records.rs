@@ -124,3 +124,38 @@ fn flags_altium_leaves_out_are_false() {
     );
     assert!(sheet(&[PAPER]).frame.unwrap().border);
 }
+
+/// Wires that all cross each other, `n` of them, with `step` more run for each next one.
+fn diagonals(n: i64, step: i64) -> Design {
+    let mut rows = vec![PAPER.to_owned()];
+    for i in 0..n {
+        rows.push(format!(
+            "|RECORD=27|LOCATIONCOUNT=2|X1={i}|Y1=0|X2={}|Y2=99991",
+            i + 50_000 + i * step
+        ));
+    }
+    // A wire that ends on the middle of the first diagonal (x = 0..50000, y = 0..99991).
+    rows.push("|RECORD=27|LOCATIONCOUNT=2|X1=25000|Y1=49995|Y1_FRAC=50000|X2=25000|Y2=-9".into());
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    design(&rows)
+}
+
+#[test]
+fn junctions_do_not_compare_every_end_with_every_diagonal() {
+    let start = std::time::Instant::now();
+    let d = diagonals(40_000, 0);
+    let took = start.elapsed();
+    assert!(took.as_secs() < 20, "{took:?}");
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    let s = &d.schematic.as_ref().unwrap().sheets[0];
+    let tee = at(25_000.0, 49_995.5);
+    assert!(s.junctions.iter().any(|j| j.position == tee));
+}
+
+#[test]
+fn too_many_directions_of_wires_are_reported() {
+    let codes =
+        |d: &Design| -> Vec<String> { d.diagnostics.iter().map(|g| g.code.clone()).collect() };
+    assert_eq!(codes(&diagonals(3000, 1)), ["altium.sch.junction-limit"]);
+    assert!(codes(&diagonals(300, 1)).is_empty(), "300 directions");
+}

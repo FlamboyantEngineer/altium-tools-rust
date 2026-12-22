@@ -1508,7 +1508,13 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 self.apply_footprint(sym, model);
             }
         }
-        junctions::add_automatic(&mut sheet);
+        if junctions::add_automatic(&mut sheet) {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.sch.junction-limit",
+                "too many diagonal wires in different directions; some junction dots on \
+                 diagonal wires were not added",
+            ));
+        }
         self.report();
         sheet
     }
