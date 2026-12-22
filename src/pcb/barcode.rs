@@ -255,11 +255,13 @@ mod tests {
         };
         let plain = polygons(&m, (330, 100), (15, 10), false);
         assert_eq!(plain.len(), 2);
-        assert_eq!(plain[1][0][0], [215.0, 10.0]);
-        assert_eq!(plain[1][0][2], [315.0, 90.0]);
+        let near =
+            |[ax, ay]: [f64; 2], [bx, by]: [f64; 2]| (ax - bx).abs() + (ay - by).abs() < 1e-9;
+        assert!(near(plain[1][0][0], [215.0, 10.0]), "{plain:?}");
+        assert!(near(plain[1][0][2], [315.0, 90.0]), "{plain:?}");
         let inverted = polygons(&m, (330, 100), (15, 10), true);
         assert_eq!(inverted.len(), 1);
         assert_eq!(inverted[0].len(), 3);
-        assert_eq!(inverted[0][0][2], [330.0, 100.0]);
+        assert!(near(inverted[0][0][2], [330.0, 100.0]), "{inverted:?}");
     }
 }

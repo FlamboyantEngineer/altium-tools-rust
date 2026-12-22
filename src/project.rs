@@ -1017,7 +1017,7 @@ fn channel_designators(
     let indexed = format.eq_ignore_ascii_case("$Component_$ChannelIndex");
     let placed = placed_indices(schematic, &count, placements);
     let mut ordinal = vec![0usize; schematic.sheets.len()];
-    for i in 0..schematic.instances.len() {
+    for (i, placed) in placed.into_iter().enumerate() {
         let inst = &schematic.instances[i];
         if inst.parent.is_none() || count[inst.sheet] < 2 {
             continue;
@@ -1036,7 +1036,7 @@ fn channel_designators(
         let channel = Channel {
             room: rooms.join(separator),
             prefix: inst.name.clone(),
-            index: placed[i].unwrap_or(ordinal[inst.sheet]),
+            index: placed.unwrap_or(ordinal[inst.sheet]),
         };
         let path = inst.path.clone();
         for sym in &mut schematic.sheets[inst.sheet].symbols {
