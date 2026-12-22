@@ -319,7 +319,7 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             .unwrap_or(name);
         r.board.components.push(Component {
             footprint: pattern,
-            height: params.length("HEIGHT"),
+            height: params.length("HEIGHT").filter(|&h| h > 0),
             properties: unicode_value(&params, "DESCRIPTION")
                 .filter(|d| !d.is_empty())
                 .into_iter()
@@ -1343,7 +1343,7 @@ impl<'d> PcbReader<'d> {
             rotation: normalize_degrees(p.float("ROTATION").unwrap_or(0.0)),
             side,
             properties,
-            height: p.length("HEIGHT"),
+            height: p.length("HEIGHT").filter(|&h| h > 0),
             uid: component_uid(p),
             ..Component::default()
         });
@@ -2034,6 +2034,9 @@ impl<'d> PcbReader<'d> {
         // Altium places the pad at its hole; the copper may be offset from it.
         let offset = hole_offset.rotated(Point::ZERO, rotation);
         self.square_holes += usize::from(hole > 0 && through && hole_shape == 1);
+        if hole > 0 && !through {
+            self.skip_unsupported("hole(s) of single-layer pads", 1);
+        }
         let drill = (hole > 0 && through).then(|| Drill {
             diameter: hole,
             slot_length: (hole_shape == 2 && slot_length > hole).then_some(slot_length),

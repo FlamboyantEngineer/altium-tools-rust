@@ -66,13 +66,15 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-4.2** The first rigid substack, else the first, is the board's `stackup` and thickness.
 - **AT-PCB-4.3** With rigid and flexible regions present, their union can replace the outline: only
   when it is one shape and holds every pad, and the drawn outline is missing, has the same area
-  within 0.1 %, or has a bounding box over twice as large or as small.
+  within 0.1 %, or has a bounding box over twice as large or as small. Their holes become cut-outs,
+  unless a cut-out region already describes the same opening.
+- **AT-PCB-4.4** A board region whose layer stack is unknown or incomplete is skipped and reported.
 
 ## AT-PCB-5 Components
 
 - **AT-PCB-5.1** A `Components6` record gives position `X`, `Y`, `ROTATION`, side (`LAYER=BOTTOM`),
   footprint `PATTERN`, library `SOURCEFOOTPRINTLIBRARY`, `HEIGHT`, designator `SOURCEDESIGNATOR` and
-  value `SOURCECOMMENT`.
+  value `SOURCECOMMENT`. A height that is not positive is no height.
 - **AT-PCB-5.2** Literal text in the designator string on the board replaces the designator. So a
   multi-channel board shows the physical names. A comment string fills an empty value only.
 - **AT-PCB-5.3** `uid` is the last part of `SOURCEUNIQUEID`, else `UNIQUEID`.
@@ -108,7 +110,7 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 ## AT-PCB-8 Pads
 
 - **AT-PCB-8.1** A pad on Multi-Layer is `ThroughHole`, or `NonPlated` when not plated. Any other is
-  `Smd` on its layer.
+  `Smd` on its layer; a hole it names is left out and reported.
 - **AT-PCB-8.2** Shapes are circle or oval, rectangle, octagon and rounded rectangle. A corner radius
   of 100 % is an oval; below that the radius is the percentage of half the shorter side.
 - **AT-PCB-8.3** `position` is the centre of the copper. The hole keeps its offset in `drill`.

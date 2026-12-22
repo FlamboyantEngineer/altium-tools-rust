@@ -693,3 +693,113 @@ fn values_repeated_per_layer_do_not_depend_on_the_order_of_a_map() {
         assert_eq!(mechanical.unwrap().color.unwrap().r, 2);
     }
 }
+
+const RIGID_FLEX: &str = concat!(
+    "|V9_SUBSTACK0_ID={R}|V9_SUBSTACK0_NAME=Rigid|V9_SUBSTACK0_ISFLEX=FALSE",
+    "|V9_SUBSTACK1_ID={F}|V9_SUBSTACK1_NAME=Flex|V9_SUBSTACK1_ISFLEX=TRUE",
+    "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER0_COPTHICK=1mil|V9_STACK_LAYER0_{R}CONTEXT=0",
+    "|V9_STACK_LAYER1_LAYERID=262145|V9_STACK_LAYER1_DIELHEIGHT=10mil",
+    "|V9_STACK_LAYER1_{F}CONTEXT=1|V9_STACK_LAYER3_LAYERID=262146",
+    "|V9_STACK_LAYER3_DIELHEIGHT=2mil|V9_STACK_LAYER4_LAYERID=65535",
+    "|V9_STACK_LAYER4_COPTHICK=1mil|VX0=0mil|VY0=0mil|VX1=200mil|VY1=0mil",
+    "|VX2=200mil|VY2=80mil|VX3=0mil|VY3=80mil|",
+);
+
+#[test]
+fn an_opening_described_twice_is_one_cutout() {
+    // AP8-11: by a board region's hole and by a cut-out region.
+    let (hole, other) = (rect(20., 20., 60., 60.), rect(70., 20., 80., 60.));
+    let regions = [
+        region(
+            "|OBJECTKIND=BoardRegion|LAYERSTACKID={R}|",
+            &[&rect(0., 0., 100., 80.), &hole, &other],
+        ),
+        region(
+            "|OBJECTKIND=BoardRegion|LAYERSTACKID={F}|",
+            &[&rect(100., 0., 200., 80.)],
+        ),
+    ]
+    .concat();
+    let cut = region("|KIND=0|ISBOARDCUTOUT=TRUE|", &[&hole]);
+    let board = board(
+        &[("BoardRegions", &regions), ("Regions6", &cut)],
+        RIGID_FLEX,
+    );
+    let areas = board.cutouts.iter().map(|c| c.signed_area().abs());
+    let areas: Vec<_> = areas.map(|a| (a / (MIL * MIL) as f64).round()).collect();
+    assert_eq!(
+        areas,
+        [1600.0, 400.0],
+        "the second one has no cut-out region"
+    );
+}
+
+#[test]
+fn a_board_region_without_a_stack_is_reported() {
+    // AP8-12.
+    let on = |stack: &str, x: f64| {
+        region(
+            &format!("|OBJECTKIND=BoardRegion|LAYERSTACKID={stack}|"),
+            &[&rect(x, 0., x + 100., 80.)],
+        )
+    };
+    let regions = [on("{R}", 0.), on("{LOST}", 100.)].concat();
+    let design = doc(&[("BoardRegions", &regions)], RIGID_FLEX);
+    assert_eq!(design.board.as_ref().unwrap().stack_regions.len(), 1);
+    assert!(
+        reported(&design, "1 board region(s) without a known layer stack"),
+        "{:?}",
+        reports(&design)
+    );
+}
+
+#[test]
+fn the_hole_of_a_single_layer_pad_is_reported() {
+    // AP8-10.
+    let pads = [
+        pad("1", 1, 0xFFFF, 0xFFFF, 0, 20),
+        pad("2", 1, 0xFFFF, 0xFFFF, 90, 0),
+        pad("3", 74, 0xFFFF, 0xFFFF, 180, 20),
+    ]
+    .concat();
+    let design = doc(&[("Pads6", &pads)], TWO);
+    assert_eq!(
+        reports(&design),
+        ["altium.pcb.unsupported-record: 1 hole(s) of single-layer pads skipped: not supported"]
+    );
+    let drills = design
+        .board
+        .unwrap()
+        .pads
+        .into_iter()
+        .map(|p| p.drill.is_some());
+    assert_eq!(drills.collect::<Vec<_>>(), [false, false, true]);
+}
+
+#[test]
+fn a_component_without_a_positive_height_has_none() {
+    let parts = blocks(&["|HEIGHT=0mil|", "|HEIGHT=-1mil|", "|HEIGHT=2mil|"]);
+    let board = board(&[("Components6", &parts)], TWO);
+    let heights: Vec<_> = board.components.iter().map(|c| c.height).collect();
+    assert_eq!(heights, [None, None, Some(2 * MIL)]);
+}
+
+#[test]
+fn openings_belong_to_the_part_of_their_copper() {
+    // AP8-9.
+    let info = blocks(&[concat!(
+        "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Track|TYPE=Mask",
+        "|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=2mil|"
+    )]);
+    let mut data = Vec::new();
+    block(&mut data, b"FP");
+    data.extend(track(1, 0xFFFF, 0xFFFF, [0, 0, 50, 0]));
+    let file = compound(&[
+        ("FP", &data),
+        ("FP/ExtendedPrimitiveInformation/Data", &info),
+    ]);
+    let design = altium_tools::read_pcblib("a.PcbLib", &file).unwrap();
+    let opening = &design.footprints[0].graphics[0];
+    assert_eq!(opening.layer, Layer::SolderMask(Side::Top));
+    assert_eq!(opening.component, Some(0));
+}

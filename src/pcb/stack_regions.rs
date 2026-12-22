@@ -200,6 +200,7 @@ impl PcbReader<'_> {
                 .iter()
                 .find(|s| s.id.eq_ignore_ascii_case(props.str("LAYERSTACKID")))
             else {
+                self.skip_unsupported("board region(s) without a known layer stack", 1);
                 continue;
             };
             // Snap both samples of a shared edge to a common 0.01 mil grid
@@ -342,5 +343,20 @@ fn recover_outline(board: &mut Board) {
         return;
     }
     board.outlines = vec![outline];
-    board.cutouts.extend(shape.iter().skip(1).map(contour));
+    // A cut-out region can describe the same opening. The regions are on a 254 nm grid and
+    // sample arcs, so allow 0.1 mil at each side and 1 % of the area.
+    let measure = |c: &Contour| {
+        let b = c.bbox();
+        let sides = [b.min.x, b.min.y, b.max.x, b.max.y];
+        (sides, c.signed_area().abs())
+    };
+    let known: Vec<_> = board.cutouts.iter().map(measure).collect();
+    let holes = shape.iter().skip(1).map(contour).filter(|hole| {
+        let (sides, area) = measure(hole);
+        !known.iter().any(|(other, other_area)| {
+            let near = sides.iter().zip(other).all(|(a, b)| (a - b).abs() <= 2_540);
+            near && (area - other_area).abs() <= area * 0.01
+        })
+    });
+    board.cutouts.extend(holes);
 }

@@ -125,7 +125,7 @@ fn export_time() -> altium_tools::DocumentTime {
 fn sample_models_are_unchanged() {
     let expected: [(&str, u64); 4] = [
         ("simple.PcbDoc", 0xa845_fa17_aaa4_7f71),
-        ("Simple.PcbLib", 0x751d_d7ca_b777_5a7b),
+        ("Simple.PcbLib", 0x8ad6_f150_8a23_4922),
         ("simple.SchDoc", 0x0bb7_b502_e782_ef6d),
         ("simple.SchLib", 0x0b0d_aeff_0030_bed0),
     ];
