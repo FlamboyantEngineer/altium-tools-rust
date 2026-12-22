@@ -19,8 +19,8 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
 - **AT-SCH-2.1** The paper size comes from `SHEETSTYLE` 0 to 17 (A4, A3, A2, A1, A0, A, B, C, D, E,
   Letter, Legal, Tabloid, OrCAD A to E). An unknown style is A4. `USECUSTOMSHEET` uses `CUSTOMX` and
   `CUSTOMY`, by default 11.5 × 7.6 in. `WORKSPACEORIENTATION=1` swaps the sides.
-- **AT-SCH-2.2** The border shows unless `BORDERON` is off. The standard title block shows when
-  `TITLEBLOCKON` is set.
+- **AT-SCH-2.2** The border shows when `BORDERON` is set, the standard title block when
+  `TITLEBLOCKON` is. Altium leaves a false flag out.
 - **AT-SCH-2.3** Zones are one per 3500 mil, at least 4, or the custom counts, and at most 512 a side.
 - **AT-SCH-2.4** Parameters without an owner go to `title_block` under their own name. A shown one is
   also a text.
@@ -68,7 +68,9 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
   or more wire ends and shown pins meet, or an end or a pin meets the middle of a wire; buses likewise, without pins. A plain
   crossing has none.
 - **AT-SCH-5.6** An active No-ERC mark that suppresses everything is a `no_connects` point. Any other
-  is a `Directive` label with the parameter `NoErc`.
+  is a `Directive` label with the parameter `NoErc`. A missing `ISACTIVE` or `SUPPRESSALL` is false,
+  except in a record of an old version: without either key and without a list of what is suppressed,
+  both are true; `SUPPRESSALL` is also true when only `ISACTIVE` is there.
 - **AT-SCH-5.7** Parameter sets are `Directive` labels with their parameters.
 
 ## AT-SCH-6 Sheet symbols

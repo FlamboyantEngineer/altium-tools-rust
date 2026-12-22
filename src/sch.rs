@@ -1289,7 +1289,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     .min(MAX_FRAME_ZONES)
             };
             sheet.frame = Some(PageFrame {
-                border: !p.has("BORDERON") || p.bool("BORDERON"),
+                border: p.bool("BORDERON"),
                 title_block: p.bool("TITLEBLOCKON"),
                 zones_x: zones("CUSTOMXZONES", w),
                 zones_y: zones("CUSTOMYZONES", h),
@@ -1419,10 +1419,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     });
                 }
                 // Only an active generic No-ERC (suppress all) marks an intended open pin; a
-                // specific one suppresses chosen checks only. Both keys default to true.
+                // specific one suppresses chosen checks only.
                 rec::NO_ERC => {
-                    let on = |key: &str| !p.has(key) || p.bool(key);
-                    if on("ISACTIVE") && on("SUPPRESSALL") {
+                    if no_erc_flags(p) == (true, true) {
                         sheet.no_connects.push(pt(p, "LOCATION"));
                     } else {
                         sheet.labels.push(self.no_erc_directive(p));
@@ -2190,7 +2189,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
     /// `IsActive` = `F` when the mark is switched off.
     fn no_erc_directive(&self, p: &Props) -> NetLabel {
         let mut parameters = BTreeMap::new();
-        let suppress_all = !p.has("SUPPRESSALL") || p.bool("SUPPRESSALL");
+        let (active, suppress_all) = no_erc_flags(p);
         parameters.insert(
             "NoErc".to_owned(),
             if suppress_all {
@@ -2202,7 +2201,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         if let Some(pairs) = p.get("CONNECTIONPAIRSTOSUPPRESS").filter(|v| !v.is_empty()) {
             parameters.insert("ConnectionPairsToSuppress".to_owned(), pairs.to_owned());
         }
-        if p.has("ISACTIVE") && !p.bool("ISACTIVE") {
+        if !active {
             parameters.insert("IsActive".to_owned(), "F".to_owned());
         }
         let mut text = self.text(p, "No ERC".to_owned(), pt(p, "LOCATION"));
@@ -2342,6 +2341,16 @@ fn show_name(text: &mut String, name: &str, parameters: &BTreeMap<String, String
         None => text.as_str(),
     };
     *text = format!("{name}: {value}");
+}
+
+/// Whether a No-ERC record is active, and whether it suppresses every error kind. Altium
+/// leaves out what is false; only a record of an old version, with none of the keys that chose
+/// among error kinds, means both by leaving them out.
+fn no_erc_flags(p: &Props) -> (bool, bool) {
+    let chosen = p.has("ERRORKINDSETTOSUPPRESS") || p.has("CONNECTIONPAIRSTOSUPPRESS");
+    let all = p.bool("SUPPRESSALL") || !(p.has("SUPPRESSALL") || chosen);
+    let active = p.bool("ISACTIVE") || !(p.has("ISACTIVE") || p.has("SUPPRESSALL") || chosen);
+    (active, all)
 }
 
 fn harness_parameters(p: &Props) -> BTreeMap<String, String> {

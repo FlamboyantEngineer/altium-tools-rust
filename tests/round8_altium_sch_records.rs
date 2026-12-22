@@ -91,3 +91,36 @@ fn a_hostile_vertex_count_is_bounded_by_the_record() {
     let s = sheet(&[PAPER, huge]);
     assert!(s.wires[0].points.len() < 10, "{}", s.wires[0].points.len());
 }
+
+#[test]
+fn flags_altium_leaves_out_are_false() {
+    let s = sheet(&[
+        "|RECORD=31|FONTIDCOUNT=1|FONTNAME1=Arial|SIZE1=10|SHEETSTYLE=5",
+        "|RECORD=22|LOCATION.X=10|LOCATION.Y=10",
+        "|RECORD=22|LOCATION.X=20|LOCATION.Y=10|SYMBOL=Thin Cross|ISACTIVE=T|SUPPRESSALL=T",
+        // Active, one kind only; then switched off, everything and one kind.
+        "|RECORD=22|LOCATION.X=30|LOCATION.Y=10|SYMBOL=Thin Cross|ISACTIVE=T\
+         |ERRORKINDSETTOSUPPRESS=Nets with no driving source",
+        "|RECORD=22|LOCATION.X=40|LOCATION.Y=10|SYMBOL=Thin Cross|SUPPRESSALL=T",
+        "|RECORD=22|LOCATION.X=50|LOCATION.Y=10|SYMBOL=Thin Cross|ERRORKINDSETTOSUPPRESS=Other",
+    ]);
+    assert!(!s.frame.as_ref().unwrap().border);
+    assert_eq!(s.no_connects, [at(10.0, 10.0), at(20.0, 10.0)]);
+    let marks: Vec<_> = s
+        .labels
+        .iter()
+        .map(|l| {
+            let off = l.parameters.get("IsActive").map(String::as_str);
+            (l.text.position, l.parameters["NoErc"].as_str(), off)
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            (at(30.0, 10.0), "Nets with no driving source", None),
+            (at(40.0, 10.0), "All", Some("F")),
+            (at(50.0, 10.0), "Other", Some("F")),
+        ]
+    );
+    assert!(sheet(&[PAPER]).frame.unwrap().border);
+}
