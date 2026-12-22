@@ -5,7 +5,7 @@
 //! its owner with `OWNERINDEX`. Symbol primitives in a `SchDoc` are already in sheet coordinates.
 //! Lengths are in units of 10 mil with an optional `_FRAC` part in 1/100 000 of a unit, Y-up.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ecad_model::geometry::{
     Color, Contour, Coord, Dash, Fill, FontFamily, HAlign, Point, Polygon, Shape, Size, Stroke,
@@ -160,8 +160,12 @@ pub(crate) fn read_document(
     bytes: &[u8],
     at: &crate::DocumentTime,
 ) -> Result<Design, Error> {
-    let (mut design, _) =
-        read_project_schdoc(file_name, bytes, &crate::project::SheetTargets::default())?;
+    let (mut design, _) = read_sheet_document(
+        file_name,
+        bytes,
+        &crate::project::SheetTargets::default(),
+        at.clone(),
+    )?;
     if let Some(schematic) = &mut design.schematic {
         let params = crate::parameters::Parameters::new(&BTreeMap::new(), at);
         for sheet in &mut schematic.sheets {
@@ -183,6 +187,21 @@ pub(super) fn read_project_schdoc(
     file_name: &str,
     bytes: &[u8],
     documents: &crate::project::SheetTargets<'_>,
+) -> Result<(Design, SheetFacts), Error> {
+    // The project resolves the date and time later, and they may be unknown then too.
+    let at = crate::DocumentTime {
+        date: String::new(),
+        time: String::new(),
+    };
+    read_sheet_document(file_name, bytes, documents, at)
+}
+
+/// Reads one sheet. `at` tells which dates and times its expressions can be answered with.
+fn read_sheet_document(
+    file_name: &str,
+    bytes: &[u8],
+    documents: &crate::project::SheetTargets<'_>,
+    at: crate::DocumentTime,
 ) -> Result<(Design, SheetFacts), Error> {
     let utf8 = bytes.strip_prefix(b"\xef\xbb\xbf");
     let data = utf8.unwrap_or(bytes);
@@ -268,6 +287,7 @@ pub(super) fn read_project_schdoc(
         .unwrap_or(file_name)
         .to_owned();
     let mut reader = SheetReader::new(&records, &images, &mut design.diagnostics);
+    reader.at = at;
     let mut sheet = reader.read_sheet();
     reader.report();
     let facts = SheetFacts {
@@ -1104,6 +1124,8 @@ struct SheetReader<'a, 'd> {
     dropped: BTreeMap<(i64, &'static str), BTreeSet<usize>>,
     /// The pin map of each footprint model used, by its record.
     pin_maps: HashMap<usize, HashMap<&'a str, Vec<String>>>,
+    /// The date and time known now for the document's expressions.
+    at: crate::DocumentTime,
     /// Linked images that the document does not embed.
     missing_images: Vec<String>,
     /// Images that should be embedded, without usable data among the embedded files.
@@ -1151,6 +1173,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             port_labels: Vec::new(),
             dropped: BTreeMap::new(),
             pin_maps: HashMap::new(),
+            at: crate::DocumentTime {
+                date: String::new(),
+                time: String::new(),
+            },
             missing_images: Vec::new(),
             lost_images: Vec::new(),
             odd_images: Vec::new(),
@@ -1487,8 +1513,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         }
         let mut ports = Vec::new();
         let mut footprints = vec![None; sheet.symbols.len()];
-        // Shown sheet parameters with SHOWNAME: (index in `sheet.texts`, parameter name).
-        let mut named = Vec::new();
+        // Shown parameters whose text depends on others: see `Computed`.
+        let mut computed = Vec::new();
         let records = self.records;
         for &i in order {
             let p = &records[i];
@@ -1510,6 +1536,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     {
                         footprints[slot] = Some(i);
                     }
+                    continue;
+                }
+                Placement::SheetSymbol(_) if kind == rec::PARAMETER => {
+                    self.shown_parameter(p, sheet, &mut computed);
                     continue;
                 }
                 Placement::SheetSymbol(o) => {
@@ -1602,9 +1632,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 },
                 rec::IMAGE => sheet.images.extend(self.image(p)),
                 rec::PARAMETER_SET => {
-                    let (label, shown) = self.parameter_set(i, p);
+                    let label = self.parameter_set(i, p, sheet, &mut computed);
                     sheet.labels.push(label);
-                    sheet.texts.extend(shown);
                 }
                 rec::COMPILE_MASK | rec::BLANKET => sheet.areas.push(self.area(i, kind, p)),
                 rec::HYPERLINK => sheet.hyperlinks.push(SchHyperlink {
@@ -1615,20 +1644,19 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     Some(g) => sheet.graphics.extend(g),
                     None => self.drop_record(i),
                 },
-                rec::PARAMETER => {
-                    if self.owner(i).is_none() {
+                rec::PARAMETER => match self.owner(i).map(|o| self.kind(o)) {
+                    // Record 0 is the sheet: naming it as the owner is naming none.
+                    None | Some(rec::SHEET) => {
                         sheet
                             .title_block
                             .insert(p.str("NAME").to_owned(), p.str("TEXT").to_owned());
-                        if !p.bool("ISHIDDEN") && p.has("LOCATION.X") {
-                            let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
-                            if p.bool("SHOWNAME") {
-                                named.push((sheet.texts.len(), p.str("NAME")));
-                            }
-                            sheet.texts.push(t);
-                        }
+                        self.shown_parameter(p, sheet, &mut computed);
                     }
-                }
+                    Some(rec::PORT | rec::TEMPLATE) => {
+                        self.shown_parameter(p, sheet, &mut computed);
+                    }
+                    Some(_) => {}
+                },
                 _ if rec::DRAWINGS.contains(&kind) => match graphic(kind, p) {
                     Some(g) => sheet.graphics.push(g),
                     None => self.drop_record(i),
@@ -1637,9 +1665,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 _ => self.drop_record(i),
             }
         }
-        for (t, name) in named {
-            show_name(&mut sheet.texts[t].text, name, &sheet.title_block);
-        }
+        self.compute(sheet, computed);
         // Ports last: they connect at whichever end a wire, bus, pin or power port touches.
         let mut reach = port_reach::PortReach::new(sheet, sheet.labels.len());
         for i in ports {
@@ -1663,6 +1689,52 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 "too many diagonal wires in different directions; some junction dots on \
                  diagonal wires were not added",
             ));
+        }
+    }
+
+    /// Adds the text of a parameter that is shown on the sheet. A zero coordinate is not
+    /// written, so one key of the location is enough to have one.
+    fn shown_parameter(&self, p: &'a Props, sheet: &mut Sheet, computed: &mut Vec<Computed>) {
+        let placed = [
+            "LOCATION.X",
+            "LOCATION.Y",
+            "LOCATION.X_FRAC",
+            "LOCATION.Y_FRAC",
+        ];
+        if p.bool("ISHIDDEN") || !placed.iter().any(|key| p.has(key)) {
+            return;
+        }
+        let name = p.bool("SHOWNAME").then(|| p.str("NAME"));
+        let text = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
+        computed.extend(Computed::new(sheet.texts.len(), name, &text.text, None));
+        sheet.texts.push(text);
+    }
+
+    /// Puts the computed texts in place once every parameter of the sheet is known. One that
+    /// cannot be resolved here keeps the text of the file: a project may still know it, and
+    /// an expression nobody can resolve must show as written.
+    fn compute(&self, sheet: &mut Sheet, computed: Vec<Computed>) {
+        if computed.is_empty() {
+            return;
+        }
+        // The resolver answers for a copy; the texts themselves are resolved with the rest.
+        let mut trial = Sheet {
+            title_block: sheet.title_block.clone(),
+            file_name: "-".to_owned(),
+            texts: computed
+                .iter()
+                .map(|c| Text {
+                    text: c.text.clone(),
+                    ..sheet.texts[c.index].clone()
+                })
+                .collect(),
+            ..Sheet::default()
+        };
+        crate::parameters::Parameters::new(&BTreeMap::new(), &self.at).sheet(&mut trial);
+        for (c, tried) in computed.into_iter().zip(trial.texts) {
+            if !c.text.starts_with('=') || tried.text != c.text {
+                sheet.texts[c.index].text = c.text;
+            }
         }
     }
 
@@ -2344,31 +2416,53 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         Frame::Plain(frame, t)
     }
 
+    /// The parameters record `i` owns, by name.
+    fn owned_parameters(&self, i: usize) -> BTreeMap<String, String> {
+        distinct_names(
+            self.children[i]
+                .iter()
+                .filter(|&&c| self.kind(c) == rec::PARAMETER)
+                .map(|&c| (self.records[c].str("NAME"), self.records[c].str("TEXT"))),
+        )
+    }
+
     /// A parameter-set directive (record 43): a [`LabelKind::Directive`] label named by `NAME`,
     /// with the parameters it owns, by name, and its flag. Parameters it shows (not hidden)
-    /// are returned as sheet texts, see [`show_name`] for `SHOWNAME`.
-    fn parameter_set(&self, i: usize, p: &Props) -> (NetLabel, Vec<Text>) {
-        let mut parameters = BTreeMap::new();
-        let mut shown = Vec::new();
+    /// become sheet texts.
+    fn parameter_set(
+        &self,
+        i: usize,
+        p: &Props,
+        sheet: &mut Sheet,
+        computed: &mut Vec<Computed>,
+    ) -> NetLabel {
+        let records = self.records;
+        let children = || {
+            self.children[i]
+                .iter()
+                .filter(|&&c| self.kind(c) == rec::PARAMETER)
+                .map(|&c| &records[c])
+        };
+        // A value looks in its own set first, whatever the order of the records.
+        let mut own: HashMap<String, &str> = HashMap::new();
+        for child in children() {
+            own.entry(child.str("NAME").to_ascii_uppercase())
+                .or_insert(child.str("TEXT"));
+        }
         let mut class_mark = false;
-        for &c in &self.children[i] {
-            let child = &self.records[c];
-            if self.kind(c) != rec::PARAMETER {
-                continue;
-            }
+        for child in children() {
             let (name, value) = (child.str("NAME"), child.str("TEXT"));
-            parameters.insert(name.to_owned(), value.to_owned());
             // The marker's own NAME is visible independently of its hidden ClassName
             // parameter. The child's location and colour do not place that caption.
             class_mark |= name.eq_ignore_ascii_case("ClassName") && child.bool("ISHIDDEN");
             if !child.bool("ISHIDDEN") && !value.is_empty() {
-                let mut t = self.text(child, value.to_owned(), pt(child, "LOCATION"));
-                if child.bool("SHOWNAME") {
-                    show_name(&mut t.text, name, &parameters);
-                }
-                shown.push(t);
+                let name = child.bool("SHOWNAME").then_some(name);
+                computed.extend(Computed::new(sheet.texts.len(), name, value, Some(&own)));
+                let at = pt(child, "LOCATION");
+                sheet.texts.push(self.text(child, value.to_owned(), at));
             }
         }
+        let parameters = self.owned_parameters(i);
         let mut text = self.text(p, p.str("NAME").to_owned(), pt(p, "LOCATION"));
         let (graphics, length) = if class_mark {
             if p.bool("MIRROR") || p.bool("ISMIRRORED") {
@@ -2380,15 +2474,14 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             text.visible = false;
             (directives::parameter_set_flag(p), None)
         };
-        let label = NetLabel {
+        NetLabel {
             kind: LabelKind::Directive,
             shape: LabelShape::None,
             text,
             graphics,
             length,
             parameters,
-        };
-        (label, shown)
+        }
     }
 
     /// A specific (or inactive) No-ERC mark: a [`LabelKind::Directive`] whose `NoErc`
@@ -2450,14 +2543,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 Polygon::simple(Contour::from_points(&corners)),
             )
         };
-        let parameters = self.children[i]
-            .iter()
-            .filter(|&&c| self.kind(c) == rec::PARAMETER)
-            .map(|&c| {
-                let child = &self.records[c];
-                (child.str("NAME").to_owned(), child.str("TEXT").to_owned())
-            })
-            .collect();
+        let parameters = self.owned_parameters(i);
         SchArea {
             kind: if kind == rec::BLANKET {
                 SchAreaKind::Blanket
@@ -2537,27 +2623,129 @@ enum Placement {
     Skip,
 }
 
-/// Writes a parameter shown with its name (`SHOWNAME=T`) the way Altium draws it,
-/// `Name: Value` (Altium knowledge base, "Component Parameter Name Appears with Value").
-///
-/// A value that is a special string (`=Other`) is first looked up among `parameters`, by
-/// name in any case; one that is not found there is left as it is, without the name, so the
-/// drawer can still resolve it later against project parameters.
-fn show_name(text: &mut String, name: &str, parameters: &BTreeMap<String, String>) {
-    let value = match text.strip_prefix('=') {
-        Some(other) => {
-            let other = other.trim();
-            match parameters
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(other))
-            {
-                Some((_, v)) => v.as_str(),
-                None => return,
+/// A shown parameter whose text is not simply its value, decided when all parameters are read.
+struct Computed {
+    /// Where the text is in `Sheet::texts`.
+    index: usize,
+    /// The text to show when it is plain or can be resolved.
+    text: String,
+}
+
+impl Computed {
+    /// What the text at `index` shows for a parameter's `value`: `name: value` when the name
+    /// shows too (`SHOWNAME=T`; Altium knowledge base, "Component Parameter Name Appears with
+    /// Value"), and the parameters of its `own` directive in place of their names. `None` when
+    /// that is the value itself. An expression stays one, for the resolver.
+    fn new(
+        index: usize,
+        name: Option<&str>,
+        value: &str,
+        own: Option<&HashMap<String, &str>>,
+    ) -> Option<Self> {
+        let Some(expr) = value.strip_prefix('=') else {
+            let text = format!("{}: {value}", name?);
+            return Some(Self { index, text });
+        };
+        let inner = own.and_then(|own| inline(expr, own, &mut 512, 0));
+        if name.is_none() && inner.is_none() {
+            return None;
+        }
+        let inner = inner.as_deref().unwrap_or(expr);
+        let text = match name {
+            Some(name) => format!("={}+{inner}", quoted(&format!("{name}: "))),
+            None => format!("={inner}"),
+        };
+        Some(Self { index, text })
+    }
+}
+
+/// `text` as a literal of an Altium expression.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// The most bytes an expression grows to when the parameters of a directive replace their
+/// names; the resolver gives up at the same size.
+const MAX_INLINE: usize = 65_536;
+
+/// Expression `expr` (without its `=`) with the names in `own` (upper case) replaced by their
+/// values. `None` for a syntax error, a loop, more than `budget` replacements or a result past
+/// [`MAX_INLINE`].
+fn inline(
+    expr: &str,
+    own: &HashMap<String, &str>,
+    budget: &mut usize,
+    depth: u8,
+) -> Option<String> {
+    if depth >= 16 {
+        return None;
+    }
+    let mut rest = expr.trim();
+    let mut out = String::new();
+    loop {
+        if let Some(literal) = rest.strip_prefix('\'') {
+            let mut end = 0;
+            loop {
+                end += literal[end..].find('\'')? + 1;
+                if !literal[end..].starts_with('\'') {
+                    break;
+                }
+                end += 1;
+            }
+            out.push('\'');
+            out.push_str(&literal[..end]);
+            rest = literal[end..].trim_start();
+        } else {
+            let end = rest.find('+').unwrap_or(rest.len());
+            let key = rest[..end].trim();
+            // `*` is "not set" and gives way to the sheet and the project.
+            match own.get(&key.to_ascii_uppercase()) {
+                Some(value) if !matches!(*value, "" | "*") => {
+                    *budget = budget.checked_sub(1)?;
+                    match value.strip_prefix('=') {
+                        Some(nested) => out.push_str(&inline(nested, own, budget, depth + 1)?),
+                        None => out.push_str(&quoted(value)),
+                    }
+                }
+                _ => out.push_str(key),
+            }
+            rest = &rest[end..];
+        }
+        if out.len() > MAX_INLINE {
+            return None;
+        }
+        if rest.is_empty() {
+            return Some(out);
+        }
+        rest = rest.strip_prefix('+')?.trim_start();
+        out.push('+');
+    }
+}
+
+/// Parameters by name. The first of several with one name (in any case) keeps it, the next
+/// ones get a number: `Rule`, `Rule 2`, `Rule 3`.
+fn distinct_names<'a>(
+    parameters: impl Iterator<Item = (&'a str, &'a str)>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut used = HashSet::new();
+    let mut next: HashMap<String, usize> = HashMap::new();
+    for (name, value) in parameters {
+        let key = name.to_ascii_uppercase();
+        let mut free = name.to_owned();
+        if !used.insert(key.clone()) {
+            let n = next.entry(key).or_insert(2);
+            loop {
+                free = format!("{name} {n}");
+                *n += 1;
+                if used.insert(free.to_ascii_uppercase()) {
+                    break;
+                }
             }
         }
-        None => text.as_str(),
-    };
-    *text = format!("{name}: {value}");
+        out.insert(free, value.to_owned());
+    }
+    out
 }
 
 /// A pin name with Altium's overbars, a backslash after each barred character, in the model's

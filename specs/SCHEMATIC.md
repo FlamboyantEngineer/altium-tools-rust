@@ -22,8 +22,9 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
 - **AT-SCH-2.2** The border shows when `BORDERON` is set, the standard title block when
   `TITLEBLOCKON` is. Altium leaves a false flag out.
 - **AT-SCH-2.3** Zones are one per 3500 mil, at least 4, or the custom counts, and at most 512 a side.
-- **AT-SCH-2.4** Parameters without an owner go to `title_block` under their own name. A shown one is
-  also a text.
+- **AT-SCH-2.4** Parameters without an owner, or owned by the sheet record, go to `title_block` under
+  their own name. A shown one with a location is also a text, and so is a shown one of a sheet symbol,
+  a port or a template. A location at zero may lack a key.
 - **AT-SCH-2.5** A font of N points has an em of N × 9 mil. The model holds the capital height: em ×
   the family's cap ratio.
 - **AT-SCH-2.6** Altium omits values of zero, so a missing colour is black.
@@ -75,7 +76,9 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
   is a `Directive` label with the parameter `NoErc`. A missing `ISACTIVE` or `SUPPRESSALL` is false,
   except in a record of an old version: without either key and without a list of what is suppressed,
   both are true; `SUPPRESSALL` is also true when only `ISACTIVE` is there.
-- **AT-SCH-5.7** Parameter sets are `Directive` labels with their parameters.
+- **AT-SCH-5.7** Parameter sets are `Directive` labels with their parameters. Of several parameters
+  with one name (in any case) the first keeps it and the others get a number: `Rule`, `Rule 2`,
+  `Rule 3`. The same holds for compile masks and blankets.
 
 ## AT-SCH-6 Sheet symbols
 

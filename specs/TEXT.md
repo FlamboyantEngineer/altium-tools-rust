@@ -19,6 +19,9 @@ Altium prints computed text: `=Title` on sheets, `.Designator` on boards.
 - **AT-TXT-1.7** Resolved values of `Title`, `Revision`, `Date`, `CompanyName`, `SheetNumber` and
   `SheetTotal` are also stored under `title`, `revision`, `date`, `company`, `sheet_number` and
   `sheet_count` in the title block, unless blank or `*`.
+- **AT-TXT-1.8** A parameter shown with its name on a sheet (`SHOWNAME`) reads `Name: Value`, with the
+  resolved value. The value of a parameter set's parameter looks in the set first. An expression the
+  document cannot resolve alone stays without the name: a project may still resolve it.
 
 ## AT-TXT-2 Component values
 

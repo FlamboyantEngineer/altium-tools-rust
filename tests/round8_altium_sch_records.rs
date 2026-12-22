@@ -126,6 +126,117 @@ fn flags_altium_leaves_out_are_false() {
 }
 
 #[test]
+fn repeated_directive_parameters_are_all_kept() {
+    let children = [
+        "|RECORD=41|OWNERINDEX=1|NAME=Rule|TEXT=Width Constraint|ISHIDDEN=T",
+        "|RECORD=41|OWNERINDEX=1|NAME=Rule 2|TEXT=named so|ISHIDDEN=T",
+        "|RECORD=41|OWNERINDEX=1|NAME=RULE|TEXT=Clearance Constraint|ISHIDDEN=T",
+        "|RECORD=41|OWNERINDEX=1|NAME=ClassName|TEXT=HV|ISHIDDEN=T",
+        "|RECORD=41|OWNERINDEX=1|NAME=ClassName|TEXT=PWR|ISHIDDEN=T",
+    ];
+    let expected = [
+        ("ClassName", "HV"),
+        ("ClassName 2", "PWR"),
+        ("RULE 3", "Clearance Constraint"),
+        ("Rule", "Width Constraint"),
+        ("Rule 2", "named so"),
+    ];
+    let expected: std::collections::BTreeMap<String, String> = expected
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    for owner in [
+        "|RECORD=43|NAME=PS|LOCATION.X=1|LOCATION.Y=1",
+        "|RECORD=225|LOCATION.X=1|LOCATION.Y=1|CORNER.X=9|CORNER.Y=9",
+    ] {
+        let mut rows = vec![PAPER, owner];
+        rows.extend(children);
+        let s = sheet(&rows);
+        let parameters = if owner.contains("=43") {
+            &s.labels[0].parameters
+        } else {
+            &s.areas[0].parameters
+        };
+        assert_eq!(*parameters, expected);
+    }
+}
+
+#[test]
+fn names_are_shown_with_computed_values() {
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=41|NAME=Rev|TEXT==A|LOCATION.X=10|LOCATION.Y=10|SHOWNAME=T",
+        "|RECORD=41|NAME=A|TEXT==B|LOCATION.X=10|LOCATION.Y=20",
+        "|RECORD=41|NAME=B|TEXT=7|ISHIDDEN=T",
+        "|RECORD=41|NAME=It's|TEXT==A+'/'+B|LOCATION.X=10|LOCATION.Y=30|SHOWNAME=T",
+        "|RECORD=41|NAME=Doc|TEXT==DocumentName|LOCATION.X=10|LOCATION.Y=40|SHOWNAME=T",
+        "|RECORD=43|NAME=PS|LOCATION.X=1|LOCATION.Y=1",
+        // A set's own values come first, also those of later records.
+        "|RECORD=41|OWNERINDEX=6|NAME=P|TEXT==Q|LOCATION.X=10|LOCATION.Y=50|SHOWNAME=T",
+        "|RECORD=41|OWNERINDEX=6|NAME=R|TEXT=='it''s '+b|LOCATION.X=10|LOCATION.Y=60",
+        "|RECORD=41|OWNERINDEX=6|NAME=Q|TEXT==B|ISHIDDEN=T",
+        "|RECORD=41|OWNERINDEX=6|NAME=B|TEXT=own|ISHIDDEN=T",
+        // Loops and unknown names stay as written.
+        "|RECORD=41|OWNERINDEX=6|NAME=Loop|TEXT==Loop|LOCATION.X=10|LOCATION.Y=70|SHOWNAME=T",
+        "|RECORD=41|OWNERINDEX=6|NAME=U|TEXT==B+Unknown|LOCATION.X=10|LOCATION.Y=80|SHOWNAME=T",
+        "|RECORD=41|NAME=Bad|TEXT==A+|LOCATION.X=10|LOCATION.Y=90|SHOWNAME=T",
+    ]);
+    assert_eq!(
+        texts(&s),
+        [
+            "Rev: 7",
+            "7",
+            "It's: 7/7",
+            "Doc: test.SchDoc",
+            "P: own",
+            "it's own",
+            "=Loop",
+            "=B+Unknown",
+            "=A+",
+        ]
+    );
+}
+
+#[test]
+fn sheet_parameters_may_name_the_sheet_and_sit_at_its_edge() {
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=41|OWNERINDEX=0|NAME=Title|TEXT=T1|LOCATION.X=10|LOCATION.Y=10",
+        "|RECORD=41|NAME=Zero|TEXT=edge|LOCATION.Y=20",
+        "|RECORD=41|NAME=Frac|TEXT=near|LOCATION.X_FRAC=50000",
+        "|RECORD=41|NAME=Nowhere|TEXT=unplaced",
+    ]);
+    assert_eq!(s.title_block["Title"], "T1");
+    assert_eq!(texts(&s), ["T1", "edge", "near"]);
+    assert_eq!(s.texts[1].position, at(0.0, 20.0));
+    assert_eq!(s.texts[2].position, at(0.5, 0.0));
+}
+
+#[test]
+fn shown_parameters_of_sheet_symbols_ports_and_templates_are_drawn() {
+    let d = design(&[
+        PAPER,
+        "|RECORD=15|LOCATION.X=100|LOCATION.Y=100|XSIZE=10|YSIZE=10",
+        "|RECORD=41|OWNERINDEX=1|NAME=Variant|TEXT=A|SHOWNAME=T|LOCATION.X=100|LOCATION.Y=110",
+        "|RECORD=41|OWNERINDEX=1|NAME=Secret|TEXT=x|ISHIDDEN=T|LOCATION.X=100|LOCATION.Y=110",
+        "|RECORD=18|NAME=P|WIDTH=20|LOCATION.X=10|LOCATION.Y=30",
+        "|RECORD=41|OWNERINDEX=4|NAME=N|TEXT=on port|LOCATION.X=100|LOCATION.Y=120",
+        "|RECORD=39|FILENAME=x.SchDot",
+        "|RECORD=41|OWNERINDEX=6|NAME=N|TEXT=on template|LOCATION.X=100|LOCATION.Y=130",
+        "|RECORD=4|OWNERINDEX=1|TEXT=stray|LOCATION.X=100|LOCATION.Y=130",
+    ]);
+    let s = &d.schematic.as_ref().unwrap().sheets[0];
+    assert_eq!(texts(s), ["Variant: A", "on port", "on template"]);
+    assert_eq!(s.texts[0].position, at(100.0, 110.0));
+    assert!(s.title_block.is_empty(), "{:?}", s.title_block);
+    let messages: Vec<&str> = d.diagnostics.iter().map(|g| g.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        ["1 record(s) of kind 4 (part of a sheet symbol) not shown"]
+    );
+}
+
+#[test]
 fn a_hidden_pin_has_no_marks() {
     let pin = |flags: u8| {
         format!(
