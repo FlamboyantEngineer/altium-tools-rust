@@ -56,22 +56,60 @@ fn replace(path: &Path, old: &[u8], new: &[u8]) -> Result<bool, EditError> {
         let why = format!("{} is read-only", path.display());
         return Err(EditError::Unsupported(why));
     }
-    let written = beside(path, "new");
+    // Own the staging directory exclusively so two edits cannot share scratch files.
+    let stage = beside(path, "new");
+    fs::create_dir(&stage).map_err(EditError::Io)?;
+    let written = stage.join("document");
+    let original = stage.join("original");
+    let previous = stage.join("previous");
+    let backup = beside(path, "bak");
     let swap = || {
         fs::write(&written, new)?;
         fs::set_permissions(&written, permissions)?;
+        fs::write(&original, old)?;
         // Someone may have saved while this was at work.
         if fs::read(path)? != old {
             return Ok(false);
         }
-        fs::write(beside(path, "bak"), old)?;
-        fs::rename(&written, path)?;
+        // Windows can allow a read but refuse replacement while an editor has the
+        // file open. Keep the previous backup until the document rename succeeds.
+        let saved = backup.try_exists()?;
+        if saved {
+            let meta = fs::symlink_metadata(&backup)?;
+            if !meta.is_file() || meta.permissions().readonly() {
+                return Err(std::io::Error::other(format!(
+                    "cannot replace {}",
+                    backup.display()
+                )));
+            }
+            fs::rename(&backup, &previous)?;
+        }
+        if let Err(error) = fs::rename(&original, &backup) {
+            if saved {
+                fs::rename(&previous, &backup)?;
+            }
+            return Err(error);
+        }
+        if let Err(error) = fs::rename(&written, path) {
+            if saved {
+                fs::rename(&previous, &backup)?;
+            } else {
+                fs::remove_file(&backup)?;
+            }
+            return Err(error);
+        }
+        if saved {
+            let _ = fs::remove_file(&previous);
+        }
         Ok(true)
     };
     let done = swap();
     if !matches!(done, Ok(true)) {
         let _ = fs::remove_file(&written);
+        let _ = fs::remove_file(&original);
     }
+    // A backup which could not be restored must stay in the staging directory.
+    let _ = fs::remove_dir(&stage);
     done.map_err(EditError::Io)
 }
 
