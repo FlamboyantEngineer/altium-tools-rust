@@ -69,3 +69,22 @@ fn a_long_expression_is_read_once() {
     // Before, over five minutes.
     assert!(elapsed.as_secs() < 30, "{elapsed:?}");
 }
+
+#[test]
+fn the_title_block_holds_the_resolved_document_number_and_author() {
+    let rows = [
+        "|RECORD=41|NAME=DocumentNumber|TEXT==Prefix+'-7'",
+        "|RECORD=41|NAME=Prefix|TEXT=DOC",
+        "|RECORD=41|NAME=DrawnBy|TEXT=Ada",
+        "|RECORD=41|NAME=R\u{e9}vision|TEXT=B",
+        "|RECORD=4|TEXT==R\u{c9}VISION",
+    ]
+    .map(str::to_owned);
+    let design = read_schdoc("A.SchDoc", &sheet(&rows)).unwrap();
+    let sheet = first(&design);
+    assert_eq!(sheet.title_block["document_number"], "DOC-7");
+    assert_eq!(sheet.title_block["drawn_by"], "Ada");
+    // The parameter as written stays.
+    assert_eq!(sheet.title_block["DocumentNumber"], "=Prefix+'-7'");
+    assert_eq!(sheet.texts[0].text, "B");
+}

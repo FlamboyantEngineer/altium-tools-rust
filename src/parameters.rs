@@ -283,6 +283,8 @@ impl Parameters<'_> {
             ("CompanyName", "company"),
             ("SheetNumber", "sheet_number"),
             ("SheetTotal", "sheet_count"),
+            ("DocumentNumber", "document_number"),
+            ("DrawnBy", "drawn_by"),
         ] {
             if let Some(value) = local.value(name, &mut Walk::new(), 0) {
                 let value = value.trim();
