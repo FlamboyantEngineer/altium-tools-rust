@@ -188,6 +188,21 @@ impl Writer {
         root.children.iter().map(|&c| self.nodes[c].name.as_str())
     }
 
+    /// A writer that holds only these entries of the root, with everything in them.
+    pub(crate) fn part(&self, roots: &[&str]) -> Self {
+        let mut out = Self::new();
+        let own = roots.iter().filter_map(|n| self.find(n));
+        let mut left: Vec<(usize, usize)> = own.map(|at| (at, Self::ROOT)).collect();
+        while let Some((at, to)) = left.pop() {
+            let node = &self.nodes[at];
+            let data = (node.kind == STREAM).then(|| node.data.clone());
+            if let Some(new) = out.add(to, &node.name, node.meta, data) {
+                left.extend(node.children.iter().map(|&c| (c, new)));
+            }
+        }
+        out
+    }
+
     /// Adds the stream at `path`, which is new: two items must never share one.
     pub(crate) fn add_stream(&mut self, path: &str, data: Vec<u8>) {
         debug_assert!(self.find(path).is_none(), "{path} is written twice");

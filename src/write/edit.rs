@@ -5,25 +5,29 @@
 //! including records and streams this crate does not read. A change that the file cannot take in
 //! place is refused, or left out and reported.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use ecad_model::Diagnostic;
 use ecad_model::board::{Board, Component as Part, Pad, PadShape};
-use ecad_model::geometry::{Coord, Point, Shape};
+use ecad_model::geometry::{Coord, Point, Shape, normalize_degrees};
 use ecad_model::schematic::{Field, Pin, SchGraphic, SchSymbol};
 
 use super::schlib::{Component, Record};
-use super::update::{UpdateError, blocks, find_footprint, models, open, pascal_text, root_names};
+use super::update::{
+    UpdateError, blocks, find_footprint, models, open_footprints, open_symbols, pascal_text,
+    symbol_items,
+};
 use super::{
-    PACKAGE_DELAY, PACKAGE_LENGTH, PCBLIB_ENTRIES, Parts, SCHLIB_ENTRIES, Written, block, clean,
-    footprint_name, kind, mil, pascal, place, put32, schlib, unicode_twins,
+    PACKAGE_DELAY, PACKAGE_LENGTH, PCBLIB_ENTRIES, Parts, Roles, SCHLIB_ENTRIES,
+    SEPARATORS_IN_NAME, TENT_BOTTOM, TENT_TOP, Written, block, clean, footprint_name, iu, kind,
+    mil, pascal, place, put32, schlib, unicode_twins,
 };
 use crate::compound_writer::{StorageNames, Writer, same_name};
 use crate::props::{Props, raw_records, to_windows_1252, windows_1252};
 
-const SYMBOLS: &str = "Altium symbol library (.SchLib)";
-const FOOTPRINTS: &str = "Altium footprint library (.PcbLib)";
+pub(super) const SYMBOLS: &str = "Altium symbol library (.SchLib)";
+pub(super) const FOOTPRINTS: &str = "Altium footprint library (.PcbLib)";
 
 fn unsupported<T>(why: impl Into<String>) -> Result<T, UpdateError> {
     Err(UpdateError::Unsupported(why.into()))
@@ -53,19 +57,23 @@ type Same<'a, T> = &'a dyn Fn(&T, &T) -> bool;
 
 /// How the items of one list become those of another: pairs of indices. A removed item has no
 /// second index, a new one no first. An item with the same number is the same one changed, and
-/// so is one at the same place.
+/// so is one at the same place, and then one that `else_same` says is.
 fn align<T: PartialEq>(
     before: &[T],
     after: &[T],
     number: impl Fn(&T) -> &str,
     place: impl Fn(&T) -> Point,
+    else_same: Same<'_, T>,
 ) -> Vec<(Option<usize>, Option<usize>)> {
     let mut left: Vec<usize> = (0..before.len()).collect();
     let mut free: Vec<usize> = (0..after.len()).collect();
     let mut out = Vec::new();
-    let tests: [Same<'_, T>; 3] = [&|b, a| b == a, &|b, a| number(b) == number(a), &|b, a| {
-        place(b) == place(a)
-    }];
+    let tests: [Same<'_, T>; 4] = [
+        &|b, a| b == a,
+        &|b, a| number(b) == number(a),
+        &|b, a| place(b) == place(a),
+        else_same,
+    ];
     for test in tests {
         left.retain(|&i| {
             let Some(k) = free.iter().position(|&j| test(&before[i], &after[j])) else {
@@ -84,16 +92,39 @@ fn align<T: PartialEq>(
     out
 }
 
+/// Whether two pins differ in their numbers and places only: one that was renumbered and moved.
+fn moved_pin(a: &Pin, b: &Pin) -> bool {
+    let mut a = a.clone();
+    a.number.clone_from(&b.number);
+    a.position = b.position;
+    a == *b
+}
+
 // ---------------------------------------------------------------- symbols
 
-/// One record of a symbol: its kind byte and its bytes.
+/// One record of properties, or a binary one: its kind byte and its bytes.
 #[derive(Clone)]
 pub(crate) struct Raw {
     pub(crate) kind: u32,
     pub(crate) body: Vec<u8>,
+    /// Its `RECORD` and `OwnerIndex`, which are looked at far more often than the rest.
+    record: Option<i64>,
+    owner: Option<i64>,
 }
 
 impl Raw {
+    pub(crate) fn new(kind: u32, body: Vec<u8>) -> Self {
+        let mut out = Self {
+            kind,
+            body,
+            record: None,
+            owner: None,
+        };
+        let p = out.props();
+        (out.record, out.owner) = (p.int("RECORD"), p.int("OWNERINDEX"));
+        out
+    }
+
     fn props(&self) -> Props {
         if self.kind == 0 {
             Props::parse(&self.body)
@@ -102,12 +133,14 @@ impl Raw {
         }
     }
 
-    fn record(&self) -> Option<i64> {
-        self.props().int("RECORD")
-    }
-
     /// Sets or, with `None`, removes a property, in both of its spellings.
     pub(crate) fn set(&mut self, key: &str, value: Option<&str>) {
+        if key.eq_ignore_ascii_case("OwnerIndex") {
+            self.owner = value.and_then(|v| v.parse().ok());
+        }
+        if key.eq_ignore_ascii_case("RECORD") {
+            self.record = value.and_then(|v| v.parse().ok());
+        }
         let text = self.body.strip_suffix(b"\0").unwrap_or(&self.body);
         let twin = format!("%UTF8%{key}");
         let named = |field: &[u8], key: &str| {
@@ -207,11 +240,9 @@ fn renumbered(
     let mut entries = Vec::new();
     let mut header = None;
     for (kind, body) in raw_records(data) {
-        if header.is_none() {
-            header = Some(Raw {
-                kind,
-                body: body.to_vec(),
-            });
+        // The reader does without the header, so this does too.
+        if header.is_none() && entries.is_empty() && body.first() != Some(&0xD0) {
+            header = Some(Raw::new(kind, body.to_vec()));
             continue;
         }
         // 0xD0, the ordinal as a short text, and the entry's data.
@@ -230,14 +261,15 @@ fn renumbered(
             }),
             None => Some(body.to_vec()),
         };
-        entries.extend(new.map(|body| Raw { kind, body }));
+        entries.extend(new.map(|body| Raw::new(kind, body)));
     }
-    let mut header = header?;
     if entries.is_empty() {
         return None;
     }
-    header.set("Weight", Some(&entries.len().to_string()));
-    entries.insert(0, header);
+    if let Some(mut header) = header {
+        header.set("Weight", Some(&entries.len().to_string()));
+        entries.insert(0, header);
+    }
     Some(joined(&entries))
 }
 
@@ -280,7 +312,7 @@ fn without(entry: &[u8], keys: &[&str]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn joined(records: &[Raw]) -> Vec<u8> {
+fn joined<'a>(records: impl IntoIterator<Item = &'a Raw>) -> Vec<u8> {
     let mut out = Vec::new();
     for r in records {
         put32(&mut out, r.body.len() as u32 | r.kind << 24);
@@ -292,46 +324,103 @@ fn joined(records: &[Raw]) -> Vec<u8> {
 const FIELD_LOOK: &str = "change(s) to the place or look of a field";
 const PIN_LOOK: &str = "change(s) to a pin's text size, name place or decoration width";
 
+/// What was asked for and does not read back, though nothing above says why.
+const DIFFERENT: [&str; 7] = [
+    "pin change(s) that read back differently",
+    "rectangle change(s) that read back differently",
+    "designator change(s) that read back differently",
+    "value change(s) that read back differently",
+    "property change(s) that read back differently",
+    "footprint change(s) that read back differently",
+    "change(s) of the BOM and board flags that read back differently",
+];
+
+/// A record of a symbol. Others point to it by its number in the file, which changes when
+/// records come and go, so here they go by `id`.
+struct Item {
+    raw: Raw,
+    id: usize,
+    /// The record it belongs to.
+    owner: Option<usize>,
+    /// The pin it was before, if it was one.
+    pin: Option<usize>,
+}
+
 /// A symbol's records while they change.
 struct Symbol {
-    records: Vec<Raw>,
-    /// For every record, the pin it was before, if it was one.
-    pins: Vec<Option<usize>>,
+    records: Vec<Item>,
+    /// How many records the file has, whose ids are their places there, and how many pins.
+    read: usize,
+    pins: usize,
+    next_id: usize,
     /// Pins, by their old ordinal, whose fraction no longer holds.
     moved: Vec<usize>,
     /// Pins, by their old ordinal, and the long text of theirs that no longer holds.
     renamed: Vec<(usize, &'static str)>,
     /// What the file did not take, and how often.
     lost: BTreeMap<&'static str, usize>,
-    /// How many pins could not be written exactly.
+    /// How many pins are not in place or have other texts, and how many were too far out.
     rounded: usize,
+    far: usize,
 }
 
 impl Symbol {
     fn read(data: &[u8]) -> Self {
-        let records: Vec<Raw> = raw_records(data)
-            .map(|(kind, body)| Raw {
-                kind,
-                body: body.to_vec(),
-            })
+        let raws: Vec<Raw> = raw_records(data)
+            .map(|(kind, body)| Raw::new(kind, body.to_vec()))
             .collect();
-        let mut n = 0;
-        let pins = records
-            .iter()
-            .map(|r| {
-                let pin = r.kind == 1 || r.record() == Some(2);
-                n += usize::from(pin);
-                pin.then(|| n - 1)
-            })
-            .collect();
+        let read = raws.len();
+        let mut pins = 0;
+        let items = raws.into_iter().enumerate().map(|(id, raw)| {
+            let pin = raw.kind == 1 || raw.record == Some(2);
+            pins += usize::from(pin);
+            let owner = raw.owner.and_then(|o| usize::try_from(o).ok());
+            Item {
+                owner: owner.filter(|&o| o < read),
+                raw,
+                id,
+                pin: pin.then(|| pins - 1),
+            }
+        });
         Self {
-            records,
+            records: items.collect(),
+            read,
             pins,
+            next_id: read,
             moved: Vec::new(),
             renamed: Vec::new(),
             lost: BTreeMap::new(),
             rounded: 0,
+            far: 0,
         }
+    }
+
+    /// The records' bytes, each with the number that its owner has now.
+    fn finish(&mut self) -> Vec<u8> {
+        let places: HashMap<usize, usize> = self
+            .records
+            .iter()
+            .enumerate()
+            .map(|(at, r)| (r.id, at))
+            .collect();
+        let gained = self.records.len() as i64 - self.read as i64;
+        for r in &mut self.records {
+            let place = match r.owner {
+                Some(owner) => places.get(&owner).map(|&at| at as i64),
+                // One that points past the records must not reach one of the new ones.
+                None => r
+                    .raw
+                    .owner
+                    .filter(|&o| gained > 0 && o >= self.read as i64)
+                    .map(|o| o.saturating_add(gained)),
+            };
+            if let Some(place) = place
+                && r.raw.owner != Some(place)
+            {
+                r.raw.set("OwnerIndex", Some(&place.to_string()));
+            }
+        }
+        joined(self.records.iter().map(|r| &r.raw))
     }
 
     fn lose(&mut self, what: &'static str, n: usize) {
@@ -340,80 +429,125 @@ impl Symbol {
         }
     }
 
+    fn props(&self, at: usize) -> Props {
+        self.records[at].raw.props()
+    }
+
+    /// Where the record `id` is now.
+    fn at(&self, id: usize) -> Option<usize> {
+        self.records.iter().position(|r| r.id == id)
+    }
+
+    /// Sets or removes a property of record `at`.
+    fn set(&mut self, at: usize, key: &str, value: Option<&str>) {
+        self.lose(
+            schlib::SEPARATORS,
+            usize::from(value.is_some_and(|v| clean(v) != v)),
+        );
+        self.records[at].raw.set(key, value);
+    }
+
     /// The records that belong to record `at`, of the kind `record`.
     fn children(&self, at: usize, record: i64) -> Vec<usize> {
+        let owner = Some(self.records[at].id);
         let owned = |&i: &usize| {
-            let p = self.records[i].props();
-            p.int("RECORD") == Some(record) && p.int("OWNERINDEX") == Some(at as i64)
+            let r = &self.records[i];
+            r.raw.record == Some(record) && r.owner == owner
         };
         (0..self.records.len()).filter(owned).collect()
     }
 
-    /// Adds a text record at `at`.
-    fn insert_text(&mut self, at: usize, record: Record) {
+    /// Adds records at `at` and returns the first one's id; the others follow it. Each comes
+    /// with the id of its owner.
+    fn insert(
+        &mut self,
+        at: usize,
+        records: impl IntoIterator<Item = (Raw, Option<usize>)>,
+    ) -> usize {
+        let first = self.next_id;
+        let items = (first..).zip(records).map(|(id, (raw, owner))| Item {
+            raw,
+            id,
+            owner,
+            pin: None,
+        });
+        let before = self.records.len();
+        self.records.splice(at..at, items);
+        self.next_id += self.records.len() - before;
+        first
+    }
+
+    /// Adds a text record at `at`, which belongs to the record with the id `owner`.
+    fn insert_text(&mut self, at: usize, record: Record, owner: Option<usize>) -> usize {
+        self.lose(schlib::SEPARATORS, record.1);
         let mut body = record.0;
         body.push(0);
-        self.insert(at, Raw { kind: 0, body });
+        self.insert(at, [(Raw::new(0, body), owner)])
     }
 
     /// Gives the pin that is record `at` the net it connects to while hidden.
     fn set_hidden_net(&mut self, at: usize, symbol: &str, net: Option<&str>) {
         let own = self.children(at, 41).into_iter().find(|&i| {
-            let p = self.records[i].props();
+            let p = self.props(i);
             p.str("NAME").eq_ignore_ascii_case("HiddenNetName")
         });
         match (own, net) {
-            (Some(i), Some(net)) => self.records[i].set("Text", Some(net)),
-            (Some(i), None) => self.remove(i),
-            (None, Some(net)) => self.insert_text(at + 1, schlib::hidden_net(symbol, at, net)),
+            (Some(i), Some(net)) => self.set(i, "Text", Some(net)),
+            (Some(i), None) => self.remove(&[i]),
+            (None, Some(net)) => {
+                let owner = Some(self.records[at].id);
+                self.insert_text(at + 1, schlib::hidden_net(symbol, at, net), owner);
+            }
             (None, None) => {}
         }
     }
 
-    /// Points every owner index past `at` to its record's new place.
-    fn shift(&mut self, at: usize, by: i64) {
-        for r in &mut self.records {
-            if let Some(owner) = r.props().int("OWNERINDEX")
-                && owner >= at as i64
-            {
-                r.set("OwnerIndex", Some(&(owner + by).to_string()));
+    /// Removes records and those that belong to them.
+    fn remove(&mut self, places: &[usize]) {
+        let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+        for r in &self.records {
+            // Everything belongs to the component, which stays.
+            if let Some(owner) = r.owner.filter(|&o| o != 0) {
+                children.entry(owner).or_default().push(r.id);
             }
         }
-    }
-
-    fn insert(&mut self, at: usize, record: Raw) {
-        self.shift(at, 1);
-        self.records.insert(at, record);
-        self.pins.insert(at, None);
-    }
-
-    /// Removes a record and those that belong to it.
-    fn remove(&mut self, at: usize) {
-        while let Some(child) = (at + 1..self.records.len())
-            .find(|&i| at > 0 && self.records[i].props().int("OWNERINDEX") == Some(at as i64))
-        {
-            self.remove(child);
+        let mut left: Vec<usize> = places.iter().map(|&at| self.records[at].id).collect();
+        let mut gone = HashSet::new();
+        while let Some(id) = left.pop() {
+            if gone.insert(id) {
+                left.extend(children.remove(&id).unwrap_or_default());
+            }
         }
-        self.records.remove(at);
-        self.pins.remove(at);
-        self.shift(at + 1, -1);
+        self.records.retain(|r| !gone.contains(&r.id));
     }
 
     /// Records with `record` as their kind that belong to the symbol itself.
-    fn own(&self, record: i64) -> impl Iterator<Item = usize> + '_ {
+    fn own(&self, record: i64) -> impl DoubleEndedIterator<Item = usize> + '_ {
         (1..self.records.len()).filter(move |&i| {
-            let p = self.records[i].props();
-            p.int("RECORD") == Some(record) && p.int("OWNERINDEX").unwrap_or(0) == 0
+            let r = &self.records[i].raw;
+            r.record == Some(record) && r.owner.unwrap_or(0) == 0
         })
     }
 
-    fn parameter(&self, name: &str) -> Option<usize> {
-        self.own(41).find(|&i| {
-            self.records[i]
-                .props()
-                .str("NAME")
-                .eq_ignore_ascii_case(name)
-        })
+    /// The parameters that the reader gives as the property `key` of `before`, which has the
+    /// last one's value. Names that differ in case are two properties, except those that the
+    /// reader finds in any case.
+    fn parameters(&self, key: &str, before: &SchSymbol) -> Vec<usize> {
+        let named = |same: &dyn Fn(&str) -> bool| -> Vec<usize> {
+            let mut own: Vec<usize> = self.own(41).collect();
+            own.retain(|&i| same(self.props(i).str("NAME")));
+            own
+        };
+        let exact = named(&|name| name == key);
+        if !exact.is_empty() {
+            return exact;
+        }
+        let any_case = ["datasheet", "description", "Comment"].contains(&key);
+        let mut found = named(&|name| {
+            name.eq_ignore_ascii_case(key) && (any_case || !before.properties.contains_key(name))
+        });
+        found.truncate(1);
+        found
     }
 
     /// Changes the pins of one unit.
@@ -424,16 +558,17 @@ impl Symbol {
         old: &[Pin],
         new: &[Pin],
     ) -> Result<(), UpdateError> {
-        let changes = align(old, new, |p| &p.number, |p| p.position);
+        let changes = align(old, new, |p| &p.number, |p| p.position, &moved_pin);
         if changes.is_empty() {
             return Ok(());
         }
         // The records of this unit's pins, in the order they were read.
         let mut places = Vec::new();
         for (i, r) in self.records.iter().enumerate() {
-            if self.pins[i].is_none() {
+            if r.pin.is_none() {
                 continue;
             }
+            let r = &r.raw;
             if r.kind != 1 {
                 return unsupported("this library stores its pins as text");
             }
@@ -466,10 +601,10 @@ impl Symbol {
                     let at = places[i].0;
                     let (was, is) = (&old[i], &new[j]);
                     let bad = || UpdateError::NotLibrary(SYMBOLS);
-                    let mut o = PinRecord::parse(&self.records[at].body).ok_or_else(bad)?;
-                    let b = PinRecord::parse(&written(&old[i]).0).ok_or_else(bad)?;
-                    let (after, exact) = written(&new[j]);
-                    let a = PinRecord::parse(&after).ok_or_else(bad)?;
+                    let mut o = PinRecord::parse(&self.records[at].raw.body).ok_or_else(bad)?;
+                    let b = PinRecord::parse(&written(&old[i]).bytes).ok_or_else(bad)?;
+                    let after = written(&new[j]);
+                    let a = PinRecord::parse(&after.bytes).ok_or_else(bad)?;
                     for k in PinRecord::EDGES {
                         if b.head[k] != a.head[k] {
                             o.head[k] = a.head[k];
@@ -494,137 +629,168 @@ impl Symbol {
                     if b.color != a.color {
                         o.color = a.color;
                     }
-                    let ordinal = self.pins[at].unwrap_or_default();
+                    let ordinal = self.records[at].pin.unwrap_or_default();
+                    let turned = (was.direction - is.direction).abs() > 0.0
+                        && schlib::between_quarters(is.direction);
+                    self.lose(schlib::TURNED, usize::from(turned));
+                    // Only what is written can be off.
+                    let mut off = false;
                     if was.position != is.position || was.length != is.length || b.place != a.place
                     {
                         o.place = a.place;
                         self.moved.push(ordinal);
+                        off |= !after.on_grid;
+                        self.far += usize::from(!after.in_reach);
                     }
                     if was.name != is.name {
                         o.name = a.name;
                         self.renamed.push((ordinal, "NAME"));
+                        off |= !super::fits(&is.name);
                     }
                     if was.number != is.number {
                         o.number = a.number;
                         self.renamed.push((ordinal, "DESIGNATOR"));
+                        off |= !super::fits(&is.number);
                     }
                     if was.hidden_net != is.hidden_net {
                         nets.push((ordinal, is.hidden_net.as_deref()));
                     }
-                    self.rounded += usize::from(!exact);
-                    self.records[at].body = o.write();
+                    self.rounded += usize::from(off);
+                    self.records[at].raw.body = o.write();
                 }
                 (Some(i), None) => removed.push(places[i].0),
                 (None, Some(j)) => {
                     let is = &new[j];
-                    let (body, exact) = written(is);
-                    self.rounded += usize::from(!exact);
+                    let body = written(is);
+                    self.rounded += usize::from(!body.on_grid || !body.spelled);
+                    self.far += usize::from(!body.in_reach);
+                    let turned = schlib::between_quarters(is.direction);
+                    self.lose(schlib::TURNED, usize::from(turned));
                     let mut none = schlib::Fonts::read(&Props::default());
                     let custom = schlib::pin_text(is, false, &mut none).is_some()
                         || is.decoration_width.is_some();
                     self.lose(PIN_LOOK, usize::from(custom));
                     self.lose(schlib::PIN_TYPE, usize::from(schlib::foreign_type(is)));
-                    added.push((Raw { kind: 1, body }, is.hidden_net.as_deref()));
+                    added.push((Raw::new(1, body.bytes), is.hidden_net.as_deref()));
                 }
                 (None, None) => {}
             }
         }
-        // New pins come after the last one, so that the ordinals of the others stay.
-        let last = self.pins.iter().rposition(Option::is_some).unwrap_or(0);
-        let mut new_nets = Vec::new();
-        for (k, (record, net)) in added.into_iter().enumerate() {
-            self.insert(last + 1 + k, record);
-            new_nets.extend(net.map(|net| (last + 1 + k, net)));
-        }
-        // From the last, since each one moves those behind it.
-        for (at, net) in new_nets.into_iter().rev() {
-            self.set_hidden_net(at, symbol, Some(net));
-        }
         removed.sort_unstable();
-        for at in removed.into_iter().rev() {
-            self.remove(at);
+        let removed: Vec<usize> = removed.iter().map(|&at| self.records[at].id).collect();
+        // New pins come after the last one, so that the ordinals of the others stay.
+        let last = self
+            .records
+            .iter()
+            .rposition(|r| r.pin.is_some() || r.raw.kind == 1);
+        let (records, new_nets): (Vec<Raw>, Vec<Option<&str>>) = added.into_iter().unzip();
+        let records = records.into_iter().map(|r| (r, None));
+        let first = self.insert(last.unwrap_or(0) + 1, records);
+        // The next is right behind the net of the one before it.
+        for (id, net) in (first..).zip(new_nets) {
+            if let (Some(net), Some(at)) = (net, self.at(id)) {
+                self.set_hidden_net(at, symbol, Some(net));
+            }
+        }
+        let removed: Vec<usize> = removed.into_iter().filter_map(|id| self.at(id)).collect();
+        if !removed.is_empty() {
+            self.remove(&removed);
         }
         for (ordinal, net) in nets {
-            if let Some(at) = self.pins.iter().position(|p| *p == Some(ordinal)) {
+            if let Some(at) = self.records.iter().position(|r| r.pin == Some(ordinal)) {
                 self.set_hidden_net(at, symbol, net);
             }
         }
         Ok(())
     }
 
-    /// Changes the rectangles of one unit.
+    /// Changes the rectangles of one unit, the only one when `alone`.
     fn change_body(
         &mut self,
         unit: u32,
+        alone: bool,
         old: &[SchGraphic],
         new: &[SchGraphic],
     ) -> Result<(), UpdateError> {
         if old.len() != new.len() {
             return unsupported("drawings cannot be added or removed in place");
         }
-        for (b, a) in old.iter().zip(new).filter(|(b, a)| b != a) {
-            let (
-                Shape::Rect { min, max, .. },
+        if old == new {
+            return Ok(());
+        }
+        // The records first, as they were read: a rectangle can go where another one was.
+        let mode = |p: &Props, key: &str| p.int(key).unwrap_or(0);
+        let shown = mode(&self.props(0), "DISPLAYMODE");
+        let mut places: Vec<Option<(usize, bool)>> = vec![None; old.len()];
+        let mut next = 0;
+        for i in self.own(14) {
+            let p = self.props(i);
+            let part = p.int("OWNERPARTID").unwrap_or(-1);
+            let hidden = mode(&p, "OWNERPARTDISPLAYMODE") != shown;
+            if hidden || part > 0 && part != i64::from(unit) {
+                continue;
+            }
+            let (a, b) = (record_point(&p, "LOCATION"), record_point(&p, "CORNER"));
+            let same = |g: &SchGraphic| {
+                matches!(g.shape, Shape::Rect { min, max, corner_radius: 0 }
+                    if min == Point::new(a.x.min(b.x), a.y.min(b.y))
+                        && max == Point::new(a.x.max(b.x), a.y.max(b.y)))
+            };
+            // The reader gives them in the order of their records.
+            if let Some(k) = (next..old.len()).find(|&k| same(&old[k])) {
+                places[k] = Some((i, part <= 0));
+                next = k + 1;
+            }
+        }
+        for ((b, a), place) in old.iter().zip(new).zip(places) {
+            if a == b {
+                continue;
+            }
+            let (Shape::Rect { .. }, Shape::Rect { min, max, .. }) = (&b.shape, &a.shape) else {
+                return unsupported("only rectangles can change in place");
+            };
+            let Some((at, shared)) = place else {
+                return unsupported("the body was not found in the file");
+            };
+            if shared && !alone {
+                return unsupported("a drawing that all parts share cannot change");
+            }
+            let mut same = a.clone();
+            if let (
+                Shape::Rect { min: m, max: n, .. },
                 Shape::Rect {
                     min: low,
                     max: high,
                     ..
                 },
-            ) = (&b.shape, &a.shape)
-            else {
-                return unsupported("only rectangles can change in place");
-            };
-            let mut found = false;
-            for r in &mut self.records {
-                let p = r.props();
-                let part = p.int("OWNERPARTID").unwrap_or(-1);
-                if p.int("RECORD") != Some(14) || part > 0 && part != i64::from(unit) {
-                    continue;
-                }
-                let point = |key: &str| {
-                    let one = |axis: &str| {
-                        let key = format!("{key}.{axis}");
-                        let part = |k: &str| p.int(k).unwrap_or(0) as f64;
-                        let units = part(&key) + part(&format!("{key}_FRAC")) / 100_000.0;
-                        crate::props::snap_nm(units * schlib::UNIT as f64)
-                    };
-                    Point::new(one("X"), one("Y"))
-                };
-                let (p, q) = (point("LOCATION"), point("CORNER"));
-                let corners = |p: Point, q: Point| -> [Coord; 4] {
-                    [p.x.min(q.x), p.y.min(q.y), p.x.max(q.x), p.y.max(q.y)]
-                };
-                if corners(p, q) != corners(*min, *max) {
-                    continue;
-                }
-                if found && part <= 0 {
-                    return unsupported("a drawing that all parts share cannot change");
-                }
-                found = true;
-                let moved = |p: Point| {
-                    Point::new(
-                        if p.x == min.x { low.x } else { high.x },
-                        if p.y == min.y { low.y } else { high.y },
-                    )
-                };
-                for (key, p) in [("Location", moved(p)), ("Corner", moved(q))] {
-                    let written = Record::default().point(key, p);
-                    let written = Props::parse(&written.0);
-                    for axis in ["X", "Y", "X_Frac", "Y_Frac"] {
-                        let key = format!("{key}.{axis}");
-                        r.set(&key, written.get(&key.to_ascii_uppercase()));
-                    }
-                }
+            ) = (&mut same.shape, &b.shape)
+            {
+                (*m, *n) = (*low, *high);
             }
-            if !found {
-                return unsupported("the body was not found in the file");
-            }
-            let same = SchGraphic {
-                shape: b.shape.clone(),
-                ..a.clone()
-            };
             if same != *b {
                 return unsupported("only the size of a rectangle can change in place");
+            }
+            // Its two corners keep their sides.
+            let p = self.props(at);
+            let (p, q) = (record_point(&p, "LOCATION"), record_point(&p, "CORNER"));
+            let (left, low) = (p.x <= q.x, p.y <= q.y);
+            let corner = |left: bool, low: bool| {
+                Point::new(
+                    if left { min.x } else { max.x },
+                    if low { min.y } else { max.y },
+                )
+            };
+            for (key, p) in [
+                ("Location", corner(left, low)),
+                ("Corner", corner(!left, !low)),
+            ] {
+                let written = Record::default().point(key, p);
+                let written = Props::parse(&written.0);
+                for axis in ["X", "Y", "X_Frac", "Y_Frac"] {
+                    let key = format!("{key}.{axis}");
+                    let value = written.get(&key.to_ascii_uppercase());
+                    self.records[at].raw.set(&key, value);
+                }
             }
         }
         Ok(())
@@ -636,7 +802,7 @@ impl Symbol {
         if before.designator != after.designator
             && let Some(i) = designator
         {
-            self.records[i].set("Text", Some(&after.designator));
+            self.set(i, "Text", Some(&after.designator));
         }
         let mut changed: BTreeMap<&str, Option<&str>> = BTreeMap::new();
         for (key, value) in &after.properties {
@@ -661,26 +827,33 @@ impl Symbol {
                 _ => None,
             };
             if let Some(own) = own {
-                self.records[0].set(own, value.or(Some("*")));
+                self.set(0, own, value.or(Some("*")));
                 continue;
             }
+            let found = self.parameters(key, before);
             // A parameter can be called `Description` too.
             if key.eq_ignore_ascii_case("componentdescription")
                 || key == "description"
-                || key.eq_ignore_ascii_case("description") && self.parameter(key).is_none()
+                || key.eq_ignore_ascii_case("description") && found.is_empty()
             {
                 let value = value.filter(|v| !v.is_empty());
-                self.records[0].set("ComponentDescription", value);
+                self.set(0, "ComponentDescription", value);
                 continue;
             }
-            match (self.parameter(key), value) {
-                (Some(i), Some(value)) => self.records[i].set("Text", Some(value)),
-                (Some(i), None) => self.remove(i),
+            match (found.last(), value) {
+                (Some(&i), Some(value)) => self.set(i, "Text", Some(value)),
+                (Some(_), None) => {
+                    // The reader's own copy of a datasheet that stays.
+                    let mut left = after.properties.keys();
+                    if key != "datasheet" || !left.any(|k| k.eq_ignore_ascii_case(key)) {
+                        self.remove(&found);
+                    }
+                }
                 (None, Some(value)) => {
                     let after_last = self.own(41).chain(self.own(34)).max();
                     let at = after_last.map_or(self.records.len(), |i| i + 1);
                     let name = schlib::symbol_name(after);
-                    self.insert_text(at, schlib::parameter(name, key, value));
+                    self.insert_text(at, schlib::parameter(name, key, value), None);
                 }
                 (None, None) => {}
             }
@@ -695,8 +868,14 @@ impl Symbol {
             "Comment" => Some(s.value.clone()),
             name => s.properties.get(name).cloned(),
         };
+        let mut seen: HashMap<&str, usize> = HashMap::new();
         for f in after.fields.iter().filter(|f| !f.name.is_empty()) {
-            let Some(old) = before.fields.iter().find(|o| o.name == f.name) else {
+            // Several can share a name; they are in the order of the file.
+            let nth = seen.entry(&f.name).or_default();
+            let mut old = before.fields.iter().filter(|o| o.name == f.name);
+            let old = old.nth(*nth);
+            *nth += 1;
+            let Some(old) = old else {
                 self.lose(FIELD_LOOK, usize::from(f.text.visible));
                 continue;
             };
@@ -717,7 +896,7 @@ impl Symbol {
         if flags(before) != flags(after) {
             for (key, kind) in schlib::component_kind(after) {
                 let kind = kind.map(|k| k.to_string());
-                self.records[0].set(key, kind.as_deref());
+                self.set(0, key, kind.as_deref());
             }
         }
         self.lose(
@@ -731,23 +910,37 @@ impl Symbol {
         );
     }
 
-    /// The footprint model that counts: the current one, else the first.
-    fn footprint_model(&self) -> Option<usize> {
+    /// The models of a type.
+    fn models(&self, wanted: &str) -> Vec<usize> {
         let models = (0..self.records.len()).filter(|&i| {
-            let p = self.records[i].props();
-            p.int("RECORD") == Some(45) && p.str("MODELTYPE").eq_ignore_ascii_case("PCBLIB")
+            self.records[i].raw.record == Some(45)
+                && self.props(i).str("MODELTYPE").eq_ignore_ascii_case(wanted)
         });
-        let models: Vec<usize> = models.collect();
-        let current = models
-            .iter()
-            .find(|&&i| self.records[i].props().bool("ISCURRENT"));
-        current.or(models.first()).copied()
+        models.collect()
     }
 
-    /// Writes the pin to pad map of the footprint again when it changed.
-    fn change_map(&mut self, before: &SchSymbol, after: &SchSymbol) {
+    /// The footprint model that counts: the current one, else the first.
+    fn footprint_model(&self) -> Option<usize> {
+        let models = self.models("PCBLIB");
+        let named = |i: &usize| !matches!(self.props(*i).str("MODELNAME").trim(), "" | "*");
+        // As the reader takes them: the last current one that has a name.
+        let current = |i: &&usize| named(i) && self.props(**i).bool("ISCURRENT");
+        let mut any = models.iter();
+        let first = any.clone().find(|i| named(i)).or(models.first());
+        any.rfind(current).or(first).copied()
+    }
+
+    /// Writes the pin to pad map of the footprint again when it changed, or when another
+    /// footprint is current now.
+    fn change_map(&mut self, before: &SchSymbol, after: &SchSymbol, switched: bool) {
         let map = schlib::pin_map(after);
-        if schlib::pin_map(before) == map {
+        if schlib::pads_of_pins(before).ne(schlib::pads_of_pins(after)) {
+            self.lose(
+                "pad map(s) of pins that share a number",
+                schlib::conflicting_maps(after, &map),
+            );
+        }
+        if !switched && schlib::pin_map(before) == map {
             return;
         }
         let mapped = map.iter().any(|(pin, pads)| pads[..] != [*pin]);
@@ -760,93 +953,226 @@ impl Symbol {
         if rows.is_empty() && !mapped {
             return;
         }
-        let list = list.unwrap_or_else(|| {
-            self.insert_text(
-                model + 1,
-                Record::default()
-                    .with("RECORD", 46)
-                    .with("OwnerIndex", model),
-            );
-            model + 1
-        });
-        let list = list - rows.iter().filter(|&&row| row < list).count();
-        for row in rows.into_iter().rev() {
-            self.remove(row);
+        let list = if let Some(list) = list {
+            self.records[list].id
+        } else {
+            let owner = Some(self.records[model].id);
+            let list = Record::default()
+                .with("RECORD", 46)
+                .with("OwnerIndex", model);
+            self.insert_text(model + 1, list, owner)
+        };
+        if !rows.is_empty() {
+            self.remove(&rows);
         }
-        for (pin, pads) in map.iter().rev() {
-            self.insert_text(list + 1, schlib::map_row(list, pin, pads));
-        }
-        self.lose(
-            "pad map(s) of pins that share a number",
-            schlib::conflicting_maps(after, &map),
-        );
+        let Some(at) = self.at(list) else { return };
+        let mut changed = 0;
+        let rows: Vec<_> = map
+            .iter()
+            .map(|(pin, pads)| {
+                let mut row = schlib::map_row(at, pin, pads);
+                changed += row.1;
+                row.0.push(0);
+                (Raw::new(0, row.0), Some(list))
+            })
+            .collect();
+        self.insert(at + 1, rows);
+        self.lose(schlib::SEPARATORS, changed);
     }
 
     /// Changes the footprint and the simulation model.
     fn change_models(&mut self, before: &SchSymbol, after: &SchSymbol) {
-        let of_type = |s: &Self, wanted: &str| {
-            let models = (0..s.records.len()).filter(|&i| {
-                let p = s.records[i].props();
-                p.int("RECORD") == Some(45) && p.str("MODELTYPE").eq_ignore_ascii_case(wanted)
-            });
-            models.collect::<Vec<_>>()
-        };
         let mut only = SchSymbol {
             lib_id: after.lib_id.clone(),
             ..SchSymbol::default()
         };
+        // The name of a footprint that the symbol has no model for yet.
+        let mut added = "";
+        let mut switched = false;
         if before.footprint != after.footprint {
             let name = after.footprint.as_deref().unwrap_or_default();
-            let name = schlib::bare(after, name);
-            let place = self.footprint_model();
-            match place {
-                Some(i) if name.is_empty() => self.remove(i),
-                Some(i) => {
-                    let r = &mut self.records[i];
-                    r.set("ModelName", Some(name));
-                    if r.props().has("MODELDATAFILEENTITY0") {
-                        r.set("ModelDatafileEntity0", Some(name));
+            let name = if owns_colons(before) {
+                name
+            } else {
+                schlib::bare(after, name)
+            };
+            let models = self.models("PCBLIB");
+            let current = self.footprint_model();
+            let wanted = models
+                .iter()
+                .copied()
+                .find(|&i| Some(i) != current && self.props(i).str("MODELNAME") == name);
+            match (current, wanted) {
+                (Some(i), _) if name.is_empty() => {
+                    self.remove(&[i]);
+                    self.lose(
+                        "removal(s) of the symbol's other footprints (the next one is current)",
+                        models.len() - 1,
+                    );
+                }
+                (Some(_), Some(wanted)) => {
+                    for i in models {
+                        if i != wanted && self.props(i).bool("ISCURRENT") {
+                            self.set(i, "IsCurrent", None);
+                        }
+                    }
+                    self.set(wanted, "IsCurrent", Some("T"));
+                    switched = true;
+                }
+                (Some(i), None) => {
+                    self.set(i, "ModelName", Some(name));
+                    if self.props(i).has("MODELDATAFILEENTITY0") {
+                        self.set(i, "ModelDatafileEntity0", Some(name));
                     }
                 }
-                // With its pins, for the map, and the fields that say how to read its name.
-                None => {
-                    only.footprint.clone_from(&after.footprint);
+                // With its pins, for the map.
+                (None, _) => {
+                    added = name;
                     only.pins.clone_from(&after.pins);
                     only.other_units.clone_from(&after.other_units);
-                    only.fields.clone_from(&after.fields);
                 }
             }
         }
-        if only.footprint.is_none() {
-            self.change_map(before, after);
+        if added.is_empty() {
+            self.change_map(before, after, switched);
         }
         if after.simulation.is_some() && before.simulation != after.simulation {
-            while let Some(&i) = of_type(self, "SIM").first() {
-                self.remove(i);
+            let old = self.models("SIM");
+            if !old.is_empty() {
+                self.remove(&old);
             }
             only.simulation.clone_from(&after.simulation);
         }
-        if only.footprint.is_none() && only.simulation.is_none() {
+        if added.is_empty() && only.simulation.is_none() {
             return;
         }
-        let list = (0..self.records.len()).find(|&i| self.records[i].record() == Some(44));
-        for (kind, body) in raw_records(&Component::models(&only, list, self.records.len())) {
-            self.records.push(Raw {
-                kind,
-                body: body.to_vec(),
+        let count = self.records.len();
+        let list = (0..count).find(|&i| self.records[i].raw.record == Some(44));
+        let (data, changed) = Component::models(&only, added, list, count);
+        self.lose(schlib::SEPARATORS, changed);
+        let records: Vec<_> = raw_records(&data)
+            .map(|(kind, body)| {
+                let raw = Raw::new(kind, body.to_vec());
+                let owner = raw.owner.and_then(|o| usize::try_from(o).ok());
+                let owner = owner.map(|o| match self.records.get(o) {
+                    Some(r) => r.id,
+                    None => self.next_id + (o - count),
+                });
+                (raw, owner)
+            })
+            .collect();
+        self.insert(count, records);
+    }
+
+    /// Compares what the changed symbol reads as, `got`, with what was asked for, and counts
+    /// what differs unless it is counted already.
+    fn compare(&mut self, before: &SchSymbol, after: &SchSymbol, got: &SchSymbol) {
+        let [pins, body, designator, value, property, footprint, flags] = DIFFERENT;
+        let known = |keys: &[&str]| keys.iter().any(|k| self.lost.contains_key(k));
+        let texts = known(&[schlib::SEPARATORS]);
+        // A text such as `=Value` follows another one.
+        let follows = self.records.iter().any(|r| {
+            matches!(r.raw.record, Some(34 | 41)) && r.raw.props().str("TEXT").starts_with('=')
+        });
+        let mut different = Vec::new();
+
+        let maps = known(&[
+            "pad map(s) of pins that share a number",
+            "pin to pad map(s) without a footprint",
+        ]) || texts
+            || got.footprint.is_none();
+        let explained = self.rounded + self.far > 0
+            || texts
+            || known(&[schlib::TURNED, schlib::PIN_TYPE, PIN_LOOK]);
+        let units = |s: &SchSymbol| -> Vec<Vec<Pin>> {
+            let own = std::iter::once(&s.pins).chain(s.other_units.iter().map(|u| &u.pins));
+            own.map(|pins| pins.iter().map(|p| schlib::as_read(p, !maps)).collect())
+                .collect()
+        };
+        if !explained {
+            let (want, got) = (units(after), units(got));
+            let n: usize = want
+                .iter()
+                .zip(&got)
+                .map(|(w, g)| align(g, w, |p| &p.number, |p| p.position, &moved_pin).len())
+                .sum();
+            different.push((pins, n + usize::from(want.len() != got.len())));
+        }
+        // Other drawings can be the symbols of a pin, which go where the pin goes.
+        let rects = |s: &SchSymbol| -> Vec<Shape> {
+            let others = s.other_units.iter().flat_map(|u| &u.graphics);
+            let all = s.graphics.iter().chain(others).map(|g| &g.shape);
+            let plain = all
+                .filter(|s| matches!(s, Shape::Rect { corner_radius, .. } if *corner_radius == 0));
+            plain.cloned().collect()
+        };
+        different.push((body, usize::from(rects(after) != rects(got))));
+        if !texts {
+            let changed = |b: &str, a: &str, g: &str| a != g && (a != b || !follows);
+            let n = changed(&before.designator, &after.designator, &got.designator);
+            different.push((designator, usize::from(n)));
+            let n = changed(&before.value, &after.value, &got.value);
+            different.push((value, usize::from(n)));
+            let mut n = 0;
+            let keys = before.properties.keys().chain(after.properties.keys());
+            for key in keys.collect::<std::collections::BTreeSet<_>>() {
+                let of = |s: &SchSymbol| s.properties.get(key).cloned();
+                let (b, a, g) = (of(before), of(after), of(got));
+                // The reader's own copies, and what the component's record holds, where empty
+                // is not there.
+                let copy = ["datasheet", "description"].contains(&key.as_str());
+                let own = copy
+                    || [
+                        "COMPONENTDESCRIPTION",
+                        "DESIGNITEMID",
+                        "SOURCELIBRARYNAME",
+                        "LIBRARYPATH",
+                    ]
+                    .contains(&key.as_str())
+                    || key.eq_ignore_ascii_case("description");
+                let empty = |v: &Option<String>| {
+                    own && v.as_deref().is_none_or(|v| v.is_empty() || v == "*")
+                };
+                let wrong = a != g && !(empty(&a) && empty(&g));
+                n += usize::from(wrong && (a != b || !own && !follows));
+            }
+            different.push((property, n));
+            let none = |s: &SchSymbol| s.footprint.clone().filter(|f| !f.is_empty());
+            let kept = none(after).is_none_or(|a| {
+                let bare = schlib::bare(after, &a);
+                none(got).is_some_and(|g| g == a || g == bare)
             });
-            self.pins.push(None);
+            different.push((footprint, usize::from(!kept)));
+        }
+        let of = |s: &SchSymbol| (s.exclude_from_bom, s.exclude_from_board);
+        different.push((flags, usize::from(of(after) != of(got))));
+        for (what, n) in different {
+            self.lose(what, n);
         }
     }
 }
 
+/// A point of a text record.
+fn record_point(p: &Props, key: &str) -> Point {
+    let one = |axis: &str| {
+        let key = format!("{key}.{axis}");
+        let part = |k: &str| p.int(k).unwrap_or(0) as f64;
+        let units = part(&key) + part(&format!("{key}_FRAC")) / 100_000.0;
+        crate::props::snap_nm(units * schlib::UNIT as f64)
+    };
+    Point::new(one("X"), one("Y"))
+}
+
+/// Whether the names of a symbol in an Altium library are known to have colons of their own.
+fn owns_colons(s: &SchSymbol) -> bool {
+    s.lib_id.contains(':') || s.footprint.as_deref().is_some_and(|f| f.contains(':'))
+}
+
 /// The storage of the symbol called `name`.
 fn symbol_storage(streams: &Writer, name: &str) -> Option<String> {
-    root_names(streams).into_iter().find(|s| {
-        let data = streams.stream(&format!("{s}/Data"));
-        let first = data.and_then(|d| raw_records(d).next());
-        first.is_some_and(|(_, r)| Props::parse(r).str("LIBREFERENCE") == name)
-    })
+    let mut items = symbol_items(streams);
+    let found = items.find(|(_, own)| own == name)?;
+    Some(found.0.to_owned())
 }
 
 /// Changes the symbol `name` of the `.SchLib` library `library` into `after`, a changed copy of
@@ -867,9 +1193,19 @@ pub fn update_symbol(
     let missing = || UpdateError::Missing(name.to_owned());
     let before = design.symbols.iter().find(|s| s.lib_id == name);
     let before = before.ok_or_else(missing)?;
-    let mut streams = open(library, SYMBOLS)?;
+    let mut streams = open_symbols(library)?;
     let mut storage = symbol_storage(&streams, name).ok_or_else(missing)?;
-    let new_name = clean(schlib::symbol_name(after));
+    // The name in the file is Altium's own, whatever it looks like.
+    let given = if after.lib_id == name || owns_colons(before) {
+        &after.lib_id
+    } else {
+        schlib::bare(after, &after.lib_id)
+    };
+    let new_name = if after.lib_id == name {
+        name.to_owned()
+    } else {
+        clean(schlib::or_unnamed(given))
+    };
     let data = format!("{storage}/Data");
     let mut symbol = Symbol::read(streams.stream(&data).ok_or_else(bad)?);
     let count = symbol.records.len();
@@ -906,8 +1242,9 @@ pub fn update_symbol(
         return unsupported("the texts and images of a symbol cannot change in place");
     }
     // The drawing first: matching it needs the records as they were read.
+    let alone = old_units.len() == 1;
     for (old, new) in old_units.iter().zip(&new_units) {
-        symbol.change_body(old.0, old.2, new.2)?;
+        symbol.change_body(old.0, alone, old.2, new.2)?;
     }
     for (old, new) in old_units.iter().zip(&new_units) {
         symbol.change_pins(&new_name, old.0, old.1, new.1)?;
@@ -916,43 +1253,41 @@ pub fn update_symbol(
     symbol.change_kind(before, after);
     symbol.change_models(before, after);
     if new_name != name {
-        symbol.records[0].set("LibReference", Some(&new_name));
-        if symbol.records[0].props().str("DESIGNITEMID") == name {
-            symbol.records[0].set("DesignItemId", Some(&new_name));
+        symbol.set(0, "LibReference", Some(&new_name));
+        if symbol.props(0).str("DESIGNITEMID") == name {
+            symbol.set(0, "DesignItemId", Some(&new_name));
         }
     }
 
     // The streams beside the records follow the pins' new order.
-    let is_pin = |i: &usize| symbol.records[*i].kind == 1;
-    let order: Vec<Option<usize>> = (0..symbol.records.len())
-        .filter(is_pin)
-        .map(|i| symbol.pins[i])
-        .collect();
-    if order.len() != symbol.pins.iter().flatten().count() || count != symbol.records.len() {
-        symbol.records[0].set("AllPinCount", Some(&order.len().to_string()));
+    let pins = symbol
+        .records
+        .iter()
+        .filter(|r| r.pin.is_some() || r.raw.kind == 1);
+    let order: Vec<Option<usize>> = pins.map(|r| r.pin).collect();
+    let kept = order.iter().flatten().count();
+    if order.len() != kept || count != symbol.records.len() {
+        symbol.set(0, "AllPinCount", Some(&order.len().to_string()));
     }
-    let intact = order
+    let mut placed = order.iter().enumerate();
+    let intact = kept == symbol.pins && placed.all(|(i, o)| o.is_none_or(|o| o == i));
+    let ordinals: HashMap<usize, usize> = order
         .iter()
         .enumerate()
-        .all(|(i, o)| o.is_none_or(|o| o == i))
-        && order.iter().flatten().count()
-            == Symbol::read(streams.stream(&data).ok_or_else(bad)?)
-                .pins
-                .iter()
-                .flatten()
-                .count();
+        .filter_map(|(new, old)| Some(((*old)?, new)))
+        .collect();
     for stream in PIN_STREAMS {
         let path = format!("{storage}/{stream}");
-        let gone = match stream {
-            "PinFrac" => &symbol.moved[..],
-            _ => &[],
+        let gone: HashSet<usize> = match stream {
+            "PinFrac" => symbol.moved.iter().copied().collect(),
+            _ => HashSet::new(),
         };
         let texts = stream == "PinWideText" && !symbol.renamed.is_empty();
         if intact && gone.is_empty() && !texts {
             continue;
         }
         let new_ordinal = |old: usize| {
-            let place = order.iter().position(|o| *o == Some(old));
+            let place = ordinals.get(&old).copied();
             place.filter(|_| !gone.contains(&old))
         };
         let Some(old) = streams.stream(&path) else {
@@ -972,17 +1307,15 @@ pub fn update_symbol(
             None => streams.remove(&path),
         }
     }
-    streams.set_stream(&data, joined(&symbol.records));
+    let written = symbol.finish();
+    streams.set_stream(&data, written);
 
     let gained = symbol.records.len() as i64 - count as i64;
     let header = streams.stream("FileHeader").ok_or_else(bad)?.to_vec();
     let described = SchSymbol {
         properties: [(
             "Description".to_owned(),
-            symbol.records[0]
-                .props()
-                .str("COMPONENTDESCRIPTION")
-                .to_owned(),
+            symbol.props(0).str("COMPONENTDESCRIPTION").to_owned(),
         )]
         .into(),
         ..after.clone()
@@ -1004,16 +1337,19 @@ pub fn update_symbol(
         .ok_or_else(bad)?;
     streams.set_stream("FileHeader", header);
 
+    // What the symbol reads as now has to be what was asked for.
+    let alone = streams.part(&["FileHeader", &storage]).finish();
+    let got = crate::read_schlib("", &alone).map_err(|_| bad())?;
+    let got = got.symbols.first().ok_or_else(bad)?;
+    if got.lib_id != new_name {
+        return unsupported("the symbol cannot be renamed in place");
+    }
+    symbol.compare(before, after, got);
+
     let mut diagnostics: Vec<_> = not_changed(&new_name, &symbol.lost).collect();
-    if symbol.rounded > 0 {
-        diagnostics.push(Diagnostic::warning(
-            "altium.lib.pin-rounded",
-            format!(
-                "{new_name}: {} pin(s) moved to the 10 mil grid or with characters Altium pins \
-                 cannot hold",
-                symbol.rounded
-            ),
-        ));
+    diagnostics.extend(schlib::pin_note(&new_name, symbol.rounded, symbol.far));
+    if after.lib_id != name {
+        diagnostics.extend(schlib::name_note(given, &new_name));
     }
     Ok(Written {
         bytes: streams.finish(),
@@ -1053,7 +1389,7 @@ fn set_symbol_keys(streams: &mut Writer, old: &str, new: Option<(&str, &str)>) {
 /// When there is no such symbol.
 pub fn remove_symbol(library: &[u8], name: &str) -> Result<Vec<u8>, UpdateError> {
     let bad = || UpdateError::NotLibrary(SYMBOLS);
-    let mut streams = open(library, SYMBOLS)?;
+    let mut streams = open_symbols(library)?;
     let storage = symbol_storage(&streams, name);
     let storage = storage.ok_or_else(|| UpdateError::Missing(name.to_owned()))?;
     let data = streams.stream(&format!("{storage}/Data")).ok_or_else(bad)?;
@@ -1070,13 +1406,21 @@ pub fn remove_symbol(library: &[u8], name: &str) -> Result<Vec<u8>, UpdateError>
 
 /// One primitive of a footprint: its kind and its blocks.
 #[derive(Clone, PartialEq)]
-struct Primitive {
-    kind: u8,
-    blocks: Vec<Vec<u8>>,
+pub(super) struct Primitive {
+    pub(super) kind: u8,
+    pub(super) blocks: Vec<Vec<u8>>,
+}
+
+/// Why the primitives of a footprint cannot be told apart.
+pub(super) enum Damage {
+    /// One of a kind this crate does not know.
+    Unknown,
+    /// One runs past the end of the data.
+    Cut,
 }
 
 /// Splits a footprint's `Data` stream into its name and its primitives.
-fn primitives(data: &[u8]) -> Option<(Vec<u8>, Vec<Primitive>)> {
+pub(super) fn primitives(data: &[u8]) -> Result<(Vec<u8>, Vec<Primitive>), Damage> {
     fn one<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
         let (len, rest) = data.split_first_chunk::<4>()?;
         let (body, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
@@ -1084,7 +1428,7 @@ fn primitives(data: &[u8]) -> Option<(Vec<u8>, Vec<Primitive>)> {
         Some(body)
     }
     let mut data = data;
-    let name = one(&mut data)?.to_vec();
+    let name = one(&mut data).ok_or(Damage::Cut)?.to_vec();
     let mut out = Vec::new();
     while let Some((&kind, rest)) = data.split_first() {
         data = rest;
@@ -1092,15 +1436,15 @@ fn primitives(data: &[u8]) -> Option<(Vec<u8>, Vec<Primitive>)> {
             2 => 6,
             5 => 2,
             1 | 3 | 4 | 6 | 11 | 12 => 1,
-            _ => return None,
+            _ => return Err(Damage::Unknown),
         };
         let blocks = (0..count).map(|_| one(&mut data).map(<[u8]>::to_vec));
         out.push(Primitive {
             kind,
-            blocks: blocks.collect::<Option<_>>()?,
+            blocks: blocks.collect::<Option<_>>().ok_or(Damage::Cut)?,
         });
     }
-    Some((name, out))
+    Ok((name, out))
 }
 
 /// The one record of a pad drawn by one, and what it cannot hold.
@@ -1120,10 +1464,30 @@ fn pad_record(board: &Board, pad: &Pad) -> Result<(Primitive, Vec<Diagnostic>), 
             c.models.clear();
         }
         let name = footprint_name(&alone, 0);
-        let made = Parts::new(&alone, &name, (name.clone(), name.clone()), 0);
-        let (_, mut records) = primitives(&made.data).ok_or(UpdateError::NotLibrary(FOOTPRINTS))?;
-        if records.len() == 1 && records[0].kind == kind::PAD {
-            return Ok((records.remove(0), made.diagnostics));
+        let made = Parts::new(
+            &alone,
+            &name,
+            (name.clone(), name.clone()),
+            0,
+            Roles::default(),
+        );
+        let (_, records) =
+            primitives(&made.data).map_err(|_| UpdateError::NotLibrary(FOOTPRINTS))?;
+        let mut records = records.into_iter();
+        if let Some(own) = records.next().filter(|r| r.kind == kind::PAD) {
+            let mut notes = made.diagnostics;
+            // A new library has regions for these.
+            let openings = records.len();
+            if openings > 0 {
+                notes.push(Diagnostic::warning(
+                    "altium.lib.not-written",
+                    format!(
+                        "{name}: {openings} mask or paste opening(s) that Altium's pads cannot \
+                         have not written"
+                    ),
+                ));
+            }
+            return Ok((own, notes));
         }
     }
     unsupported(format!(
@@ -1132,48 +1496,42 @@ fn pad_record(board: &Board, pad: &Pad) -> Result<(Primitive, Vec<Diagnostic>), 
     ))
 }
 
-/// The fields the writer sets in a pad's geometry block and in its size-and-shape block, as
-/// offset, size and count.
-const GEOMETRY: [(usize, usize, usize); 11] = [
-    (0, 1, 2),
-    (13, 4, 9),
-    (49, 1, 3),
-    (52, 8, 1),
-    (60, 1, 1),
-    (86, 4, 2),
-    (101, 1, 2),
-    (62, 1, 1),
-    (61, 1, 1),
-    (PACKAGE_LENGTH.start, 4, 1),
-    (PACKAGE_DELAY.start, 8, 1),
+/// Fields of a pad that belong together, as block, offset and size. When one changed, all are
+/// written, since the file can hold the others in another way than this crate writes them: a
+/// surface pad saved by Altium is marked as not plated, and a margin can be the default one.
+type Group = &'static [(usize, usize, usize)];
+const GROUPS: [Group; 5] = [
+    // Layer, hole, plating; then the hole's shape, slot and offsets from the copper.
+    &[(4, 0, 1), (4, 45, 4), (4, 60, 1), (5, 262, 269)],
+    // Sizes, shapes and the kind of pad stack; sizes, shapes and corners by layer.
+    &[
+        (4, 21, 24),
+        (4, 49, 3),
+        (4, 62, 1),
+        (5, 0, 261),
+        (5, 532, 64),
+        (5, 640, 10),
+    ],
+    // Paste and mask expansion, each with its mode.
+    &[(4, 86, 4), (4, 101, 1)],
+    &[(4, 90, 4), (4, 102, 1)],
+    &[(4, PACKAGE_LENGTH.start, 4), (4, PACKAGE_DELAY.start, 8)],
 ];
-const STACK: [(usize, usize, usize); 9] = [
-    (0, 4, 58),
-    (232, 1, 31),
-    (263, 4, 1),
-    (267, 8, 1),
-    (275, 4, 64),
-    (531, 1, 65),
-    (640, 1, 1),
-    (641, 4, 2),
-    (649, 1, 1),
-];
+/// Where a pad's place, rotation and flags are in its geometry block, and in its
+/// size-and-shape block the shape of the hole and the offsets of the copper by layer, first
+/// all of X.
+const PLACE: usize = 13;
+const ROTATION: Range<usize> = 52..60;
+const HOLE: usize = 45;
+const STACK_MODE: usize = 62;
+const PAD_FLAGS: usize = 1;
+const HOLE_SHAPE: usize = 262;
+const OFFSETS: [usize; 2] = [275, 403];
 
-/// Copies into `original` the fields that differ between `before` and `after`.
-fn copy_fields(original: &mut [u8], before: &[u8], after: &[u8], fields: &[(usize, usize, usize)]) {
-    for &(at, size, count) in fields {
-        for k in 0..count {
-            let r = at + k * size..at + (k + 1) * size;
-            let (Some(b), Some(a)) = (before.get(r.clone()), after.get(r.clone())) else {
-                continue;
-            };
-            if a != b
-                && let Some(o) = original.get_mut(r)
-            {
-                o.copy_from_slice(a);
-            }
-        }
-    }
+fn int(data: &[u8], at: usize) -> i32 {
+    data.get(at..)
+        .and_then(|d| d.first_chunk::<4>())
+        .map_or(0, |b| i32::from_le_bytes(*b))
 }
 
 /// Whether a size-and-shape block says no more than the geometry block does.
@@ -1182,43 +1540,181 @@ fn plain_stack(s: &[u8]) -> bool {
     zero(262..267) && zero(275..531) && zero(564..596) && s.get(532).is_none_or(|&a| a != 9)
 }
 
-fn change_pad(o: &mut Primitive, b: &Primitive, a: &Primitive) -> Result<(), UpdateError> {
+/// Changes the record `o` of a pad into `pad`, by what differs between the records this crate
+/// makes of the pad as it was, `b`, and as it should be, `a`.
+fn change_pad(
+    o: &mut Primitive,
+    b: &Primitive,
+    a: &Primitive,
+    pad: &Pad,
+) -> Result<(), UpdateError> {
     if b.blocks[0] != a.blocks[0] {
         o.blocks[0].clone_from(&a.blocks[0]);
     }
     if o.blocks[4].len() < 61 {
         return unsupported("this library's pads are of an old version");
     }
-    let (mut old, mut new) = (b.blocks[4].clone(), a.blocks[4].clone());
-    if old.len() != new.len() {
+    let mut both = [b.clone(), a.clone()];
+    let [old, new] = &mut both;
+    if old.blocks[4].len() != new.blocks[4].len() {
         // One of them has a pin package length, for which older records have no room.
-        let end = old.len().max(new.len());
-        for g in [&mut old, &mut new] {
-            g.resize(end, 0);
+        let end = old.blocks[4].len().max(new.blocks[4].len());
+        for g in [old, new] {
+            g.blocks[4].resize(end, 0);
         }
         let own = &mut o.blocks[4];
         own.resize(own.len().max(end), 0);
     }
-    copy_fields(&mut o.blocks[4], &old, &new, &GEOMETRY);
-    if o.blocks[5].len() >= 596 {
-        copy_fields(&mut o.blocks[5], &b.blocks[5], &a.blocks[5], &STACK);
-    } else if b.blocks[5] != a.blocks[5] && !plain_stack(&a.blocks[5]) {
-        o.blocks[5].clone_from(&a.blocks[5]);
+    let [old, new] = &both;
+    let by_layer = o.blocks[5].len() >= 596;
+    if !by_layer && old.blocks[5] != new.blocks[5] && !plain_stack(&new.blocks[5]) {
+        o.blocks[5].clone_from(&new.blocks[5]);
+    }
+    // A square hole reads as a round one, and stays square when it only gets another size.
+    let round =
+        |p: &Primitive| p.blocks[5].get(HOLE_SHAPE) == Some(&0) && int(&p.blocks[4], HOLE) > 0;
+    let square = by_layer && o.blocks[5][HOLE_SHAPE] == 1 && round(old) && round(new);
+    for group in GROUPS {
+        let field = |p: &Primitive, (block, at, size): (usize, usize, usize)| {
+            p.blocks[block].get(at..at + size).map(<[u8]>::to_vec)
+        };
+        if group.iter().all(|&f| field(old, f) == field(new, f)) {
+            continue;
+        }
+        for &(block, at, size) in group {
+            if block == 5 && !by_layer {
+                continue;
+            }
+            // Some versions end the blocks earlier.
+            let to = o.blocks[block].get_mut(at..at + size);
+            if let (Some(to), Some(from)) = (to, field(new, (block, at, size))) {
+                to.copy_from_slice(&from);
+            }
+        }
+    }
+    if square {
+        o.blocks[5][HOLE_SHAPE] = 1;
+    }
+    let tents = TENT_TOP | TENT_BOTTOM;
+    let turned = old.blocks[4][ROTATION] != new.blocks[4][ROTATION];
+    let flags = [old, new].map(|p| p.blocks[4][PAD_FLAGS] & tents);
+    let own = &mut o.blocks[4];
+    if flags[0] != flags[1] {
+        own[PAD_FLAGS] = own[PAD_FLAGS] & !tents | flags[1];
+    }
+    if turned {
+        own[ROTATION].copy_from_slice(&new.blocks[4][ROTATION]);
+    }
+
+    // The record holds the hole's place, or that of a surface pad before its copper is offset;
+    // the model holds the copper's.
+    let rotation = own[ROTATION].first_chunk::<8>();
+    let rotation = normalize_degrees(rotation.map_or(0.0, |b| f64::from_le_bytes(*b)));
+    let face = match (own.get(STACK_MODE).copied().unwrap_or(0), own[0]) {
+        (0, _) | (_, 1 | 74) => 0,
+        (_, 32) => 31,
+        (1, _) => 1,
+        (_, layer) => usize::from(layer).clamp(1, 32) - 1,
+    };
+    let units = |data: &[u8], at: usize| crate::pcb::units(i64::from(int(data, at)));
+    let offset = if o.blocks[5].len() >= 596 {
+        let [x, y] = OFFSETS.map(|at| units(&o.blocks[5], at + 4 * face));
+        Point::new(x, y).rotated(Point::ZERO, rotation)
+    } else {
+        Point::ZERO
+    };
+    let own = &mut o.blocks[4];
+    if Point::new(units(own, PLACE), units(own, PLACE + 4)) + offset != pad.position {
+        let place = pad.position - offset;
+        own[PLACE..PLACE + 4].copy_from_slice(&iu(place.x).to_le_bytes());
+        own[PLACE + 4..PLACE + 8].copy_from_slice(&iu(place.y).to_le_bytes());
     }
     Ok(())
 }
 
+/// Whether two lengths are the same in Altium's units of 2.54 nm, after a rounding or two.
+fn near(a: Coord, b: Coord) -> bool {
+    a.abs_diff(b) <= 5
+}
+
+/// Whether the pad `got` of the file is where `want` should be, and connects the same.
+fn same_place(got: &Pad, want: &Pad) -> bool {
+    let holes = match (&got.drill, &want.drill) {
+        (None, None) => true,
+        (Some(g), Some(w)) => {
+            near(g.diameter, w.diameter)
+                && near(g.offset.x, w.offset.x)
+                && near(g.offset.y, w.offset.y)
+                && near(g.slot_length.unwrap_or(0), w.slot_length.unwrap_or(0))
+        }
+        _ => false,
+    };
+    let turned = normalize_degrees(got.rotation - want.rotation);
+    near(got.position.x, want.position.x)
+        && near(got.position.y, want.position.y)
+        && turned.min(360.0 - turned) < 1e-6
+        && (got.kind, got.copper) == (want.kind, want.copper)
+        && holes
+}
+
+/// Whether the pad `got` of the file looks like `want`.
+fn same_look(got: &Pad, want: &Pad) -> bool {
+    let side = want.size.width.max(want.size.height);
+    let short = want.size.width.min(want.size.height);
+    let (size, shape) = match (&got.shape, &want.shape) {
+        (PadShape::Circle, PadShape::Circle) => ([side, side], true),
+        // The file has whole percents of half the shorter side.
+        (PadShape::RoundRect { corner_radius: g }, PadShape::RoundRect { corner_radius: w }) => (
+            [want.size.width, want.size.height],
+            g.abs_diff((*w).min(short / 2)) <= short.unsigned_abs() / 200 + 5,
+        ),
+        // Ends of the same scale.
+        (PadShape::Oval | PadShape::Circle, PadShape::Oval) => {
+            ([want.size.width, want.size.height], true)
+        }
+        (PadShape::Oval, PadShape::RoundRect { corner_radius }) => (
+            [want.size.width, want.size.height],
+            *corner_radius * 200 >= short * 99,
+        ),
+        (PadShape::Rect, PadShape::RoundRect { corner_radius }) => (
+            [want.size.width, want.size.height],
+            *corner_radius * 200 <= short,
+        ),
+        (g, w) => ([want.size.width, want.size.height], g == w),
+    };
+    let paste = |p: &Pad| {
+        let shown = p.paste[0] || p.paste[1];
+        shown.then(|| p.paste_margin.unwrap_or(0))
+    };
+    let mask = |p: &Pad| (p.mask[0] || p.mask[1]).then_some(p.mask_margin).flatten();
+    let margin = |g: Option<Coord>, w: Option<Coord>| match (g, w) {
+        (Some(g), Some(w)) => near(g, w),
+        // Without one, the rule of the library or board decides.
+        (_, None) => true,
+        (None, Some(_)) => false,
+    };
+    shape
+        && near(got.size.width, size[0])
+        && near(got.size.height, size[1])
+        && got.number == want.number
+        && got.mask == want.mask
+        && got.paste == want.paste
+        && margin(paste(got), paste(want))
+        && margin(mask(got), mask(want))
+}
+
 /// Gives the entries of a footprint's id list the new places of their primitives.
 fn renumber_ids(data: &[u8], order: &[Option<usize>]) -> (Vec<u8>, u32) {
+    let places = order.iter().enumerate();
+    let places: HashMap<usize, usize> = places
+        .filter_map(|(new, old)| Some(((*old)?, new)))
+        .collect();
     let mut kept = Vec::new();
     for (kind, body) in raw_records(data) {
-        let mut r = Raw {
-            kind,
-            body: body.to_vec(),
-        };
+        let mut r = Raw::new(kind, body.to_vec());
         let old = r.props().int("PRIMITIVEINDEX");
         let old = old.and_then(|i| usize::try_from(i).ok());
-        let Some(new) = old.and_then(|old| order.iter().position(|o| *o == Some(old))) else {
+        let Some(new) = old.and_then(|old| places.get(&old)) else {
             continue;
         };
         r.set("PRIMITIVEINDEX", Some(&new.to_string()));
@@ -1238,19 +1734,24 @@ fn footprint_names(streams: &Writer) -> Option<(usize, Vec<String>, usize)> {
     Some((setup, names.iter().map(|b| pascal_text(b)).collect(), end))
 }
 
-/// Changes a footprint's name in the library's lists, or removes it from them.
-fn set_footprint_name(streams: &mut Writer, old: &str, new: Option<(&str, &str)>) -> Option<()> {
-    let (setup, names, end) = footprint_names(streams)?;
-    let names: Vec<&str> = names
-        .iter()
-        .filter_map(|n| {
-            if n == old {
-                new.map(|(name, _)| name)
-            } else {
-                Some(n)
+/// Changes the name of the footprint in `storage` in the library's lists, or removes it from
+/// them. Libraries of older versions of this crate can list two footprints under one name; one
+/// entry is this one's.
+fn set_footprint_name(
+    streams: &mut Writer,
+    storage: &str,
+    old: &str,
+    new: Option<(&str, &str)>,
+) -> Option<()> {
+    let (setup, mut names, end) = footprint_names(streams)?;
+    if let Some(at) = names.iter().position(|n| n == old) {
+        match new {
+            Some((name, _)) => name.clone_into(&mut names[at]),
+            None => {
+                names.remove(at);
             }
-        })
-        .collect();
+        }
+    }
     let mut data = streams.stream("Library/Data")?.to_vec();
     let mut list = Vec::new();
     put32(&mut list, names.len() as u32);
@@ -1266,7 +1767,7 @@ fn set_footprint_name(streams: &mut Writer, old: &str, new: Option<(&str, &str)>
             keys.push((pascal_text(pair[0]), pascal_text(pair[1])));
         }
     }
-    keys.retain(|(n, _)| n != old);
+    keys.retain(|(n, s)| n != old || !same_name(s, storage));
     keys.extend(
         new.filter(|(name, storage)| name != storage)
             .map(|(n, s)| (n.to_owned(), s.to_owned())),
@@ -1299,17 +1800,16 @@ fn set_contents(streams: &mut Writer, old: &str, new: Option<&[(&str, String)]>)
     let nuls = text.iter().rev().take_while(|&&b| b == 0).count();
     let (text, end) = text.split_at(text.len() - nuls);
     let mut out = Vec::new();
+    let mut found = false;
     for l in text.split_inclusive(|&b| b == b'\n') {
         let line = l.trim_ascii_end();
-        if Props::parse(&[b"|", line].concat()).str("NAME") != old {
+        if found || Props::parse(&[b"|", line].concat()).str("NAME") != old {
             out.extend_from_slice(l);
             continue;
         }
+        found = true;
         let Some(changes) = new else { continue };
-        let mut r = Raw {
-            kind: 0,
-            body: line.to_vec(),
-        };
+        let mut r = Raw::new(0, line.to_vec());
         for (key, value) in changes {
             r.set(key, Some(value));
         }
@@ -1383,11 +1883,13 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
     if drawn(before) != drawn(after) {
         return unsupported("the drawings of an Altium footprint cannot change in place");
     }
-    let mut streams = open(library, FOOTPRINTS)?;
+    let mut streams = open_footprints(library)?;
     let (mut storage, mut listed) = find_footprint(&streams, name).ok_or_else(missing)?;
     let data = streams.stream(&format!("{storage}/Data")).ok_or_else(bad)?;
-    let (mut own_name, mut records) = primitives(data).ok_or_else(bad)?;
+    let (mut own_name, mut records) = primitives(data).map_err(|_| bad())?;
     let mut order: Vec<Option<usize>> = (0..records.len()).map(Some).collect();
+    // For every record, the pad it should be, and whether something is reported about that.
+    let mut asked: Vec<Option<(usize, bool)>> = vec![None; records.len()];
     let mut diagnostics = Vec::new();
     let mut lost = BTreeMap::new();
     if other_attributes(old, new) || before.components[1..] != after.components[1..] {
@@ -1400,7 +1902,13 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
     let pads: Vec<usize> = (0..records.len())
         .filter(|&i| records[i].kind == kind::PAD)
         .collect();
-    let changes = align(&before.pads, &after.pads, |p| &p.number, |p| p.position);
+    let changes = align(
+        &before.pads,
+        &after.pads,
+        |p| &p.number,
+        |p| p.position,
+        &|_, _| false,
+    );
     if !changes.is_empty() && pads.len() != before.pads.len() {
         return unsupported("the footprint's pads could not be matched with the file");
     }
@@ -1416,12 +1924,14 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
                         .entry("pad change(s) Altium has no place for")
                         .or_default() += 1;
                 }
+                asked[pads[i]] = Some((j, !notes.is_empty() || b == a));
                 diagnostics.extend(notes);
-                change_pad(&mut records[pads[i]], &b, &a)?;
+                change_pad(&mut records[pads[i]], &b, &a, &after.pads[j])?;
             }
             (Some(i), None) => removed.push(pads[i]),
             (None, Some(j)) => {
                 let (mut record, notes) = pad_record(before, &after.pads[j])?;
+                asked.push(Some((j, !notes.is_empty())));
                 diagnostics.extend(notes);
                 // Its id comes from the footprint's name and has to be one of its own.
                 let id = super::guid(&format!("{name}/pad/{}/{j}", records.len()));
@@ -1464,7 +1974,7 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
             ..Board::default()
         };
         let own = (storage.clone(), listed.clone());
-        let mut made = Parts::new(&only, name, own, 0);
+        let mut made = Parts::new(&only, name, own, 0, Roles::default());
         let notes = std::mem::take(&mut made.diagnostics).into_iter();
         diagnostics.extend(notes.filter(|d| d.message.contains("3D model")));
         // The store loses what the removed bodies showed and no other body shows. This is
@@ -1479,21 +1989,32 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
         removed.extend(gone);
         // This can change the ids of the models, to be unique.
         models(&mut streams, &mut made);
-        let (_, made_records) = primitives(&made.data).ok_or_else(bad)?;
+        let (_, made_records) = primitives(&made.data).map_err(|_| bad())?;
         for r in made_records.into_iter().filter(|r| r.kind == kind::BODY) {
             records.push(r);
             order.push(None);
+            asked.push(None);
         }
     }
     removed.sort_unstable();
     for at in removed.into_iter().rev() {
         records.remove(at);
         order.remove(at);
+        asked.remove(at);
     }
 
-    let new_name = &match clean(&new.footprint) {
-        n if n.is_empty() => name.to_owned(),
-        n => n,
+    let mut name_notes = Vec::new();
+    let new_name = &if new.footprint == name {
+        name.to_owned()
+    } else if new.footprint.is_empty() {
+        name_notes.push("a footprint needs a name, so it keeps this one".to_owned());
+        name.to_owned()
+    } else {
+        let new_name = clean(&new.footprint);
+        if new_name != new.footprint {
+            name_notes.push(SEPARATORS_IN_NAME.to_owned());
+        }
+        new_name
     };
     let old_listed = listed.clone();
     let mut new_storage = storage.clone();
@@ -1502,7 +2023,15 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
             return Err(UpdateError::Exists(new_name.clone()));
         }
         let mut names = free_names(&streams, &storage, &PCBLIB_ENTRIES);
-        (new_storage, listed) = place(new_name, &mut names);
+        let (_, mut others, _) = footprint_names(&streams).ok_or_else(bad)?;
+        if let Some(own) = others.iter().position(|n| *n == listed) {
+            others.remove(own);
+        }
+        let others: HashSet<String> = others.into_iter().collect();
+        (new_storage, listed) = place(new_name, &mut names, |n| others.contains(n));
+        if listed != *new_name {
+            name_notes.push(format!("the library lists this footprint as {listed}"));
+        }
         own_name = pascal(&listed);
     }
     let mut out = Vec::new();
@@ -1554,6 +2083,12 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
     }
     let described = new_description(old, new);
     let text = clean(described.unwrap_or_default());
+    if described.is_some_and(|d| d != text) {
+        lost.insert(
+            "character(s) that end a field, in the description, (spaces are)",
+            1,
+        );
+    }
     let plain = windows_1252(&to_windows_1252(&text));
     if described.is_some() {
         params.push(("DESCRIPTION", plain.clone()));
@@ -1569,9 +2104,10 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
         contents.push(("Pad Count", after.pads.len().to_string()));
     }
     let path = format!("{storage}/Parameters");
+    let first = raw_records(streams.stream(&path).unwrap_or_default()).next();
+    let first = first.map(|(kind, body)| Raw::new(kind, body.to_vec()));
     if !params.is_empty()
-        && let Some(old) = streams.stream(&path)
-        && let Some(mut r) = Symbol::read(old).records.into_iter().next()
+        && let Some(mut r) = first
     {
         for (key, value) in &params {
             r.set(key, Some(value));
@@ -1587,11 +2123,56 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
     }
     if new_name != name {
         streams.rename(&storage, &new_storage);
+        let new = Some((listed.as_str(), new_storage.as_str()));
+        set_footprint_name(&mut streams, &storage, &old_listed, new).ok_or_else(bad)?;
         storage = new_storage;
-        let new = Some((listed.as_str(), storage.as_str()));
-        set_footprint_name(&mut streams, &old_listed, new).ok_or_else(bad)?;
     }
+
+    // What the footprint reads as now has to be what was asked for.
+    let alone = streams.part(&["Library", &storage]).finish();
+    let got = crate::read_pcblib("", &alone).map_err(|_| bad())?;
+    let got = got.footprints.first().ok_or_else(bad)?;
+    let part = got.components.first().ok_or_else(bad)?;
+    if part.footprint != *new_name {
+        return unsupported("the footprint cannot be renamed in place");
+    }
+    let places = records.iter().zip(&asked);
+    let places: Vec<_> = places.filter(|(r, _)| r.kind == kind::PAD).collect();
+    if asked.iter().any(Option::is_some) && places.len() != got.pads.len() {
+        return unsupported("the footprint's pads read back differently");
+    }
+    for ((_, asked), got) in places.into_iter().zip(&got.pads) {
+        let Some((j, noted)) = *asked else { continue };
+        let want = &after.pads[j];
+        // What else a reported change did not keep stands in its report.
+        let there = near(got.position.x, want.position.x) && near(got.position.y, want.position.y);
+        if !(same_place(got, want) || noted && there) {
+            return unsupported(format!(
+                "pad {} cannot change in place: the file would hold it differently",
+                want.number
+            ));
+        }
+        if !noted && !same_look(got, want) {
+            *lost
+                .entry("pad change(s) that read back differently")
+                .or_default() += 1;
+        }
+    }
+    if !near(part.height.unwrap_or(0), new.height.unwrap_or(0)) {
+        lost.insert("height change(s) that read back differently", 1);
+    }
+    let reported = diagnostics.iter().any(|d| d.message.contains("3D model"));
+    if part.models.len() != new.models.len() && !reported {
+        lost.insert("3D model change(s) that read back differently", 1);
+    }
+
     diagnostics.extend(not_changed(new_name, &lost));
+    if !name_notes.is_empty() {
+        diagnostics.push(Diagnostic::warning(
+            "altium.lib.name-changed",
+            format!("{new_name}: {}", name_notes.join("; ")),
+        ));
+    }
     Ok(Written {
         bytes: streams.finish(),
         diagnostics,
@@ -1604,17 +2185,18 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
 /// # Errors
 /// When there is no such footprint.
 pub fn remove_footprint(library: &[u8], name: &str) -> Result<Vec<u8>, UpdateError> {
-    let mut streams = open(library, FOOTPRINTS)?;
+    let mut streams = open_footprints(library)?;
     let found = find_footprint(&streams, name);
     let (storage, listed) = found.ok_or_else(|| UpdateError::Missing(name.to_owned()))?;
     // Nothing takes the place of its models.
     let own = (storage.clone(), listed.clone());
     models(
         &mut streams,
-        &mut Parts::new(&Board::default(), name, own, 0),
+        &mut Parts::new(&Board::default(), name, own, 0, Roles::default()),
     );
     streams.remove(&storage);
-    set_footprint_name(&mut streams, &listed, None).ok_or(UpdateError::NotLibrary(FOOTPRINTS))?;
+    set_footprint_name(&mut streams, &storage, &listed, None)
+        .ok_or(UpdateError::NotLibrary(FOOTPRINTS))?;
     set_contents(&mut streams, &listed, None);
     Ok(streams.finish())
 }

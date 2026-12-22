@@ -168,10 +168,7 @@ impl Sheet {
 
     fn add(&mut self, component: usize, change: &FieldChange) {
         let near = &self.parsed[component];
-        let mut record = Raw {
-            kind: 0,
-            body: Vec::new(),
-        };
+        let mut record = Raw::new(0, Vec::new());
         let owner = (component - 1).to_string();
         let ids = self.parsed.iter().map(|p| p.str("UNIQUEID"));
         let ids: BTreeSet<&str> = ids.collect();
@@ -264,10 +261,7 @@ pub fn change_fields(bytes: &[u8], changes: &[FieldChange]) -> Result<FieldsChan
             Props::default()
         };
         sheet.parsed.push(properties);
-        sheet.records.push(Raw {
-            kind,
-            body: body.to_vec(),
-        });
+        sheet.records.push(Raw::new(kind, body.to_vec()));
     }
     if read != data.len() || sheet.records.is_empty() {
         return Err(damaged("FileHeader"));

@@ -7,9 +7,10 @@
 //! that owns every pad and graphic. What is written:
 //!
 //! - Pads: round, rectangular, octagonal and rounded-rectangle pads natively. Chamfered,
-//!   trapezoid and custom pads become a small rectangular pad inside the shape plus copper,
+//!   trapezoid and custom pads become a small square pad inside the copper plus copper,
 //!   solder-mask and paste regions of the exact shape (Altium's usual "custom pad" build).
-//!   Pads with no copper (separate paste apertures) become paste regions.
+//!   Pads with no copper (separate paste apertures) become mask and paste regions, and so do
+//!   the openings of other pads that Altium's pads cannot have.
 //! - Lines, arcs, circles, rectangles, polylines and polygons on silkscreen, assembly
 //!   (mechanical 13/14), courtyard (mechanical 15/16), paste, mask and other mechanical layers:
 //!   outlines as tracks and arcs, filled shapes as regions.
@@ -40,7 +41,7 @@ pub use edit::{remove_footprint, remove_symbol, update_footprint, update_symbol}
 pub use schlib::{SymbolLibraryOptions, schlib};
 pub use update::{UpdateError, add_footprint, add_symbol, symbol_name};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use ecad_model::Diagnostic;
@@ -48,7 +49,9 @@ use ecad_model::board::{
     Board, Graphic, KeepOut, Model3d, ModelFormat, ModelSource, Pad, PadCopper, PadKind, PadShape,
     TextRole,
 };
-use ecad_model::geometry::{BBox, Contour, Coord, Dash, Point, Polygon, Shape, normalize_degrees};
+use ecad_model::geometry::{
+    BBox, Contour, Coord, Dash, PathSegment, Point, Polygon, Shape, Size, normalize_degrees,
+};
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
 use crate::compound_writer::{StorageNames, Writer};
@@ -75,6 +78,10 @@ pub struct Written {
     /// `altium.lib.not-written`, `altium.lib.name-changed` and `altium.lib.pin-rounded`.
     pub diagnostics: Vec<Diagnostic>,
 }
+
+/// The farthest a coordinate of a footprint reaches, about 5.45 m: Altium's are signed 32-bit
+/// numbers of 1/10 000 mil.
+const REACH: Coord = i32::MAX as Coord * 254 / 100;
 
 /// Altium internal units (1/10 000 mil) from nanometres.
 pub(crate) fn iu(nm: Coord) -> i32 {
@@ -176,9 +183,9 @@ fn block(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-/// A Pascal string: one length byte and up to 255 bytes of text.
+/// A Pascal string: one length byte and up to 255 bytes of text, which can hold any character.
 fn pascal(text: &str) -> Vec<u8> {
-    let mut bytes = to_windows_1252(&clean(text));
+    let mut bytes = to_windows_1252(text);
     bytes.truncate(255);
     let mut out = vec![bytes.len() as u8];
     out.extend_from_slice(&bytes);
@@ -199,10 +206,66 @@ fn props_block<K: AsRef<str>>(out: &mut Vec<u8>, props: &[(K, String)], leading_
     block(out, &data);
 }
 
+/// The drawings that Altium keeps on a mechanical layer of that kind: the model's layer, the
+/// mechanical layer it has in a new library, Altium's kind and the layer's name.
+const ROLES: [(Layer, u8, &str, &str); 4] = [
+    (
+        Layer::Fabrication(Side::Top),
+        13,
+        "AssemblyTop",
+        "Top Assembly",
+    ),
+    (
+        Layer::Fabrication(Side::Bottom),
+        14,
+        "AssemblyBottom",
+        "Bottom Assembly",
+    ),
+    (
+        Layer::Courtyard(Side::Top),
+        15,
+        "CourtyardTop",
+        "Top Courtyard",
+    ),
+    (
+        Layer::Courtyard(Side::Bottom),
+        16,
+        "CourtyardBottom",
+        "Bottom Courtyard",
+    ),
+];
+
+/// The mechanical layer of a library that has each role of [`ROLES`], when one has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Roles([Option<u8>; 4]);
+
+impl Roles {
+    /// The roles a new library needs for `footprints`.
+    fn of(footprints: &[Board]) -> Self {
+        Self(ROLES.map(|(layer, n, ..)| footprints.iter().any(|b| draws_on(b, layer)).then_some(n)))
+    }
+
+    /// The mechanical layer for drawings on `layer`: the one with its role, else the one it has
+    /// in a new library.
+    fn layer(self, layer: Layer) -> Option<u8> {
+        let i = ROLES.iter().position(|(l, ..)| *l == layer)?;
+        Some(self.0[i].unwrap_or(ROLES[i].1))
+    }
+}
+
+/// Whether the footprint has a drawing on `layer`.
+fn draws_on(board: &Board, layer: Layer) -> bool {
+    board.graphics.iter().any(|g| g.layer == layer)
+        || board.tracks.iter().any(|t| t.layer == layer)
+        || board.zones.iter().any(|z| z.layer == layer)
+}
+
+/// The V7 id of mechanical layer 0.
+const MECHANICAL: u32 = 0x0102_0000;
+
 /// Layer ids of one model layer: the legacy byte and the V7 id.
-fn layer_ids(layer: Layer) -> Option<(u8, u32)> {
-    const MECH: u32 = 0x0102_0000;
-    let mech = |n: u8| (56 + n, MECH + u32::from(n));
+fn layer_ids(layer: Layer, roles: Roles) -> Option<(u8, u32)> {
+    let mech = |n: u8| (56 + n, MECHANICAL + u32::from(n));
     Some(match layer {
         Layer::TOP_COPPER => (1, 0x0100_0001),
         Layer::BOTTOM_COPPER => (32, 0x0100_FFFF),
@@ -213,19 +276,14 @@ fn layer_ids(layer: Layer) -> Option<(u8, u32)> {
         Layer::SolderMask(Side::Top) => (37, 0x0103_000A),
         Layer::SolderMask(Side::Bottom) => (38, 0x0103_000B),
         Layer::KeepOut => (56, 0x0103_000D),
-        Layer::Fabrication(Side::Top) => mech(13),
-        Layer::Fabrication(Side::Bottom) => mech(14),
-        Layer::Courtyard(Side::Top) => mech(15),
-        Layer::Courtyard(Side::Bottom) => mech(16),
         Layer::Mechanical(n @ 1..=16) => mech(n),
-        _ => return None,
+        _ => mech(roles.layer(layer)?),
     })
 }
 
-/// The V7 layer name used in region and body properties.
-fn layer_name(layer: Layer) -> Option<String> {
-    let (legacy, _) = layer_ids(layer)?;
-    Some(match legacy {
+/// The V7 layer name used in region and body properties, for the layer byte `legacy`.
+fn layer_name(legacy: u8) -> String {
+    match legacy {
         1 => "TOP".to_owned(),
         32 => "BOTTOM".to_owned(),
         33 => "TOPOVERLAY".to_owned(),
@@ -235,8 +293,8 @@ fn layer_name(layer: Layer) -> Option<String> {
         37 => "TOPSOLDER".to_owned(),
         38 => "BOTTOMSOLDER".to_owned(),
         56 => "KEEPOUT".to_owned(),
-        n => format!("MECHANICAL{}", n - 56),
-    })
+        n => format!("MECHANICAL{}", n.saturating_sub(56)),
+    }
 }
 
 /// Where a primitive goes, and what it restricts when it is a keep-out.
@@ -248,13 +306,6 @@ struct On {
     id: u32,
     /// Altium's restriction bits (AT-PCB-10.2).
     keepout: Option<u8>,
-}
-
-impl On {
-    fn new(layer: Layer, keepout: Option<u8>) -> Option<Self> {
-        let (layer, id) = layer_ids(layer)?;
-        Some(Self { layer, id, keepout })
-    }
 }
 
 /// The first 13 bytes of every primitive: layer, flags, the keep-out mark, no net, no polygon,
@@ -339,6 +390,181 @@ pub(crate) fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// What an arc is in Altium, where equal angles are a full turn.
+enum Turn {
+    Full,
+    /// Counterclockwise from one angle to the other.
+    Part(f64, f64),
+    /// An arc without a sweep: a point.
+    Point,
+}
+
+/// The arc from `start` over `sweep` degrees, with angles as `round` writes them. `None` when
+/// an angle is not a number.
+fn turn(start: f64, sweep: f64, round: impl Fn(f64) -> f64) -> Option<Turn> {
+    if !start.is_finite() || !sweep.is_finite() {
+        return None;
+    }
+    if sweep.abs() >= 360.0 {
+        return Some(Turn::Full);
+    }
+    // Altium arcs run counterclockwise.
+    let (from, to) = if sweep >= 0.0 {
+        (start, start + sweep)
+    } else {
+        (start + sweep, start)
+    };
+    let [from, to] = [from, to].map(|a| round(normalize_degrees(a)));
+    Some(
+        if (normalize_degrees(from) - normalize_degrees(to)).abs() > f64::EPSILON {
+            Turn::Part(from, to)
+        } else if sweep.abs() > 180.0 {
+            Turn::Full
+        } else {
+            Turn::Point
+        },
+    )
+}
+
+/// Where an arc starts.
+fn arc_start(center: Point, radius: Coord, angle: f64) -> Point {
+    let (sin, cos) = angle.to_radians().sin_cos();
+    center + Point::from_f64(radius as f64 * cos, radius as f64 * sin)
+}
+
+/// How far a square that has to stay inside copper keeps from its edge: the tolerance of
+/// flattened arcs (1 µm) and rounding.
+const EDGE_SLACK: f64 = 2_000.0;
+/// A square pad at the shape's own origin is kept when it is at least this wide.
+const GOOD_ANCHOR: Coord = 100_000;
+/// The narrowest square pad that is written.
+const MIN_ANCHOR: Coord = 10_000;
+/// Lines in each direction on which a place for the pad is looked for, and the spans of
+/// copper tried on each: together they bound the work on a shape with many corners.
+const ANCHOR_LINES: u32 = 16;
+const ANCHOR_SPANS: usize = 4;
+
+/// The half side of the largest upright square about `c` that lies in the area with these
+/// rings, an outline and its holes; 0 outside of it.
+fn room(c: (f64, f64), rings: &[Vec<Point>]) -> f64 {
+    let mut inside = false;
+    let mut room = f64::INFINITY;
+    for ring in rings {
+        let ends = ring.iter().zip(ring.iter().cycle().skip(1));
+        for (a, b) in ends {
+            let [(ax, ay), (bx, by)] = [a, b].map(|p| (p.x as f64 - c.0, p.y as f64 - c.1));
+            if (ay > 0.0) != (by > 0.0) && ax + (bx - ax) * (ay / (ay - by)) > 0.0 {
+                inside = !inside;
+            }
+            // The nearest point of the edge, by the longer of both distances: at an end or
+            // where the edge meets an axis or a diagonal through `c`.
+            let at = |t: f64| (ax + (bx - ax) * t).abs().max((ay + (by - ay) * t).abs());
+            let (dx, dy) = (bx - ax, by - ay);
+            let meets = [
+                -ax / dx,
+                -ay / dy,
+                (ay - ax) / (dx - dy),
+                -(ax + ay) / (dx + dy),
+            ];
+            let nearest = meets.into_iter().filter(|t| t.is_finite());
+            for t in nearest.chain([0.0, 1.0]) {
+                room = room.min(at(t.clamp(0.0, 1.0)));
+            }
+        }
+    }
+    if inside && room.is_finite() {
+        room
+    } else {
+        0.0
+    }
+}
+
+/// The middle and side of a square pad inside the copper `polygons`, `side` wide when that
+/// fits: at the shape's origin when there is room, else where there is most of those tried.
+/// `None` when the copper is too narrow for one.
+fn anchor(polygons: &[Polygon], side: Coord) -> Option<(Point, Coord)> {
+    let shapes: Vec<Vec<Vec<Point>>> = polygons
+        .iter()
+        .map(|p| {
+            let rings = std::iter::once(&p.outline).chain(&p.holes);
+            rings.map(|r| r.flatten(1_000.0)).collect()
+        })
+        .collect();
+    let mut bbox = BBox::default();
+    for p in shapes.iter().flatten().flatten() {
+        bbox.include(*p);
+    }
+    if bbox.is_empty() {
+        return None;
+    }
+    let side = if side > 0 {
+        side
+    } else {
+        bbox.width().min(bbox.height()) / 2
+    };
+    let fits = |c: Point, rings: &[Vec<Point>]| {
+        let room = room((c.x as f64, c.y as f64), rings) - EDGE_SLACK;
+        ((room * 2.0) as Coord).clamp(0, side)
+    };
+    let own = shapes.iter().map(|rings| fits(Point::ZERO, rings)).max()?;
+    if own >= side.min(GOOD_ANCHOR) {
+        return Some((Point::ZERO, own));
+    }
+    let mut best = (Point::ZERO, own);
+    for rings in &shapes {
+        let mut own = BBox::default();
+        for p in rings.iter().flatten() {
+            own.include(*p);
+        }
+        for upright in [false, true] {
+            let axes = |p: &Point| if upright { (p.y, p.x) } else { (p.x, p.y) };
+            let (from, to) = (axes(&own.min).1, axes(&own.max).1);
+            for k in 0..ANCHOR_LINES {
+                let share = (f64::from(k) + 0.5) / f64::from(ANCHOR_LINES);
+                // Between whole coordinates, so that no corner is on the line.
+                let line = (from as f64 + (to - from) as f64 * share).floor() + 0.5;
+                let mut cuts = Vec::new();
+                for ring in rings {
+                    for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                        let ((au, av), (bu, bv)) = (axes(a), axes(b));
+                        let (av, bv) = (av as f64 - line, bv as f64 - line);
+                        if (av > 0.0) != (bv > 0.0) {
+                            cuts.push(au as f64 + (bu - au) as f64 * (av / (av - bv)));
+                        }
+                    }
+                }
+                cuts.sort_unstable_by(f64::total_cmp);
+                let mut spans = cuts.as_chunks::<2>().0.to_vec();
+                spans.sort_by(|a, b| (b[1] - b[0]).total_cmp(&(a[1] - a[0])));
+                for [a, b] in spans.into_iter().take(ANCHOR_SPANS) {
+                    let (u, v) = (a.midpoint(b), line);
+                    let c = if upright {
+                        Point::from_f64(v, u)
+                    } else {
+                        Point::from_f64(u, v)
+                    };
+                    let found = fits(c, rings);
+                    if found > best.1 {
+                        best = (c, found);
+                    }
+                }
+            }
+        }
+    }
+    (best.1 >= side.min(MIN_ANCHOR)).then_some(best)
+}
+
+/// The outer copper layer of a side.
+fn foil(side: Side) -> Layer {
+    match side {
+        Side::Top => Layer::TOP_COPPER,
+        Side::Bottom => Layer::BOTTOM_COPPER,
+    }
+}
+
+const TOO_FAR: &str = "item(s) more than 5.4 m from the origin, where Altium's coordinates end,";
+const NO_ANGLE: &str = "angle(s) that are not numbers";
+
 /// Collects what one footprint writes.
 struct Footprint<'a> {
     board: &'a Board,
@@ -347,7 +573,11 @@ struct Footprint<'a> {
     skipped: BTreeMap<&'static str, usize>,
     /// Pad numbers and model names with characters that were replaced.
     changed: usize,
+    /// Model names that got the extension of their format.
+    extended: usize,
     name: &'a str,
+    /// The library's assembly and courtyard layers.
+    roles: Roles,
 }
 
 impl Footprint<'_> {
@@ -355,7 +585,47 @@ impl Footprint<'_> {
         *self.skipped.entry(what).or_default() += 1;
     }
 
+    fn on(&self, layer: Layer, keepout: Option<u8>) -> Option<On> {
+        let (layer, id) = layer_ids(layer, self.roles)?;
+        Some(On { layer, id, keepout })
+    }
+
+    /// Whether an item with these corners is past what Altium's coordinates hold. It is left
+    /// out then, and counted.
+    fn too_far(&mut self, corners: &[Point]) -> bool {
+        let far = |v: Coord| !(-REACH..=REACH).contains(&v);
+        let far = corners.iter().any(|p| far(p.x) || far(p.y));
+        if far {
+            self.skip(TOO_FAR);
+        }
+        far
+    }
+
+    /// Counts a drawing that the library's mechanical layers mix with others.
+    fn layer_kept(&mut self, layer: Layer) {
+        match layer {
+            Layer::Mechanical(n) if self.roles.0.contains(&Some(n)) => {
+                self.skip(
+                    "own layer(s) of drawings on a mechanical layer that holds the assembly or \
+                     courtyard here (joined with it)",
+                );
+            }
+            _ => {
+                let role = ROLES.iter().position(|(l, ..)| *l == layer);
+                if role.is_some_and(|i| self.roles.0[i].is_none()) {
+                    self.skip(
+                        "assembly or courtyard role(s) of drawings (on a mechanical layer \
+                         without one)",
+                    );
+                }
+            }
+        }
+    }
+
     fn track(&mut self, on: On, a: Point, b: Point, width: Coord) {
+        if self.too_far(&[a, b]) {
+            return;
+        }
         self.data.push(kind::TRACK);
         let r = track_record(on.layer, on.id, on.keepout, a, b, width);
         block(&mut self.data, &r);
@@ -363,6 +633,10 @@ impl Footprint<'_> {
     }
 
     fn arc(&mut self, on: On, center: Point, radius: Coord, start: f64, end: f64, width: Coord) {
+        let corner = Point::new(radius, radius);
+        if self.too_far(&[center - corner, center + corner]) {
+            return;
+        }
         self.data.push(kind::ARC);
         let angles = [start, end];
         let r = arc_record(on.layer, on.id, on.keepout, center, radius, angles, width);
@@ -375,20 +649,18 @@ impl Footprint<'_> {
         let mut at = contour.start;
         for seg in &contour.segments {
             match *seg {
-                ecad_model::geometry::PathSegment::Line { to } => {
+                PathSegment::Line { to } => {
                     self.track(on, at, to, width);
                     at = to;
                 }
-                ecad_model::geometry::PathSegment::Arc { center, to, sweep } => {
+                PathSegment::Arc { center, to, sweep } => {
                     let radius = at.distance(center).round() as Coord;
-                    let a = normalize_degrees(at.angle_from(center));
-                    // Altium arcs run counter-clockwise from start to end.
-                    let (s, e) = if sweep >= 0.0 {
-                        (a, normalize_degrees(a + sweep))
-                    } else {
-                        (normalize_degrees(a + sweep), a)
-                    };
-                    self.arc(on, center, radius, s, e, width);
+                    match turn(at.angle_from(center), sweep, |a| a) {
+                        Some(Turn::Part(s, e)) => self.arc(on, center, radius, s, e, width),
+                        Some(Turn::Full) => self.arc(on, center, radius, 0.0, 360.0, width),
+                        Some(Turn::Point) => self.track(on, at, to, width),
+                        None => self.skip(NO_ANGLE),
+                    }
                     at = to;
                 }
             }
@@ -397,7 +669,7 @@ impl Footprint<'_> {
 
     /// A filled region.
     fn region(&mut self, layer: Layer, polygon: &Polygon, keepout: Option<u8>) {
-        let (Some(on), Some(name)) = (On::new(layer, keepout), layer_name(layer)) else {
+        let Some(on) = self.on(layer, keepout) else {
             self.skip("region(s) on layers Altium libraries have no slot for");
             return;
         };
@@ -405,6 +677,11 @@ impl Footprint<'_> {
             self.skip("region(s) with more than 65535 holes");
             return;
         };
+        let rings = std::iter::once(&polygon.outline).chain(&polygon.holes);
+        let rings: Vec<Vec<Point>> = rings.map(|r| r.flatten(1_000.0)).collect();
+        if self.too_far(&rings[0]) {
+            return;
+        }
         self.data.push(kind::REGION);
         let mut r = Vec::new();
         head(&mut r, on.layer, keepout.is_some());
@@ -412,7 +689,7 @@ impl Footprint<'_> {
         r.extend_from_slice(&holes.to_le_bytes());
         r.extend_from_slice(&[0; 2]);
         let mut props = vec![
-            ("V7_LAYER", name),
+            ("V7_LAYER", layer_name(on.layer)),
             ("NAME", " ".to_owned()),
             ("KIND", "0".to_owned()),
             ("SUBPOLYINDEX", "-1".to_owned()),
@@ -423,8 +700,8 @@ impl Footprint<'_> {
         ];
         props.extend(keepout.map(|bits| ("KEEPOUTRESTRICTIONS", bits.to_string())));
         props_block(&mut r, &props, false);
-        for ring in std::iter::once(&polygon.outline).chain(&polygon.holes) {
-            vertices(&mut r, &ring.flatten(1_000.0));
+        for ring in &rings {
+            vertices(&mut r, ring);
         }
         block(&mut self.data, &r);
         self.count += 1;
@@ -466,10 +743,11 @@ impl Footprint<'_> {
             Some(bits) => bits,
             None => None,
         };
-        let Some(on) = On::new(g.layer, keepout) else {
+        let Some(on) = self.on(g.layer, keepout) else {
             self.skip("graphic(s) on layers Altium libraries have no slot for");
             return;
         };
+        self.layer_kept(g.layer);
         if g.stroke.dash != Dash::Solid {
             self.skip("dash style(s) (drawn as solid lines)");
         }
@@ -515,21 +793,15 @@ impl Footprint<'_> {
                 radius,
                 start_angle,
                 sweep,
-            } => {
-                let (s, e) = if *sweep >= 0.0 {
-                    (*start_angle, start_angle + sweep)
-                } else {
-                    (start_angle + sweep, *start_angle)
-                };
-                self.arc(
-                    on,
-                    *center,
-                    *radius,
-                    normalize_degrees(s),
-                    normalize_degrees(e),
-                    width,
-                );
-            }
+            } => match turn(*start_angle, *sweep, |a| a) {
+                Some(Turn::Part(s, e)) => self.arc(on, *center, *radius, s, e, width),
+                Some(Turn::Full) => self.arc(on, *center, *radius, 0.0, 360.0, width),
+                Some(Turn::Point) => {
+                    let p = arc_start(*center, *radius, *start_angle);
+                    self.track(on, p, p, width);
+                }
+                None => self.skip(NO_ANGLE),
+            },
             Shape::Circle { center, radius } => {
                 self.arc(on, *center, *radius, 0.0, 360.0, width);
             }
@@ -562,31 +834,42 @@ impl Footprint<'_> {
         }
     }
 
+    /// The mask and paste openings of a pad on one side as regions, for those that no pad of
+    /// Altium's has.
+    fn openings(&mut self, pad: &Pad, side: Side, mask: bool, paste: bool) {
+        if mask && pad.mask_open(side) {
+            let margin = pad.mask_margin.unwrap_or(0);
+            for p in pad.placed_polygons(&pad.mask_geometry(side), margin) {
+                self.region(Layer::SolderMask(side), &p, None);
+            }
+        }
+        if paste {
+            for p in pad.paste_polygons(side) {
+                self.region(Layer::SolderPaste(side), &p, None);
+            }
+        }
+    }
+
     fn pad(&mut self, pad: &Pad, index: usize) {
+        let slot_turn = pad.drill.as_ref().map_or(0.0, |d| d.slot_rotation);
+        if !pad.rotation.is_finite() || !slot_turn.is_finite() {
+            self.skip("angle(s) of pads that are not numbers (0 is)");
+            let mut pad = pad.clone();
+            for angle in std::iter::once(&mut pad.rotation)
+                .chain(pad.drill.as_mut().map(|d| &mut d.slot_rotation))
+            {
+                *angle = if angle.is_finite() { *angle } else { 0.0 };
+            }
+            return self.pad(&pad, index);
+        }
         let through = matches!(pad.kind, PadKind::ThroughHole | PadKind::NonPlated);
         if pad.drill.is_some() && !(through && pad.copper.is_some()) {
             self.skip("hole(s) of pads without copper or on one side");
         }
         let Some(copper) = pad.copper else {
             // A paste (or mask) aperture without copper.
-            let face = PadCopper {
-                shape: pad.shape.clone(),
-                size: pad.size,
-                offset: Point::ZERO,
-            };
-            for polygon in pad.placed_polygons(&face, 0) {
-                if pad.paste[0] {
-                    self.region(Layer::SolderPaste(Side::Top), &polygon, None);
-                }
-                if pad.paste[1] {
-                    self.region(Layer::SolderPaste(Side::Bottom), &polygon, None);
-                }
-                if pad.mask[0] {
-                    self.region(Layer::SolderMask(Side::Top), &polygon, None);
-                }
-                if pad.mask[1] {
-                    self.region(Layer::SolderMask(Side::Bottom), &polygon, None);
-                }
+            for side in [Side::Top, Side::Bottom] {
+                self.openings(pad, side, true, true);
             }
             return;
         };
@@ -606,10 +889,20 @@ impl Footprint<'_> {
         if !pad.layer_overrides.is_empty() {
             self.skip("pad(s) with a different shape per layer (top shape written)");
         }
-        // Native shapes; others are drawn as regions around a small rectangular pad.
+        let face = PadCopper {
+            shape: pad.shape.clone(),
+            size: pad.size,
+            offset: Point::ZERO,
+        };
+        // Native shapes; others are drawn as regions around a small square pad on the copper.
         let min_side = pad.size.width.min(pad.size.height).max(1);
+        let mut middle = Point::ZERO;
         let (code, alt, pct, size, custom) = match &pad.shape {
-            PadShape::Circle | PadShape::Oval => (1u8, 1u8, 0u8, pad.size, false),
+            PadShape::Circle => {
+                let side = pad.size.width.max(pad.size.height);
+                (1u8, 1u8, 0u8, Size::new(side, side), false)
+            }
+            PadShape::Oval => (1, 1, 0, pad.size, false),
             PadShape::Rect => (2, 2, 0, pad.size, false),
             PadShape::Octagon => (3, 3, 0, pad.size, false),
             PadShape::RoundRect { corner_radius } => {
@@ -621,15 +914,23 @@ impl Footprint<'_> {
                 }
             }
             PadShape::Chamfered { .. } | PadShape::Trapezoid { .. } | PadShape::Custom { .. } => {
-                let side = min_side / 2;
-                (2, 2, 0, ecad_model::geometry::Size::new(side, side), true)
+                let Some((at, side)) = anchor(&face.polygons(), min_side / 2) else {
+                    self.skip("pad(s) of a shape too narrow to hold one of Altium's");
+                    return;
+                };
+                middle = at;
+                (2, 2, 0, Size::new(side, side), true)
             }
         };
         let drill = pad.drill.as_ref().filter(|_| through);
         // Altium places the pad at its hole; the copper may be offset from it.
-        let hole_offset = drill.map_or(Point::ZERO, |d| d.offset);
+        let hole_offset = drill.map_or(middle, |d| d.offset);
         let at = pad.position + hole_offset.rotated(Point::ZERO, pad.rotation);
-        let copper_offset = Point::new(-hole_offset.x, -hole_offset.y);
+        let copper_offset = middle - hole_offset;
+        let half = Point::new(size.width / 2, size.height / 2);
+        if self.too_far(&[at - half, at + half]) {
+            return;
+        }
 
         let mut g = hex(PAD_GEOMETRY);
         g[0] = layer;
@@ -652,14 +953,20 @@ impl Footprint<'_> {
             set(face + 4, iu(size.height));
         }
         set(45, drill.map_or(0, |d| iu(d.diameter)));
-        let hidden_paste = iu(pad.size.width.max(pad.size.height)).saturating_neg();
-        let face = PadCopper {
-            shape: pad.shape.clone(),
-            size: pad.size,
-            offset: Point::ZERO,
-        };
         let (paste_x, paste_y) = pad.paste_margins(&face);
-        let (paste_mode, paste) = if custom || (!through && !pad.paste[0] && !pad.paste[1]) {
+        let has_paste = through || {
+            let bottom = copper.from == Layer::BOTTOM_COPPER;
+            pad.has_paste(if bottom { Side::Bottom } else { Side::Top })
+        };
+        // A margin that leaves no opening, the pad's own if it has one.
+        let hidden_paste = pad
+            .paste_margin
+            .filter(|m| !custom && m.saturating_mul(2).saturating_add(min_side) <= 0)
+            .map_or_else(
+                || iu(pad.size.width.max(pad.size.height)).saturating_neg(),
+                iu,
+            );
+        let (paste_mode, paste) = if custom || !has_paste {
             (2u8, hidden_paste)
         } else if pad.paste_margin.is_none() && (paste_x, paste_y) == (0, 0) {
             (1, 0)
@@ -670,7 +977,9 @@ impl Footprint<'_> {
             }
             (2, iu(paste_x.min(paste_y)))
         };
-        let (mask_mode, mask) = pad.mask_margin.map_or((1, 40_000), |m| (2, iu(m)));
+        // The opening of a pad inside a drawn shape stays inside that shape's.
+        let mask_margin = pad.mask_margin.or(custom.then_some(0));
+        let (mask_mode, mask) = mask_margin.map_or((1, 40_000), |m| (2, iu(m)));
         set(86, paste);
         set(90, mask);
         g[49..52].fill(code);
@@ -730,37 +1039,17 @@ impl Footprint<'_> {
         block(&mut self.data, &s);
         self.count += 1;
 
-        if custom {
-            let sides: Vec<Side> = [Side::Top, Side::Bottom]
-                .into_iter()
-                .filter(|s| {
-                    copper.contains(match s {
-                        Side::Top => Layer::TOP_COPPER,
-                        Side::Bottom => Layer::BOTTOM_COPPER,
-                    })
-                })
-                .collect();
-            for side in sides {
-                let i = usize::from(side == Side::Bottom);
-                let foil = if side == Side::Top {
-                    Layer::TOP_COPPER
-                } else {
-                    Layer::BOTTOM_COPPER
-                };
+        for side in [Side::Top, Side::Bottom] {
+            let lands = copper.contains(foil(side));
+            if custom && lands {
                 for p in pad.placed_polygons(&face, 0) {
-                    self.region(foil, &p, None);
-                }
-                if pad.mask[i] {
-                    for p in pad.placed_polygons(&face, pad.mask_margin.unwrap_or(0)) {
-                        self.region(Layer::SolderMask(side), &p, None);
-                    }
-                }
-                if pad.paste[i] && !through {
-                    for p in pad.placed_polygons_per_axis(&face, paste_x, paste_y) {
-                        self.region(Layer::SolderPaste(side), &p, None);
-                    }
+                    self.region(foil(side), &p, None);
                 }
             }
+            // Altium's own pads have a mask opening where they have copper, and paste on one
+            // side when they have no hole.
+            let native = lands && !custom;
+            self.openings(pad, side, !native, !native || through);
         }
     }
 
@@ -796,7 +1085,7 @@ impl Footprint<'_> {
         head(&mut r, 69, false);
         r.push(0);
         r.extend_from_slice(&[0; 4]);
-        let f3 = |v: f64| format!("{:.3}", normalize_degrees(v));
+        let f3 = |v: f64| format!("{:.3}", normalize_degrees(finite(v)));
         props_block(
             &mut r,
             &[
@@ -815,7 +1104,14 @@ impl Footprint<'_> {
                 ("BODYCOLOR3D", "8421504".to_owned()),
                 (
                     "BODYOPACITY3D",
-                    format!("{:.3}", model.opacity.clamp(0.0, 1.0)),
+                    format!(
+                        "{:.3}",
+                        if model.opacity.is_finite() {
+                            model.opacity.clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        }
+                    ),
                 ),
                 ("IDENTIFIER", String::new()),
                 ("TEXTURE", String::new()),
@@ -846,6 +1142,11 @@ impl Footprint<'_> {
     }
 }
 
+/// `v`, or 0 when it is not a number.
+fn finite(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 fn bezier_points(p: &[Point; 4]) -> Vec<Point> {
     (0..=16)
         .map(|i| {
@@ -872,6 +1173,10 @@ fn vertices(out: &mut Vec<u8>, points: &[Point]) {
         out.extend_from_slice(&f64::from(iu(p.y)).to_le_bytes());
     }
 }
+
+/// Said of a name that [`clean`] changed.
+const SEPARATORS_IN_NAME: &str =
+    "bars and line breaks in the name are spaces, since they end a field";
 
 /// Whether Windows-1252 can spell `text`.
 fn spelled(text: &str) -> bool {
@@ -911,7 +1216,7 @@ fn library_props(file_name: &str) -> Vec<(&'static str, String)> {
 /// `V9_STACK_LAYER<n>_*` and `V9_CACHE_LAYER<n>_*` keys, which are built at run time.
 /// `roles` says which of mechanical 13 to 16 carry assembly and courtyard drawings; the others
 /// stay plain mechanical layers.
-fn layer_keys(roles: [bool; 4]) -> String {
+fn layer_keys(roles: Roles) -> String {
     struct L {
         name: &'static str,
         id: u32,
@@ -987,7 +1292,7 @@ fn layer_keys(roles: [bool; 4]) -> String {
         let enabled = if n >= 13 { "TRUE" } else { "FALSE" };
         cache.push((
             name,
-            0x0102_0000 + n,
+            MECHANICAL + n,
             format!("|MECHENABLED={enabled}{kind}"),
         ));
     }
@@ -1020,15 +1325,12 @@ fn layer_keys(roles: [bool; 4]) -> String {
 }
 
 /// The name and `MECHKIND` of mechanical layer `n`.
-fn mech_role(n: u32, roles: [bool; 4]) -> (String, &'static str) {
-    let role = (13..=16).contains(&n) && roles[(n - 13) as usize];
-    match n {
-        13 if role => ("Top Assembly".to_owned(), "|MECHKIND=AssemblyTop"),
-        14 if role => ("Bottom Assembly".to_owned(), "|MECHKIND=AssemblyBottom"),
-        15 if role => ("Top Courtyard".to_owned(), "|MECHKIND=CourtyardTop"),
-        16 if role => ("Bottom Courtyard".to_owned(), "|MECHKIND=CourtyardBottom"),
-        _ => (format!("Mechanical {n}"), ""),
-    }
+fn mech_role(n: u32, roles: Roles) -> (String, String) {
+    let role = roles.0.iter().position(|r| r.map(u32::from) == Some(n));
+    role.map_or_else(
+        || (format!("Mechanical {n}"), String::new()),
+        |i| (ROLES[i].3.to_owned(), format!("|MECHKIND={}", ROLES[i].2)),
+    )
 }
 
 /// One footprint as the streams and list entries a library holds for it.
@@ -1048,19 +1350,20 @@ struct Parts {
     diagnostics: Vec<Diagnostic>,
 }
 
+/// The name of the footprint `board` holds, as its first component gives it.
+fn given_name(board: &Board) -> Option<&str> {
+    let c = board.components.first()?;
+    let name = if c.footprint.is_empty() {
+        &c.designator
+    } else {
+        &c.footprint
+    };
+    (!name.is_empty()).then_some(name)
+}
+
 /// The name of the footprint `board` holds, which is number `index` of its library.
 fn footprint_name(board: &Board, index: usize) -> String {
-    let name = board.components.first().map(|c| {
-        if c.footprint.is_empty() {
-            &c.designator
-        } else {
-            &c.footprint
-        }
-    });
-    match name.filter(|n| !n.is_empty()) {
-        Some(name) => clean(name),
-        None => format!("Footprint {}", index + 1),
-    }
+    given_name(board).map_or_else(|| format!("Footprint {}", index + 1), clean)
 }
 
 /// The names of a new library's items, in order, with a `~1` suffix for one that is the same as
@@ -1090,9 +1393,10 @@ fn unique_names(wanted: Vec<String>, what: &str, diagnostics: &mut Vec<Diagnosti
 }
 
 /// Where the footprint `name` goes and what the library's lists call it. A name they cannot
-/// hold is listed under its storage's name, which is unique and spelled in Windows-1252.
-fn place(name: &str, names: &mut StorageNames) -> (String, String) {
-    if fits(name) {
+/// hold, or have for another footprint (`listed`), is listed under its storage's name, which is
+/// unique and spelled in Windows-1252.
+fn place(name: &str, names: &mut StorageNames, listed: impl Fn(&str) -> bool) -> (String, String) {
+    if fits(name) && !listed(name) {
         return (names.give(name), name.to_owned());
     }
     let plain: String = name
@@ -1105,7 +1409,10 @@ fn place(name: &str, names: &mut StorageNames) -> (String, String) {
             }
         })
         .collect();
-    let storage = names.give(&plain);
+    let mut storage = names.give(&plain);
+    while listed(&storage) {
+        storage = names.give(&plain);
+    }
     (storage.clone(), storage)
 }
 
@@ -1116,6 +1423,7 @@ impl Parts {
         name: &str,
         (storage, listed): (String, String),
         first_model: usize,
+        roles: Roles,
     ) -> Self {
         let component = board.components.first();
         let mut diagnostics = Vec::new();
@@ -1126,7 +1434,9 @@ impl Parts {
             count: 0,
             skipped: BTreeMap::new(),
             changed: 0,
+            extended: 0,
             name,
+            roles,
         };
         block(&mut fp.data, &pascal(&listed));
         for (i, pad) in board.pads.iter().enumerate() {
@@ -1151,6 +1461,7 @@ impl Parts {
             });
         }
         for z in &board.zones {
+            fp.layer_kept(z.layer);
             let area = || Polygon {
                 outline: z.outline.clone(),
                 holes: z.holes.clone(),
@@ -1217,16 +1528,31 @@ impl Parts {
             if !model.visible {
                 fp.skip("hidden state(s) of 3D models (written as shown)");
             }
+            if fp.too_far(&[
+                Point::new(model.offset.x, model.offset.y),
+                Point::new(model.offset.z, 0),
+            ]) {
+                continue;
+            }
+            if !model.rotation.iter().all(|r| r.is_finite()) || !model.opacity.is_finite() {
+                fp.skip("angle(s) or opacities of 3D models that are not numbers");
+            }
             let id = guid(&format!("{name}/model/{}", first_model + models.len()));
             let checksum = model_checksum(data);
-            let file = if model_name.is_empty() {
+            let mut file = if model_name.is_empty() {
                 format!("{name}.step")
             } else {
                 clean(model_name)
             };
-            fp.changed += usize::from(!spelled(&file));
+            fp.changed +=
+                usize::from(!spelled(&file) || !model_name.is_empty() && file != *model_name);
+            // The format is known by the name alone.
+            if ModelFormat::from_path(&file) != ModelFormat::Step {
+                file.push_str(".step");
+                fp.extended += 1;
+            }
             fp.body(model, &id, &file, checksum, height.max(1));
-            let [x, y, z] = model.rotation.map(normalize_degrees);
+            let [x, y, z] = model.rotation.map(|r| normalize_degrees(finite(r)));
             let mut record = to_windows_1252(&format!(
                 "EMBED=TRUE|MODELSOURCE=Undefined|ID={id}|ROTX={x:.3}|ROTY={y:.3}|ROTZ={z:.3}|DZ=0|CHECKSUM={checksum}|NAME={file}"
             ));
@@ -1234,35 +1560,48 @@ impl Parts {
             let packed = miniz_oxide::deflate::compress_to_vec_zlib(data, 6);
             models.push((record, packed));
         }
+        let described = component
+            .and_then(|c| {
+                c.properties
+                    .get("Description")
+                    .or_else(|| c.properties.get("description"))
+            })
+            .map_or("", String::as_str);
+        let description = clean(described);
+        if description != described {
+            fp.skip("character(s) that end a field, in the description, (spaces are)");
+        }
         for (what, n) in &fp.skipped {
             diagnostics.push(Diagnostic::warning(
                 "altium.lib.not-written",
                 format!("{name}: {n} {what} not written"),
             ));
         }
-        if listed != name || fp.changed > 0 {
-            let mut message = format!("{name}: ");
-            if listed != name {
-                let _ = write!(message, "the library lists this footprint as {listed}");
-            }
-            if fp.changed > 0 {
-                let separator = if listed == name { "" } else { "; " };
-                let _ = write!(
-                    message,
-                    "{separator}{} pad number(s) or model name(s) shortened or with replaced characters",
-                    fp.changed
-                );
-            }
-            diagnostics.push(Diagnostic::warning("altium.lib.name-changed", message));
+        let mut changes = Vec::new();
+        if given_name(board).is_some_and(|given| clean(given) != given) {
+            changes.push(SEPARATORS_IN_NAME.to_owned());
         }
-        let description = component
-            .and_then(|c| {
-                c.properties
-                    .get("Description")
-                    .or_else(|| c.properties.get("description"))
-            })
-            .map(|d| clean(d))
-            .unwrap_or_default();
+        if listed != name {
+            changes.push(format!("the library lists this footprint as {listed}"));
+        }
+        if fp.changed > 0 {
+            changes.push(format!(
+                "{} pad number(s) or model name(s) shortened or with replaced characters",
+                fp.changed
+            ));
+        }
+        if fp.extended > 0 {
+            changes.push(format!(
+                "{} model name(s) with .step added, which tells the format",
+                fp.extended
+            ));
+        }
+        if !changes.is_empty() {
+            diagnostics.push(Diagnostic::warning(
+                "altium.lib.name-changed",
+                format!("{name}: {}", changes.join("; ")),
+            ));
+        }
         let contents = to_windows_1252(&format!(
             "Name={listed}|Pad Count={}|Height={}|Description={description}\r\n",
             board.pads.iter().filter(|p| p.copper.is_some()).count(),
@@ -1342,9 +1681,25 @@ pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {
     let wanted = footprints.iter().enumerate();
     let wanted = wanted.map(|(i, board)| footprint_name(board, i)).collect();
     let wanted = unique_names(wanted, "footprint", &mut diagnostics);
-    for (board, name) in footprints.iter().zip(wanted) {
-        let place = place(&name, &mut names);
-        let mut parts = Parts::new(board, &name, place, models.len());
+    // Names that the lists can hold first: the others take one that is left.
+    let mut places: Vec<Option<(String, String)>> = vec![None; wanted.len()];
+    let mut in_lists: HashSet<String> = HashSet::new();
+    for spelled in [true, false] {
+        for (name, own) in wanted.iter().zip(&mut places) {
+            if fits(name) == spelled {
+                let given = place(name, &mut names, |n| in_lists.contains(n));
+                in_lists.insert(given.1.clone());
+                *own = Some(given);
+            }
+        }
+    }
+    let roles = Roles::of(footprints);
+    for ((board, name), place) in footprints
+        .iter()
+        .zip(wanted)
+        .zip(places.into_iter().flatten())
+    {
+        let mut parts = Parts::new(board, &name, place, models.len(), roles);
         parts.store(&mut cf);
         if parts.storage != parts.listed {
             section_keys.push((parts.listed.clone(), parts.storage));
@@ -1368,17 +1723,7 @@ pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {
     for (k, v) in library_props(&options.file_name) {
         let _ = write!(text, "|{k}={v}");
     }
-    let uses = |layer: Layer| {
-        footprints
-            .iter()
-            .any(|b| b.graphics.iter().any(|g| g.layer == layer))
-    };
-    text.push_str(&layer_keys([
-        uses(Layer::Fabrication(Side::Top)),
-        uses(Layer::Fabrication(Side::Bottom)),
-        uses(Layer::Courtyard(Side::Top)),
-        uses(Layer::Courtyard(Side::Bottom)),
-    ]));
+    text.push_str(&layer_keys(roles));
     let mut bytes = to_windows_1252(&text);
     bytes.push(0);
     block(&mut data, &bytes);

@@ -4,13 +4,16 @@
 use ecad_model::board::Board;
 use ecad_model::schematic::SchSymbol;
 
+use super::edit::{Damage, FOOTPRINTS, Raw, SYMBOLS, primitives};
 use super::{
-    PCBLIB_ENTRIES, Parts, SCHLIB_ENTRIES, Written, block, footprint_name, pascal, place, schlib,
+    MECHANICAL, PCBLIB_ENTRIES, Parts, ROLES, Roles, SCHLIB_ENTRIES, Written, block, draws_on,
+    footprint_name, pascal, place, schlib,
 };
 use crate::binary::Cursor;
 use crate::compound::Compound;
-use crate::compound_writer::{StorageNames, Writer, same_name};
-use crate::props::Props;
+use crate::compound_writer::{StorageNames, Writer, name_key, same_name};
+use crate::props::{Props, raw_records};
+use std::collections::{HashMap, HashSet};
 
 /// Why nothing was added.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,12 +48,65 @@ pub fn symbol_name(symbol: &SchSymbol) -> &str {
     schlib::symbol_name(symbol)
 }
 
-/// Opens the library `bytes` for changing.
-pub(super) fn open(bytes: &[u8], what: &'static str) -> Result<Writer, UpdateError> {
-    Compound::open(bytes)
-        .ok()
-        .and_then(|cf| cf.to_writer())
-        .ok_or(UpdateError::NotLibrary(what))
+/// Opens the library `bytes` for changing. A damaged one is refused, since what is lost would be
+/// saved as if it had never been there: a container that cannot be read whole, and an item (not
+/// one of the entries in `reserved`) whose records are `cut` short.
+pub(super) fn open(
+    bytes: &[u8],
+    what: &'static str,
+    reserved: &[&str],
+    cut: fn(&Writer, &str) -> bool,
+) -> Result<Writer, UpdateError> {
+    let writer = Compound::open(bytes).ok().and_then(|cf| cf.to_writer());
+    let whole = writer.filter(|w| {
+        let mut items = w
+            .root_names()
+            .filter(|n| !reserved.iter().any(|r| same_name(r, n)));
+        !items.any(|n| cut(w, n))
+    });
+    whole.ok_or(UpdateError::NotLibrary(what))
+}
+
+/// Opens a `.SchLib` library for changing.
+pub(super) fn open_symbols(bytes: &[u8]) -> Result<Writer, UpdateError> {
+    let cut = |w: &Writer, item: &str| {
+        let mut data = w.stream(&format!("{item}/Data")).unwrap_or_default();
+        while let Some((head, rest)) = data.split_first_chunk::<4>() {
+            // The top byte is the record's kind.
+            let len = u32::from_le_bytes(*head) & 0x00FF_FFFF;
+            let Some(rest) = rest.get(len as usize..) else {
+                return true;
+            };
+            data = rest;
+        }
+        !data.is_empty()
+    };
+    open(bytes, SYMBOLS, &SCHLIB_ENTRIES, cut)
+}
+
+/// Opens a `.PcbLib` library for changing.
+pub(super) fn open_footprints(bytes: &[u8]) -> Result<Writer, UpdateError> {
+    let cut = |w: &Writer, item: &str| {
+        let stream = |name: &str| w.stream(&format!("{item}/{name}"));
+        // The name is in the first record of the parameters.
+        let nameless = |d: &[u8]| !d.is_empty() && blocks(d).is_empty();
+        stream("Data").is_some_and(|d| matches!(primitives(d), Err(Damage::Cut)))
+            || stream("Data").is_some() && stream("Parameters").is_some_and(nameless)
+    };
+    open(bytes, FOOTPRINTS, &PCBLIB_ENTRIES, cut)
+}
+
+/// The symbols of a library: each one's storage, and its name as the reader gives it.
+pub(super) fn symbol_items(library: &Writer) -> impl Iterator<Item = (&str, String)> {
+    library.root_names().filter_map(|storage| {
+        let data = library.stream(&format!("{storage}/Data"))?;
+        let (_, first) = raw_records(data).next()?;
+        let first = Props::parse(first);
+        let name = first.str("LIBREFERENCE");
+        // One without a name in its record is called like its storage.
+        let name = if name.is_empty() { storage } else { name };
+        (first.int("RECORD") == Some(1)).then(|| (storage, name.to_owned()))
+    })
 }
 
 /// The names of every entry at the root of `library`.
@@ -125,34 +181,30 @@ pub fn add_symbol(
     symbol: &SchSymbol,
     replace: bool,
 ) -> Result<Written, UpdateError> {
-    const WHAT: &str = "Altium symbol library (.SchLib)";
-    let mut streams = open(library, WHAT)?;
+    let mut streams = open_symbols(library)?;
     let header = streams
         .stream("FileHeader")
         .filter(|h| {
             h.windows(9).any(|w| w == b"Schematic") && h.windows(7).any(|w| w == b"Library")
         })
-        .ok_or(UpdateError::NotLibrary(WHAT))?
+        .ok_or(UpdateError::NotLibrary(SYMBOLS))?
         .to_vec();
     let name = &super::clean(symbol_name(symbol));
-    // A symbol is known by its component record; the storage name may be cut.
-    let records = |data: &[u8]| crate::props::raw_records(data).count();
     let mut old = None;
-    for storage in root_names(&streams) {
-        let Some(data) = streams.stream(&format!("{storage}/Data")) else {
-            continue;
-        };
-        let first = crate::props::raw_records(data).next();
-        let first = first.map(|(_, r)| Props::parse(r)).unwrap_or_default();
-        let found = first.str("LIBREFERENCE");
+    for (storage, found) in symbol_items(&streams) {
         // Names that differ only in case can stand side by side; the exact one counts first.
-        if found == name || old.is_none() && same_name(found, name) {
-            old = Some((storage, records(data)));
-            if found == name {
+        if found == *name || old.is_none() && same_name(&found, name) {
+            old = Some(storage.to_owned());
+            if found == *name {
                 break;
             }
         }
     }
+    let old = old.map(|storage| {
+        let data = streams.stream(&format!("{storage}/Data"));
+        let records = raw_records(data.unwrap_or_default()).count();
+        (storage, records)
+    });
     if old.is_some() && !replace {
         return Err(UpdateError::Exists(name.to_owned()));
     }
@@ -161,7 +213,7 @@ pub fn add_symbol(
     let component = schlib::Component::new(symbol, name, &mut fonts);
     let gained = component.records as i64 - old.as_ref().map_or(0, |(_, n)| *n as i64);
     let header = schlib::updated_header(&header, symbol, name, name, gained, Some(&fonts))
-        .ok_or(UpdateError::NotLibrary(WHAT))?;
+        .ok_or(UpdateError::NotLibrary(SYMBOLS))?;
     streams.set_stream("FileHeader", header);
     let storage = if let Some((storage, _)) = old {
         streams.clear_storage(&storage);
@@ -220,9 +272,8 @@ pub fn add_footprint(
     footprint: &Board,
     replace: bool,
 ) -> Result<Written, UpdateError> {
-    const WHAT: &str = "Altium footprint library (.PcbLib)";
-    let bad = || UpdateError::NotLibrary(WHAT);
-    let mut streams = open(library, WHAT)?;
+    let bad = || UpdateError::NotLibrary(FOOTPRINTS);
+    let mut streams = open_footprints(library)?;
     let name = footprint_name(footprint, 0);
 
     // Library/Data: the layer setup, then the footprint names.
@@ -235,15 +286,26 @@ pub fn add_footprint(
             .any(|b| same_name(&pascal_text(b), name))
     };
     let old = find_footprint(&streams, &name);
-    if !replace && (old.is_some() || is_listed(&data, &name)) {
+    // The lists can have the name for another footprint, whose own they cannot spell.
+    let others = footprints(&streams);
+    let is_listed =
+        |data: &[u8]| is_listed(data, &name) && !others.iter().any(|o| same_name(&o.listed, &name));
+    if !replace && (old.is_some() || is_listed(&data)) {
         return Err(UpdateError::Exists(name));
     }
+    let own = old.as_ref().map(|(storage, _)| storage.as_str());
+    let roles = give_roles(&mut data, footprint, &streams, own);
+    let setup = blocks(&data).first().map_or(0, |b| b.len() + 4);
+    streams.set_stream("Library/Data", data.clone());
     let (storage, listed) = match old {
         Some(old) => old,
         // Listed, but its storage is missing.
-        None if is_listed(&data, &name) => return Err(bad()),
+        None if is_listed(&data) => return Err(bad()),
         None => {
-            let (storage, listed) = place(&name, &mut new_names(&streams, &PCBLIB_ENTRIES));
+            let list = blocks(data.get(setup + 4..).unwrap_or_default());
+            let list: HashSet<String> = list.into_iter().map(pascal_text).collect();
+            let mut names = new_names(&streams, &PCBLIB_ENTRIES);
+            let (storage, listed) = place(&name, &mut names, |n| list.contains(n));
             // Names that are not their storage's are listed with it. The other pairs stay as
             // they are, in bytes.
             if storage != listed {
@@ -260,7 +322,7 @@ pub fn add_footprint(
         }
     };
 
-    let mut parts = Parts::new(footprint, &name, (storage, listed), 0);
+    let mut parts = Parts::new(footprint, &name, (storage, listed), 0, roles);
     models(&mut streams, &mut parts);
     contents_list(&mut streams, &parts);
     streams.clear_storage(&parts.storage);
@@ -271,19 +333,107 @@ pub fn add_footprint(
     })
 }
 
-/// The storage of the footprint `name` and what the library's lists call it. Names that differ
-/// only in case can stand side by side, so the exact one counts first.
-pub(super) fn find_footprint(library: &Writer, name: &str) -> Option<(String, String)> {
+/// The mechanical layers a library has for assembly and courtyard drawings, by the setup record
+/// at the start of its `Library/Data`. A role that `footprint` needs and no layer has goes to the
+/// layer that has it in a new library, unless a footprint other than the one in storage `own`
+/// draws there.
+fn give_roles(data: &mut Vec<u8>, footprint: &Board, library: &Writer, own: Option<&str>) -> Roles {
+    let mut roles = Roles::default();
+    let Some(setup) = blocks(data).first().map(|b| b.to_vec()) else {
+        return roles;
+    };
+    let props = Props::parse(&setup);
+    let mut layers = Vec::new();
+    for (key, _) in props.iter() {
+        let row = key.strip_prefix("V9_CACHE_LAYER");
+        let Some(row) = row.and_then(|k| k.strip_suffix("_LAYERID")) else {
+            continue;
+        };
+        let id = props.int(key).unwrap_or(0) - i64::from(MECHANICAL);
+        if let Some(n) = u8::try_from(id).ok().filter(|n| (1..=16).contains(n))
+            && let Ok(row) = row.parse::<usize>()
+        {
+            layers.push((n, format!("V9_CACHE_LAYER{row}_")));
+        }
+    }
+    layers.sort();
+    let kind = |row: &str| props.str(&format!("{row}MECHKIND"));
+    let mut record = Raw::new(0, setup.clone());
+    for (i, (layer, n, role, name)) in ROLES.into_iter().enumerate() {
+        roles.0[i] = layers
+            .iter()
+            .find(|(_, row)| kind(row) == role)
+            .map(|(n, _)| *n);
+        let free = |row: &str| kind(row).is_empty() && !draws_byte(library, own, 56 + n);
+        if roles.0[i].is_none()
+            && draws_on(footprint, layer)
+            && !draws_on(footprint, ecad_model::layer::Layer::Mechanical(n))
+            && let Some((_, row)) = layers.iter().find(|(m, _)| *m == n)
+            && free(row)
+        {
+            let plain = format!("Mechanical {n}");
+            for key in [format!("{row}NAME"), format!("LAYER{}NAME", 56 + n)] {
+                if props.str(&key) == plain {
+                    record.set(&key, Some(name));
+                }
+            }
+            record.set(&format!("{row}MECHKIND"), Some(role));
+            record.set(&format!("{row}MECHENABLED"), Some("TRUE"));
+            roles.0[i] = Some(n);
+        }
+    }
+    if record.body != setup && Props::parse(&record.body).len() >= props.len() {
+        let rest = data.split_off(4 + setup.len());
+        data.clear();
+        block(data, &record.body);
+        data.extend(rest);
+    }
+    roles
+}
+
+/// Whether a footprint of `library` other than the one in storage `own` has something but 3D
+/// bodies on the layer with this byte. One that cannot be told counts.
+fn draws_byte(library: &Writer, own: Option<&str>, layer: u8) -> bool {
+    library.root_names().any(|n| {
+        if own == Some(n) || PCBLIB_ENTRIES.iter().any(|e| same_name(e, n)) {
+            return false;
+        }
+        let Some(data) = library.stream(&format!("{n}/Data")) else {
+            return false;
+        };
+        primitives(data).map_or(true, |(_, items)| {
+            items.iter().any(|p| {
+                let shape = if p.kind == super::kind::PAD { 4 } else { 0 };
+                p.kind != super::kind::BODY && p.blocks[shape].first() == Some(&layer)
+            })
+        })
+    })
+}
+
+/// A footprint of a library.
+struct InLibrary {
+    storage: String,
+    /// What the library's lists call it.
+    listed: String,
+    /// Its name, as the reader gives it.
+    name: String,
+}
+
+/// The footprints of a library.
+fn footprints(library: &Writer) -> Vec<InLibrary> {
     let keys: Vec<String> = library
         .stream("SectionKeys")
         .and_then(|d| d.get(4..))
         .map(|d| blocks(d).into_iter().map(pascal_text).collect())
         .unwrap_or_default();
-    let long_name = |storage: &str| {
-        let mut pairs = keys.as_chunks::<2>().0.iter();
-        pairs.find_map(|[name, key]| same_name(key, storage).then(|| name.clone()))
-    };
-    let mut found = None;
+    let keys: HashMap<_, _> = keys
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .rev()
+        .map(|[name, key]| (name_key(key), name))
+        .collect();
+    let mut out = Vec::new();
     for storage in root_names(library) {
         // The footprint's own record has the full name, as the lists may not.
         if PCBLIB_ENTRIES.iter().any(|n| same_name(n, &storage))
@@ -294,21 +444,32 @@ pub(super) fn find_footprint(library: &Writer, name: &str) -> Option<(String, St
         let record = library.stream(&format!("{storage}/Parameters"));
         let record = record.and_then(|d| blocks(d).first().copied());
         let record = record.map(Props::parse).unwrap_or_default();
-        let listed = record.get("PATTERN").filter(|n| !n.is_empty());
-        let listed = match listed {
+        let name = crate::pcb::unicode_value(&record, "PATTERN").filter(|n| !n.is_empty());
+        let name = name.unwrap_or_else(|| storage.clone());
+        let listed = match record.get("PATTERN").filter(|n| !n.is_empty()) {
             Some(listed) => listed.to_owned(),
-            None => long_name(&storage).unwrap_or_else(|| storage.clone()),
+            None => keys
+                .get(&name_key(&storage))
+                .map_or_else(|| storage.clone(), |n| (*n).clone()),
         };
-        let full = crate::pcb::unicode_value(&record, "PATTERN").filter(|n| !n.is_empty());
-        let full = full.as_deref().unwrap_or(&listed);
-        if full == name {
-            return Some((storage, listed));
-        }
-        if found.is_none() && same_name(full, name) {
-            found = Some((storage, listed));
-        }
+        out.push(InLibrary {
+            storage,
+            listed,
+            name,
+        });
     }
-    found
+    out
+}
+
+/// The storage of the footprint `name` and what the library's lists call it. Names that differ
+/// only in case can stand side by side, so the exact one counts first.
+pub(super) fn find_footprint(library: &Writer, name: &str) -> Option<(String, String)> {
+    let mut items = footprints(library);
+    let tests: [&dyn Fn(&InLibrary) -> bool; 2] =
+        [&|f| f.name == name, &|f| same_name(&f.name, name)];
+    let at = tests.iter().find_map(|t| items.iter().position(t))?;
+    let found = items.swap_remove(at);
+    Some((found.storage, found.listed))
 }
 
 /// Brings the footprint's line of the library's table of contents up to date. The list is text
