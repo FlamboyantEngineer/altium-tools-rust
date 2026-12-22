@@ -1767,7 +1767,7 @@ fn net_labels_name_nets_ahead_of_power_ports_unless_the_project_says_otherwise()
 fn ports_do_not_name_nets_unless_the_project_allows_it() {
     // AS6-1: `AllowPortNetNames` and `NameNetsHierarchically` are off by default: a lone sheet
     // and a project without the keys carry Altium's defaults, the keys switch them on.
-    let flags = |d: ecad_model::Design| {
+    let flags = |d: Design| {
         let s = d.schematic.unwrap();
         (s.ports_name_nets, s.higher_level_names_win)
     };

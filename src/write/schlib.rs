@@ -1384,7 +1384,7 @@ pub(super) fn updated_header(
     };
     let count = usize::try_from(number("CompCount").unwrap_or(0)).ok()?;
     count.checked_add(1)?;
-    let parsed = crate::props::Props::parse(text);
+    let parsed = Props::parse(text);
     // The count comes from the file; the record cannot list more than its keys.
     let listed = |i: &usize| parsed.str(&format!("LIBREF{i}"));
     let mut places = 0..count.min(parsed.len());
@@ -1490,7 +1490,7 @@ pub(super) fn shorter_header(old: &[u8], name: &str, records: i64) -> Option<Vec
     let rest = &old[4 + len..];
     // As in `updated_header`.
     let text = text.split(|&b| b == 0).next().unwrap_or_default();
-    let parsed = crate::props::Props::parse(text);
+    let parsed = Props::parse(text);
     let count = usize::try_from(parsed.int("COMPCOUNT")?).ok()?;
     let place = (0..count.min(parsed.len())).find(|i| parsed.str(&format!("LIBREF{i}")) == name)?;
     let mut out = Record::default();

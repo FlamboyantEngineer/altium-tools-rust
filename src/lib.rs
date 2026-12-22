@@ -37,6 +37,10 @@
 //!
 //! Licensed under MIT or Apache-2.0, at your option.
 
+#![cfg_attr(
+    not(test),
+    warn(clippy::print_stderr, clippy::print_stdout, clippy::unwrap_used)
+)]
 #![forbid(unsafe_code)]
 
 mod binary;

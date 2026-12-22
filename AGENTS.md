@@ -23,5 +23,7 @@ cargo clean against shared outputs. No automatic retries after a safety error.
 - Wait for conflicting builds to finish. Investigate unknown files, locked
   outputs and redirects before retrying. Never bypass a failed cleanup or
   clean a sibling target. Keep verification reports outside `target`.
+- Follow the [code quality rules](https://github.com/FlamboyantEngineer/pcb-viewer-rust/blob/dev/docs/code-quality.md): finished work, comments that give reasons, no hidden
+  failures, no copied blocks. Run `python3 scripts/check-slop.py` before every commit; CI runs it too.
 - A behaviour change updates its spec ([specs/](specs/README.md)) in the same pull request.
 - Keep Altium documents, libraries, examples, expected hashes and `tests/samples` read-only. Run sample comparisons in memory. Discard generated comparison data even when parsing or comparison fails.

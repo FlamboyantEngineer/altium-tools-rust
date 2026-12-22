@@ -160,7 +160,7 @@ fn keep_outs_are_keep_outs_and_never_copper() {
         assert_eq!(read.zones[0].keepout, Some(ALL), "the filled drawing");
         assert_eq!(read.zones[1..], zones);
         // In place, the keep-outs stay as they are.
-        let mut after = read.clone();
+        let mut after = read;
         after.pads[0].number = "2".into();
         let changed = update_footprint(bytes, "K", &after).unwrap();
         assert_eq!(read_one(&changed.bytes, "K"), after);
@@ -371,7 +371,7 @@ fn pins_keep_their_pads_nets_and_text_sizes() {
         assert_eq!(read.pins[1].decoration_width, Some(254_000));
 
         // The same in place.
-        let mut after = read.clone();
+        let mut after = read;
         after.pins[0].pad_numbers = vec!["9".into()];
         after.pins[1].pad_numbers.clear();
         after.pins[2].hidden_net = Some("VSS".into());
@@ -440,7 +440,7 @@ fn lines_fills_and_fonts_are_kept() {
     let mut s = symbol("G");
     s.graphics = vec![
         drawing(line.clone(), 50_800, Dash::Dot, Fill::None),
-        drawing(line.clone(), 254_000, Dash::DashDot, Fill::None),
+        drawing(line, 254_000, Dash::DashDot, Fill::None),
         drawing(rect.clone(), 762_000, Dash::Dash, half),
     ];
     for (name, text, font, height) in [

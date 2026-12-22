@@ -174,7 +174,7 @@ impl<'a> Compound<'a> {
         let mut fat_ids: Vec<u32> = (0..109).map(|i| u32_at(data, 0x4C + 4 * i)).collect();
         let mut difat = u32_at(data, 0x44);
         let per_difat = sector_size / 4 - 1;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         while fat_ids.len() < fat_sectors {
             if !seen.insert(difat) {
                 return Err(invalid("compound file DIFAT chain loops"));
@@ -727,7 +727,7 @@ mod tests {
     fn streams_sharing_a_sector_chain_are_refused() {
         use std::io::Write as _;
         for (len, label) in [(8000_usize, "regular"), (300, "mini")] {
-            let mut cf = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+            let mut cf = cfb::CompoundFile::create(io::Cursor::new(Vec::new())).unwrap();
             for (name, n) in [("/A", len), ("/B", len + 64), ("/C", len + 128)] {
                 cf.create_stream(name)
                     .unwrap()
@@ -785,8 +785,8 @@ mod tests {
     }
 
     /// An empty file with 512-byte sectors, as Altium writes.
-    fn new_v3() -> cfb::CompoundFile<std::io::Cursor<Vec<u8>>> {
-        let file = std::io::Cursor::new(Vec::new());
+    fn new_v3() -> cfb::CompoundFile<io::Cursor<Vec<u8>>> {
+        let file = io::Cursor::new(Vec::new());
         cfb::CompoundFile::create_with_version(cfb::Version::V3, file).unwrap()
     }
 

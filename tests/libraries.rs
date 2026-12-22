@@ -190,7 +190,7 @@ fn adds_a_symbol_to_a_library_saved_by_altium() {
         add_symbol(&written.bytes, &new, false).unwrap_err(),
         UpdateError::Exists("NEW".into())
     );
-    let mut changed = new.clone();
+    let mut changed = new;
     changed.properties.insert("MPN".into(), "X-2".into());
     let again = add_symbol(&written.bytes, &changed, true).unwrap();
     let again = read_schlib("a", &again.bytes).unwrap();
