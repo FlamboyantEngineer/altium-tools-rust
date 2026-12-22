@@ -143,21 +143,24 @@ pub fn add_symbol(
             continue;
         };
         let first = crate::props::raw_records(data).next();
-        let found = first.is_some_and(|(_, r)| {
-            let p = Props::parse(r);
-            same_name(p.str("LIBREFERENCE"), name)
-        });
-        if found {
+        let first = first.map(|(_, r)| Props::parse(r)).unwrap_or_default();
+        let found = first.str("LIBREFERENCE");
+        // Names that differ only in case can stand side by side; the exact one counts first.
+        if found == name || old.is_none() && same_name(found, name) {
             old = Some((storage, records(data)));
-            break;
+            if found == name {
+                break;
+            }
         }
     }
     if old.is_some() && !replace {
         return Err(UpdateError::Exists(name.to_owned()));
     }
-    let component = schlib::Component::new(symbol, name);
+    let listed = blocks(&header).first().map(|b| Props::parse(b));
+    let mut fonts = schlib::Fonts::read(&listed.unwrap_or_default());
+    let component = schlib::Component::new(symbol, name, &mut fonts);
     let gained = component.records as i64 - old.as_ref().map_or(0, |(_, n)| *n as i64);
-    let header = schlib::updated_header(&header, symbol, name, name, gained)
+    let header = schlib::updated_header(&header, symbol, name, name, gained, Some(&fonts))
         .ok_or(UpdateError::NotLibrary(WHAT))?;
     streams.set_stream("FileHeader", header);
     let storage = if let Some((storage, _)) = old {
@@ -184,6 +187,9 @@ pub fn add_symbol(
         storage
     };
     streams.set_stream(&format!("{storage}/Data"), component.data);
+    for (stream, data) in component.side {
+        streams.set_stream(&format!("{storage}/{stream}"), data);
+    }
     Ok(Written {
         bytes: streams.finish(),
         diagnostics: component.diagnostics,
@@ -265,7 +271,8 @@ pub fn add_footprint(
     })
 }
 
-/// The storage of the footprint `name` and what the library's lists call it.
+/// The storage of the footprint `name` and what the library's lists call it. Names that differ
+/// only in case can stand side by side, so the exact one counts first.
 pub(super) fn find_footprint(library: &Writer, name: &str) -> Option<(String, String)> {
     let keys: Vec<String> = library
         .stream("SectionKeys")
@@ -276,6 +283,7 @@ pub(super) fn find_footprint(library: &Writer, name: &str) -> Option<(String, St
         let mut pairs = keys.as_chunks::<2>().0.iter();
         pairs.find_map(|[name, key]| same_name(key, storage).then(|| name.clone()))
     };
+    let mut found = None;
     for storage in root_names(library) {
         // The footprint's own record has the full name, as the lists may not.
         if PCBLIB_ENTRIES.iter().any(|n| same_name(n, &storage))
@@ -292,11 +300,15 @@ pub(super) fn find_footprint(library: &Writer, name: &str) -> Option<(String, St
             None => long_name(&storage).unwrap_or_else(|| storage.clone()),
         };
         let full = crate::pcb::unicode_value(&record, "PATTERN").filter(|n| !n.is_empty());
-        if same_name(full.as_deref().unwrap_or(&listed), name) {
+        let full = full.as_deref().unwrap_or(&listed);
+        if full == name {
             return Some((storage, listed));
         }
+        if found.is_none() && same_name(full, name) {
+            found = Some((storage, listed));
+        }
     }
-    None
+    found
 }
 
 /// Brings the footprint's line of the library's table of contents up to date. The list is text
@@ -314,7 +326,7 @@ fn contents_list(library: &mut Writer, parts: &Parts) {
     for line in text.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let named = Props::parse(&[b"|", line].concat());
-        if !line.is_empty() && !same_name(named.str("NAME"), &parts.listed) {
+        if !line.is_empty() && named.str("NAME") != parts.listed {
             out.extend_from_slice(line);
             out.extend_from_slice(b"\r\n");
         }

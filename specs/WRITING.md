@@ -1,7 +1,7 @@
 # Writing libraries
 
 Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add_symbol`,
-`symbol_name`. Boards, sheets and projects cannot be written.
+`update_footprint`, `update_symbol`, `remove_footprint`, `remove_symbol`, `symbol_name`. Boards, sheets and projects cannot be written.
 
 ## AT-WR-1 Result
 
@@ -60,22 +60,36 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   is `Unnamed`.
 - **AT-WR-3.2** A name used before in the same call gets a `~1` suffix (`altium.lib.name-changed`).
 - **AT-WR-3.3** Graphics become the matching records. Bézier curves become polylines, turned ellipses
-  polygons of 36 corners. Line widths become the four Altium widths: up to 0, 15 and 30 mil, and
-  above.
+  polygons of 36 corners. Line widths become the four Altium widths of 2, 10, 30 and 50 mil: under
+  6, up to 15 and 30 mil, and above.
 - **AT-WR-3.4** Pins are binary records on the 10 mil grid with names and numbers in Windows-1252, 255
   bytes at most. A pin that changes is reported (`altium.lib.pin-rounded`). `~{RST}` becomes
-  Altium's backslash overbar.
+  Altium's backslash overbar. Power outputs become power pins. Unspecified, free and
+  not-connected pins become passive, which is reported.
 - **AT-WR-3.5** A hidden pin on the end of a shown pin is written as shown, with its name and number
   hidden, so that Altium joins the two.
 - **AT-WR-3.6** The designator gets a `?` unless it ends in `?` or `*`. The value is the `Comment`
   parameter. Other properties are parameters, except KiCad's `ki_` keys and copies of a value
   written elsewhere.
-- **AT-WR-3.7** The footprint is a `PCBLIB` model by name. A simulation model is a `SIM` model with pin
+- **AT-WR-3.7** The footprint is a `PCBLIB` model by name. When a pin has `pad_numbers` other than its
+  number, the model holds the pads of all pins. Pins that share a number share their pads; other
+  pads, and a map without a footprint, are reported. A simulation model is a `SIM` model with pin
   map, netlist line and parameters; its text belongs in a file of the project.
 - **AT-WR-3.8** Left out and reported: images, text boxes, polygon holes, line breaks in texts, a
-  placement that is not at the origin, and fields named `Designator` or `Comment` whose value
-  differs.
-- **AT-WR-3.9** Every text uses Times New Roman, 10 points.
+  placement that is not at the origin, fields named `Designator` or `Comment` whose value
+  differs, `do_not_populate`, line endings, fills of open shapes, dash styles of curves and polygons,
+  and opacities other than none, half and full.
+- **AT-WR-3.9** A text that names a font, or a height other than 1.27 mm, gets a font of the library's
+  list with its name, bold, italic and height in whole points. Without a name it is Times New
+  Roman. Other texts use font 1, which is Times New Roman of 10 points in a new library.
+- **AT-WR-3.10** Lines, polylines and rectangles keep their dash style; dash dot dot becomes dash dot. A
+  fill is solid, half transparent (opacity from 25 to 75 %) or none.
+- **AT-WR-3.11** A pin's `hidden_net` is its parameter `HiddenNetName`. The `PinTextData` stream holds
+  the name and number sizes, as sizes of Times New Roman, and the name offset, and
+  `PinSymbolLineWidth` the decoration width. A name offset of 0 is Altium's own unless the symbol
+  came from an Altium file, since elsewhere it means a name outside the body.
+- **AT-WR-3.12** `exclude_from_bom` and `exclude_from_board` are the component kind: 5 (standard, no BOM),
+  1 (mechanical) and 2 (graphical) for both.
 
 ## AT-WR-4 Adding to a library
 
@@ -86,11 +100,34 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-4.3** Replacing a footprint removes the 3D models that only it used.
 - **AT-WR-4.4** A file that is no library of the kind, or damaged so that data would be lost, is
   `UpdateError::NotLibrary`. The input is never changed.
-- **AT-WR-4.5** There is no call to remove or rename an item.
+- **AT-WR-4.5** `remove_symbol` and `remove_footprint` take out one item, with its places in the
+  library's lists and the 3D models only it used. An unknown name is `UpdateError::Missing`.
+
+## AT-WR-5 Changing an item in place
+
+- **AT-WR-5.1** `update_symbol` and `update_footprint` take the item's name and a changed copy of what the
+  reader gives. Only the difference to the file is written. All other bytes of the item stay,
+  with records and streams this library does not read. A new name renames the item; a name that
+  another item has is `UpdateError::Exists`.
+- **AT-WR-5.2** Symbols take changes of the designator, value, properties, description, footprint, pad
+  map, simulation model, the flags for BOM and board, the size of plain rectangles, and pins:
+  place, length, name, number, type, decoration, colour, visibility and hidden net. Pins can be
+  added and removed. `simulation` of `None` leaves the model in the file, since models are not read.
+- **AT-WR-5.3** Footprints take changes of the name, description (under either key), height, 3D models,
+  and pads of a native shape, which can be added and removed. A 3D model that did not change keeps
+  its record, whatever its format.
+- **AT-WR-5.4** `UpdateError::Unsupported`, and nothing written: other changes to drawings, texts, images,
+  tracks, zones, vias and holes; parts added or removed; pins that several parts or display modes
+  share; pads with a shape of their own or one per layer; items the file does not match.
+- **AT-WR-5.5** Reported (`altium.lib.not-written`), with the rest written: the place and look of a field, a
+  field's text without its property, a pin's text sizes, name offset and decoration width, "do not
+  populate", the placement, other component attributes of a footprint, and what a pad cannot hold.
+- **AT-WR-5.6** A pin's long texts in `PinWideText` and its fractions in `PinFrac` go when the pin's
+  record gets a new value for them. The other settings beside the records follow their pin.
 
 ## Known gaps
 
-Not written, and not reported:
-
-- Symbols: a line at Altium's smallest width (2 mil) is written as the next one (10 mil). Dash styles, `hidden_net`, `pad_numbers`, text fonts and sizes, custom pin text sizes, fill
-  opacity, and the flags for BOM, board and not fitted are lost.
+- `update_footprint` refuses a footprint with a text that holds the special string for the file's
+  name, when the copy was read under a file name: the text then differs.
+- Pins of symbols are not written between the 10 mil steps, although Altium can hold them
+  (`PinFrac`). This is reported.

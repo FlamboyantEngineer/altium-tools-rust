@@ -24,9 +24,9 @@ library.
 | File | Read | Written | Not supported |
 | --- | --- | --- | --- |
 | Board `.PcbDoc` | Stack-up, outline and cut-outs, pads with per-layer shapes, tracks, arcs, vias, fills, regions, polygon pours, text, components, length rules, embedded STEP models and extruded bodies | No | Design rules except lengths; dimensions other than linear ones |
-| Footprints `.PcbLib` | As boards, one board for each footprint | Pads, lines, arcs, regions, STEP bodies; new files, and items added, changed or removed in a file | Writing texts and vias |
+| Footprints `.PcbLib` | As boards, one board for each footprint | Pads, lines, arcs, regions, keep-outs, STEP bodies; new files, and items added, changed or removed in a file | Writing texts and vias |
 | Schematic `.SchDoc`, `.SchDot` | Symbols with parts, pins, wires, buses, net labels, power ports, ports, sheet symbols, harnesses, text, images | No | |
-| Symbols `.SchLib` | As schematics, every part of a symbol | Parts, pins, shapes, texts, parameters, footprint name; new files, and items added, changed or removed in a file | Writing images and text frames |
+| Symbols `.SchLib` | As schematics, every part of a symbol | Parts, pins, shapes, texts, parameters, footprint name with pad map; new files, and items added, changed or removed in a file | Writing images and text frames |
 | Project `.PrjPcb` | Its sheets and board, parameters, variants, channels, net names across sheets | No | Integrated and database libraries |
 
 Only the binary files of Altium Designer are read, not ASCII ones, except for schematic sheets
