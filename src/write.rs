@@ -14,7 +14,7 @@
 //!   (mechanical 13/14), courtyard (mechanical 15/16), paste, mask and other mechanical layers:
 //!   outlines as tracks and arcs, filled shapes as regions.
 //! - Embedded STEP models as 3D bodies on mechanical 13 whose outline is the assembly outline
-//!   (or the pads' extent).
+//!   (or the box around the pads' positions).
 //!
 //! The designator and comment texts are not written (and not reported): Altium adds them from
 //! the component. Every other item kind that is left out is reported once per footprint in the
@@ -1168,6 +1168,23 @@ impl Parts {
 /// Writes `footprints` into a `.PcbLib`. Each board holds one footprint, as the readers make
 /// them; its first component names it ([`Component::footprint`], else the designator) and gives
 /// its height and description.
+///
+/// # Examples
+///
+/// ```
+/// use altium_tools::write::{LibraryOptions, pcblib};
+///
+/// let bytes = std::fs::read("tests/samples/Simple.PcbLib")?;
+/// let library = altium_tools::read_pcblib("Simple.PcbLib", &bytes)?;
+/// let options = LibraryOptions { file_name: "copy.PcbLib".into() };
+/// let written = pcblib(&library.footprints, &options);
+///
+/// let copy = altium_tools::read_pcblib("copy.PcbLib", &written.bytes)?;
+/// assert_eq!(copy.footprints.len(), library.footprints.len());
+/// // Texts and vias of footprints are left out, and reported.
+/// assert!(written.diagnostics.iter().all(|d| d.code == "altium.lib.not-written"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// [`Component::footprint`]: ecad_model::board::Component::footprint
 pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {

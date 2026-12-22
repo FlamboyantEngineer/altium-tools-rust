@@ -1,4 +1,8 @@
 //! Altium projects (`.PrjPcb`): an INI file listing documents and assembly variants.
+//!
+//! [`read_project`] reads a project from disk with all its documents; [`read_project_with`] and
+//! [`read_project_with_time`] take the documents from any source. [`parse_prjpcb`] and
+//! [`parse_prjpcb_bytes`] read the project file alone, into a [`ProjectFile`].
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -73,7 +77,19 @@ impl NetScope {
     }
 }
 
-/// Parses the text of a `.PrjPcb` file.
+/// Parses the text of a `.PrjPcb` file. Lines it does not know are ignored.
+///
+/// # Examples
+///
+/// ```
+/// let project = altium_tools::parse_prjpcb(
+///     "[Design]\nHierarchyMode=3\n[Document1]\nDocumentPath=Main.SchDoc\n\
+///      [ProjectVariant1]\nDescription=Lite\nVariation1=Designator=C2|Kind=1\n",
+/// );
+/// assert_eq!(project.documents, ["Main.SchDoc"]);
+/// assert_eq!(project.net_scope, altium_tools::project::NetScope::Global);
+/// assert_eq!(project.variants[0].name, "Lite");
+/// ```
 pub fn parse_prjpcb(text: &str) -> ProjectFile {
     let mut sections: Vec<(String, BTreeMap<String, String>)> = Vec::new();
     for line in text.trim_start_matches('\u{feff}').lines() {
@@ -513,6 +529,16 @@ fn pipe_fields(v: &str) -> BTreeMap<String, String> {
 ///
 /// Fails when the project file cannot be read. Documents that fail are reported as
 /// diagnostics.
+///
+/// # Examples
+///
+/// ```no_run
+/// let design = altium_tools::read_project("designs/amplifier.PrjPcb".as_ref())?;
+/// for sheet in design.schematic.iter().flat_map(|s| &s.sheets) {
+///     println!("{}: {} symbols", sheet.file_name, sheet.symbols.len());
+/// }
+/// # Ok::<(), altium_tools::Error>(())
+/// ```
 pub fn read_project(path: &Path) -> Result<Design, Error> {
     let bytes = std::fs::read(path).map_err(Error::Io)?;
     let dir = path
@@ -585,6 +611,17 @@ fn find_ignoring_case(dir: &Path, rel: &str) -> Option<PathBuf> {
 /// `name` is the project file name and `bytes` its contents. `load` receives each document's
 /// path relative to the project folder, with `/` separators, and returns its bytes or a reason
 /// it cannot. Documents that fail are reported as diagnostics.
+///
+/// # Examples
+///
+/// ```
+/// let project = b"[Document1]\nDocumentPath=Sheets\\Main.SchDoc\n";
+/// let design = altium_tools::read_project_with("demo.PrjPcb", project, |path| {
+///     assert_eq!(path, "Sheets/Main.SchDoc");
+///     std::fs::read("tests/samples/simple.SchDoc").map_err(|e| e.to_string())
+/// });
+/// assert_eq!(design.schematic.unwrap().sheets[0].symbols.len(), 3);
+/// ```
 pub fn read_project_with(
     name: &str,
     bytes: &[u8],

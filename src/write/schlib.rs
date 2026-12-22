@@ -721,6 +721,19 @@ pub(super) fn pin(p: &Pin, unit: u32) -> (Vec<u8>, bool) {
 /// Writes a library of `symbols`, each as [`crate::sch::read_schlib`] reads it: at the origin,
 /// showing its first unit, the others in `other_units`. The library knows symbols by name, so
 /// a symbol named like an earlier one gets a `~1` suffix, which is reported.
+///
+/// # Examples
+///
+/// ```
+/// use altium_tools::write::{SymbolLibraryOptions, schlib};
+///
+/// let bytes = std::fs::read("tests/samples/simple.SchLib")?;
+/// let library = altium_tools::read_schlib("simple.SchLib", &bytes)?;
+/// let written = schlib(&library.symbols, &SymbolLibraryOptions::default());
+/// let copy = altium_tools::read_schlib("copy.SchLib", &written.bytes)?;
+/// assert_eq!(copy.symbols.len(), library.symbols.len());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn schlib(symbols: &[SchSymbol], options: &SymbolLibraryOptions) -> Written {
     let mut cf = Writer::new();
     let mut diagnostics = Vec::new();

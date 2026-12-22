@@ -1,0 +1,71 @@
+# Errors, limits, diagnostics and features
+
+## AT-LIM-1 Errors
+
+- **AT-LIM-1.1** `read_any` and `read_any_at` choose the reader by file extension, in any case:
+  `.PcbDoc`, `.PcbLib`, `.SchDoc`, `.SchDot`, `.SchLib`. Any other is `Error::Unsupported`.
+  Projects need `read_project`.
+- **AT-LIM-1.2** `Error::NotCompound` means that the container cannot be opened,
+  `Error::MissingStream` that a required stream is missing, `Error::Io` that `read_project` could not
+  read the project file.
+- **AT-LIM-1.3** Damage inside a document is reported as a diagnostic where the format allows reading
+  on.
+- **AT-LIM-1.4** The crate has no `unsafe` code.
+
+## AT-LIM-2 Limits
+
+| Id | Limit | Value | Constant |
+| --- | --- | --- | --- |
+| **AT-LIM-2.1** | One embedded 3D model, inflated | 256 MiB | `pcb::MAX_INFLATED` |
+| **AT-LIM-2.2** | One image, inflated | 64 MiB | `sch::MAX_IMAGE` |
+| **AT-LIM-2.3** | All images of a document | 256 MiB | `sch::MAX_IMAGES` |
+| **AT-LIM-2.4** | Pin side streams of a symbol library | 64 MiB | `sch::MAX_PIN_SIDE_BYTES` |
+| **AT-LIM-2.5** | Parts read of a library symbol | 256 | `sch::MAX_LIBRARY_PARTS` |
+| **AT-LIM-2.6** | Sheet zones a side | 512 | `sch::MAX_FRAME_ZONES` |
+| **AT-LIM-2.7** | Checks of port ends against diagonal wires, per sheet | 4 194 304 | `port_reach::MAX_DIAGONAL_CHECKS` |
+| **AT-LIM-2.8** | Repeated channels per sheet | 4096 | `project::MAX_REPEATED_CHANNELS` |
+| **AT-LIM-2.9** | Vertices of one region ring | 1 000 000 | in `float_vertices`, `shape_vertices` |
+| **AT-LIM-2.10** | xSignals of a board | 100 000 | in `read_xsignals` |
+| **AT-LIM-2.11** | Resolved text | 65 536 bytes | `parameters::MAX_TEXT` |
+| **AT-LIM-2.12** | Sheet instances | 65 536 | in `ecad-model` |
+
+The constants are private. What passes a limit is left out or reported as the area's file says; the
+model limit of sheet instances shows each sheet once instead.
+
+## AT-LIM-3 Diagnostics
+
+`Design::diagnostics` (reading) and `Written::diagnostics` (writing) hold them. Codes are stable;
+messages are for people.
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `altium.pcb.unsupported-record` | info | Items of a kind that is not read, or without complete geometry |
+| `altium.pcb.empty-keepout` | info | Keep-outs that restrict nothing were skipped |
+| `altium.pcb.approximated-body` | info | Sphere bodies became cylinders |
+| `altium.pcb.collapsed-opening` | warning | Mask or paste openings shrank to nothing |
+| `altium.pcb.unmapped-layer` | warning | Items on a layer that is not in the stack were skipped |
+| `altium.pcb.unknown-record` | warning | Reading a stream stopped at an unknown record type |
+| `altium.pcb.truncated-record` | warning | Reading a stream stopped at a cut record |
+| `altium.sch.unsupported-record` | warning | Records of a kind that is not shown |
+| `altium.sch.image-unreadable` | warning | Embedded images are damaged or too large |
+| `altium.sch.image-ambiguous` | warning | Several stored images fit a file name |
+| `altium.sch.image-missing` | info | Images are linked, not embedded |
+| `altium.sch.port-reach-limit` | warning | Limit AT-LIM-2.7 was reached |
+| `altium.sch.pin-side-stream-limit` | warning | Limit AT-LIM-2.4 was reached |
+| `altium.sch.repeat-limit` | warning | Limit AT-LIM-2.8 was reached |
+| `altium.sch.instance-limit` | error | Limit AT-LIM-2.12 was reached |
+| `altium.project.missing-document` | warning | A document could not be loaded |
+| `altium.project.document` | error | A document could not be read |
+| `altium.project.extra-board` | info | A further board was not read |
+| `altium.project.harness-type` | info | Harness types were taken from the child sheet |
+| `altium.project.net-scope` | info | The net scope of the project and the one used |
+| `altium.lib.not-written` | warning | Items left out or approximated when writing |
+| `altium.lib.name-changed` | warning | A name was changed when writing |
+| `altium.lib.pin-rounded` | warning | Pins were moved to the grid or their texts changed |
+
+## AT-LIM-4 Features and targets
+
+- **AT-LIM-4.1** `clock` (default) reads the local time with `jiff`. Without it the crate has no
+  `DocumentTime::now`.
+- **AT-LIM-4.2** The crate builds for `wasm32-unknown-unknown`. There an application that keeps `clock`
+  must enable the `js` feature of `jiff` itself, else `DocumentTime::now` panics.

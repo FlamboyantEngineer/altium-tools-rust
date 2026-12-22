@@ -77,6 +77,12 @@ jobs:
           ::: clippy --locked --no-default-features -- -D warnings
           ::: test --locked
           ::: check --locked --target wasm32-unknown-unknown
+      - name: Build the API documentation
+        if: runner.os == 'Linux'
+        working-directory: altium-tools-rust
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: python3 scripts/clean-build.py doc --locked --no-deps --all-features
       # The oldest compiler Cargo.toml promises (rust-version).
       - name: Check with the declared rust-version
         if: runner.os == 'Linux'
