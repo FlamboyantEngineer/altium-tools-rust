@@ -34,12 +34,12 @@ source), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alon
 - **AT-PRJ-2.7** A sheet symbol finds its child by revision folder, by path relative to its sheet, by
   path from the project, then by a base name that is unique in the project. Each path matches as
   spelled, else without regard to case when one document has it.
+- **AT-PRJ-2.8** `read_project` fails only when the project file itself cannot be read.
 - **AT-PRJ-2.9** A sheet symbol can name several files with `;` between them. Each one becomes a sheet
   symbol of its own with the same entries; the first keeps the drawing. A text that is one
   document's name as a whole is not split. The limits of AT-PRJ-4.2 count.
 - **AT-PRJ-2.10** Sheet symbols that name a file which is not among the documents are reported once,
   with the names (`altium.project.missing-sheet`).
-- **AT-PRJ-2.8** `read_project` fails only when the project file itself cannot be read.
 
 ## AT-PRJ-3 Net naming
 

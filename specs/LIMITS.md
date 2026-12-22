@@ -38,13 +38,6 @@
 | **AT-LIM-2.15** | Bars of all barcodes of a file | 262 144 | `limits::MAX_BARS` |
 | **AT-LIM-2.16** | Substacks of a board, and the layer rows copied into substacks and board regions | 256, 32 MiB | `limits::MAX_SUBSTACKS`, `limits::MAX_STACK_COPIES` |
 | **AT-LIM-2.17** | Nets, xSignals and class names listed by the rules, pairs and signals of a board | 4 000 000 | `limits::MAX_NAMED` |
-| **AT-LIM-2.13** | Checks of wire ends and pins against directions of diagonal wires, per sheet | 4 194 304 | `junctions::MAX_DIRECTION_CHECKS` |
-| **AT-LIM-2.14** | Record bytes repeated for the parts of the symbols of a library | 64 MiB | `sch::MAX_REPEATED_BYTES` |
-| **AT-LIM-2.13** | Values read and written to resolve all texts of a document or project | 64 MiB | `parameters::MAX_WORK` |
-| **AT-LIM-2.14** | Copied sheet symbols, entries and their drawing items of a project, 256 bytes of text counting as one more | 262 144 | `project::MAX_REPEATED_ITEMS` |
-| **AT-LIM-2.15** | Designators for parts of repeated sheets | 1 000 000, and 128 MiB with their paths | `project::MAX_CHANNEL_DESIGNATORS`, `MAX_CHANNEL_DESIGNATOR_BYTES` |
-| **AT-LIM-2.16** | One such designator | 4096 bytes | `project::MAX_DESIGNATOR` |
-| **AT-LIM-2.17** | Documents of a project whose paths differ in case only | 4 | `project::MAX_SPELLINGS` |
 | **AT-LIM-2.18** | Checks of wire ends and pins against directions of diagonal wires, per sheet | 4 194 304 | `junctions::MAX_DIRECTION_CHECKS` |
 | **AT-LIM-2.19** | Record bytes repeated for the parts of the symbols of a library | 64 MiB | `sch::MAX_REPEATED_BYTES` |
 | **AT-LIM-2.20** | Values read and written to resolve all texts of a document or project | 64 MiB | `parameters::MAX_WORK` |
@@ -89,14 +82,11 @@ messages are for people.
 | `altium.lib.name-changed` | warning | A name was changed when writing |
 | `altium.lib.pin-rounded` | warning | Pins were moved to the grid or their texts changed |
 | `altium.pcb.size-limit` | warning | One of the limits AT-LIM-2.1 and AT-LIM-2.13 to 2.17 was reached: what is past it is left out, or left unresolved (texts, rules, class lists) |
-| `altium.sch.part-limit` | warning | Limit AT-LIM-2.5 or AT-LIM-2.14 was reached |
-| `altium.sch.junction-limit` | warning | Limit AT-LIM-2.13 was reached |
 | `altium.container.damaged-stream` | warning | Streams of the file are damaged, cut or hidden behind another of the same name |
 | `altium.text.limit` | warning | Limit AT-LIM-2.20 was reached |
 | `altium.project.missing-sheet` | warning | Sheet symbols name files that are not in the project |
 | `altium.project.variant-part` | info | Variants change parts that the design does not have |
 | `altium.project.empty` | warning | The project file has no section of a project |
-| `altium.pcb.size-limit` | warning | One of the limits AT-LIM-2.1 and AT-LIM-2.13 to 2.17 was reached: what is past it is left out, or left unresolved (texts, rules, class lists) |
 | `altium.sch.part-limit` | warning | Limit AT-LIM-2.5 or AT-LIM-2.19 was reached |
 | `altium.sch.junction-limit` | warning | Limit AT-LIM-2.18 was reached |
 
