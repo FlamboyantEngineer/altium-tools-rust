@@ -30,7 +30,7 @@ use crate::props::{Props, records};
 mod appearance;
 mod barcode;
 mod palette;
-mod signals;
+pub(crate) mod signals;
 mod stack_regions;
 
 /// Converts Altium internal units (1/10 000 mil) to nanometres.
@@ -99,8 +99,37 @@ pub(crate) fn read_document(
     file_name: &str,
     bytes: &[u8],
     params: &crate::parameters::Parameters,
-    mut source_paths: Option<&mut Vec<String>>,
+    source_paths: Option<&mut Vec<String>>,
 ) -> Result<Design, Error> {
+    read_with_places(file_name, bytes, params, source_paths).map(|(design, _)| design)
+}
+
+/// Where a board's items are in its file, each list beside the one of the same name in [`Board`].
+/// `None` for what cannot be changed alone: it is locked, or part of something else.
+#[derive(Debug, Default)]
+#[cfg_attr(not(feature = "edit"), allow(dead_code))]
+pub(crate) struct Places {
+    /// `UNIQUEID` of the components, else that of their symbol, else the designator.
+    pub(crate) components: Vec<Option<String>>,
+    /// `track:3` is the fourth record of `Tracks6`, `arc:3` that of `Arcs6`.
+    pub(crate) tracks: Vec<Option<String>>,
+    /// `via:3` is the fourth record of `Vias6`.
+    pub(crate) vias: Vec<Option<String>>,
+    /// The components of the vias.
+    pub(crate) via_parts: Vec<Option<ComponentId>>,
+    /// The layer bytes of the copper layers.
+    pub(crate) copper: HashMap<u8, Layer>,
+    /// What the file adds to all coordinates.
+    pub(crate) origin: Point,
+}
+
+/// [`read_document`], and where everything is in the file.
+pub(crate) fn read_with_places(
+    file_name: &str,
+    bytes: &[u8],
+    params: &crate::parameters::Parameters,
+    mut source_paths: Option<&mut Vec<String>>,
+) -> Result<(Design, Places), Error> {
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
     let board_props = cf
         .stream("/Board6/Data")
@@ -145,6 +174,13 @@ pub(crate) fn read_document(
         if let Some(paths) = &mut source_paths {
             paths.push(p.str("SOURCEUNIQUEID").to_owned());
         }
+        // Altium Designer has written `UNIQUEID` for some years only.
+        let id = ["UNIQUEID", "SOURCEUNIQUEID", "SOURCEDESIGNATOR"];
+        let id = id.iter().map(|key| p.str(key).trim());
+        let id = id
+            .into_iter()
+            .find(|id| !id.is_empty() && !p.bool("LOCKED"));
+        r.places.components.push(id.map(str::to_owned));
         r.add_component(&p);
     }
     for p in records(&read("Polygons6")) {
@@ -202,8 +238,11 @@ pub(crate) fn read_document(
     signals::resolve_length_rules(&mut length_rules, &r.board, &classes, &interner);
     r.board.length_rules = length_rules;
     r.board.update_lengths();
+    let mut places = r.places;
+    places.copper = r.legacy_copper;
+    places.origin = r.origin;
     design.board = Some(r.board);
-    Ok(design)
+    Ok((design, places))
 }
 
 /// Reads a `.PcbLib` footprint library. Each footprint becomes a board holding one component at
@@ -369,6 +408,11 @@ struct Head {
 }
 
 impl Head {
+    /// Whether the record is neither locked nor part of a polygon or a component.
+    fn free(&self) -> bool {
+        self.flags1 & 4 != 0 && self.polygon == 0xFFFF && self.component.is_none()
+    }
+
     /// Altium marks keep-out primitives with `flags2 == 2`. Anything drawn on the Keep-Out
     /// layer is a keep-out as well: that layer means "keep everything out of every copper
     /// layer" (AP5-6).
@@ -601,6 +645,7 @@ fn layer_rows(props: &Props, family: &str, suffix: &str) -> Vec<(usize, i64)> {
 
 struct PcbReader<'d> {
     board: Board,
+    places: Places,
     origin: Point,
     source_stack: Vec<stack_regions::Row>,
     default_mask: Option<Coord>,
@@ -704,6 +749,7 @@ impl<'d> PcbReader<'d> {
                 copper_layer_count: 2,
                 ..Board::default()
             },
+            places: Places::default(),
             origin,
             source_stack: Vec::new(),
             default_mask,
@@ -1537,9 +1583,17 @@ impl<'d> PcbReader<'d> {
         } else {
             kind::TRACK
         };
-        self.openings(record, head.layer, shape, width, false);
+        self.openings(record, head, shape, width, false);
+        // A record on several layers is several tracks, and one with openings is graphics too: these can only
+        // go together.
+        let opened = self
+            .expansions
+            .contains_key(&(record, self.primitive_index));
+        let alone = !opened && matches!(placement, Placement::One(_));
+        let id = (head.free() && alone).then(|| format!("{kind}:{}", self.primitive_index));
         for layer in self.layers_of(&placement) {
             if layer.is_copper() && !matches!(shape, Shape::Circle { .. }) {
+                self.places.tracks.push(id.clone());
                 self.board.tracks.push(Track {
                     layer,
                     width,
@@ -1571,7 +1625,10 @@ impl<'d> PcbReader<'d> {
             return;
         }
         let mut c = Cursor::new(b);
-        let Head { flags1, net, .. } = self.head(&mut c, None);
+        let head = self.head(&mut c, None);
+        let id = head.free().then(|| format!("via:{}", self.primitive_index));
+        let part = head.component;
+        let Head { flags1, net, .. } = head;
         c.skip(4);
         let position = self.pt(c.i32(), c.i32());
         let diameter = units(i64::from(c.i32()));
@@ -1600,6 +1657,8 @@ impl<'d> PcbReader<'d> {
         };
         let lands = [Layer::TOP_COPPER, Layer::BOTTOM_COPPER].map(|l| via.diameter_on(l));
         via.mask = via_mask(b, flags1, drill, lands, self.via_mask_from_hole);
+        self.places.vias.push(id);
+        self.places.via_parts.push(part);
         self.board.vias.push(via);
     }
 
@@ -2227,13 +2286,7 @@ impl<'d> PcbReader<'d> {
             self.keepout_zone(&head, restrictions, &placement, polygon);
             return;
         }
-        self.openings(
-            kind::FILL,
-            head.layer,
-            &Shape::Polygon(polygon.clone()),
-            0,
-            true,
-        );
+        self.openings(kind::FILL, &head, &Shape::Polygon(polygon.clone()), 0, true);
         for layer in self.layers_of(&placement) {
             self.board.graphics.push(Graphic {
                 clear: false,
@@ -2254,7 +2307,7 @@ impl<'d> PcbReader<'d> {
     /// shape is stroked with twice a positive expansion, which grows it with round corners, and
     /// inset by a negative one (its holes grow). An opening that collapses to nothing is
     /// dropped and counted.
-    fn openings(&mut self, record: u8, layer: u8, shape: &Shape, width: Coord, filled: bool) {
+    fn openings(&mut self, record: u8, head: &Head, shape: &Shape, width: Coord, filled: bool) {
         let Some(e) = self
             .expansions
             .get(&(record, self.primitive_index))
@@ -2262,7 +2315,7 @@ impl<'d> PcbReader<'d> {
         else {
             return;
         };
-        let sides: &[Side] = match layer {
+        let sides: &[Side] = match head.layer {
             legacy::TOP => &[Side::Top],
             legacy::BOTTOM => &[Side::Bottom],
             legacy::MULTI_LAYER => &[Side::Top, Side::Bottom],
@@ -2303,7 +2356,7 @@ impl<'d> PcbReader<'d> {
                     shape,
                     stroke,
                     filled,
-                    component: None,
+                    component: head.component,
                     net: None,
                 });
             }
@@ -2407,13 +2460,7 @@ impl<'d> PcbReader<'d> {
             self.keepout_zone(&head, restrictions, &placement, poly);
             return;
         }
-        self.openings(
-            kind::REGION,
-            head.layer,
-            &Shape::Polygon(poly.clone()),
-            0,
-            true,
-        );
+        self.openings(kind::REGION, &head, &Shape::Polygon(poly.clone()), 0, true);
         if let Placement::One(layer) = placement
             && head.polygon != 0xFFFF
             && let Some(info) = self.polygons.get(usize::from(head.polygon))

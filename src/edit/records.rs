@@ -1,0 +1,226 @@
+//! The records of a board's streams, as bytes.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+use crate::props::{Props, raw_records, to_windows_1252};
+
+/// Where a primitive's block has its net, its component and its first coordinates.
+pub(super) const NET: usize = 3;
+pub(super) const COMPONENT: usize = 7;
+pub(super) const PLACE: usize = 13;
+
+/// The copper records that can be added and removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Kind {
+    Arc,
+    Track,
+    Via,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::Arc, Self::Track, Self::Via];
+
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::Arc => "arc",
+            Self::Track => "track",
+            Self::Via => "via",
+        }
+    }
+
+    pub(super) fn stream(self) -> &'static str {
+        match self {
+            Self::Arc => "Arcs6",
+            Self::Track => "Tracks6",
+            Self::Via => "Vias6",
+        }
+    }
+
+    pub(super) fn byte(self) -> u8 {
+        match self {
+            Self::Arc => 1,
+            Self::Track => 4,
+            Self::Via => 3,
+        }
+    }
+
+    pub(super) fn of_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.id() == id)
+    }
+
+    pub(super) fn of_stream(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.stream() == name)
+    }
+}
+
+/// A primitive record: all of it, and the block with its place.
+pub(super) struct Record {
+    pub(super) kind: u8,
+    pub(super) all: Range<usize>,
+    pub(super) main: Range<usize>,
+}
+
+/// Splits a stream of primitives. `None` when it is damaged.
+pub(super) fn split(data: &[u8]) -> Option<Vec<Record>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        let start = at;
+        let kind = data[at];
+        at += 1;
+        let (blocks, main) = match kind {
+            1 | 3 | 4 | 6 | 11 | 12 => (1, 0),
+            2 => (6, 4),
+            5 => (2, 0),
+            _ => return None,
+        };
+        let mut place = 0..0;
+        for block in 0..blocks {
+            let length = data.get(at..)?.first_chunk::<4>()?;
+            let length = u32::from_le_bytes(*length) as usize;
+            let range = at + 4..(at + 4).checked_add(length)?;
+            data.get(range.clone())?;
+            at = range.end;
+            if block == main {
+                place = range;
+            }
+        }
+        out.push(Record {
+            kind,
+            all: start..at,
+            main: place,
+        });
+    }
+    Some(out)
+}
+
+/// The stream without some of its records.
+pub(super) fn without(data: &[u8], records: &[Record], gone: &BTreeSet<usize>) -> Vec<u8> {
+    let kept = records
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !gone.contains(i));
+    kept.flat_map(|(_, r)| &data[r.all.clone()])
+        .copied()
+        .collect()
+}
+
+/// Leaves out of a stream of property records what is about removed primitives and counts the others down. Gives the
+/// data and how many records it has more. `None` when a removed one is followed by records of its own.
+pub(super) fn renumber(data: &[u8], kind: Kind, gone: &BTreeSet<usize>) -> Option<(Vec<u8>, i64)> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut more = 0;
+    let mut read = 0;
+    for (flags, record) in raw_records(data) {
+        read += 4 + record.len();
+        let p = Props::parse(record);
+        let about = p.str("PRIMITIVEOBJECTID").trim();
+        let index = p
+            .int("PRIMITIVEINDEX")
+            .and_then(|i| usize::try_from(i).ok());
+        let mut record = record.to_vec();
+        if let Some(index) = index.filter(|_| about.eq_ignore_ascii_case(kind.id())) {
+            if gone.contains(&index) {
+                if p.int("COUNT").is_some_and(|n| n > 0) {
+                    return None;
+                }
+                more -= 1;
+                continue;
+            }
+            let before = gone.range(..index).count();
+            if before > 0 {
+                record = set_property(&record, "PRIMITIVEINDEX", &(index - before).to_string());
+            }
+        }
+        out.extend_from_slice(&(record.len() as u32 | flags << 24).to_le_bytes());
+        out.extend_from_slice(&record);
+    }
+    (read == data.len()).then_some((out, more))
+}
+
+/// Sets one property of a record `|KEY=value|KEY=value` with or without a NUL at the end. All others stay as
+/// they are.
+pub(super) fn set_property(record: &[u8], key: &str, value: &str) -> Vec<u8> {
+    let end = record.iter().position(|b| *b == 0).unwrap_or(record.len());
+    let (text, rest) = record.split_at(end);
+    let mut out = Vec::with_capacity(record.len() + 8);
+    let mut found = false;
+    for (i, part) in text.split(|b| *b == b'|').enumerate() {
+        if i > 0 {
+            out.push(b'|');
+        }
+        let name = part.iter().position(|b| *b == b'=').map(|n| &part[..n]);
+        // A reader takes the first or the last of two: set all.
+        if name.is_some_and(|n| n.trim_ascii().eq_ignore_ascii_case(key.as_bytes())) {
+            found = true;
+            out.extend_from_slice(&part[..=name.map_or(0, <[u8]>::len)]);
+            out.extend(to_windows_1252(value));
+        } else {
+            out.extend_from_slice(part);
+        }
+    }
+    if !found {
+        out.extend(to_windows_1252(&format!("|{key}={value}")));
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// A number as Altium writes it for angles: ` 9.00000000000000E+0001`.
+pub(super) fn exponent(value: f64) -> String {
+    let text = format!("{value:.14E}");
+    let (digits, power) = text.split_once('E').unwrap_or((&text, "0"));
+    let power: i32 = power.parse().unwrap_or(0);
+    let sign = if power < 0 { '-' } else { '+' };
+    let space = if digits.starts_with('-') { "" } else { " " };
+    format!("{space}{digits}E{sign}{:04}", power.abs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AT-ED-3.1
+    #[test]
+    fn properties_are_set_in_place() {
+        let record = b"|LAYER=TOP|X=1mil|SOURCEX=2|Y=\0";
+        assert_eq!(
+            set_property(record, "X", "3mil"),
+            b"|LAYER=TOP|X=3mil|SOURCEX=2|Y=\0"
+        );
+        assert_eq!(
+            set_property(record, "Y", "4mil"),
+            b"|LAYER=TOP|X=1mil|SOURCEX=2|Y=4mil\0"
+        );
+        assert_eq!(set_property(b"A=1", "B", "2"), b"A=1|B=2");
+        assert_eq!(exponent(90.0), " 9.00000000000000E+0001");
+        assert_eq!(exponent(0.0), " 0.00000000000000E+0000");
+        assert_eq!(exponent(0.5), " 5.00000000000000E-0001");
+    }
+
+    /// AT-ED-2.3
+    #[test]
+    fn records_about_removed_primitives_go_too() {
+        let record = |index: usize, kind: &str, more: &str| {
+            let text =
+                format!("|PRIMITIVEINDEX={index}|PRIMITIVEOBJECTID={kind}|A={index}{more}\0");
+            let mut out = (text.len() as u32).to_le_bytes().to_vec();
+            out.extend(text.bytes());
+            out
+        };
+        let data = [
+            record(1, "Track", ""),
+            record(1, "Pad", ""),
+            record(3, "Track", ""),
+        ]
+        .concat();
+        let (out, more) = renumber(&data, Kind::Track, &BTreeSet::from([1])).unwrap();
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert_eq!(more, -1);
+        assert!(text.contains("|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Pad|A=1"));
+        assert!(text.contains("|PRIMITIVEINDEX=2|PRIMITIVEOBJECTID=Track|A=3"));
+        let data = record(1, "Track", "|COUNT=2");
+        assert!(renumber(&data, Kind::Track, &BTreeSet::from([1])).is_none());
+    }
+}

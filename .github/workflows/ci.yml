@@ -71,7 +71,8 @@ jobs:
         run: >-
           python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings
           ::: clippy --locked --no-default-features -- -D warnings
-          ::: test --locked
+          ::: clippy --locked --all-targets --features edit -- -D warnings
+          ::: test --locked --features edit
           ::: check --locked --target wasm32-unknown-unknown
       - name: Build the API documentation
         if: runner.os == 'Linux'

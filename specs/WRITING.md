@@ -1,7 +1,8 @@
 # Writing libraries
 
 Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add_symbol`,
-`update_footprint`, `update_symbol`, `remove_footprint`, `remove_symbol`, `symbol_name`. Boards, sheets and projects cannot be written.
+`update_footprint`, `update_symbol`, `remove_footprint`, `remove_symbol`, `symbol_name`. Boards are changed in place, see
+[EDIT.md](EDIT.md). Sheets and projects cannot be written.
 
 ## AT-WR-1 Result
 

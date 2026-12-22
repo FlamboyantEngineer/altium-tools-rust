@@ -234,7 +234,7 @@ fn signal_nets(board: &Board) -> HashMap<&str, Vec<NetId>> {
 
 /// Strip redundant grouping from an otherwise simple filter. A compound
 /// expression still fails the strict token or single-argument checks below.
-fn ungroup(mut scope: &str) -> &str {
+pub(crate) fn ungroup(mut scope: &str) -> &str {
     scope = scope.trim();
     while let Some(inner) = scope.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
         scope = inner.trim();
@@ -244,7 +244,7 @@ fn ungroup(mut scope: &str) -> &str {
 
 /// Only a single quoted argument is supported. Reject combined queries such as
 /// `InxSignal('A') Or InxSignal('B')` instead of reading the whole expression as a name.
-fn argument(scope: &str) -> Option<(&str, Cow<'_, str>)> {
+pub(crate) fn argument(scope: &str) -> Option<(&str, Cow<'_, str>)> {
     let (function, args) = ungroup(scope).split_once('(')?;
     let args = args.strip_suffix(')')?.trim();
     let q = args.chars().next()?;
