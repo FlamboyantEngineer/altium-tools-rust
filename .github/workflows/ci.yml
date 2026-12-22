@@ -63,7 +63,8 @@ jobs:
       - name: Format
         if: runner.os == 'Linux'
         working-directory: altium-tools-rust
-        run: cargo fmt --all --check
+        # Not --all: that reads pcb-viewer-rust's workspace too, which needs more repositories.
+        run: cargo fmt --check
       - name: Check cleanup behavior on disposable workspaces
         if: runner.os == 'Linux'
         working-directory: altium-tools-rust
