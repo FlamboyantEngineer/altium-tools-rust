@@ -92,7 +92,7 @@ fn check(read: &SchSymbol, wrote: &SchSymbol) {
         assert_eq!((a.electrical, a.decoration), (b.electrical, b.decoration));
         assert!(a.show_name && a.show_number && !a.hidden);
     }
-    assert_eq!(read.pins[0].name, "F\\L\\T\\");
+    assert_eq!(read.pins[0].name, "~{FLT}");
     assert_eq!(read.graphics[0].shape, wrote.graphics[0].shape);
     assert_eq!(read.other_units[0].pins[0].name, "EN");
 }

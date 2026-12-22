@@ -1795,16 +1795,18 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             } else {
                 mil(50.0)
             };
+        let hidden = conglomerate & 0x04 != 0;
+        let source_name = p.str("NAME");
+        let name = overbars(source_name);
         Pin {
             number: p.str("DESIGNATOR").to_owned(),
             pad_numbers: Vec::new(),
-            name: p.str("NAME").to_owned(),
             position,
             direction: normalize_degrees(outward + 180.0),
             length,
             electrical,
             decoration,
-            hidden: conglomerate & 0x04 != 0,
+            hidden,
             // AD23 saves Connect To as a parameter owned by this pin, even when
             // a component has several hidden pins with the same name.
             hidden_net: self.children[i]
@@ -1814,7 +1816,14 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 .find(|param| param.str("NAME").eq_ignore_ascii_case("HiddenNetName"))
                 .and_then(|param| param.get("TEXT"))
                 .filter(|net| !net.trim().is_empty())
+                // A hidden power pin joins the net of its name, and nets keep Altium's
+                // spelling of an overbar.
+                .or_else(|| {
+                    (hidden && electrical == PinElectrical::PowerIn && name != source_name)
+                        .then_some(source_name)
+                })
                 .map(str::to_owned),
+            name,
             show_name: conglomerate & 0x08 != 0,
             show_number: conglomerate & 0x10 != 0,
             name_offset,
@@ -2347,6 +2356,31 @@ fn show_name(text: &mut String, name: &str, parameters: &BTreeMap<String, String
         None => text.as_str(),
     };
     *text = format!("{name}: {value}");
+}
+
+/// A pin name with Altium's overbars, a backslash after each barred character, in the model's
+/// spelling: `R\S\T\` is `~{RST}`. A name with braces of its own cannot be told from markup
+/// and stays as written.
+fn overbars(name: &str) -> String {
+    if !name.contains('\\') || name.contains(['{', '}']) {
+        return name.to_owned();
+    }
+    let mut out = String::with_capacity(name.len() + 3);
+    let mut barred = false;
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        let bar = chars.next_if_eq(&'\\').is_some();
+        while bar && chars.next_if_eq(&'\\').is_some() {}
+        if bar != barred {
+            out.push_str(if bar { "~{" } else { "}" });
+            barred = bar;
+        }
+        out.push(c);
+    }
+    if barred {
+        out.push('}');
+    }
+    out
 }
 
 /// Whether a No-ERC record is active, and whether it suppresses every error kind. Altium

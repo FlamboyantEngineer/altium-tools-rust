@@ -29,4 +29,4 @@ Entry points: `read_schlib`, `read_any`. Writing is in [WRITING.md](WRITING.md).
 - **AT-SYM-3.3** `PinTextData` gives custom name and number fonts and the name offset.
 - **AT-SYM-3.4** Side stream entries for pins that do not exist are skipped. Together the side streams
   of one library may inflate to 64 MiB (`altium.sch.pin-side-stream-limit`).
-- **AT-SYM-3.5** An overbar stays in Altium's spelling, a backslash after each character.
+- **AT-SYM-3.5** An overbar, a backslash after each character, becomes `~{…}` ([AT-SCH-4.6](SCHEMATIC.md)).

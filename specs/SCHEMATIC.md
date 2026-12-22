@@ -52,6 +52,9 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
 - **AT-SCH-4.4** The parameter `HiddenNetName` of a hidden pin is its `hidden_net`.
 - **AT-SCH-4.5** Custom fonts give the name and number size and custom positions the name offset.
   Other custom pin text settings (colour, rotation, number offset) are not supported.
+- **AT-SCH-4.6** An overbar of a pin name (a backslash after each barred character) becomes `~{…}`;
+  a name with braces stays as written. Labels, ports and power ports keep Altium's spelling. A
+  hidden power pin whose name changes this way keeps the written name in `hidden_net`.
 
 ## AT-SCH-5 Connections
 

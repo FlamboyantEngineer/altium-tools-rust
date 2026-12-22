@@ -125,6 +125,38 @@ fn flags_altium_leaves_out_are_false() {
     assert!(sheet(&[PAPER]).frame.unwrap().border);
 }
 
+#[test]
+fn pin_name_overbars_use_the_models_markup() {
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=U",
+        r"|RECORD=2|OWNERINDEX=1|DESIGNATOR=1|NAME=R\E\S\E\T\",
+        r"|RECORD=2|OWNERINDEX=1|DESIGNATOR=2|NAME=S\M\B\A\/F\L\T\",
+        r"|RECORD=2|OWNERINDEX=1|DESIGNATOR=3|NAME=A\B",
+        r"|RECORD=2|OWNERINDEX=1|DESIGNATOR=4|NAME=D{0}\",
+        r"|RECORD=2|OWNERINDEX=1|DESIGNATOR=5|NAME=PLAIN",
+        r"|RECORD=2|OWNERINDEX=1|DESIGNATOR=6|NAME=V\S\|ELECTRICAL=7|PINCONGLOMERATE=4",
+        r"|RECORD=25|LOCATION.X=1|LOCATION.Y=1|TEXT=C\S\",
+    ]);
+    let pins = &s.symbols[0].pins;
+    let names: Vec<&str> = pins.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "~{RESET}",
+            "~{SMBA}/~{FLT}",
+            "~{A}B",
+            r"D{0}\",
+            "PLAIN",
+            "~{VS}"
+        ]
+    );
+    // Net names keep Altium's spelling, and a hidden power pin still joins its net.
+    assert_eq!(s.labels[0].text.text, r"C\S\");
+    let nets: Vec<Option<&str>> = pins.iter().map(|p| p.hidden_net.as_deref()).collect();
+    assert_eq!(nets, [None, None, None, None, None, Some(r"V\S\")]);
+}
+
 /// Wires that all cross each other, `n` of them, with `step` more run for each next one.
 fn diagonals(n: i64, step: i64) -> Design {
     let mut rows = vec![PAPER.to_owned()];
