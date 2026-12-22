@@ -2953,3 +2953,48 @@ mod inflate_tests {
         assert_eq!(inflate(&[]), None, "empty input");
     }
 }
+
+#[cfg(test)]
+mod contour_tests {
+    use super::{PathSegment, Point, build_contour};
+
+    /// Nanometres in a mil.
+    const MIL: i64 = 25_400;
+
+    #[test]
+    fn vertex_contours_always_close_on_their_start() {
+        let p = |x, y| Point::new(x, y);
+        for verts in [
+            vec![p(0, 0), p(10, 0), p(10, 10), p(0, 10)],
+            vec![p(0, 0), p(10, 0), p(10, 10), p(0, 10), p(0, 0)],
+        ] {
+            let list: Vec<_> = verts.iter().map(|&v| (v, None)).collect();
+            let c = build_contour(&list);
+            assert_eq!(c.segments.len(), 4, "{c:?}");
+            assert_eq!(c.segments.last().map(PathSegment::end), Some(c.start));
+        }
+    }
+
+    #[test]
+    fn degenerate_round_vertices_are_straight() {
+        // AP5-4: a round vertex whose arc has no sweep joins its neighbours with lines; a lone
+        // round vertex is still a whole circle.
+        let p = |x, y| Point::new(x * MIL, y * MIL);
+        let verts = vec![
+            (p(0, 0), None),
+            (p(100, 0), Some((p(100, 10), 10 * MIL, 270.0, 270.0))),
+            (p(100, 100), None),
+            (p(0, 100), None),
+        ];
+        let c = build_contour(&verts);
+        assert!(
+            c.segments
+                .iter()
+                .all(|s| matches!(s, PathSegment::Line { .. })),
+            "{c:?}"
+        );
+        assert_eq!(c.bbox().width(), 100 * MIL);
+        let lone = build_contour(&[(p(10, 0), Some((p(0, 0), 10 * MIL, 0.0, 0.0)))]);
+        assert_eq!(lone.bbox().width(), 20 * MIL);
+    }
+}

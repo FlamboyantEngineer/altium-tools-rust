@@ -1,6 +1,6 @@
 [package]
 name = "altium-tools"
-description = "Reads Altium Designer boards and schematics into the format-neutral ecad-model"
+description = "Reads Altium Designer boards, schematics, libraries and projects into the format-neutral ecad-model, and writes libraries"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
