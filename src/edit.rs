@@ -349,7 +349,15 @@ pub fn change_board(
         *count += 1;
         new.entry(kind).or_default().push(record);
     }
-    for (kind, records) in new {
+    for (kind, mut records) in new {
+        // Every version of Altium added fields at the end. New records have those that the file's own have.
+        let data = edit.cf.stream(&format!("/{}/Data", kind.stream()));
+        let there = data.as_deref().and_then(split).unwrap_or_default();
+        if let Some(length) = there.iter().map(|r| r.main.len()).max() {
+            for record in &mut records {
+                record.truncate(length.max(kind.shortest()));
+            }
+        }
         edit.append(kind.stream(), &records);
     }
 
@@ -427,7 +435,7 @@ fn copper(
 const VIA: &str = concat!(
     "4a6c00ffffffffffffffffffff00000000000000000000000000000000",
     "0120",
-    "00a08601000400a0860100400d0300400d03000000000000000000000000000000000002000000000000000000",
+    "00a08601000400a0860100400d0300400d030000000000000000000000000000000000020000000000000000",
 );
 /// What follows the 32 lands by layer.
 const VIA_TAIL: &str = concat!(
@@ -559,5 +567,33 @@ impl Edit<'_> {
             }
         }
         Ok(writer.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AT-ED-2.1: a via of Altium Designer with the same values has the same bytes.
+    #[test]
+    fn a_new_via_is_the_record_that_altium_writes() {
+        let bytes = include_bytes!("../tests/samples/simple.PcbDoc");
+        let cf = Compound::open(bytes).unwrap();
+        let data = cf.stream("/Vias6/Data").unwrap();
+        for record in split(&data).unwrap() {
+            let theirs = &data[record.main];
+            let int = |at: usize| i32::from_le_bytes(*theirs[at..].first_chunk().unwrap());
+            let [x, y, diameter, drill] =
+                [13, 17, 21, 25].map(|at| (f64::from(int(at)) * 2.54).round() as i64);
+            let net = u16::from_le_bytes([theirs[3], theirs[4]]);
+            let ours = via(
+                Point::new(x, y),
+                diameter,
+                drill,
+                [theirs[29], theirs[30]],
+                net,
+            );
+            assert_eq!(ours, theirs);
+        }
     }
 }

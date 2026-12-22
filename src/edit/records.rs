@@ -45,6 +45,15 @@ impl Kind {
         }
     }
 
+    /// The bytes up to the last field that a record needs.
+    pub(super) fn shortest(self) -> usize {
+        match self {
+            Self::Arc => 45,
+            Self::Track => 33,
+            Self::Via => 31,
+        }
+    }
+
     pub(super) fn of_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.id() == id)
     }

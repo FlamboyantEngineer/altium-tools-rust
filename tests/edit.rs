@@ -525,3 +525,54 @@ fn boards() {
         }
     });
 }
+
+/// The blocks of a stream of tracks or vias.
+fn blocks(data: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = data;
+    while !rest.is_empty() {
+        let length = u32::from_le_bytes(*rest[1..].first_chunk().unwrap()) as usize;
+        out.push(rest[5..5 + length].to_vec());
+        rest = &rest[5 + length..];
+    }
+    out
+}
+
+/// AT-ED-2.5
+#[test]
+fn new_records_are_as_long_as_those_of_the_file() {
+    // Altium Designer Summer 09 wrote tracks of 41 bytes and vias of 203.
+    let mut bytes = sample();
+    for (name, kind, length) in [("Tracks6", 4, 41), ("Vias6", 3, 203)] {
+        let mut old = Vec::new();
+        for block in blocks(&stream(&bytes, name)) {
+            old.push(kind);
+            old.extend_from_slice(&u32::to_le_bytes(length));
+            old.extend_from_slice(&block[..length as usize]);
+        }
+        bytes = with_stream(&bytes, name, &old);
+    }
+    let start = read_board("simple.PcbDoc", &bytes).unwrap();
+    let track = Change::AddTrack {
+        layer: Layer::TOP_COPPER,
+        width: 254_000,
+        shape: Shape::Line {
+            start: Point::ZERO,
+            end: Point::new(1_000_000, 0),
+        },
+        net: None,
+    };
+    let changed = change_board("simple.PcbDoc", &bytes, &[track, some_via()]).unwrap();
+    for (name, length) in [("Tracks6", 41), ("Vias6", 203)] {
+        let blocks = blocks(&stream(&changed.bytes, name));
+        assert!(blocks.iter().all(|b| b.len() == length), "{name}");
+    }
+    let now = read_board("simple.PcbDoc", &changed.bytes).unwrap();
+    let added = now.board.vias.last().unwrap();
+    assert_eq!(now.board.vias.len(), start.board.vias.len() + 1);
+    assert!((added.diameter - 600_000).abs() < 3);
+    // The lands of all layers, as a newer Altium reads them.
+    let vias = blocks(&stream(&changed.bytes, "Vias6"));
+    let via = vias.last().unwrap();
+    assert!(via[75..].chunks(4).all(|land| land == &via[21..25]));
+}

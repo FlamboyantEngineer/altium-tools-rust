@@ -28,6 +28,8 @@ importer.
 - **AT-ED-2.3** Removing a record removes what other streams say about it by `PRIMITIVEINDEX` and counts the later ones down.
   When it has parameters of its own, that is an error.
 - **AT-ED-2.4** New copper goes on signal layers only.
+- **AT-ED-2.5** A new record is as long as the longest of its kind in the file, since each version of Altium added fields at the
+  end. In a file without one it is as a recent Altium Designer writes it.
 
 ## AT-ED-3 Parts
 
@@ -48,7 +50,7 @@ importer.
 - **AT-ED-5.1** `BoardFile` reads the file again right before it writes. When the design in it changed, the burst is refused; a file
   that was only saved again is no change.
 - **AT-ED-5.2** The new file is read back before it takes the place of the old one in one step: parts, pads and new copper have to
-  be where they were planned. The old one stays beside it as `<name>.bak`. Of a symbolic link the file behind it is
+  be where they were planned, and new copper has the planned sizes, layers and nets. The old one stays beside it as `<name>.bak`. Of a symbolic link the file behind it is
   changed, and no other file is overwritten.
 - **AT-ED-5.3** Pours are not filled again. A note says so when the board has any.
 - **AT-ED-5.4** Changes in Altium Designer that are not saved are not seen, and Altium has to load the file again.
