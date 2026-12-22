@@ -2,11 +2,14 @@
 //!
 //! Records follow the layouts [`crate::sch::read_schlib`] parses and the order Altium saves
 //! them in. A symbol names its footprint through an implementation record, so Altium finds the
-//! footprint by name in the installed or project libraries.
+//! footprint by name in the installed or project libraries. A simulation model works the same way: its
+//! text goes into an `.mdl` (`.model`) or `.ckt` (`.subckt`) file of that name in the project.
+
+use std::fmt::Write as _;
 
 use ecad_model::Diagnostic;
 use ecad_model::geometry::{Color, Coord, Fill, HAlign, Point, Shape, TextStyle, VAlign};
-use ecad_model::schematic::{Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol};
+use ecad_model::schematic::{Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, SimModel};
 
 use super::{Written, bezier_points, block, puti, storage_name};
 use crate::compound_writer::Writer;
@@ -51,7 +54,9 @@ impl Record {
         self.0.push(b'|');
         self.0.extend_from_slice(key.as_bytes());
         self.0.push(b'=');
-        self.0.extend_from_slice(&windows_1252(&value).0);
+        // Altium keeps a bar inside a value as a broken bar, which it saves as 0x8E.
+        let bar = |b: u8| if b == 0xA6 { 0x8E } else { b };
+        self.0.extend(windows_1252(&value).0.into_iter().map(bar));
         self
     }
 
@@ -266,7 +271,7 @@ impl Component {
             ));
         }
         self.fields(s);
-        self.implementation(s);
+        self.implementations(s);
     }
 
     fn fields(&mut self, s: &SchSymbol) {
@@ -332,31 +337,131 @@ impl Component {
         }
     }
 
-    /// The list of models, with the footprint as the current one.
-    fn implementation(&mut self, s: &SchSymbol) {
+    /// The list of models: the footprint and the simulation model, each current for its type.
+    fn implementations(&mut self, s: &SchSymbol) {
         let list = self.records;
         self.text(Record::new(44));
-        let Some(footprint) = s.footprint.as_deref().filter(|f| !f.is_empty()) else {
-            return;
-        };
-        let footprint = footprint.rsplit_once(':').map_or(footprint, |(_, n)| n);
+        if let Some(footprint) = s.footprint.as_deref().filter(|f| !f.is_empty()) {
+            let footprint = footprint.rsplit_once(':').map_or(footprint, |(_, n)| n);
+            let own = self.records;
+            self.text(
+                Record::new(45)
+                    .with("OwnerIndex", list)
+                    .with("IndexInSheet", -1)
+                    .with("ModelName", footprint)
+                    .with("ModelType", "PCBLIB")
+                    .with("DatafileCount", 1)
+                    .with("ModelDatafileEntity0", footprint)
+                    .with("ModelDatafileKind0", "PCBLib")
+                    .with("IsCurrent", "T")
+                    .with(
+                        "UniqueID",
+                        unique_id(&format!("{}/footprint", symbol_name(s))),
+                    ),
+            );
+            self.text(Record::new(46).with("OwnerIndex", own));
+            self.text(Record::new(48).with("OwnerIndex", own));
+        }
+        if let Some(m) = &s.simulation {
+            self.simulation(m, list, symbol_name(s));
+        }
+    }
+
+    /// A simulation model: its pin map and the parameters Altium builds the netlist line from.
+    /// It names no file, so Altium looks for the model in the project and its libraries.
+    fn simulation(&mut self, m: &SimModel, list: usize, symbol: &str) {
+        let own = self.records;
+        let (prefix, kind, sub_kind) = simulation_kind(&m.kind);
+        let name = if m.name.is_empty() { sub_kind } else { &m.name };
         self.text(
             Record::new(45)
                 .with("OwnerIndex", list)
                 .with("IndexInSheet", -1)
-                .with("ModelName", footprint)
-                .with("ModelType", "PCBLIB")
-                .with("DatafileCount", 1)
-                .with("ModelDatafileEntity0", footprint)
-                .with("ModelDatafileKind0", "PCBLib")
+                .with("Description", &m.description)
+                .with("ModelName", name)
+                .with("ModelType", "SIM")
                 .with("IsCurrent", "T")
-                .with(
-                    "UniqueID",
-                    unique_id(&format!("{}/footprint", symbol_name(s))),
-                ),
+                .with("UniqueID", unique_id(&format!("{symbol}/simulation"))),
         );
-        self.text(Record::new(46).with("OwnerIndex", list + 1));
-        self.text(Record::new(48).with("OwnerIndex", list + 1));
+        let map = self.records;
+        self.text(Record::new(46).with("OwnerIndex", own));
+        for (i, node) in m.nodes.iter().enumerate() {
+            if let Some(pin) = &node.pin {
+                self.text(
+                    Record::new(47)
+                        .with("OwnerIndex", map)
+                        .with("DesIntf", pin)
+                        .with("DesImpCount", 1)
+                        .with("DesImp0", i + 1),
+                );
+            }
+        }
+        let parameters = self.records;
+        self.text(Record::new(48).with("OwnerIndex", own));
+        let mut netlist = "@DESIGNATOR".to_owned();
+        for i in 1..=m.nodes.len() {
+            let _ = write!(netlist, " %{i}");
+        }
+        // A plain element's first parameter is its value; it has no model to name.
+        let mut params: Vec<(&str, &str)> = m
+            .params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        if m.name.is_empty() {
+            if let Some(first) = params.first_mut() {
+                first.0 = "Value";
+                netlist.push_str(" @VALUE");
+            }
+        } else {
+            netlist.push_str(" @MODEL");
+        }
+        let named = &params[usize::from(m.name.is_empty() && !params.is_empty())..];
+        // `?P|…|` stands for its text when P is set. Altium keeps the bars as broken bars, since
+        // a bar ends a field.
+        if prefix == "X" && !named.is_empty() {
+            netlist.push_str(" #¦PARAMS:¦");
+        }
+        for (k, _) in named {
+            let _ = write!(netlist, " ?{k}¦{k}=@{k}¦");
+        }
+        let mut all = vec![
+            ("Kind", kind),
+            ("SubKind", sub_kind),
+            ("Spice Prefix", prefix),
+            ("Netlist", netlist.as_str()),
+        ];
+        all.extend(params);
+        for (key, value) in all {
+            self.text(
+                Record::new(41)
+                    .with("OwnerIndex", parameters)
+                    .with("IndexInSheet", -1)
+                    .with("OwnerPartId", -1)
+                    .with("Color", TEXT_COLOR)
+                    .with("FontID", 1)
+                    .with("IsHidden", "T")
+                    .with("Text", value)
+                    .with("Name", key)
+                    .with("UniqueID", unique_id(&format!("{symbol}/simulation/{key}"))),
+            );
+        }
+    }
+}
+
+/// Altium's SPICE prefix, model kind and sub-kind of a model type.
+fn simulation_kind(kind: &str) -> (&'static str, &'static str, &'static str) {
+    match kind.to_ascii_uppercase().as_str() {
+        "D" => ("D", "General", "Diode"),
+        "R" | "RES" => ("R", "General", "Resistor"),
+        "C" | "CAP" => ("C", "General", "Capacitor"),
+        "L" | "IND" => ("L", "General", "Inductor"),
+        "NPN" | "PNP" => ("Q", "Transistor", "BJT"),
+        "NJF" | "PJF" => ("J", "Transistor", "JFET"),
+        "NMOS" | "PMOS" | "VDMOS" => ("M", "Transistor", "MOSFET"),
+        "NMF" | "PMF" | "NHFET" | "PHFET" => ("Z", "Transistor", "MESFET"),
+        "SW" | "VSWITCH" => ("S", "Switch", "Voltage Controlled Switch"),
+        _ => ("X", "General", "Spice Subcircuit"),
     }
 }
 
