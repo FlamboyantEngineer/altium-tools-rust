@@ -19,6 +19,10 @@ pub enum UpdateError {
     NotLibrary(&'static str),
     /// The library already has an item of this name.
     Exists(String),
+    /// The library has no item of this name.
+    Missing(String),
+    /// The change cannot be made without writing the item anew; holds the reason.
+    Unsupported(String),
 }
 
 impl std::fmt::Display for UpdateError {
@@ -26,6 +30,8 @@ impl std::fmt::Display for UpdateError {
         match self {
             Self::NotLibrary(what) => write!(f, "the file is not a readable {what}"),
             Self::Exists(name) => write!(f, "the library already has an item named {name}"),
+            Self::Missing(name) => write!(f, "the library has no item named {name}"),
+            Self::Unsupported(why) => f.write_str(why),
         }
     }
 }
@@ -40,7 +46,7 @@ pub fn symbol_name(symbol: &SchSymbol) -> &str {
 }
 
 /// Opens the library `bytes` for changing.
-fn open(bytes: &[u8], what: &'static str) -> Result<Writer, UpdateError> {
+pub(super) fn open(bytes: &[u8], what: &'static str) -> Result<Writer, UpdateError> {
     Compound::open(bytes)
         .ok()
         .and_then(|cf| cf.to_writer())
@@ -48,7 +54,7 @@ fn open(bytes: &[u8], what: &'static str) -> Result<Writer, UpdateError> {
 }
 
 /// The names of every entry at the root of `library`.
-fn root_names(library: &Writer) -> Vec<String> {
+pub(super) fn root_names(library: &Writer) -> Vec<String> {
     library.root_names().map(str::to_owned).collect()
 }
 
@@ -58,7 +64,7 @@ fn new_names(library: &Writer, reserved: &[&'static str]) -> StorageNames {
 }
 
 /// Splits a run of `u32`-prefixed blocks.
-fn blocks(mut data: &[u8]) -> Vec<&[u8]> {
+pub(super) fn blocks(mut data: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     while let Some((len, rest)) = data.split_first_chunk::<4>() {
         let Some((body, rest)) = rest.split_at_checked(u32::from_le_bytes(*len) as usize) else {
@@ -89,7 +95,7 @@ fn append(data: &mut Vec<u8>, at: usize, per: usize, item: &[&[u8]]) -> Option<(
 }
 
 /// The text of a Pascal string.
-fn pascal_text(b: &[u8]) -> String {
+pub(super) fn pascal_text(b: &[u8]) -> String {
     Cursor::new(b).pascal_string()
 }
 
@@ -135,7 +141,7 @@ pub fn add_symbol(
     }
     let component = schlib::Component::new(symbol, name);
     let gained = component.records as i64 - old.as_ref().map_or(0, |(_, n)| *n as i64);
-    let header = schlib::updated_header(&header, symbol, name, gained)
+    let header = schlib::updated_header(&header, symbol, name, name, gained)
         .ok_or(UpdateError::NotLibrary(WHAT))?;
     streams.set_stream("FileHeader", header);
     let storage = if let Some((storage, _)) = old {
@@ -231,7 +237,7 @@ pub fn add_footprint(
 }
 
 /// The storage of the footprint `name` and what the library's lists call it.
-fn find_footprint(library: &Writer, name: &str) -> Option<(String, String)> {
+pub(super) fn find_footprint(library: &Writer, name: &str) -> Option<(String, String)> {
     let keys: Vec<String> = library
         .stream("SectionKeys")
         .and_then(|d| d.get(4..))
@@ -312,7 +318,7 @@ fn replace_all(data: &mut [u8], from: &[u8], to: &[u8]) {
 
 /// Adds the new footprint's models to the library's store, without those only the footprint it
 /// replaces used. Models are numbered, so the store is written again.
-fn models(library: &mut Writer, parts: &mut Parts) {
+pub(super) fn models(library: &mut Writer, parts: &mut Parts) {
     const STORE: &str = "Library/Models";
     let list = format!("{STORE}/Data");
     let mut kept: Vec<(Vec<u8>, Vec<u8>)> = blocks(library.stream(&list).unwrap_or_default())

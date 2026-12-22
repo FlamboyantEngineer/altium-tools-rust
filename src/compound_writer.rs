@@ -226,6 +226,33 @@ impl Writer {
         }
     }
 
+    /// Removes the entry at `path` with everything in it.
+    pub(crate) fn remove(&mut self, path: &str) {
+        let Some(at) = self.find(path) else { return };
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = if parent.is_empty() {
+            Some(Self::ROOT)
+        } else {
+            self.find(parent)
+        };
+        let Some(parent) = parent.filter(|_| at != Self::ROOT) else {
+            return;
+        };
+        self.clear(at);
+        self.index.remove(&(parent, name_key(name)));
+        self.nodes[parent].children.retain(|&c| c != at);
+    }
+
+    /// Gives the root's entry `old` the name `new`, which no other entry has.
+    pub(crate) fn rename(&mut self, old: &str, new: &str) {
+        let Some(at) = self.index.remove(&(Self::ROOT, name_key(old))) else {
+            return;
+        };
+        debug_assert!(self.find(new).is_none(), "{new} is taken");
+        self.index.insert((Self::ROOT, name_key(new)), at);
+        self.nodes[at].name = new.to_owned();
+    }
+
     fn clear(&mut self, at: usize) {
         self.nodes[at].data = Vec::new();
         for c in std::mem::take(&mut self.nodes[at].children) {

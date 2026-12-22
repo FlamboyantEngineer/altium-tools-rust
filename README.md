@@ -22,7 +22,10 @@ reads libraries, writes them again and compares.
 
 `write::schlib` writes `.SchLib` symbol libraries, with the footprint each symbol uses.
 `write::add_symbol` and `write::add_footprint` add one item to a library that exists, or
-replace the one of the same name, and copy everything else byte for byte. Names are compared
+replace the one of the same name, and copy everything else byte for byte.
+`write::update_symbol` and `write::update_footprint` change an item in place: pass a changed copy
+of what the reader gives, and only what differs is written, so its other settings stay.
+`write::remove_symbol` and `write::remove_footprint` take an item out. Names are compared
 without case. What cannot be written (a footprint's free texts and holes outside pads, a
 symbol's images and text boxes, model scale and others) is reported in the returned
 diagnostics. A symbol named like an earlier one in the same call gets a `~1` suffix. Symbol

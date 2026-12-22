@@ -30,7 +30,7 @@ pub struct SymbolLibraryOptions {
 }
 
 /// Nanometres in one schematic unit (10 mil).
-const UNIT: Coord = 254_000;
+pub(super) const UNIT: Coord = 254_000;
 /// Altium's default body fill and outline (`0x00BBGGRR`), and text colour.
 const BODY_FILL: u32 = 0x00B0_FFFF;
 const BODY_LINE: u32 = 0x0000_0080;
@@ -42,7 +42,7 @@ const HEADER: &str = "|MinorVersion=9|FontIdCount=1|Size1=10|FontName1=Times New
 
 /// Property text of one record: `|Key=Value…` without the closing NUL.
 #[derive(Default)]
-struct Record(Vec<u8>);
+pub(super) struct Record(pub(super) Vec<u8>);
 
 impl Record {
     fn new(kind: u8) -> Self {
@@ -50,7 +50,7 @@ impl Record {
     }
 
     /// Adds a property. Text outside Windows-1252 also gets Altium's UTF-8 form.
-    fn with(mut self, key: &str, value: impl std::fmt::Display) -> Self {
+    pub(super) fn with(mut self, key: &str, value: impl std::fmt::Display) -> Self {
         let value = clean(&value.to_string());
         if !value.is_ascii() {
             self.0.extend_from_slice(b"|%UTF8%");
@@ -82,7 +82,7 @@ impl Record {
         out
     }
 
-    fn point(self, key: &str, p: Point) -> Self {
+    pub(super) fn point(self, key: &str, p: Point) -> Self {
         self.length(&format!("{key}.X"), p.x)
             .length(&format!("{key}.Y"), p.y)
     }
@@ -128,7 +128,7 @@ fn from_altium(s: &SchSymbol) -> bool {
 
 /// `name` without a KiCad library prefix. In Altium's own names a colon is a character like
 /// any other.
-fn bare<'a>(s: &SchSymbol, name: &'a str) -> &'a str {
+pub(super) fn bare<'a>(s: &SchSymbol, name: &'a str) -> &'a str {
     match name.rsplit_once(':') {
         Some((_, rest)) if !from_altium(s) => rest,
         _ => name,
@@ -179,6 +179,19 @@ impl Component {
             ));
         }
         out
+    }
+
+    /// The records of the footprint and the simulation model of `symbol`, to follow the
+    /// `records` of a symbol whose list of models is record `list`, or which has none.
+    pub fn models(symbol: &SchSymbol, list: Option<usize>, records: usize) -> Vec<u8> {
+        let mut out = Self {
+            data: Vec::new(),
+            records,
+            diagnostics: Vec::new(),
+            skipped: BTreeMap::new(),
+        };
+        out.implementations(symbol, symbol_name(symbol), list);
+        out.data
     }
 
     fn skip(&mut self, what: &'static str, n: usize) {
@@ -289,7 +302,7 @@ impl Component {
             ));
         }
         self.fields(s, name);
-        self.implementations(s, name);
+        self.implementations(s, name, None);
     }
 
     fn fields(&mut self, s: &SchSymbol, name: &str) {
@@ -366,9 +379,11 @@ impl Component {
     }
 
     /// The list of models: the footprint and the simulation model, each current for its type.
-    fn implementations(&mut self, s: &SchSymbol, name: &str) {
-        let list = self.records;
-        self.text(Record::new(44));
+    fn implementations(&mut self, s: &SchSymbol, name: &str, list: Option<usize>) {
+        let list = list.unwrap_or_else(|| {
+            self.text(Record::new(44));
+            self.records - 1
+        });
         if let Some(footprint) = s.footprint.as_deref().filter(|f| !f.is_empty()) {
             let footprint = bare(s, footprint);
             let own = self.records;
@@ -472,6 +487,19 @@ impl Component {
             );
         }
     }
+}
+
+/// A new hidden parameter of `symbol`.
+pub(super) fn parameter(symbol: &str, key: &str, value: &str) -> Record {
+    Record::new(41)
+        .with("IndexInSheet", -1)
+        .with("OwnerPartId", -1)
+        .with("Color", TEXT_COLOR)
+        .with("FontID", 1)
+        .with("IsHidden", "T")
+        .with("Text", value)
+        .with("Name", key)
+        .with("UniqueID", unique_id(&format!("{symbol}/{key}")))
 }
 
 /// Altium's SPICE prefix, model kind and sub-kind of a model type.
@@ -629,7 +657,7 @@ fn graphic(g: &SchGraphic) -> Record {
 }
 
 /// The binary pin record, and whether it holds the pin exactly.
-fn pin(p: &Pin, unit: u32) -> (Vec<u8>, bool) {
+pub(super) fn pin(p: &Pin, unit: u32) -> (Vec<u8>, bool) {
     let outward = (p.direction + 180.0).rem_euclid(360.0);
     let quarter = (outward / 90.0).round() as u8 % 4;
     let mut exact = p.position.x % UNIT == 0 && p.position.y % UNIT == 0 && p.length % UNIT == 0;
@@ -786,11 +814,12 @@ pub(super) fn section_keys(keys: &[(String, String)]) -> Vec<u8> {
 }
 
 /// The library header `old` with `symbol` added to its component list as `name`, or in the
-/// place of the entry of the same name. `records` is how many records the library gained.
+/// place of the entry called `old_name`. `records` is how many records the library gained.
 pub(super) fn updated_header(
     old: &[u8],
     symbol: &SchSymbol,
     name: &str,
+    old_name: &str,
     records: i64,
 ) -> Option<Vec<u8>> {
     let len = u32::from_le_bytes(old.get(..4)?.try_into().ok()?) as usize;
@@ -816,7 +845,7 @@ pub(super) fn updated_header(
     let parsed = crate::props::Props::parse(text);
     // The count comes from the file; the record cannot list more than its keys.
     let place = (0..count.min(parsed.len()))
-        .find(|i| same_name(parsed.str(&format!("LIBREF{i}")), name))
+        .find(|i| same_name(parsed.str(&format!("LIBREF{i}")), old_name))
         .unwrap_or(count);
     // The keys rewritten below, in both spellings.
     let mut dropped = vec!["CompCount".to_owned(), "Weight".to_owned()];
@@ -853,12 +882,87 @@ pub(super) fn updated_header(
     }
     // Some versions repeat the names after the text: a count and one block each.
     let listed = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?);
-    if place < count {
+    if place < count && name == old_name {
         bytes.extend_from_slice(rest);
+    } else if place < count {
+        put_names(&mut bytes, &rest[4..], |n| {
+            Some(if n == old_name { name.to_owned() } else { n })
+        });
     } else {
         super::put32(&mut bytes, listed.checked_add(1)?);
         bytes.extend_from_slice(&rest[4..]);
         block(&mut bytes, &super::pascal(name));
+    }
+    Some(bytes)
+}
+
+/// Writes the names after a header's text, each as `keep` gives it.
+fn put_names(out: &mut Vec<u8>, names: &[u8], keep: impl Fn(String) -> Option<String>) {
+    let mut list = Vec::new();
+    let mut count = 0;
+    for b in super::update::blocks(names) {
+        if let Some(n) = keep(super::update::pascal_text(b)) {
+            block(&mut list, &super::pascal(&n));
+            count += 1;
+        }
+    }
+    super::put32(out, count);
+    out.extend_from_slice(&list);
+}
+
+/// The library header `old` without the symbol called `name`, which had `records` records.
+pub(super) fn shorter_header(old: &[u8], name: &str, records: i64) -> Option<Vec<u8>> {
+    let len = u32::from_le_bytes(old.get(..4)?.try_into().ok()?) as usize;
+    let text = old.get(4..4 + len)?;
+    let rest = &old[4 + len..];
+    let parsed = crate::props::Props::parse(text);
+    let count = usize::try_from(parsed.int("COMPCOUNT")?).ok()?;
+    let place = (0..count.min(parsed.len())).find(|i| parsed.str(&format!("LIBREF{i}")) == name)?;
+    let mut out = Record::default();
+    for field in text
+        .split(|&b| b == b'|' || b == 0)
+        .filter(|f| !f.is_empty())
+    {
+        let at = field.iter().position(|&b| b == b'=').unwrap_or(field.len());
+        let (key, value) = field.split_at(at);
+        // The numbered keys of the symbols after it move down.
+        let digits = key.iter().rev().take_while(|b| b.is_ascii_digit()).count();
+        let (stem, number) = key.split_at(key.len() - digits);
+        let bare = stem.strip_prefix(b"%UTF8%").unwrap_or(stem);
+        let listed = [&b"LibRef"[..], b"CompDescr", b"PartCount"]
+            .iter()
+            .any(|k| bare.eq_ignore_ascii_case(k));
+        let number: Option<usize> = std::str::from_utf8(number)
+            .ok()
+            .and_then(|n| n.parse().ok());
+        if key.eq_ignore_ascii_case(b"Weight") {
+            let weight = parsed.int("WEIGHT").unwrap_or(0) - records;
+            out = out.with("Weight", weight.max(0));
+            continue;
+        }
+        if key.eq_ignore_ascii_case(b"CompCount") {
+            out = out.with("CompCount", count - 1);
+            continue;
+        }
+        out.0.push(b'|');
+        match number.filter(|_| listed) {
+            Some(n) if n == place => {
+                out.0.pop();
+                continue;
+            }
+            Some(n) if n > place => {
+                out.0.extend_from_slice(stem);
+                out.0.extend_from_slice((n - 1).to_string().as_bytes());
+            }
+            _ => out.0.extend_from_slice(key),
+        }
+        out.0.extend_from_slice(value);
+    }
+    out.0.push(0);
+    let mut bytes = Vec::new();
+    block(&mut bytes, &out.0);
+    if let Some(names) = rest.get(4..) {
+        put_names(&mut bytes, names, |n| (n != name).then_some(n));
     }
     Some(bytes)
 }
