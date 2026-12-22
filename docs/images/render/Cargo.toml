@@ -1,0 +1,15 @@
+[package]
+name = "render-doc-images"
+description = "Draws the README pictures of altium-tools from its sample files"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+altium-tools = { path = "../../.." }
+ecad-model = { path = "../../../../pcb-viewer-rust/crates/ecad-model" }
+ecad-svg = { path = "../../../../pcb-viewer-rust/crates/ecad-svg", features = ["liberation-fonts"] }
+
+# Not a member of any workspace: the library itself must not depend on the viewer.
+[workspace]
