@@ -126,6 +126,22 @@ fn flags_altium_leaves_out_are_false() {
 }
 
 #[test]
+fn a_hidden_pin_has_no_marks() {
+    let pin = |flags: u8| {
+        format!(
+            "|RECORD=2|OWNERINDEX=1|DESIGNATOR=1|NAME=A|PINLENGTH=20|PINCONGLOMERATE={flags}\
+             |SYMBOL_OUTER=33|SYMBOL_INNER=13|LOCATION.X=100|LOCATION.Y=100"
+        )
+    };
+    let graphics = |flags| {
+        let s = sheet(&[PAPER, "|RECORD=1|LIBREFERENCE=U", &pin(flags)]);
+        (s.symbols[0].pins[0].hidden, s.symbols[0].graphics.len())
+    };
+    assert_eq!(graphics(4), (true, 0));
+    assert_eq!(graphics(0), (false, 4));
+}
+
+#[test]
 fn pin_name_overbars_use_the_models_markup() {
     let s = sheet(&[
         PAPER,
@@ -212,6 +228,34 @@ fn an_embedded_image_of_another_format_is_kept_and_reported() {
     );
 }
 
+#[test]
+fn curves_with_odd_vertex_counts_reach_their_last_vertex() {
+    let d = design(&[
+        PAPER,
+        "|RECORD=5|LOCATIONCOUNT=2|X1=1|Y1=1|X2=9|Y2=9",
+        "|RECORD=5|LOCATIONCOUNT=3|X1=1|Y1=1|X2=9|Y2=9|X3=20|Y3=1",
+        "|RECORD=5|LOCATIONCOUNT=6|X1=1|Y1=1|X2=9|Y2=9|X3=20|Y3=1|X4=30|Y4=1|X5=40|Y5=9|X6=50|Y6=1",
+        "|RECORD=5|LOCATIONCOUNT=1|X1=1|Y1=1",
+    ]);
+    let s = &d.schematic.as_ref().unwrap().sheets[0];
+    let ends: Vec<(usize, Point)> = s
+        .graphics
+        .iter()
+        .map(|g| match &g.shape {
+            Shape::Polyline { points } => (points.len(), *points.last().unwrap()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        ends,
+        [(2, at(9.0, 9.0)), (3, at(20.0, 1.0)), (19, at(50.0, 1.0))]
+    );
+    assert_eq!(
+        d.diagnostics[0].message,
+        "1 record(s) of kind 5 (curve with fewer than two points) not shown"
+    );
+}
+
 /// Wires that all cross each other, `n` of them, with `step` more run for each next one.
 fn diagonals(n: i64, step: i64) -> Design {
     let mut rows = vec![PAPER.to_owned()];
@@ -245,4 +289,19 @@ fn too_many_directions_of_wires_are_reported() {
         |d: &Design| -> Vec<String> { d.diagnostics.iter().map(|g| g.code.clone()).collect() };
     assert_eq!(codes(&diagonals(3000, 1)), ["altium.sch.junction-limit"]);
     assert!(codes(&diagonals(300, 1)).is_empty(), "300 directions");
+}
+
+#[test]
+fn sheet_entries_keep_their_kind() {
+    // The unhandled children of a sheet symbol are counted, its own parts are not.
+    let d = design(&[
+        PAPER,
+        "|RECORD=15|LOCATION.X=100|LOCATION.Y=100|XSIZE=10|YSIZE=10",
+        "|RECORD=16|OWNERINDEX=1|NAME=E",
+        "|RECORD=32|OWNERINDEX=1|TEXT=Sub",
+        "|RECORD=33|OWNERINDEX=1|TEXT=Sub.SchDoc",
+    ]);
+    let s = &d.schematic.as_ref().unwrap().sheets[0];
+    assert_eq!(s.sheet_symbols[0].pins[0].kind, LabelKind::SheetPin);
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
 }

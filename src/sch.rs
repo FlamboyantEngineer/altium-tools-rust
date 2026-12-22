@@ -5,7 +5,7 @@
 //! its owner with `OWNERINDEX`. Symbol primitives in a `SchDoc` are already in sheet coordinates.
 //! Lengths are in units of 10 mil with an optional `_FRAC` part in 1/100 000 of a unit, Y-up.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ecad_model::geometry::{
     Color, Contour, Coord, Dash, Fill, FontFamily, HAlign, Point, Polygon, Shape, Size, Stroke,
@@ -120,6 +120,7 @@ pub(crate) mod rec {
             SHEET_ENTRY | SHEET_NAME | SHEET_FILE_NAME => {
                 "sheet symbol part without a sheet symbol"
             }
+            BEZIER => "curve with fewer than two points",
             _ => "unknown",
         }
     }
@@ -268,6 +269,7 @@ pub(super) fn read_project_schdoc(
         .to_owned();
     let mut reader = SheetReader::new(&records, &images, &mut design.diagnostics);
     let mut sheet = reader.read_sheet();
+    reader.report();
     let facts = SheetFacts {
         ports: std::mem::take(&mut reader.port_labels),
     };
@@ -379,6 +381,8 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     report_unreadable_images(&mut design, failed);
     let storages = cf.root_storages();
     let mut with_modes = 0;
+    let mut repeats = MAX_REPEATED_BYTES;
+    let (mut parts_left_out, mut short_symbols) = (0u64, 0);
     let mut side = SideBudget {
         left: MAX_PIN_SIDE_BYTES,
         exhausted: false,
@@ -460,36 +464,32 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
                 r
             })
             .collect();
-        let read_part = |part: i64, diagnostics: &mut Vec<Diagnostic>| {
-            let mut reader = SheetReader::new(&records, &images, diagnostics);
-            reader.part_override = Some(part);
-            reader.read_fonts(&header);
-            let mut sheet = reader.read_sheet();
-            let mut sym = sheet.symbols.pop()?;
-            sym.graphics.append(&mut sheet.graphics);
-            sym.images.append(&mut sheet.images);
-            Some(sym)
-        };
-        if let Some(mut sym) = read_part(1, &mut design.diagnostics) {
+        let mut reader = SheetReader::new(&records, &images, &mut design.diagnostics);
+        reader.read_fonts(&header);
+        if let Some(mut sym) = reader.library_symbol(&mut repeats) {
+            reader.report();
+            // Units are what follows the symbol's own, up to its part count.
+            let left_out =
+                u64::from(sym.unit_count.saturating_sub(1)) - sym.other_units.len() as u64;
+            parts_left_out += left_out;
+            short_symbols += usize::from(left_out > 0);
             crate::parameters::Parameters::default().component(&mut sym);
             if sym.lib_id.is_empty() {
                 sym.lib_id.clone_from(&name);
             }
-            // A library symbol lists its other parts too (AS5-3). They are read again with
-            // the part chosen; what that reports was already reported for part 1. The model's
-            // unit bodies carry no images, so images owned by parts 2..N are not kept.
-            let mut repeated = Vec::new();
-            for part in 2..=sym.unit_count.min(MAX_LIBRARY_PARTS) {
-                if let Some(other) = read_part(i64::from(part), &mut repeated) {
-                    sym.other_units.push(UnitBody {
-                        unit: part,
-                        graphics: other.graphics,
-                        pins: other.pins,
-                    });
-                }
-            }
             design.symbols.push(sym);
         }
+    }
+    if short_symbols > 0 {
+        design.diagnostics.push(Diagnostic::warning(
+            "altium.sch.part-limit",
+            format!(
+                "{parts_left_out} part(s) of {short_symbols} symbol(s) not read: a symbol gives at \
+                 most {MAX_LIBRARY_PARTS}, and what is common to all parts is repeated up to {} \
+                 MiB in a library",
+                MAX_REPEATED_BYTES >> 20
+            ),
+        ));
     }
     if with_modes > 0 {
         design.diagnostics.push(Diagnostic::info(
@@ -525,6 +525,11 @@ struct SideBudget {
 /// The most parts of one library symbol read into `other_units`; a hostile `PARTCOUNT` must
 /// not read the symbol millions of times.
 const MAX_LIBRARY_PARTS: u32 = 256;
+
+/// The most record bytes read again for the parts of the symbols of one library, together:
+/// what is common to all parts is read once per part, so a small symbol with many parts would
+/// otherwise cost their product in time and memory. Real libraries repeat a few pins.
+const MAX_REPEATED_BYTES: usize = 64 << 20;
 
 /// Splits schematic records. The `u32` prefix holds the length in its low 24 bits and the
 /// record kind in its high byte: 0 for text properties, 1 for a binary pin.
@@ -926,8 +931,9 @@ fn line_width(p: &Props) -> Coord {
 /// The Inside (`SYMBOL_INNER`) and Outside (`SYMBOL_OUTER`) symbols of a pin as graphics:
 /// the IEEE mark of the code inside the body past an inner-edge clock, or outside it past an
 /// outer-edge mark, in the pin's colour and symbol line width (AS5-7). An Outside 6 that the
-/// pin's decoration already shows as the non-logic cross is not drawn again.
-fn pin_symbols(p: &Props, pin: &Pin) -> Vec<SchGraphic> {
+/// pin's decoration already shows as the non-logic cross is not drawn again. The second value
+/// tells whether a code has no drawn shape.
+fn pin_symbols(p: &Props, pin: &Pin) -> (Vec<SchGraphic>, bool) {
     let body = pt(p, "LOCATION");
     let outward = normalize_degrees(pin.direction + 180.0);
     let ink = Stroke {
@@ -935,21 +941,24 @@ fn pin_symbols(p: &Props, pin: &Pin) -> Vec<SchGraphic> {
         ..stroke(p)
     };
     let mut out = Vec::new();
+    let mut unknown = false;
+    let mut add = |mark: Option<Vec<SchGraphic>>| match mark {
+        Some(mark) => out.extend(mark),
+        None => unknown = true,
+    };
     let inner_edge = p.int("SYMBOL_INNEREDGE").unwrap_or(0) != 0;
     let outer_edge = p.int("SYMBOL_OUTEREDGE").unwrap_or(0) != 0;
     if let Some(code) = p.int("SYMBOL_INNER").filter(|&c| c != 0) {
         let gap = if inner_edge { 30.0 } else { 5.0 };
-        out.extend(directives::pin_symbol(code, body, outward, true, gap, ink).unwrap_or_default());
+        add(directives::pin_symbol(code, body, outward, true, gap, ink));
     }
     if let Some(code) = p.int("SYMBOL_OUTER").filter(|&c| c != 0)
         && pin.decoration != PinDecoration::NonLogic
     {
         let gap = if outer_edge { 60.0 } else { 5.0 };
-        out.extend(
-            directives::pin_symbol(code, body, outward, false, gap, ink).unwrap_or_default(),
-        );
+        add(directives::pin_symbol(code, body, outward, false, gap, ink));
     }
-    out
+    (out, unknown)
 }
 
 /// The width of a pin's decoration marks (`SYMBOL_LINEWIDTH`, AS6), on the same scale as
@@ -1090,8 +1099,11 @@ struct SheetReader<'a, 'd> {
     part_override: Option<i64>,
     /// Indices into `Sheet::labels` of the labels made from ports.
     port_labels: Vec<usize>,
-    /// Records skipped because the reader cannot show them, by kind.
-    dropped: BTreeMap<i64, usize>,
+    /// Records skipped because the reader cannot show them, by kind and what they are. Parts
+    /// of a library symbol share records, so each is kept by its index and counted once.
+    dropped: BTreeMap<(i64, &'static str), BTreeSet<usize>>,
+    /// The pin map of each footprint model used, by its record.
+    pin_maps: HashMap<usize, HashMap<&'a str, Vec<String>>>,
     /// Linked images that the document does not embed.
     missing_images: Vec<String>,
     /// Images that should be embedded, without usable data among the embedded files.
@@ -1138,6 +1150,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             part_override: None,
             port_labels: Vec::new(),
             dropped: BTreeMap::new(),
+            pin_maps: HashMap::new(),
             missing_images: Vec::new(),
             lost_images: Vec::new(),
             odd_images: Vec::new(),
@@ -1152,6 +1165,105 @@ impl<'a, 'd> SheetReader<'a, 'd> {
 
     fn owner(&self, i: usize) -> Option<usize> {
         self.owners[i]
+    }
+
+    /// Notes that record `i` is not shown.
+    fn drop_record(&mut self, i: usize) {
+        self.drop_part(i, rec::name(self.kind(i)));
+    }
+
+    /// Notes that `what`, all or a part of record `i`, is not shown.
+    fn drop_part(&mut self, i: usize, what: &'static str) {
+        self.dropped
+            .entry((self.kind(i), what))
+            .or_default()
+            .insert(i);
+    }
+
+    /// Reads the records as one library symbol: the component at the origin with part 1, and
+    /// its other parts in `other_units` (AS5-3). The model's unit bodies hold pins and graphics
+    /// only, so texts and images of parts 2 and up are not read. `repeats` bounds what is read
+    /// more than once; parts past it or past [`MAX_LIBRARY_PARTS`] are missing from the result.
+    fn library_symbol(&mut self, repeats: &mut usize) -> Option<SchSymbol> {
+        self.part_override = Some(1);
+        let mut sheet = self.read_sheet();
+        let mut sym = sheet.symbols.pop()?;
+        sym.graphics.append(&mut sheet.graphics);
+        sym.images.append(&mut sheet.images);
+        if sym.unit_count < 2 {
+            return Some(sym);
+        }
+        let main = self.kinds.iter().rposition(|&k| k == rec::COMPONENT)?;
+        let (common, own) = self.records_by_part(main);
+        let bytes = |i: usize| -> usize {
+            // A key takes about as much room as its value.
+            self.records[i].iter().map(|(k, v)| k.len() + v.len()).sum()
+        };
+        let cost = common
+            .iter()
+            .filter(|&&i| i != main)
+            .map(|&i| bytes(i))
+            .sum();
+        for part in 2..=sym.unit_count.min(MAX_LIBRARY_PARTS) {
+            let Some(left) = repeats.checked_sub(cost) else {
+                break;
+            };
+            *repeats = left;
+            self.part_override = Some(i64::from(part));
+            let mut order = common.clone();
+            order.extend(own.get(&i64::from(part)).into_iter().flatten());
+            order.sort_unstable();
+            let mut sheet = Sheet::default();
+            self.read_records(&mut sheet, &order);
+            let Some(mut other) = sheet.symbols.pop() else {
+                break;
+            };
+            other.graphics.append(&mut sheet.graphics);
+            let pads: usize = other.pins.iter().map(|p| p.pad_numbers.len()).sum();
+            *repeats = repeats.saturating_sub(pads * size_of::<String>());
+            sym.other_units.push(UnitBody {
+                unit: part,
+                graphics: other.graphics,
+                pins: other.pins,
+            });
+        }
+        Some(sym)
+    }
+
+    /// The records of component `main` that can give pins or graphics: those common to all
+    /// parts, and the others by their part.
+    fn records_by_part(&self, main: usize) -> (Vec<usize>, HashMap<i64, Vec<usize>>) {
+        let mut common = vec![main];
+        let mut own: HashMap<i64, Vec<usize>> = HashMap::new();
+        let mode = self.records[main].int("DISPLAYMODE").unwrap_or(0);
+        for (i, p) in self.records.iter().enumerate() {
+            let kind = self.kind(i);
+            match self.placement(i) {
+                // Which part a footprint model belongs to is looked at again for each part.
+                _ if kind == rec::IMPLEMENTATION => common.push(i),
+                Placement::Symbol(owner) if owner == main => {
+                    let texts = [rec::DESIGNATOR, rec::LABEL, rec::IMAGE];
+                    if rec::QUIET.contains(&kind)
+                        || texts.contains(&kind)
+                        || p.int("OWNERPARTDISPLAYMODE").unwrap_or(0) != mode
+                    {
+                        continue;
+                    }
+                    match p.int("OWNERPARTID").unwrap_or(-1) {
+                        ..=0 => common.push(i),
+                        part => own.entry(part).or_default().push(i),
+                    }
+                }
+                Placement::Sheet
+                    if rec::DRAWINGS.contains(&kind)
+                        || [rec::IEEE_SYMBOL, rec::TEXT_FRAME, rec::NOTE].contains(&kind) =>
+                {
+                    common.push(i);
+                }
+                _ => {}
+            }
+        }
+        (common, own)
     }
 
     /// Where record `i` belongs. Only records owned directly by a component are symbol
@@ -1328,13 +1440,26 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     .map(|f| FontFamily::from_name(f.name.as_deref().unwrap_or("Times New Roman"))),
             });
         }
+        let all: Vec<usize> = (0..self.records.len()).collect();
+        self.read_records(&mut sheet, &all);
+        sheet
+    }
+
+    /// Reads the records at the indices `order` into `sheet`.
+    fn read_records(&mut self, sheet: &mut Sheet, order: &[usize]) {
         // Collect owners before attaching children, even for out-of-order records.
         let mut sheet_slot = HashMap::new();
         let mut component_slot: HashMap<usize, usize> = HashMap::new();
-        for i in 0..self.records.len() {
+        // The further parts of a library symbol need no copy of its properties.
+        let further_part = self.part_override.is_some_and(|part| part > 1);
+        for &i in order {
             if self.kind(i) == rec::COMPONENT {
                 component_slot.insert(i, sheet.symbols.len());
-                sheet.symbols.push(self.component(&self.records[i]));
+                sheet.symbols.push(if further_part {
+                    SchSymbol::default()
+                } else {
+                    self.component(&self.records[i])
+                });
             } else if self.kind(i) == rec::SHEET_SYMBOL {
                 let p = &self.records[i];
                 sheet_slot.insert(i, sheet.sheet_symbols.len());
@@ -1364,13 +1489,14 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let mut footprints = vec![None; sheet.symbols.len()];
         // Shown sheet parameters with SHOWNAME: (index in `sheet.texts`, parameter name).
         let mut named = Vec::new();
-        for i in 0..self.records.len() {
-            let p = &self.records[i];
+        let records = self.records;
+        for &i in order {
+            let p = &records[i];
             let kind = self.kind(i);
             match self.placement(i) {
                 Placement::Symbol(ci) => {
                     if let Some(&slot) = component_slot.get(&ci)
-                        && self.visible_in_part(p, kind, &self.records[ci])
+                        && self.visible_in_part(p, kind, &records[ci])
                     {
                         self.add_symbol_child(&mut sheet.symbols[slot], i);
                     }
@@ -1388,12 +1514,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }
                 Placement::SheetSymbol(o) => {
                     if let Some(&slot) = sheet_slot.get(&o) {
-                        self.add_sheet_symbol_child(
-                            &mut sheet.sheet_symbols[slot],
-                            &self.records[o],
-                            kind,
-                            p,
-                        );
+                        self.add_sheet_symbol_child(&mut sheet.sheet_symbols[slot], &records[o], i);
                     }
                     continue;
                 }
@@ -1401,7 +1522,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 Placement::Sheet => {}
             }
             match kind {
-                rec::HARNESS_CONNECTOR => self.harness_connector(&mut sheet, i),
+                rec::HARNESS_CONNECTOR => self.harness_connector(sheet, i),
                 rec::SIGNAL_HARNESS => sheet.harnesses.push(Wire {
                     points: points(p),
                     // The harness stroke uses the schematic display width scale.
@@ -1464,7 +1585,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         parameters: BTreeMap::new(),
                     });
                 }
-                rec::POWER_PORT => self.power_port(&mut sheet, p),
+                rec::POWER_PORT => self.power_port(sheet, p),
                 rec::PORT => ports.push(i),
                 rec::LABEL => {
                     let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
@@ -1492,7 +1613,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }),
                 rec::IEEE_SYMBOL => match directives::ieee_symbol(p) {
                     Some(g) => sheet.graphics.extend(g),
-                    None => *self.dropped.entry(kind).or_default() += 1,
+                    None => self.drop_record(i),
                 },
                 rec::PARAMETER => {
                     if self.owner(i).is_none() {
@@ -1508,19 +1629,21 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         }
                     }
                 }
-                _ if rec::DRAWINGS.contains(&kind) => sheet.graphics.extend(graphic(kind, p)),
+                _ if rec::DRAWINGS.contains(&kind) => match graphic(kind, p) {
+                    Some(g) => sheet.graphics.push(g),
+                    None => self.drop_record(i),
+                },
                 _ if rec::QUIET.contains(&kind) => {}
-                _ => *self.dropped.entry(kind).or_default() += 1,
+                _ => self.drop_record(i),
             }
         }
         for (t, name) in named {
             show_name(&mut sheet.texts[t].text, name, &sheet.title_block);
         }
         // Ports last: they connect at whichever end a wire, bus, pin or power port touches.
-        let mut reach = port_reach::PortReach::new(&sheet, sheet.labels.len());
+        let mut reach = port_reach::PortReach::new(sheet, sheet.labels.len());
         for i in ports {
-            let records = self.records;
-            self.port(&mut sheet, &records[i], &mut reach);
+            self.port(sheet, &records[i], &mut reach);
         }
         if reach.exhausted {
             self.diagnostics.push(Diagnostic::warning(
@@ -1534,25 +1657,23 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 self.apply_footprint(sym, model);
             }
         }
-        if junctions::add_automatic(&mut sheet) {
+        if junctions::add_automatic(sheet) {
             self.diagnostics.push(Diagnostic::warning(
                 "altium.sch.junction-limit",
                 "too many diagonal wires in different directions; some junction dots on \
                  diagonal wires were not added",
             ));
         }
-        self.report();
-        sheet
     }
 
     /// One diagnostic per kind of record left out, and one for linked images.
     fn report(&mut self) {
-        for (kind, count) in std::mem::take(&mut self.dropped) {
+        for ((kind, what), records) in std::mem::take(&mut self.dropped) {
             self.diagnostics.push(Diagnostic::warning(
                 "altium.sch.unsupported-record",
                 format!(
-                    "{count} record(s) of kind {kind} ({}) not shown",
-                    rec::name(kind)
+                    "{} record(s) of kind {kind} ({what}) not shown",
+                    records.len()
                 ),
             ));
         }
@@ -1674,7 +1795,14 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         match kind {
             rec::PIN => {
                 let pin = self.pin(i);
-                sym.graphics.extend(pin_symbols(p, &pin));
+                // The drawer skips a hidden pin, so its marks must not stay behind (AS8-8).
+                if !pin.hidden {
+                    let (marks, unknown) = pin_symbols(p, &pin);
+                    sym.graphics.extend(marks);
+                    if unknown {
+                        self.drop_part(i, "pin symbol without a drawn shape");
+                    }
+                }
                 sym.pins.push(pin);
             }
             rec::DESIGNATOR => {
@@ -1704,7 +1832,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             rec::IMAGE => sym.images.extend(self.image(p)),
             rec::IEEE_SYMBOL => match directives::ieee_symbol(p) {
                 Some(g) => sym.graphics.extend(g),
-                None => *self.dropped.entry(kind).or_default() += 1,
+                None => self.drop_record(i),
             },
             rec::LABEL => {
                 let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
@@ -1729,17 +1857,37 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     });
                 }
             },
-            _ if rec::DRAWINGS.contains(&kind) => sym.graphics.extend(graphic(kind, p)),
+            _ if rec::DRAWINGS.contains(&kind) => match graphic(kind, p) {
+                Some(g) => sym.graphics.push(g),
+                None => self.drop_record(i),
+            },
             _ if rec::QUIET.contains(&kind) => {}
-            _ => *self.dropped.entry(kind).or_default() += 1,
+            _ => self.drop_record(i),
         }
     }
 
     /// Only the selected PCB model's map applies, never a simulation model's
     /// or an alternate footprint's. Wait for every pin, including those
     /// recorded after the implementation list.
-    fn apply_footprint(&self, sym: &mut SchSymbol, model: usize) {
+    fn apply_footprint(&mut self, sym: &mut SchSymbol, model: usize) {
         sym.footprint = Some(self.records[model].str("MODELNAME").to_owned());
+        if !self.pin_maps.contains_key(&model) {
+            let map = self.pin_map(model);
+            self.pin_maps.insert(model, map);
+        }
+        let mapping = &self.pin_maps[&model];
+        for pin in &mut sym.pins {
+            if let Some(pads) = mapping.get(pin.number.trim())
+                && !(pads.len() == 1 && pads[0] == pin.number)
+            {
+                pin.pad_numbers.clone_from(pads);
+            }
+        }
+    }
+
+    /// The pads of each pin in the map of a footprint model.
+    fn pin_map(&self, model: usize) -> HashMap<&'a str, Vec<String>> {
+        let records = self.records;
         let mut mapping = HashMap::new();
         for &list in &self.children[model] {
             if self.kind(list) != rec::MAP_DEFINER_LIST {
@@ -1749,7 +1897,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 if self.kind(row) != rec::MAP_DEFINER {
                     continue;
                 }
-                let def = &self.records[row];
+                let def = &records[row];
                 let pin = def.str("DESINTF").trim();
                 let Some(count) = def
                     .int("DESIMPCOUNT")
@@ -1776,13 +1924,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }
             }
         }
-        for pin in &mut sym.pins {
-            if let Some(pads) = mapping.get(pin.number.trim())
-                && !(pads.len() == 1 && pads[0] == pin.number)
-            {
-                pin.pad_numbers.clone_from(pads);
-            }
-        }
+        mapping
     }
 
     fn pin(&self, i: usize) -> Pin {
@@ -1885,7 +2027,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
     }
 
     /// Adds a sheet entry, name or file name to a sheet symbol.
-    fn add_sheet_symbol_child(&self, s: &mut SheetSymbol, owner: &Props, kind: i64, p: &Props) {
+    fn add_sheet_symbol_child(&mut self, s: &mut SheetSymbol, owner: &Props, i: usize) {
+        let p = &self.records[i];
+        let kind = self.kind(i);
         match kind {
             rec::SHEET_NAME | rec::SHEET_FILE_NAME => {
                 let value = p.str("TEXT").to_owned();
@@ -1923,7 +2067,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     parameters: harness_parameters(p),
                 });
             }
-            _ => {}
+            _ if rec::QUIET.contains(&kind) => {}
+            _ => self.drop_part(i, "part of a sheet symbol"),
         }
     }
 
@@ -2597,13 +2742,19 @@ fn graphic(kind: i64, p: &Props) -> Option<SchGraphic> {
         }
         rec::BEZIER => {
             let pts = points(p);
-            if pts.len() < 4 {
+            // One record can hold several joined curves: 1 + 3n points. What is left over
+            // after the last whole curve is drawn straight.
+            if pts.len() < 2 {
                 return None;
             }
-            // One record can hold several joined curves: 1 + 3n points.
-            if pts.len() > 4 {
+            if let [p0, p1, p2, p3] = pts[..] {
+                Shape::Bezier {
+                    points: [p0, p1, p2, p3],
+                }
+            } else {
                 let mut flat = vec![pts[0]];
-                for seg in pts[1..].as_chunks::<3>().0 {
+                let (curves, rest) = pts[1..].as_chunks::<3>();
+                for seg in curves {
                     let start = *flat.last().unwrap_or(&pts[0]);
                     flat.extend(
                         ecad_model::outline::flatten_bezier(&[start, seg[0], seg[1], seg[2]], 16)
@@ -2611,11 +2762,8 @@ fn graphic(kind: i64, p: &Props) -> Option<SchGraphic> {
                             .skip(1),
                     );
                 }
+                flat.extend(rest);
                 Shape::Polyline { points: flat }
-            } else {
-                Shape::Bezier {
-                    points: [pts[0], pts[1], pts[2], pts[3]],
-                }
             }
         }
         _ => return None,

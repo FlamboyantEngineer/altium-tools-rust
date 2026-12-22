@@ -34,6 +34,7 @@
 | **AT-LIM-2.16** | Substacks of a board, and the layer rows copied into substacks and board regions | 256, 32 MiB | `limits::MAX_SUBSTACKS`, `limits::MAX_STACK_COPIES` |
 | **AT-LIM-2.17** | Nets, xSignals and class names listed by the rules, pairs and signals of a board | 4 000 000 | `limits::MAX_NAMED` |
 | **AT-LIM-2.13** | Checks of wire ends and pins against directions of diagonal wires, per sheet | 4 194 304 | `junctions::MAX_DIRECTION_CHECKS` |
+| **AT-LIM-2.14** | Record bytes repeated for the parts of the symbols of a library | 64 MiB | `sch::MAX_REPEATED_BYTES` |
 
 The constants are private. What passes a limit is left out or reported as the area's file says; the
 model limit of sheet instances shows each sheet once instead.
@@ -53,7 +54,7 @@ messages are for people.
 | `altium.pcb.unmapped-layer` | warning | Items on a layer that is not in the stack were skipped |
 | `altium.pcb.unknown-record` | warning | Reading a stream stopped at an unknown record type |
 | `altium.pcb.truncated-record` | warning | Reading a stream stopped at a cut record |
-| `altium.sch.unsupported-record` | warning | Records of a kind that is not shown |
+| `altium.sch.unsupported-record` | warning | Records, or marks of pins, of a kind that is not shown |
 | `altium.sch.image-unreadable` | warning | Embedded images are damaged, too large or of another format |
 | `altium.sch.image-ambiguous` | warning | Several stored images fit a file name |
 | `altium.sch.image-missing` | info, warning | Images are linked, not embedded, or should be embedded and are not there |
@@ -71,6 +72,7 @@ messages are for people.
 | `altium.lib.name-changed` | warning | A name was changed when writing |
 | `altium.lib.pin-rounded` | warning | Pins were moved to the grid or their texts changed |
 | `altium.pcb.size-limit` | warning | One of the limits AT-LIM-2.1 and AT-LIM-2.13 to 2.17 was reached: what is past it is left out, or left unresolved (texts, rules, class lists) |
+| `altium.sch.part-limit` | warning | Limit AT-LIM-2.5 or AT-LIM-2.14 was reached |
 | `altium.sch.junction-limit` | warning | Limit AT-LIM-2.13 was reached |
 
 ## AT-LIM-4 Features and targets
