@@ -12,7 +12,9 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-1.4** The outline is the vertex list `VX<n>`, `VY<n>` up to the first missing `VX`.
   `KIND<n>=1` starts an arc with centre `CX`, `CY`, radius `R` and angles `SA`, `EA`. An arc whose
   ends lie within 1 µm or whose sweep is under 0.2° becomes straight lines.
-- **AT-PCB-1.5** `Nets6` gives nets by index. A net without a name is no net.
+- **AT-PCB-1.5** `Nets6` gives nets by index. A net without a name is no net. Names of nets,
+  classes, pairs, xSignals, rules and layers come from their `UNICODE__` twin when they have one
+  (AT-CF-3.3), so names that look alike in Windows-1252 stay apart.
 
 ## AT-PCB-2 Primitive records
 

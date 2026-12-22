@@ -10,7 +10,9 @@ use ecad_model::board::{
 };
 
 use crate::binary::Cursor;
-use crate::props::{Props, records};
+use crate::props::Props;
+
+use super::{pcb_records, prefer_unicode};
 
 /// Class memberships from `Classes6` and `SignalClasses`: (kind, class) → members.
 #[derive(Default)]
@@ -20,7 +22,7 @@ pub(super) struct Classes {
 
 impl Classes {
     pub(super) fn read(&mut self, board: &mut Board, nets: &NetInterner, data: &[u8]) {
-        for p in records(data) {
+        for p in pcb_records(data) {
             let (Some(kind), name) = (p.int("KIND"), p.str("NAME").trim()) else {
                 continue;
             };
@@ -85,7 +87,7 @@ pub(super) fn read_diff_pairs(
     classes: &Classes,
 ) {
     let memberships = classes.by_member(PAIR_CLASS, "All Differential Pairs");
-    for p in records(data) {
+    for p in pcb_records(data) {
         let name = p.str("NAME").trim();
         let (Some(pos), Some(neg)) = (
             nets.get(p.str("POSITIVENETNAME").trim()),
@@ -154,7 +156,8 @@ pub(super) fn read_rules(data: &[u8]) -> (bool, Vec<LengthRule>) {
     let mut rules = Vec::new();
     while c.remaining() >= 6 {
         c.skip(2);
-        let p = Props::parse(c.block());
+        let mut p = Props::parse(c.block());
+        prefer_unicode(&mut p);
         let scope = p.str("SCOPE1EXPRESSION");
         let enabled = !p.has("ENABLED") || p.bool("ENABLED");
         let priority = p.int("PRIORITY");

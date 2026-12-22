@@ -135,7 +135,7 @@ pub(crate) fn read_with_places(
         .stream("/Board6/Data")
         .ok_or(Error::MissingStream("Board6"))?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
-    let mut details = records(&board_props).into_iter();
+    let mut details = pcb_records(&board_props).into_iter();
     let mut board_props = details.next().unwrap_or_default();
     // Display settings may be stored in separate Board6 records.
     for record in details {
@@ -156,14 +156,14 @@ pub(crate) fn read_with_places(
     r.expansions = expansions(&read("ExtendedPrimitiveInformation"));
     let (via_mask_from_hole, mut length_rules) = signals::read_rules(&read("Rules6"));
     r.via_mask_from_hole = via_mask_from_hole;
-    for (i, p) in records(&read("Models")).into_iter().enumerate() {
+    for (i, p) in pcb_records(&read("Models")).into_iter().enumerate() {
         let compressed = cf.stream(&format!("/Models/{i}"));
         r.models
             .insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
     }
     // Primitives name nets by their index in Nets6; a net without a name is "no net".
     let mut interner = NetInterner::new(&r.board);
-    for p in records(&read("Nets6")) {
+    for p in pcb_records(&read("Nets6")) {
         let id = interner.intern(&mut r.board, p.str("NAME"));
         r.net_map.push(id);
     }
@@ -271,11 +271,11 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let mut design = Design::new(SourceFormat::Altium, file_name);
     let library_props = cf
         .stream("/Library/Data")
-        .map(|d| records(&d).into_iter().next().unwrap_or_default())
+        .map(|d| pcb_records(&d).into_iter().next().unwrap_or_default())
         .unwrap_or_default();
     let mut models = HashMap::new();
     let model_list = cf.stream("/Library/Models/Data").unwrap_or_default();
-    for (i, p) in records(&model_list).into_iter().enumerate() {
+    for (i, p) in pcb_records(&model_list).into_iter().enumerate() {
         let compressed = cf.stream(&format!("/Library/Models/{i}"));
         models.insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
     }
@@ -552,6 +552,29 @@ pub(crate) fn unicode_value(p: &Props, key: &str) -> Option<String> {
     p.get(&format!("UNICODE__{key}"))
         .and_then(unicode_codes)
         .or_else(|| p.get(key).map(str::to_owned))
+}
+
+/// Splits a stream into property records whose `UNICODE__<KEY>` twins have replaced the
+/// Windows-1252 value of `<KEY>`. There every letter outside the code page is a `?`, so names
+/// that differ only in such letters would look the same.
+fn pcb_records(data: &[u8]) -> Vec<Props> {
+    let mut out = records(data);
+    out.iter_mut().for_each(prefer_unicode);
+    out
+}
+
+/// Replaces each value by its `UNICODE__<KEY>` twin, where there is one that decodes.
+fn prefer_unicode(p: &mut Props) {
+    let twins: Vec<_> = p
+        .iter()
+        .filter_map(|(key, codes)| {
+            let key = key.strip_prefix("UNICODE__")?;
+            Some((key.to_owned(), unicode_codes(codes)?))
+        })
+        .collect();
+    for (key, text) in twins {
+        p.set(&key, &text);
+    }
 }
 
 fn unicode_codes(v: &str) -> Option<String> {
@@ -2061,10 +2084,11 @@ impl<'d> PcbReader<'d> {
         let mut c = Cursor::new(data);
         while c.remaining() >= 6 {
             c.skip(2);
-            let p = Props::parse(c.block());
+            let mut p = Props::parse(c.block());
             if p.is_empty() {
                 continue;
             }
+            prefer_unicode(&mut p);
             if p.int("DIMENSIONKIND") != Some(1) || !self.linear_dimension(&p) {
                 self.skip_unsupported("dimension(s)", 1);
             }
@@ -2524,8 +2548,12 @@ impl<'d> PcbReader<'d> {
         let opacity = props.float("BODYOPACITY3D").unwrap_or(1.0);
         let color = props.color("BODYCOLOR3D");
         let model = if model_type == 1 {
-            let (name, data) =
-                embedded.unwrap_or_else(|| (props.str("MODEL.NAME").to_owned(), None));
+            let (name, data) = embedded.unwrap_or_else(|| {
+                (
+                    unicode_value(&props, "MODEL.NAME").unwrap_or_default(),
+                    None,
+                )
+            });
             // MODEL.2D coordinates are absolute. Omitted axes inherit the
             // owner's placement instead of moving every model to file zero.
             let owner = comp.position + self.origin;

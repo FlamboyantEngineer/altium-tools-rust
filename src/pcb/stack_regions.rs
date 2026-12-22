@@ -206,7 +206,7 @@ impl PcbReader<'_> {
             }
             let top = height(stack, primary);
             self.board.stack_regions.push(StackRegion {
-                name: props.str("NAME").to_owned(),
+                name: super::unicode_value(&props, "NAME").unwrap_or_default(),
                 stack_name: stack.name.clone(),
                 polygon,
                 is_flex: stack.flex,
