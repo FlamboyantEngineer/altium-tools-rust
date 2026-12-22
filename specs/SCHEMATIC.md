@@ -93,6 +93,9 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
 - **AT-SCH-7.6** IEEE symbols are drawn as strokes. And, Or, Xor, Inverter, Delay, the group brackets
   and Input/Output have no shape: they are not supported and reported.
 - **AT-SCH-7.7** Compile masks and blankets become `areas`, hyperlinks become `hyperlinks`.
+- **AT-SCH-7.8** Outlines (wires, buses, harnesses, polylines, polygons, Béziers, areas) have
+  `LOCATIONCOUNT` vertices, at most 50 as Altium writes them, and `EXTRALOCATIONCOUNT` more, numbered
+  on as `EX51`, `EY51`.
 
 ## Known gaps
 

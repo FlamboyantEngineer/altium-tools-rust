@@ -877,20 +877,22 @@ fn pt(p: &Props, prefix: &str) -> Point {
 }
 
 fn points(p: &Props) -> Vec<Point> {
+    use std::fmt::Write;
     // Every vertex but one at the origin needs a key, so the record's size bounds the count.
-    let n = p
-        .int("LOCATIONCOUNT")
-        .unwrap_or(0)
-        .clamp(0, i64::try_from(p.len()).unwrap_or(i64::MAX));
+    let most = i64::try_from(p.len()).unwrap_or(i64::MAX);
+    let count = |key| p.int(key).unwrap_or(0).clamp(0, most);
+    let first = count("LOCATIONCOUNT");
+    // Altium numbers 50 vertices as `X<n>`, `Y<n>` and goes on with `EX51`, `EY51`.
+    let all = (first + count("EXTRALOCATIONCOUNT")).min(most);
     let mut key = String::new();
-    (1..=n)
+    (1..=all)
         .map(|i| {
-            use std::fmt::Write;
             key.clear();
             let _ = write!(key, "{i}");
+            let (x, y) = if i > first { ("EX", "EY") } else { ("X", "Y") };
             Point::new(
-                with_key("X", &key, |k| len(p, k)),
-                with_key("Y", &key, |k| len(p, k)),
+                with_key(x, &key, |k| len(p, k)),
+                with_key(y, &key, |k| len(p, k)),
             )
         })
         .collect()
