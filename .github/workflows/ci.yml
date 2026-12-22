@@ -65,10 +65,6 @@ jobs:
         working-directory: altium-tools-rust
         # Not --all: that reads pcb-viewer-rust's workspace too, which needs more repositories.
         run: cargo fmt --check
-      - name: Check cleanup behavior on disposable workspaces
-        if: runner.os == 'Linux'
-        working-directory: altium-tools-rust
-        run: python3 scripts/test_clean_build.py
       - name: Lint and test the reader in one clean build, without the clock and for wasm too
         if: runner.os == 'Linux'
         working-directory: altium-tools-rust

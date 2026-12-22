@@ -42,6 +42,7 @@ messages are for people.
 | `altium.pcb.unsupported-record` | info | Items of a kind that is not read, or without complete geometry |
 | `altium.pcb.empty-keepout` | info | Keep-outs that restrict nothing were skipped |
 | `altium.pcb.approximated-body` | info | Sphere bodies became cylinders |
+| `altium.pcb.approximated-hole` | info | Square pad holes became round |
 | `altium.pcb.collapsed-opening` | warning | Mask or paste openings shrank to nothing |
 | `altium.pcb.unmapped-layer` | warning | Items on a layer that is not in the stack were skipped |
 | `altium.pcb.unknown-record` | warning | Reading a stream stopped at an unknown record type |
@@ -54,6 +55,7 @@ messages are for people.
 | `altium.sch.pin-side-stream-limit` | warning | Limit AT-LIM-2.4 was reached |
 | `altium.sch.repeat-limit` | warning | Limit AT-LIM-2.8 was reached |
 | `altium.sch.instance-limit` | error | Limit AT-LIM-2.12 was reached |
+| `altium.sch.display-mode` | info | Symbols of a library have alternate display modes, which are not read |
 | `altium.project.missing-document` | warning | A document could not be loaded |
 | `altium.project.document` | error | A document could not be read |
 | `altium.project.extra-board` | info | A further board was not read |

@@ -378,6 +378,7 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         .unwrap_or_default();
     report_unreadable_images(&mut design, failed);
     let storages = cf.root_storages();
+    let mut with_modes = 0;
     let mut side = SideBudget {
         left: MAX_PIN_SIDE_BYTES,
         exhausted: false,
@@ -390,6 +391,11 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         if records.first().and_then(|r| r.int("RECORD")) != Some(rec::COMPONENT) {
             continue;
         }
+        let mode = records[0].int("DISPLAYMODE").unwrap_or(0);
+        with_modes += usize::from(records[1..].iter().any(|r| {
+            r.int("OWNERPARTDISPLAYMODE")
+                .is_some_and(|other| other != mode)
+        }));
         // Side stream entries are by pin ordinal; entries for pins that do not exist are not
         // inflated (AS6-4).
         let pin_count = records
@@ -484,6 +490,14 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             }
             design.symbols.push(sym);
         }
+    }
+    if with_modes > 0 {
+        design.diagnostics.push(Diagnostic::info(
+            "altium.sch.display-mode",
+            format!(
+                "{with_modes} symbol(s) have alternate display modes; only the selected one is read"
+            ),
+        ));
     }
     if side.exhausted {
         design.diagnostics.push(Diagnostic::warning(

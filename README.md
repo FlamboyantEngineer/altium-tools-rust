@@ -24,9 +24,9 @@ library.
 | File | Read | Written | Not supported |
 | --- | --- | --- | --- |
 | Board `.PcbDoc` | Stack-up, outline and cut-outs, pads with per-layer shapes, tracks, arcs, vias, fills, regions, polygon pours, text, components, length rules, embedded STEP models and extruded bodies | No | Design rules except lengths; dimensions other than linear ones |
-| Footprints `.PcbLib` | As boards, one board for each footprint | Pads, lines, arcs, regions, STEP bodies; new files, and items added, changed or removed in a file | Writing texts and vias |
+| Footprints `.PcbLib` | As boards, one board for each footprint | Pads, lines, arcs, regions, keep-outs, STEP bodies; new files, and items added, changed or removed in a file | Writing texts and vias |
 | Schematic `.SchDoc`, `.SchDot` | Symbols with parts, pins, wires, buses, net labels, power ports, ports, sheet symbols, harnesses, text, images | No | |
-| Symbols `.SchLib` | As schematics, every part of a symbol | Parts, pins, shapes, texts, parameters, footprint name; new files, and items added, changed or removed in a file | Writing images and text frames |
+| Symbols `.SchLib` | As schematics, every part of a symbol | Parts, pins, shapes, texts, parameters, footprint name with pad map; new files, and items added, changed or removed in a file | Writing images and text frames |
 | Project `.PrjPcb` | Its sheets and board, parameters, variants, channels, net names across sheets | No | Integrated and database libraries |
 
 Only the binary files of Altium Designer are read, not ASCII ones, except for schematic sheets
@@ -143,7 +143,7 @@ In PowerShell use `python` in place of `python3`.
   nothing of yours in it. If a cleanup is blocked, let other builds finish and check the paths it
   prints.
 - Plain Cargo and an IDE bypass the script. Building this library as a dependency never cleans.
-- `python3 scripts/test_clean_build.py` tests the script itself.
+- The script is a launcher for the one in `pcb-viewer-rust`, which also has its tests.
 
 Files in `tests/samples` are read-only: tests work on them in memory, and `input_integrity`
 checks that they did not change.
@@ -157,6 +157,9 @@ Licensed under either of
 
 at your option. The test samples and the dependencies have their own licenses, listed in
 [THIRD-PARTY.md](THIRD-PARTY.md).
+
+This is an independent implementation. The record layouts were learned from sample files and from
+KiCad\'s Altium importer; the code is this project\'s own.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
 in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above,

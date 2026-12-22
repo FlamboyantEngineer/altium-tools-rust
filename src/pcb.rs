@@ -296,6 +296,8 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         r.read_primitives(&data[skip.min(data.len())..], Some(0), false);
         crate::parameters::board_texts(&mut r.board, file_name, None);
         r.finish_through_bodies();
+        // Once for the whole library.
+        library.square_holes += std::mem::take(&mut r.square_holes);
         r.report_dropped();
         models = std::mem::take(&mut r.models);
         design.footprints.push(r.board);
@@ -626,6 +628,8 @@ struct PcbReader<'d> {
     empty_keepouts: usize,
     /// Sphere bodies stored as the cylinder around them (the model has no sphere).
     sphere_bodies: usize,
+    /// Pads with a square hole, which is read as a round one.
+    square_holes: usize,
     /// Models projected on the side opposite their component, whose height still lacks the
     /// board thickness: (component, model index).
     through_bodies: Vec<(ComponentId, usize)>,
@@ -721,6 +725,7 @@ impl<'d> PcbReader<'d> {
             collapsed_openings: 0,
             empty_keepouts: 0,
             sphere_bodies: 0,
+            square_holes: 0,
             diagnostics,
         }
     }
@@ -1320,6 +1325,15 @@ impl<'d> PcbReader<'d> {
                 ),
             ));
         }
+        if self.square_holes > 0 {
+            self.diagnostics.push(Diagnostic::info(
+                "altium.pcb.approximated-hole",
+                format!(
+                    "{} square pad hole(s) read as round holes of the same width",
+                    std::mem::take(&mut self.square_holes)
+                ),
+            ));
+        }
         if self.collapsed_openings > 0 {
             self.diagnostics.push(Diagnostic::warning(
                 "altium.pcb.collapsed-opening",
@@ -1759,6 +1773,7 @@ impl<'d> PcbReader<'d> {
         }
         // Altium places the pad at its hole; the copper may be offset from it.
         let offset = hole_offset.rotated(Point::ZERO, rotation);
+        self.square_holes += usize::from(hole > 0 && through && hole_shape == 1);
         let drill = (hole > 0 && through).then(|| Drill {
             diameter: hole,
             slot_length: (hole_shape == 2 && slot_length > hole).then_some(slot_length),
