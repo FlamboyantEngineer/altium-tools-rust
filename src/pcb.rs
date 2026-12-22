@@ -532,6 +532,80 @@ fn inset_shape(shape: &Shape, distance: Coord) -> Option<Shape> {
     Some(Shape::Polygon(Polygon { outline, holes }))
 }
 
+/// The area a round pen `width` wide covers along a line, arc or circle. `None` without a width,
+/// and where the pen covers the centre of an arc, so that the inner edge is no arc.
+fn stroke_outline(shape: &Shape, width: Coord) -> Option<Polygon> {
+    let half = width / 2;
+    if half <= 0 {
+        return None;
+    }
+    let cap = |center: Point, to: Point| PathSegment::Arc {
+        center,
+        to,
+        sweep: 180.0,
+    };
+    match *shape {
+        Shape::Line { start, end } => {
+            let (dx, dy) = ((end.x - start.x) as f64, (end.y - start.y) as f64);
+            let length = dx.hypot(dy);
+            if length == 0.0 {
+                return Some(Polygon::simple(Contour::circle(start, half)));
+            }
+            let side = Point::from_f64(-dy / length * half as f64, dx / length * half as f64);
+            let first = start - side;
+            Some(Polygon::simple(Contour {
+                start: first,
+                segments: vec![
+                    PathSegment::Line { to: end - side },
+                    cap(end, end + side),
+                    PathSegment::Line { to: start + side },
+                    cap(start, first),
+                ],
+            }))
+        }
+        Shape::Circle { center, radius } if radius > 0 => Some(Polygon {
+            outline: Contour::circle(center, radius.saturating_add(half)),
+            holes: (radius > half)
+                .then(|| Contour::circle(center, radius - half))
+                .into_iter()
+                .collect(),
+        }),
+        Shape::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } if radius > half => {
+            let at = |radius: Coord, degrees: f64| {
+                let (sin, cos) = degrees.to_radians().sin_cos();
+                let r = radius as f64;
+                Point::from_f64(center.x as f64 + r * cos, center.y as f64 + r * sin)
+            };
+            let end_angle = start_angle + sweep;
+            let (outer, inner) = (radius.saturating_add(half), radius - half);
+            let first = at(outer, start_angle);
+            Some(Polygon::simple(Contour {
+                start: first,
+                segments: vec![
+                    PathSegment::Arc {
+                        center,
+                        to: at(outer, end_angle),
+                        sweep,
+                    },
+                    cap(at(radius, end_angle), at(inner, end_angle)),
+                    PathSegment::Arc {
+                        center,
+                        to: at(inner, start_angle),
+                        sweep: -sweep,
+                    },
+                    cap(at(radius, start_angle), first),
+                ],
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// The number `k` of a `MECHANICALk` layer name, any case.
 fn mechanical_number(name: &str) -> Option<u32> {
     let upper = name.to_ascii_uppercase();
@@ -1651,8 +1725,20 @@ impl<'d> PcbReader<'d> {
             .contains_key(&(record, self.primitive_index));
         let alone = !opened && matches!(placement, Placement::One(_));
         let id = (head.free() && alone).then(|| format!("{kind}:{}", self.primitive_index));
+        // The lines of a hatched pour are its copper, not routing: they fill the zone. One that
+        // has no plain outline stays a graphic, which is copper without a length as well.
+        let pour = match placement {
+            Placement::One(layer) => self.pour_zone(head, layer),
+            Placement::AllCopper => None,
+        };
+        if let Some(zone) = pour
+            && let Some(copper) = stroke_outline(shape, width)
+        {
+            self.board.zones[zone].fill.push(copper);
+            return;
+        }
         for layer in self.layers_of(&placement) {
-            if layer.is_copper() && !matches!(shape, Shape::Circle { .. }) {
+            if layer.is_copper() && pour.is_none() && !matches!(shape, Shape::Circle { .. }) {
                 self.places.tracks.push(id.clone());
                 self.board.tracks.push(Track {
                     layer,
@@ -1677,6 +1763,18 @@ impl<'d> PcbReader<'d> {
                 });
             }
         }
+    }
+
+    /// The zone whose poured copper a line on `layer` belongs to: that of the polygon its record
+    /// names. Artwork on a plane is no pour but a void.
+    fn pour_zone(&self, head: &Head, layer: Layer) -> Option<usize> {
+        let info = self.polygons.get(usize::from(head.polygon))?;
+        (head.polygon != 0xFFFF
+            && info.zone != usize::MAX
+            && info.layer == Some(layer)
+            && layer.is_copper()
+            && !self.board.negative_planes.contains(&layer))
+        .then_some(info.zone)
     }
 
     fn via(&mut self, b: &[u8]) {

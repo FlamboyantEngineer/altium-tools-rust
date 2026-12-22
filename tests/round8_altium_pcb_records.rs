@@ -411,3 +411,85 @@ fn a_body_without_its_points_is_no_model() {
         reports(&design)
     );
 }
+
+/// A 10 mil arc or circle about the origin.
+fn arc(polygon: u16, radius: i32, angles: [f64; 2]) -> Vec<u8> {
+    let mut b = head(1, 0, polygon, 0xFFFF);
+    mils(&mut b, &[0, 0, radius]);
+    b.extend(angles[0].to_le_bytes());
+    b.extend(angles[1].to_le_bytes());
+    mils(&mut b, &[10]);
+    let mut out = vec![1];
+    block(&mut out, &b);
+    out
+}
+
+/// Two pads 100 mil apart on net 0, with a polygon of that net around them.
+fn hatched(tracks: &[u8], arcs: &[u8]) -> Board {
+    let nets = blocks(&["|NAME=SIG|"]);
+    let parts = blocks(&["|SOURCEDESIGNATOR=R1|"]);
+    let polygons = blocks(&[concat!(
+        "|LAYER=TOP|NET=0|POURINDEX=0|HATCHSTYLE=90Degree|VX0=-50mil|VY0=-50mil",
+        "|VX1=150mil|VY1=-50mil|VX2=150mil|VY2=50mil|VX3=-50mil|VY3=50mil|"
+    )]);
+    let pads = [pad("1", 1, 0, 0, 0, 0), pad("2", 1, 0, 0, 100, 0)].concat();
+    board(
+        &[
+            ("Nets6", &nets),
+            ("Components6", &parts),
+            ("Polygons6", &polygons),
+            ("Pads6", &pads),
+            ("Tracks6", tracks),
+            ("Arcs6", arcs),
+        ],
+        TWO,
+    )
+}
+
+#[test]
+fn hatched_pours_are_poured_copper() {
+    // AP8-7: Altium stores a hatched pour as tracks and arcs that name their polygon.
+    let ends = [0, 0, 100, 0];
+    let arcs = [
+        arc(0, 20, [0.0, 90.0]),
+        arc(0, 20, [0.0, 0.0]),
+        arc(0, 4, [0.0, 90.0]),
+    ]
+    .concat();
+    let board = hatched(&track(1, 0, 0, ends), &arcs);
+    assert_eq!(board.tracks.len(), 0);
+    let mil2 = (MIL * MIL) as f64;
+    let areas: Vec<_> = board.zones[0]
+        .fill
+        .iter()
+        .map(|p| {
+            let holes: f64 = p.holes.iter().map(|h| h.signed_area().abs()).sum();
+            (p.outline.signed_area().abs() - holes) / mil2
+        })
+        .collect();
+    let round = std::f64::consts::PI * 25.0;
+    let quarter = std::f64::consts::PI * 100.0;
+    // The arcs come first in the file. Areas are measured on flattened arcs.
+    let want = [quarter + round, 4.0 * quarter, 1000.0 + round];
+    assert_eq!(areas.len(), want.len());
+    for (area, want) in areas.iter().zip(want) {
+        assert!((area / want - 1.0).abs() < 0.005, "{areas:?} {want}");
+    }
+    let bounds = board.zones[0].fill[2].outline.bbox();
+    assert_eq!(bounds.min.x, -5 * MIL);
+    assert_eq!(bounds.max.x, 105 * MIL);
+    // The arc under its own pen is still copper without a length.
+    assert_eq!(board.graphics.len(), 1);
+    assert_eq!(board.graphics[0].net, Some(0));
+    assert_eq!(board.lengths.nets[0].unrouted.len(), 1);
+
+    // A track of no polygon, and one of a polygon past the list, are routing.
+    for polygon in [0xFFFF, 7] {
+        let board = hatched(&track(1, 0, polygon, ends), &[]);
+        assert_eq!(board.tracks.len(), 1);
+        assert_eq!(board.zones[0].fill.len(), 0);
+        assert_eq!(board.lengths.nets[0].unrouted.len(), 0);
+    }
+    // So is one on another layer than its polygon.
+    assert_eq!(hatched(&track(32, 0, 0, ends), &[]).tracks.len(), 1);
+}

@@ -1416,6 +1416,10 @@ fn nets_classes_and_pour_order() {
     tracks[5 + 3..5 + 5].copy_from_slice(&1_u16.to_le_bytes());
     let mut second = track(1, (0, 0), (10, 0));
     second[5 + 3..5 + 5].copy_from_slice(&3_u16.to_le_bytes());
+    // Neither is part of a polygon.
+    for record in [&mut tracks, &mut second] {
+        record[5 + 5..5 + 7].fill(0xFF);
+    }
     tracks.extend(second);
     let board = read_board(&[
         ("Nets6", &nets),

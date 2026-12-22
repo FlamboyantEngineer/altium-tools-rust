@@ -82,6 +82,7 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 ## AT-PCB-6 Tracks, arcs and fills
 
 - **AT-PCB-6.1** A track or arc on copper becomes a `Track`. On another layer it becomes a `Graphic`.
+  One that names a polygon of its own copper layer is poured copper (AT-PCB-9.1), never routing.
 - **AT-PCB-6.2** An arc with equal start and end angles is a full circle. A full circle is a
   `Graphic` also on copper, with its net.
 - **AT-PCB-6.3** A fill becomes a filled polygon `Graphic`, turned about its centre.
@@ -125,7 +126,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 ## AT-PCB-9 Regions, polygons and planes
 
 - **AT-PCB-9.1** A `Polygons6` record becomes a `Zone` with net, name and outline. Its poured regions
-  become the zone's `fill`. The priority is inverted, so that the polygon poured first has the
+  become the zone's `fill`, and so do the outlines of the tracks and arcs of a hatched pour (an arc
+  tighter than its pen is a `Graphic` with the net). The priority is inverted, so that the polygon poured first has the
   highest.
 - **AT-PCB-9.2** Region kind 0 on copper is its own zone with its shape as fill. On a plane or another
   layer it is a filled graphic. Kind 1 (polygon cut-out) is ignored, since the fill already leaves it
