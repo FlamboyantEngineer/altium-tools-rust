@@ -13,6 +13,7 @@ use ecad_model::schematic::{LabelKind, LabelShape, NetLabel, Schematic, Sheet};
 use ecad_model::{AlternatePart, Design, Diagnostic, SourceFormat, Variant};
 
 use crate::Error;
+use crate::props::fold;
 
 mod harness;
 
@@ -91,6 +92,21 @@ impl NetScope {
 /// assert_eq!(project.variants[0].name, "Lite");
 /// ```
 pub fn parse_prjpcb(text: &str) -> ProjectFile {
+    parse(text).file
+}
+
+/// A project file with what only the project reader needs.
+#[derive(Default)]
+struct Parsed {
+    file: ProjectFile,
+    /// The documents with every spelling: two that differ in case are one file on Windows and
+    /// can be two elsewhere, which only loading them tells.
+    spellings: Vec<String>,
+    /// Whether any section is one of a project.
+    is_project: bool,
+}
+
+fn parse(text: &str) -> Parsed {
     let mut sections: Vec<(String, BTreeMap<String, String>)> = Vec::new();
     for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
@@ -102,46 +118,36 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
     }
     let mut out = ProjectFile::default();
     let mut documents = HashSet::new();
+    let mut spelled = HashSet::new();
+    let mut spellings = Vec::new();
+    let mut options: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut is_project = false;
     for (name, keys) in &sections {
         let upper = name.to_ascii_uppercase();
+        is_project |= upper == "DESIGN"
+            || ["DOCUMENT", "DEVICESHEET", "PARAMETER", "PROJECTVARIANT"]
+                .iter()
+                .any(|prefix| numbered(&upper, prefix).is_some());
         if upper == "DESIGN" {
-            out.net_scope = NetScope::from_mode(
-                keys.get("HIERARCHYMODE")
-                    .and_then(|v| v.trim().parse().ok()),
-            );
-            let text = |key: &str| {
-                keys.get(key)
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty())
-            };
-            // A number, non-zero for on (as KiCad reads it), or T / TRUE.
-            let flag = |key: &str| {
-                keys.get(key).is_some_and(|v| {
-                    let v = v.trim();
-                    v.parse::<i64>().map_or_else(
-                        |_| v.eq_ignore_ascii_case("T") || v.eq_ignore_ascii_case("TRUE"),
-                        |n| n != 0,
-                    )
-                })
-            };
-            out.power_port_names_take_priority = flag("POWERPORTNAMESTAKEPRIORITY");
-            out.allow_port_net_names = flag("ALLOWPORTNETNAMES");
-            out.name_nets_hierarchically = flag("NAMENETSHIERARCHICALLY");
-            out.channel_designator_format = text("CHANNELDESIGNATORFORMATSTRING");
-            out.channel_room_separator = text("CHANNELROOMLEVELSEPERATOR");
-        } else if ["DOCUMENT", "DEVICESHEET"].iter().any(|prefix| {
-            upper
-                .strip_prefix(prefix)
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-        }) {
+            // A merge can leave two such sections: together they are the options.
+            options.extend(keys.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        } else if ["DOCUMENT", "DEVICESHEET"]
+            .iter()
+            .any(|prefix| numbered(&upper, prefix).is_some())
+        {
             if let Some(path) = keys
                 .get("DOCUMENTPATH")
                 .map(|s| s.trim())
                 .filter(|p| !p.is_empty())
-                // Match the path identity used by the loader and SheetTargets.
-                && documents.insert(document_path(path).to_ascii_lowercase())
             {
-                out.documents.push(path.to_owned());
+                // Match the path identity used by the loader and SheetTargets.
+                let exact = document_path(path);
+                if documents.insert(fold(&exact)) {
+                    out.documents.push(path.to_owned());
+                }
+                if spelled.insert(exact) {
+                    spellings.push(path.to_owned());
+                }
             }
         } else if numbered(&upper, "PARAMETER").is_some() {
             if let Some(name) = keys.get("NAME").map(|n| n.trim()).filter(|n| !n.is_empty()) {
@@ -150,7 +156,7 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                     keys.get("VALUE").cloned().unwrap_or_default(),
                 );
             }
-        } else if upper.starts_with("PROJECTVARIANT") {
+        } else if numbered(&upper, "PROJECTVARIANT").is_some() {
             // Altium names a variant by its description; the section name stands in when the
             // description is empty.
             let description = keys
@@ -199,9 +205,40 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
             out.variants.push(v);
         }
     }
-    out
+    out.net_scope = NetScope::from_mode(
+        options
+            .get("HIERARCHYMODE")
+            .and_then(|v| v.trim().parse().ok()),
+    );
+    let text = |key: &str| {
+        options
+            .get(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    // A number, non-zero for on (as KiCad reads it), or T / TRUE.
+    let flag = |key: &str| {
+        options.get(key).is_some_and(|v| {
+            let v = v.trim();
+            v.parse::<i64>().map_or_else(
+                |_| v.eq_ignore_ascii_case("T") || v.eq_ignore_ascii_case("TRUE"),
+                |n| n != 0,
+            )
+        })
+    };
+    out.power_port_names_take_priority = flag("POWERPORTNAMESTAKEPRIORITY");
+    out.allow_port_net_names = flag("ALLOWPORTNETNAMES");
+    out.name_nets_hierarchically = flag("NAMENETSHIERARCHICALLY");
+    out.channel_designator_format = text("CHANNELDESIGNATORFORMATSTRING");
+    out.channel_room_separator = text("CHANNELROOMLEVELSEPERATOR");
+    Parsed {
+        file: out,
+        spellings,
+        is_project,
+    }
 }
 
+/// Unique id paths, with `/` and without case.
 fn normal_path(path: &str) -> String {
     let mut name = path.replace('\\', "/");
     name.make_ascii_lowercase();
@@ -249,6 +286,11 @@ fn project_text(bytes: &[u8]) -> Cow<'_, str> {
             })
             .collect::<Vec<_>>();
         return Cow::Owned(String::from_utf16_lossy(&words));
+    }
+    // The mark decides: one bad byte must not turn every other character of the file, and the
+    // mark before its first section, into something else.
+    if let Some(text) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        return String::from_utf8_lossy(text);
     }
     match std::str::from_utf8(bytes) {
         Ok(text) => Cow::Borrowed(text),
@@ -330,7 +372,7 @@ fn apply_annotations(schematic: &mut Schematic, rows: &[Annotation]) {
                     return None;
                 }
                 let mut matches = by_part.get(file_part(&full))?.iter().copied().filter(|r| {
-                    r.document.eq_ignore_ascii_case(file)
+                    fold(&r.document) == fold(file)
                         && r.channel.eq_ignore_ascii_case(&inst.name)
                         && r.logical.eq_ignore_ascii_case(&sym.designator)
                 });
@@ -357,24 +399,28 @@ fn apply_annotations(schematic: &mut Schematic, rows: &[Annotation]) {
     }
 }
 
-/// Index document identities once. Ambiguous file names require a matching path.
+/// Index document identities once. Paths match as spelled first, and else without case when one
+/// document has the path. Ambiguous file names require a matching path.
 #[derive(Default)]
 pub(super) struct SheetTargets<'a> {
-    paths: HashMap<String, &'a str>,
+    exact: HashMap<String, &'a str>,
+    folded: HashMap<String, Option<&'a str>>,
     names: HashMap<String, Option<&'a str>>,
 }
 
 impl<'a> SheetTargets<'a> {
     fn new(files: &'a [String]) -> Self {
         let mut targets = Self::default();
-        for file in files {
-            let path = document_path(file).to_ascii_lowercase();
-            targets
-                .names
-                .entry(file_part(&path).to_owned())
+        let index = |map: &mut HashMap<String, Option<&'a str>>, key: String, file: &'a str| {
+            map.entry(key)
                 .and_modify(|value| *value = None)
                 .or_insert(Some(file));
-            targets.paths.insert(path, file);
+        };
+        for file in files {
+            let path = document_path(file);
+            index(&mut targets.names, fold(file_part(&path)), file);
+            index(&mut targets.folded, fold(&path), file);
+            targets.exact.insert(path, file);
         }
         targets
     }
@@ -382,14 +428,20 @@ impl<'a> SheetTargets<'a> {
     /// Resolve only declared documents. The revision folder disambiguates
     /// different managed copies sharing the same name.
     pub(super) fn resolve(&self, parent: &str, target: &str, revision: &str) -> Option<&'a str> {
-        let find = |name: &str| self.paths.get(name).copied();
-        let path = normal_path(target.trim());
-        let base = path.rsplit('/').next()?;
+        let find = |path: &str| {
+            let exact = self.exact.get(path).copied();
+            exact.or_else(|| self.folded.get(&fold(path)).copied().flatten())
+        };
+        let path = target.trim().replace('\\', "/");
+        let base = file_part(&path);
         if base.is_empty() {
             return None;
         }
+        // Of several files in one name only the whole can be a path.
+        let single = base.contains(';') || !path.contains(';');
         let rev = revision.trim().trim_matches(['{', '}']);
-        if rev.len() == 36
+        if single
+            && rev.len() == 36
             && rev.bytes().enumerate().all(|(i, c)| {
                 if matches!(i, 8 | 13 | 18 | 23) {
                     c == b'-'
@@ -397,16 +449,12 @@ impl<'a> SheetTargets<'a> {
                     c.is_ascii_hexdigit()
                 }
             })
-            && let Some(found) = find(&format!(
-                "managed/sheets/{}/{base}",
-                rev.to_ascii_lowercase()
-            ))
+            && let Some(found) = find(&format!("Managed/Sheets/{rev}/{base}"))
         {
             return Some(found);
         }
-        if !path.starts_with('/')
-            && path.as_bytes().get(1) != Some(&b':')
-            && let Some((dir, _)) = normal_path(parent).rsplit_once('/')
+        if !is_absolute_document(&path)
+            && let Some((dir, _)) = parent.replace('\\', "/").rsplit_once('/')
             && let Some(found) = find(&document_path(&format!("{dir}/{path}")))
         {
             return Some(found);
@@ -417,28 +465,95 @@ impl<'a> SheetTargets<'a> {
         // A folder that matches nothing (`Lib\Child.SchDoc`, an absolute path from another
         // machine) falls back to a base name that is unique in the manifest.
         // A file which fails to load still participates in this decision.
-        self.names.get(base).copied().flatten()
+        self.names
+            .get(&fold(base))
+            .copied()
+            .flatten()
+            .filter(|_| single)
     }
 }
 
 /// `SheetTargets` has already resolved basename references against the full
 /// manifest. Only exact paths can now establish parentage among loaded sheets.
 fn placed_sheets(sheets: &[Sheet]) -> Vec<bool> {
-    let paths: HashMap<_, _> = sheets
-        .iter()
-        .enumerate()
-        .filter(|(_, sheet)| !sheet.file_name.is_empty())
-        .map(|(index, sheet)| (normal_path(&sheet.file_name), index))
-        .collect();
+    let path = |file: &str| file.replace('\\', "/");
+    let mut exact = HashMap::new();
+    let mut folded = HashMap::new();
+    for (index, sheet) in sheets.iter().enumerate() {
+        if !sheet.file_name.is_empty() {
+            let path = path(&sheet.file_name);
+            folded
+                .entry(fold(&path))
+                .and_modify(|value| *value = None)
+                .or_insert(Some(index));
+            exact.insert(path, index);
+        }
+    }
     let mut placed = vec![false; sheets.len()];
     for sheet in sheets {
         for sym in &sheet.sheet_symbols {
-            if let Some(&child) = paths.get(&normal_path(&sym.file_name)) {
+            let file = path(&sym.file_name);
+            let child = exact.get(&file).copied();
+            if let Some(child) = child.or_else(|| folded.get(&fold(&file)).copied().flatten()) {
                 placed[child] = true;
             }
         }
     }
     placed
+}
+
+/// Whether the project reader opens a document of this name.
+fn is_read(document: &str) -> bool {
+    let lower = document.to_ascii_lowercase();
+    // Sheet templates (`.SchDot`) are schematic documents of the same format.
+    [".schdoc", ".schdot", ".pcbdoc", ".annotation", ".harness"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
+
+/// The most documents whose names differ in case only.
+const MAX_SPELLINGS: usize = 4;
+
+/// Documents already loaded, by path.
+type Loaded = HashMap<String, Result<Vec<u8>, String>>;
+
+/// The documents of `spellings` without the second spellings of one file. Two that differ in case
+/// only are one file when the second does not load or holds the same bytes, as it does on
+/// Windows. Only such documents are loaded here, and at most [`MAX_SPELLINGS`] of one name: a
+/// small project file must not have one document read any number of times.
+fn distinct_documents(
+    spellings: Vec<String>,
+    load: &mut impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> (Vec<String>, Loaded) {
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    for document in &spellings {
+        let path = document_path(document);
+        groups.entry(fold(&path)).or_default().push(path);
+    }
+    let mut loaded = Loaded::new();
+    let mut documents = Vec::new();
+    for document in spellings {
+        let path = document_path(&document);
+        let group = groups.get(&fold(&path)).map_or(&[][..], Vec::as_slice);
+        if group.len() > 1 {
+            let Some(at) = group.iter().take(MAX_SPELLINGS).position(|p| *p == path) else {
+                continue;
+            };
+            let first = at == 0;
+            if is_read(&document) {
+                let data = load(&path);
+                let mut known = loaded.values();
+                if !first && (data.is_err() || known.any(|other| *other == data)) {
+                    continue;
+                }
+                loaded.insert(path, data);
+            } else if !first {
+                continue;
+            }
+        }
+        documents.push(document);
+    }
+    (documents, loaded)
 }
 
 /// The number after `prefix` in `key`, when the rest is all digits.
@@ -585,25 +700,44 @@ fn document_file(dir: &Path, rel: &str) -> PathBuf {
     }
 }
 
-/// The file at `rel` (`/` separators) under `dir`, matching every name ASCII
-/// case-insensitively where no exact match exists.
+/// The file at `rel` (`/` separators) under `dir`, matching names without case. Of several
+/// matches the exact one comes first and then the order of the names; a folder without the file
+/// gives way to the next.
 fn find_ignoring_case(dir: &Path, rel: &str) -> Option<PathBuf> {
-    let mut path = dir.to_path_buf();
-    for part in rel.split('/').filter(|p| !p.is_empty() && *p != ".") {
-        let exact = path.join(part);
-        if part == ".." || exact.exists() {
-            path = exact;
-            continue;
+    let mut dir = dir.to_path_buf();
+    let mut rest = rel;
+    let part = loop {
+        if rest.is_empty() {
+            return (!dir.is_dir()).then_some(dir);
         }
-        let found = std::fs::read_dir(&path).ok()?.flatten().find(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(part))
-        })?;
-        path = found.path();
+        let (part, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        rest = tail;
+        match part {
+            "" | "." => {}
+            ".." => dir.push(part),
+            _ => break part,
+        }
+    };
+    let exact = dir.join(part);
+    if exact.exists()
+        && let Some(found) = find_ignoring_case(&exact, rest)
+    {
+        return Some(found);
     }
-    Some(path)
+    let name = fold(part);
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let entry = entry.file_name();
+            entry.to_str().is_some_and(|n| n != part && fold(n) == name)
+        })
+        .map(|entry| entry.path())
+        .collect();
+    matches.sort();
+    matches
+        .iter()
+        .find_map(|path| find_ignoring_case(path, rest))
 }
 
 /// Reads an Altium project from any file source, such as files held in memory on the web.
@@ -638,7 +772,11 @@ pub fn read_project_with_time(
     at: &crate::DocumentTime,
     mut load: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Design {
-    let project = parse_prjpcb_bytes(bytes);
+    let Parsed {
+        file: project,
+        spellings,
+        is_project,
+    } = parse(&project_text(bytes));
     let params = crate::parameters::Parameters::new(&project.parameters, at);
     let format = project
         .channel_designator_format
@@ -648,24 +786,26 @@ pub fn read_project_with_time(
     let mut source_paths = Vec::new();
     let mut design = Design::new(SourceFormat::Altium, name);
     design.variants = project.variants;
-    let targets = SheetTargets::new(&project.documents);
+    if !is_project {
+        design.diagnostics.push(Diagnostic::warning(
+            "altium.project.empty",
+            "The file has no section of a project; it may be another kind of file",
+        ));
+    }
+    let (documents, mut loaded) = distinct_documents(spellings, &mut load);
+    let targets = SheetTargets::new(&documents);
     let mut sheets = Vec::new();
     let mut ports: Vec<Vec<usize>> = Vec::new();
     let mut physical_names = Vec::new();
     let mut harnesses = harness::Definitions::default();
     let mut missing_harness = false;
-    for doc in &project.documents {
+    for doc in documents.iter().filter(|doc| is_read(doc)) {
         let lower = doc.to_ascii_lowercase();
-        // Sheet templates (`.SchDot`) are schematic documents of the same format.
         let is_sch = lower.ends_with(".schdoc") || lower.ends_with(".schdot");
-        let is_pcb = lower.ends_with(".pcbdoc");
         let is_annotation = lower.ends_with(".annotation");
         let is_harness = lower.ends_with(".harness");
-        if !is_sch && !is_pcb && !is_annotation && !is_harness {
-            continue;
-        }
         let rel = document_path(doc);
-        let data = match load(&rel) {
+        let data = match loaded.remove(&rel).unwrap_or_else(|| load(&rel)) {
             Ok(d) => d,
             Err(e) => {
                 missing_harness |= is_harness;
@@ -728,12 +868,9 @@ pub fn read_project_with_time(
         }
         // Project parameters answer special strings that the sheet itself does not define.
         for sheet in &mut sheets {
+            let mut own: HashSet<String> = sheet.title_block.keys().map(|k| fold(k)).collect();
             for (name, value) in &project.parameters {
-                if !sheet
-                    .title_block
-                    .keys()
-                    .any(|k| k.eq_ignore_ascii_case(name))
-                {
+                if own.insert(fold(name)) {
                     sheet.title_block.insert(name.clone(), value.clone());
                 }
             }
@@ -1462,5 +1599,75 @@ mod tests {
         assert_eq!(p.documents.len(), 7);
         assert_eq!(p.variants.len(), 1);
         assert!(p.variants[0].not_fitted().any(|d| d == "CN3"));
+    }
+
+    #[test]
+    fn repeated_design_sections_are_one() {
+        let p = parse_prjpcb(
+            "[Design]\nHierarchyMode=3\nAllowPortNetNames=1\n[Design]\nFoo=1\n\
+             [design]\nAllowPortNetNames=0\nChannelRoomLevelSeperator=-\n",
+        );
+        assert_eq!(p.net_scope, NetScope::Global);
+        // The last value of a key counts, as within one section.
+        assert!(!p.allow_port_net_names);
+        assert_eq!(p.channel_room_separator.as_deref(), Some("-"));
+    }
+
+    #[test]
+    fn only_numbered_variants_are_variants() {
+        let p = parse_prjpcb(
+            "[ProjectVariantSettings]\nA=1\n[ProjectVariant]\nA=1\n[ProjectVariant2]\nA=1\n",
+        );
+        let names: Vec<_> = p.variants.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["ProjectVariant2"]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_decides_the_encoding() {
+        let mut bytes = "\u{feff}[Design]\nHierarchyMode=3\n[Document1]\n\
+                         DocumentPath=Gr\u{f6}\u{df}e.SchDoc\n[Parameter1]\nName=A\nValue=x"
+            .as_bytes()
+            .to_vec();
+        bytes.push(0xE9);
+        let p = parse_prjpcb_bytes(&bytes);
+        assert_eq!(p.net_scope, NetScope::Global);
+        assert_eq!(p.documents, ["Gr\u{f6}\u{df}e.SchDoc"]);
+        assert_eq!(p.parameters["A"], "x\u{fffd}");
+    }
+
+    #[test]
+    fn sheet_targets_prefer_the_exact_spelling() {
+        let files = ["Power.SchDoc", "power.SchDoc", "Sub/\u{e9}tage.SchDoc"].map(str::to_owned);
+        let targets = SheetTargets::new(&files);
+        let resolve = |target: &str| targets.resolve("Top.SchDoc", target, "");
+        assert_eq!(resolve("Power.SchDoc"), Some(files[0].as_str()));
+        assert_eq!(resolve("power.SchDoc"), Some(files[1].as_str()));
+        assert_eq!(resolve("POWER.SchDoc"), None);
+        assert_eq!(resolve("SUB/\u{c9}TAGE.SCHDOC"), Some(files[2].as_str()));
+        assert_eq!(resolve("\u{c9}tage.SchDoc"), Some(files[2].as_str()));
+        // The last name of a list is not the whole of it.
+        assert_eq!(resolve("Power.SchDoc;x/\u{e9}tage.SchDoc"), None);
+    }
+
+    #[test]
+    fn files_are_found_without_case_in_any_matching_folder() {
+        let root = std::env::temp_dir().join(format!("altium-case-{}", std::process::id()));
+        for dir in ["Sheets", "sheets", "SHEETS"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("sheets/a.SCHDOC"), "x").unwrap();
+        std::fs::write(root.join("\u{c9}.SchDoc"), "x").unwrap();
+        let find = |rel: &str| find_ignoring_case(&root, rel).map(|p| std::fs::read(p).unwrap());
+        let found = [
+            find("Sheets/A.SchDoc"),
+            find("Sheets/../\u{e9}.schdoc"),
+            find("Sheets/B.SchDoc"),
+            find("sheets"),
+        ];
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            found,
+            [Some(b"x".to_vec()), Some(b"x".to_vec()), None, None]
+        );
     }
 }

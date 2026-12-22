@@ -6,9 +6,13 @@ source), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alon
 ## AT-PRJ-1 Project file
 
 - **AT-PRJ-1.1** The file is INI text in UTF-16 with a byte order mark, UTF-8, or else Windows-1252.
-  Section and key names match without regard to case.
+  Section and key names match without regard to case. With a UTF-8 mark, bytes that are not UTF-8
+  become replacement characters. Several `[Design]` sections count as one, and the last value of
+  a key wins. A file without any section named here is reported (`altium.project.empty`).
 - **AT-PRJ-1.2** `[Document<n>]` and `[DeviceSheet<n>]` name documents by `DocumentPath`, as written.
-  Paths that mean the same file count once.
+  Paths that mean the same file count once. Paths that differ in case only are listed once by the
+  parser; the project reader loads up to 4 spellings of one, and keeps each that loads with other
+  contents as a document of its own.
 - **AT-PRJ-1.3** `[Parameter<n>]` gives project parameters.
 - **AT-PRJ-1.4** `[Design]` gives the net scope (`HierarchyMode`), net naming options, the channel
   designator format and the room separator.
@@ -21,13 +25,15 @@ source), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alon
 - **AT-PRJ-2.2** The loader gets paths with `/` separators and `.` and `..` resolved. Paths on a drive
   or share stay absolute.
 - **AT-PRJ-2.3** `read_project` tries a path as written and then, for relative paths, without regard
-  to ASCII case.
+  to case, by the rule of [AT-CF-1.2](CONTAINER.md). Of several matches the exact one comes first;
+  a folder that does not lead to the file gives way to the next one.
 - **AT-PRJ-2.4** A document that does not load is reported (`altium.project.missing-document`), one
   that does not parse too (`altium.project.document`). The rest of the project is still read.
 - **AT-PRJ-2.5** The first board is `Design::board`. Later ones are reported and not read.
 - **AT-PRJ-2.6** The first sheet that no sheet symbol places becomes the first sheet of the schematic.
 - **AT-PRJ-2.7** A sheet symbol finds its child by revision folder, by path relative to its sheet, by
-  path from the project, then by a base name that is unique in the project.
+  path from the project, then by a base name that is unique in the project. Each path matches as
+  spelled, else without regard to case when one document has it.
 - **AT-PRJ-2.8** `read_project` fails only when the project file itself cannot be read.
 
 ## AT-PRJ-3 Net naming
@@ -67,7 +73,7 @@ source), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alon
 ## AT-PRJ-6 Variants
 
 - **AT-PRJ-6.1** Each `[ProjectVariant<n>]` is a `Variant` named by its description, else its section
-  name.
+  name. A section without a number is not a variant.
 - **AT-PRJ-6.2** `Variation<n>` with `Kind=1` marks a part as not fitted. An alternate part gives
   library reference, library, footprint and other fields, for kinds 0 and 2.
 - **AT-PRJ-6.3** `ParamVariation<n>` with `ParamDesignator<n>` gives parameter values of a part.
