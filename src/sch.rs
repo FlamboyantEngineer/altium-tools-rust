@@ -32,7 +32,7 @@ mod port_reach;
 const NM_PER_UNIT: f64 = 254_000.0;
 
 /// Record types used by schematic files.
-mod rec {
+pub(crate) mod rec {
     pub const COMPONENT: i64 = 1;
     pub const PIN: i64 = 2;
     pub const IEEE_SYMBOL: i64 = 3;

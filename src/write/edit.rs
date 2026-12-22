@@ -88,9 +88,9 @@ fn align<T: PartialEq>(
 
 /// One record of a symbol: its kind byte and its bytes.
 #[derive(Clone)]
-struct Raw {
-    kind: u32,
-    body: Vec<u8>,
+pub(crate) struct Raw {
+    pub(crate) kind: u32,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Raw {
@@ -107,7 +107,7 @@ impl Raw {
     }
 
     /// Sets or, with `None`, removes a property, in both of its spellings.
-    fn set(&mut self, key: &str, value: Option<&str>) {
+    pub(crate) fn set(&mut self, key: &str, value: Option<&str>) {
         let text = self.body.strip_suffix(b"\0").unwrap_or(&self.body);
         let twin = format!("%UTF8%{key}");
         let named = |field: &[u8], key: &str| {

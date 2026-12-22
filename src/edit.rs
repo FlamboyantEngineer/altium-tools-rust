@@ -16,11 +16,14 @@
 //! # Ok::<(), altium_tools::edit::EditError>(())
 //! ```
 //!
+//! [`change_fields`] sets values and other fields of many parts of a `.SchDoc` file in the same way.
+//!
 //! A tool that talks to a running Altium Designer implements the same trait. Planning, merging
 //! and retrying stay as they are, and only the way in changes: with
 //! [`Access::unsaved_changes`](ecad_edit::Access::unsaved_changes) and
 //! [`undo`](ecad_edit::Access::undo) where the interface has them.
 
+mod fields;
 mod file;
 mod motion;
 mod records;
@@ -32,7 +35,8 @@ use ecad_edit::{BoardIds, Change, ItemId, Snapshot};
 use ecad_model::geometry::{Point, Shape, normalize_degrees};
 use ecad_model::layer::{Layer, LayerSpan};
 
-pub use file::BoardFile;
+pub use fields::{FieldChange, FieldConflict, FieldsChanged, change_fields};
+pub use file::{BoardFile, change_fields_in_file};
 
 use crate::Error;
 use crate::compound::Compound;

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use ecad_edit::{Access, Applied, ApplyError, Change, Snapshot, Target};
 
-use super::{EditError, change_board, read_board};
+use super::{EditError, FieldChange, FieldsChanged, change_board, change_fields, read_board};
 
 /// A `.PcbDoc` file as a [`Target`] for bursts of changes.
 ///
@@ -29,14 +29,7 @@ impl BoardFile {
 
     /// Where the file as it was before the last burst is.
     pub fn backup(&self) -> PathBuf {
-        self.beside("bak")
-    }
-
-    fn beside(&self, end: &str) -> PathBuf {
-        let mut name = self.path.clone().into_os_string();
-        name.push(".");
-        name.push(end);
-        name.into()
+        beside(&self.path, "bak")
     }
 
     fn name(&self) -> String {
@@ -48,6 +41,63 @@ impl BoardFile {
         read_board(&self.name(), bytes).map_err(EditError::Read)
     }
 }
+
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut name = path.to_owned().into_os_string();
+    name.push(".");
+    name.push(end);
+    name.into()
+}
+
+/// Puts `new` in the place of `old` and keeps that as the backup. `false` when the file is no longer `old`.
+fn replace(path: &Path, old: &[u8], new: &[u8]) -> Result<bool, EditError> {
+    let permissions = fs::metadata(path).map_err(EditError::Io)?.permissions();
+    if permissions.readonly() {
+        let why = format!("{} is read-only", path.display());
+        return Err(EditError::Unsupported(why));
+    }
+    let written = beside(path, "new");
+    let swap = || {
+        fs::write(&written, new)?;
+        fs::set_permissions(&written, permissions)?;
+        // Someone may have saved while this was at work.
+        if fs::read(path)? != old {
+            return Ok(false);
+        }
+        fs::write(beside(path, "bak"), old)?;
+        fs::rename(&written, path)?;
+        Ok(true)
+    };
+    let done = swap();
+    if !matches!(done, Ok(true)) {
+        let _ = fs::remove_file(&written);
+    }
+    done.map_err(EditError::Io)
+}
+
+/// [`change_fields`] on a `.SchDoc` file. The file as it was is kept beside it, with `.bak` after its name; nothing is
+/// written when no field changes. Someone who saves at the same moment loses nothing: the changes are then made in the new
+/// file.
+///
+/// # Errors
+/// As [`change_fields`], or when the file cannot be read or written.
+pub fn change_fields_in_file(
+    path: &Path,
+    changes: &[FieldChange],
+) -> Result<FieldsChanged, EditError> {
+    for _ in 0..TRIES {
+        let bytes = fs::read(path).map_err(EditError::Io)?;
+        let result = change_fields(&bytes, changes)?;
+        if result.changed.is_empty() || replace(path, &bytes, &result.bytes)? {
+            return Ok(result);
+        }
+    }
+    let why = format!("{} is being saved again and again", path.display());
+    Err(EditError::Unsupported(why))
+}
+
+/// How many times a file may change between reading and writing.
+const TRIES: usize = 5;
 
 impl Target for BoardFile {
     type Error = EditError;
@@ -88,30 +138,7 @@ impl Target for BoardFile {
             return Err(EditError::Unsupported(why.to_owned()).into());
         }
 
-        let permissions = fs::metadata(&self.path)
-            .map_err(EditError::Io)?
-            .permissions();
-        if permissions.readonly() {
-            let why = format!("{} is read-only", self.path.display());
-            return Err(EditError::Unsupported(why).into());
-        }
-        let new = self.beside("new");
-        let replace = || {
-            fs::write(&new, &changed.bytes)?;
-            fs::set_permissions(&new, permissions)?;
-            // Someone may have saved while this was at work.
-            if fs::read(&self.path)? != bytes {
-                return Ok(false);
-            }
-            fs::write(self.backup(), &bytes)?;
-            fs::rename(&new, &self.path)?;
-            Ok(true)
-        };
-        let done = replace();
-        if !matches!(done, Ok(true)) {
-            let _ = fs::remove_file(&new);
-        }
-        if !done.map_err(EditError::Io)? {
+        if !replace(&self.path, &bytes, &changed.bytes)? {
             return Err(ApplyError::Changed);
         }
         Ok(Applied {

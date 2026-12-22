@@ -34,6 +34,8 @@ mod edit;
 mod schlib;
 mod update;
 
+#[cfg(feature = "edit")]
+pub(crate) use edit::Raw;
 pub use edit::{remove_footprint, remove_symbol, update_footprint, update_symbol};
 pub use schlib::{SymbolLibraryOptions, schlib};
 pub use update::{UpdateError, add_footprint, add_symbol, symbol_name};
@@ -128,7 +130,7 @@ fn hash(seed: &str) -> u64 {
 }
 
 /// An id of eight capital letters, the same for the same `seed`.
-fn unique_id(seed: &str) -> String {
+pub(crate) fn unique_id(seed: &str) -> String {
     let mut h = hash(seed);
     (0..8)
         .map(|_| {
