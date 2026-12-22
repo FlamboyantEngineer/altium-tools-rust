@@ -94,7 +94,9 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
 - **AT-SCH-7.4** A text frame that wraps becomes a text box, one that does not a plain text and a
   rectangle. `~1` is a line break, `~2` a bar and `~~` a tilde.
 - **AT-SCH-7.5** Images are embedded PNG, JPEG, GIF or BMP files as stored. A linked image that is not
-  embedded is reported, and so is a name that fits several images.
+  embedded is reported, and so is a name that fits several images. The name is looked up in UTF-8 and
+  then as the system's code page spells it. Data of another format is kept as
+  `application/octet-stream` and reported.
 - **AT-SCH-7.6** IEEE symbols are drawn as strokes. And, Or, Xor, Inverter, Delay, the group brackets
   and Input/Output have no shape: they are not supported and reported.
 - **AT-SCH-7.7** Compile masks and blankets become `areas`, hyperlinks become `hyperlinks`.

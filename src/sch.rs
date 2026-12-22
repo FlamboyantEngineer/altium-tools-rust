@@ -534,10 +534,30 @@ fn sch_records(data: &[u8]) -> Vec<Props> {
             if kind == 1 {
                 binary_pin(body)
             } else {
-                Props::parse(body)
+                let mut p = Props::parse(body);
+                keep_plain_file_name(&mut p, body);
+                p
             }
         })
         .collect()
+}
+
+/// Where [`keep_plain_file_name`] puts an image's file name as the plain key spells it.
+const PLAIN_FILE_NAME: &str = "%ANSI%FILENAME";
+
+/// An image record names its file in UTF-8 and in the system's code page. The `Storage` stream
+/// has the second spelling only, so it is kept beside the first (AS8-11).
+fn keep_plain_file_name(p: &mut Props, body: &[u8]) {
+    if p.int("RECORD") != Some(rec::IMAGE) || p.str("FILENAME").is_ascii() {
+        return;
+    }
+    let plain = body
+        .split(|&b| b == b'|' || b == 0)
+        .filter_map(|field| field.split_at_checked(b"FILENAME=".len()))
+        .find(|(key, _)| key.eq_ignore_ascii_case(b"FILENAME="));
+    if let Some((_, name)) = plain {
+        p.set(PLAIN_FILE_NAME, &crate::props::windows_1252(name));
+    }
 }
 
 /// Decodes a binary pin record (used by symbol libraries) into the text property form.
@@ -1074,6 +1094,10 @@ struct SheetReader<'a, 'd> {
     dropped: BTreeMap<i64, usize>,
     /// Linked images that the document does not embed.
     missing_images: Vec<String>,
+    /// Images that should be embedded, without usable data among the embedded files.
+    lost_images: Vec<String>,
+    /// Embedded images in a format that is none of AT-SCH-7.5's.
+    odd_images: Vec<String>,
     ambiguous_images: Vec<String>,
     diagnostics: &'d mut Vec<Diagnostic>,
 }
@@ -1115,6 +1139,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             port_labels: Vec::new(),
             dropped: BTreeMap::new(),
             missing_images: Vec::new(),
+            lost_images: Vec::new(),
+            odd_images: Vec::new(),
             ambiguous_images: Vec::new(),
             diagnostics,
         }
@@ -1537,6 +1563,28 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 format!(
                     "Multiple stored images match the file name of {}",
                     ambiguous.join(", ")
+                ),
+            ));
+        }
+        let odd = std::mem::take(&mut self.odd_images);
+        if !odd.is_empty() {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.sch.image-unreadable",
+                format!(
+                    "{} embedded image(s) are not PNG, JPEG, GIF or BMP: {}",
+                    odd.len(),
+                    odd.join(", ")
+                ),
+            ));
+        }
+        let lost = std::mem::take(&mut self.lost_images);
+        if !lost.is_empty() {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.sch.image-missing",
+                format!(
+                    "{} image(s) without usable data among the embedded files: {}",
+                    lost.len(),
+                    lost.join(", ")
                 ),
             ));
         }
@@ -2303,18 +2351,27 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let a = pt(p, "LOCATION");
         let b = pt(p, "CORNER");
         let file = p.str("FILENAME");
-        let Some(data) = self.images.get(file).cloned() else {
-            if self.images.ambiguous(file) {
+        // The stored files are named in the system's code page only (AS8-11).
+        let plain = p.get(PLAIN_FILE_NAME).unwrap_or(file);
+        let found = self.images.get(file).or_else(|| self.images.get(plain));
+        let Some(data) = found.cloned() else {
+            if self.images.ambiguous(file) || self.images.ambiguous(plain) {
                 self.ambiguous_images.push(file.to_owned());
+            } else if p.bool("EMBEDIMAGE") {
+                self.lost_images.push(file.to_owned());
             } else {
                 self.missing_images.push(file.to_owned());
             }
             return None;
         };
+        let mime = sniff_mime(&data);
+        if mime == UNKNOWN_MIME {
+            self.odd_images.push(file.to_owned());
+        }
         Some(SchImage {
             min: Point::new(a.x.min(b.x), a.y.min(b.y)),
             max: Point::new(a.x.max(b.x), a.y.max(b.y)),
-            mime: sniff_mime(&data).to_owned(),
+            mime: mime.to_owned(),
             data,
             ..SchImage::default()
         })
@@ -2426,13 +2483,16 @@ fn justification(j: i64) -> (HAlign, VAlign) {
     (h, v)
 }
 
+/// The type of stored data in none of the formats Altium embeds.
+const UNKNOWN_MIME: &str = "application/octet-stream";
+
 fn sniff_mime(data: &[u8]) -> &'static str {
     match data {
         [0x89, b'P', b'N', b'G', ..] => "image/png",
         [0xFF, 0xD8, ..] => "image/jpeg",
         [b'G', b'I', b'F', ..] => "image/gif",
         [b'B', b'M', ..] => "image/bmp",
-        _ => "application/octet-stream",
+        _ => UNKNOWN_MIME,
     }
 }
 

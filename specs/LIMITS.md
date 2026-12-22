@@ -54,9 +54,9 @@ messages are for people.
 | `altium.pcb.unknown-record` | warning | Reading a stream stopped at an unknown record type |
 | `altium.pcb.truncated-record` | warning | Reading a stream stopped at a cut record |
 | `altium.sch.unsupported-record` | warning | Records of a kind that is not shown |
-| `altium.sch.image-unreadable` | warning | Embedded images are damaged or too large |
+| `altium.sch.image-unreadable` | warning | Embedded images are damaged, too large or of another format |
 | `altium.sch.image-ambiguous` | warning | Several stored images fit a file name |
-| `altium.sch.image-missing` | info | Images are linked, not embedded |
+| `altium.sch.image-missing` | info, warning | Images are linked, not embedded, or should be embedded and are not there |
 | `altium.sch.port-reach-limit` | warning | Limit AT-LIM-2.7 was reached |
 | `altium.sch.pin-side-stream-limit` | warning | Limit AT-LIM-2.4 was reached |
 | `altium.sch.repeat-limit` | warning | Limit AT-LIM-2.8 was reached |

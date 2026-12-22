@@ -157,6 +157,61 @@ fn pin_name_overbars_use_the_models_markup() {
     assert_eq!(nets, [None, None, None, None, None, Some(r"V\S\")]);
 }
 
+fn stored(name: &[u8], data: &[u8]) -> Vec<u8> {
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(data, 6);
+    let mut body = vec![0xD0, u8::try_from(name.len()).unwrap()];
+    body.extend(name);
+    body.extend(u32::try_from(z.len()).unwrap().to_le_bytes());
+    body.extend(z);
+    let mut out = u32::try_from(body.len()).unwrap().to_le_bytes().to_vec();
+    out.extend(body);
+    out
+}
+
+#[test]
+fn an_image_is_found_by_its_name_in_the_systems_code_page() {
+    // "логотип.png" in code page 1251, with its UTF-8 twin.
+    let ansi = b"C:\\\xeb\xee\xe3\xee\xf2\xe8\xef.png";
+    let image = |ansi: &[u8]| {
+        let mut row = b"|RECORD=30|CORNER.X=10|CORNER.Y=10|EMBEDIMAGE=T|%UTF8%FILENAME=".to_vec();
+        row.extend("C:\\логотип.png".as_bytes());
+        row.extend(b"|FileName=");
+        row.extend(ansi);
+        row
+    };
+    let mut storage = records(&[b"|HEADER=Icon storage".to_vec()]);
+    storage.extend(stored(ansi, b"\x89PNG..."));
+    let d = document(&[PAPER.into(), image(ansi)], &storage);
+    let sheet = |d: &Design| d.schematic.as_ref().unwrap().sheets[0].clone();
+    assert_eq!(sheet(&d).images.len(), 1);
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    // One that is really missing is not called a linked image.
+    let d = document(&[PAPER.into(), image(b"C:\\else.png")], &storage);
+    assert!(sheet(&d).images.is_empty(), "{:?}", d.diagnostics);
+    assert_eq!(d.diagnostics[0].code, "altium.sch.image-missing");
+    assert_eq!(
+        d.diagnostics[0].message,
+        "1 image(s) without usable data among the embedded files: C:\\логотип.png"
+    );
+}
+
+#[test]
+fn an_embedded_image_of_another_format_is_kept_and_reported() {
+    let mut storage = records(&[b"|HEADER=Icon storage".to_vec()]);
+    storage.extend(stored(b"a.emf", b"\x01\x00\x00\x00emf"));
+    let row = b"|RECORD=30|CORNER.X=10|CORNER.Y=10|EMBEDIMAGE=T|FILENAME=a.emf".to_vec();
+    let d = document(&[PAPER.into(), row], &storage);
+    let s = &d.schematic.as_ref().unwrap().sheets[0];
+    assert_eq!(s.images[0].mime, "application/octet-stream");
+    assert_eq!(d.diagnostics.len(), 1, "{:?}", d.diagnostics);
+    assert_eq!(d.diagnostics[0].code, "altium.sch.image-unreadable");
+    assert!(
+        d.diagnostics[0].message.ends_with(": a.emf"),
+        "{:?}",
+        d.diagnostics
+    );
+}
+
 /// Wires that all cross each other, `n` of them, with `step` more run for each next one.
 fn diagonals(n: i64, step: i64) -> Design {
     let mut rows = vec![PAPER.to_owned()];
