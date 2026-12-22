@@ -349,7 +349,10 @@ fn give_roles(data: &mut Vec<u8>, footprint: &Board, library: &Writer, own: Opti
         let Some(row) = row.and_then(|k| k.strip_suffix("_LAYERID")) else {
             continue;
         };
-        let id = props.int(key).unwrap_or(0) - i64::from(MECHANICAL);
+        let id = props
+            .int(key)
+            .unwrap_or(0)
+            .saturating_sub(MECHANICAL.into());
         if let Some(n) = u8::try_from(id).ok().filter(|n| (1..=16).contains(n))
             && let Ok(row) = row.parse::<usize>()
         {

@@ -79,3 +79,49 @@ fn an_extreme_weight_does_not_overflow() {
     let fewer = write::remove_symbol(&bytes, "B").unwrap();
     assert_eq!(read_schlib("", &fewer).unwrap().symbols.len(), 1);
 }
+
+#[test]
+fn an_extreme_layer_id_does_not_overflow() {
+    let good = std::fs::read("tests/samples/Simple.PcbLib").unwrap();
+    let mut footprint = altium_tools::read_pcblib("", &good).unwrap().footprints[0].clone();
+    footprint.components[0].footprint = "NEW".into();
+    let bytes = with_record(&good, "/Library/Data", |text| {
+        let id = "|V9_CACHE_LAYER0_LAYERID=";
+        assert!(text.contains(id));
+        text.replace(id, &format!("|V9_CACHE_LAYER999_LAYERID={}{id}", i64::MIN)) + "\0"
+    });
+    assert!(write::add_footprint(&bytes, &footprint, false).is_ok());
+}
+
+/// Extreme owners and counts in a sheet whose fields change.
+#[cfg(feature = "edit")]
+#[test]
+fn extreme_owners_and_weights_of_a_sheet_do_not_overflow() {
+    use altium_tools::edit::{FieldChange, change_fields};
+    let good = std::fs::read("tests/samples/simple.SchDoc").unwrap();
+    let bytes = with_record(&good, "/FileHeader", |text| {
+        let max = i64::MAX;
+        let at = text.find("|Weight=").unwrap();
+        let end = text[at + 1..].find('|').map_or(text.len(), |i| at + 1 + i);
+        format!("{}|Weight={max}{}\0", &text[..at], &text[end..])
+    });
+    // One more record, of an owner that cannot be.
+    let mut data = stream(&bytes, "/FileHeader");
+    let record = format!("|RECORD=41|OwnerIndex={}|Name=X\0", i64::MAX);
+    data.extend((record.len() as u32).to_le_bytes());
+    data.extend(record.as_bytes());
+    let mut cf = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+    let mut header = cf.create_stream("/FileHeader").unwrap();
+    header.write_all(&data).unwrap();
+    drop(header);
+    let bytes = cf.into_inner().into_inner();
+    let change = FieldChange {
+        // The unique id of a part.
+        part: "QGWUWWUG".into(),
+        field: "Brand new".into(),
+        text: "x".into(),
+        ..FieldChange::default()
+    };
+    let result = change_fields(&bytes, &[change]).unwrap();
+    assert_eq!(result.added, [0], "{:?}", result.conflicts);
+}

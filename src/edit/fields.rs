@@ -76,7 +76,8 @@ impl Sheet {
         let owned = self.parsed.iter().enumerate().filter(move |(_, p)| {
             // The header comes before the record that counts as the first.
             let owner = p.int("OWNERINDEX").unwrap_or(0);
-            p.int("RECORD") == Some(kind) && usize::try_from(owner + 1) == Ok(component)
+            p.int("RECORD") == Some(kind)
+                && usize::try_from(owner.saturating_add(1)) == Ok(component)
         });
         owned.map(|(i, _)| i)
     }
@@ -293,7 +294,7 @@ pub fn change_fields(bytes: &[u8], changes: &[FieldChange]) -> Result<FieldsChan
 
     let more = sheet.records.len() - before;
     if let Some(weight) = sheet.parsed[0].int("WEIGHT").filter(|_| more > 0) {
-        sheet.set(0, "Weight", &(weight + more as i64).to_string());
+        sheet.set(0, "Weight", &weight.saturating_add(more as i64).to_string());
     }
     let mut stream = Vec::with_capacity(data.len() + 256 * more);
     for record in &sheet.records {
