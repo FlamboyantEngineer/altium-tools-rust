@@ -12,12 +12,14 @@ need verification.
 
 - **AT-ED-1.1** Streams that no change is about stay byte for byte, and so do all records that no change is about.
 - **AT-ED-1.2** `Changed::added` has the ids of the new tracks and vias for the new bytes.
-- **AT-ED-1.3** All changes are made or none. A damaged stream that a change needs is an error, since writing it again would
-  lose data.
+- **AT-ED-1.3** All changes are made or none. A board with a damaged stream of parts, nets or copper is not changed, since
+  writing it again would lose data and new copper would short what is missing.
 - **AT-ED-1.4** Ids of parts are `UNIQUEID`, else `SOURCEUNIQUEID`, else the designator; two parts with the same have none.
   Ids of tracks, arcs and vias are their places in the file.
 - **AT-ED-1.5** No id has: what is locked, copper of a part or a polygon, a track with its own mask or paste opening or on
   all layers, and a part that owns polygons, dimensions or coordinates.
+- **AT-ED-1.6** A place more than 5.4 m from the file's origin is an error, since Altium's coordinates end there. So is an arc
+  that ends where it starts, which Altium takes for a full circle.
 
 ## AT-ED-2 Tracks and vias
 
@@ -34,22 +36,27 @@ need verification.
 - **AT-ED-3.1** A moved part gets a new `X`, `Y` and `ROTATION`; all other properties stay as written.
 - **AT-ED-3.2** Its arcs, pads, vias, tracks, texts, fills, regions and 3D bodies are moved and turned with it, in both the plain
   and the shape-based streams. A quarter turn is exact.
+- **AT-ED-3.3** A 3D model without a side turns as on that of its part, and one with a single coordinate has the other from its part.
 
 ## AT-ED-4 Rules
 
 - **AT-ED-4.1** Clearance, width, via size, hole to hole and board outline clearance come from the enabled rules for all nets, or for
-  one `InNetClass('…')`. The lowest `PRIORITY` wins. Without a rule the defaults of `ecad-edit` count.
-- **AT-ED-4.2** Such rules with other scopes, and clearances by kind of object, are not read. `Changed::notes` names them.
+  one `InNetClass('…')`, in any case; `All Nets` is all of them. Hole to hole and board outline distances are only read for
+  all nets. The lowest `PRIORITY` wins. Without a rule the defaults of `ecad-edit` count.
+- **AT-ED-4.2** Such rules with other scopes or for a class that no net has, and clearances by kind of object, are not read. `Changed::notes` names them.
 
 ## AT-ED-5 Files
 
 - **AT-ED-5.1** `BoardFile` reads the file again right before it writes. When the design in it changed, the burst is refused; a file
   that was only saved again is no change.
-- **AT-ED-5.2** The new file is read back before it takes the place of the old one in one step. The old one stays beside it as
-  `<name>.bak`. If a lock prevents replacement, the board and any existing backup stay
-  unchanged. A failed first edit leaves no backup. An existing `<name>.new` blocks the edit.
+- **AT-ED-5.2** The new file is read back before it takes the place of the old one in one step. Parts, pads and new
+  copper have to be where they were planned. The old file stays beside it as `<name>.bak`. Editing through a symbolic
+  link changes the target and preserves the link. No unrelated file is overwritten. An existing `<name>.editing`
+  blocks the edit. If a lock prevents replacement, the board and any existing backup stay unchanged.
+  A failed first edit leaves no backup.
 - **AT-ED-5.3** Pours are not filled again. A note says so when the board has any.
 - **AT-ED-5.4** Changes in Altium Designer that are not saved are not seen, and Altium has to load the file again.
+- **AT-ED-5.5** Texts that print the time or the date are read as written, such as `.Print_Time`, so that the clock is no change.
 
 ## AT-ED-6 Fields of schematic parts
 

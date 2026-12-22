@@ -2,10 +2,10 @@
 #![cfg(feature = "edit")]
 
 use std::collections::BTreeSet;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
-use altium_tools::edit::{BoardFile, change_board, read_board};
+use altium_tools::edit::{BoardFile, EditError, change_board, read_board};
 use ecad_edit::{Change, Options, Snapshot, Target, run};
 use ecad_model::Board;
 use ecad_model::board::{Component, ModelSource};
@@ -414,13 +414,148 @@ fn another_save_is_left_alone() {
     fs::write(&path, &bytes).unwrap();
     let mut file = BoardFile::new(&path);
     let start = file.read().unwrap();
-    let staged = dir.join("board.PcbDoc.new");
+    let staged = dir.join("board.PcbDoc.editing");
     fs::write(&staged, b"other save").unwrap();
     assert!(file.apply("", &start, &reroute(&start)).is_err());
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(fs::read(staged).unwrap(), b"other save");
     assert!(!file.backup().exists());
     fs::remove_dir_all(&dir).unwrap();
+}
+
+fn stream(bytes: &[u8], name: &str) -> Vec<u8> {
+    let path = PathBuf::from(format!("/{name}/Data"));
+    let found = streams(bytes).into_iter().find(|(p, _)| *p == path);
+    found.unwrap().1
+}
+
+fn with_stream(bytes: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
+    let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(bytes.to_vec())).unwrap();
+    let mut stream = cf.create_stream(format!("/{name}/Data")).unwrap();
+    stream.write_all(data).unwrap();
+    drop(stream);
+    cf.flush().unwrap();
+    cf.into_inner().into_inner()
+}
+
+fn some_via() -> Change {
+    Change::AddVia {
+        position: Point::ZERO,
+        diameter: 600_000,
+        drill: 300_000,
+        span: LayerSpan::THROUGH,
+        net: None,
+    }
+}
+
+/// AT-ED-1.3
+#[test]
+fn a_damaged_board_is_not_changed() {
+    let bytes = sample();
+    let start = read_board("simple.PcbDoc", &bytes).unwrap();
+    let part = Change::MoveComponent {
+        id: start.ids.components[0].clone().unwrap(),
+        position: Point::ZERO,
+        rotation: 0.0,
+    };
+    for name in ["Components6", "Nets6", "Tracks6", "Pads6"] {
+        let data = stream(&bytes, name);
+        let cut = with_stream(&bytes, name, &data[..data.len() - 20]);
+        for change in [&part, &some_via()] {
+            let result = change_board("simple.PcbDoc", &cut, std::slice::from_ref(change));
+            assert!(
+                matches!(&result, Err(EditError::Damaged(what)) if what == name),
+                "{name}: {:?}",
+                result.map(|c| c.notes)
+            );
+        }
+    }
+}
+
+/// AT-ED-1.6
+#[test]
+fn places_past_the_end_of_altiums_range_are_refused() {
+    let bytes = sample();
+    let start = read_board("simple.PcbDoc", &bytes).unwrap();
+    let far = Point::from_mm(7000.0, 0.0);
+    for change in [
+        Change::MoveComponent {
+            id: start.ids.components[0].clone().unwrap(),
+            position: far,
+            rotation: 0.0,
+        },
+        Change::AddTrack {
+            layer: Layer::TOP_COPPER,
+            width: 200_000,
+            shape: Shape::Line {
+                start: Point::ZERO,
+                end: far,
+            },
+            net: None,
+        },
+        Change::AddTrack {
+            layer: Layer::TOP_COPPER,
+            width: 200_000,
+            shape: Shape::Arc {
+                center: Point::ZERO,
+                radius: 1_000_000,
+                start_angle: 0.0,
+                sweep: 360.0,
+            },
+            net: None,
+        },
+    ] {
+        let result = change_board("simple.PcbDoc", &bytes, std::slice::from_ref(&change));
+        assert!(
+            matches!(result, Err(EditError::Unsupported(_))),
+            "{change:?}"
+        );
+    }
+}
+
+/// AT-ED-5.5
+#[test]
+fn a_printed_time_is_no_change() {
+    let bytes = sample();
+    // Every text becomes the time, in the block after that of its place.
+    let data = stream(&bytes, "Texts6");
+    let (mut texts, mut at) = (Vec::new(), 0);
+    let end =
+        |at: usize| at + 4 + u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+    while at < data.len() {
+        let main = end(at + 1);
+        texts.extend_from_slice(&data[at..main]);
+        texts.extend_from_slice(&12_u32.to_le_bytes());
+        texts.extend_from_slice(b"\x0b.Print_Time");
+        at = end(main);
+    }
+    let bytes = with_stream(&bytes, "Texts6", &texts);
+    let bytes = with_stream(&bytes, "WideStrings6", &[1, 0, 0, 0, 0]);
+    let board = read_board("simple.PcbDoc", &bytes).unwrap().board;
+    let printed = board.texts.iter().filter(|t| t.text.text == ".Print_Time");
+    assert!(printed.count() > 0, "{:?}", board.texts);
+}
+
+/// AT-ED-5.2
+#[cfg(unix)]
+#[test]
+fn a_link_stays_one_and_other_files_stay() {
+    let dir = std::env::temp_dir().join(format!("altium-edit-link-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    let (real, link) = (dir.join("real/board.PcbDoc"), dir.join("board.PcbDoc"));
+    std::fs::write(&real, sample()).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    std::fs::write(dir.join("real/board.PcbDoc.new"), "mine").unwrap();
+    let mut file = BoardFile::new(&link);
+    let start = file.read().unwrap();
+    file.apply("", &start, &[some_via()]).unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_ne!(std::fs::read(&real).unwrap(), sample());
+    assert_eq!(std::fs::read(file.backup()).unwrap(), sample());
+    let mine = std::fs::read_to_string(dir.join("real/board.PcbDoc.new"));
+    assert_eq!(mine.unwrap(), "mine");
+    assert_eq!(std::fs::read_dir(dir.join("real")).unwrap().count(), 3);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Every board in the folder `ALTIUM_BOARDS`.
