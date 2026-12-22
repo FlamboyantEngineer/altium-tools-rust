@@ -15,6 +15,7 @@ requirement and its tests in the same pull request.
 | [PROJECT.md](PROJECT.md) | Projects (`.PrjPcb`): documents, variants, channels, net naming | unit tests in `src/project.rs`, `tests/saved_schematic.rs` |
 | [TEXT.md](TEXT.md) | Expressions and special strings | unit tests in `src/parameters.rs`, `tests/sch_records.rs` |
 | [WRITING.md](WRITING.md) | Writing libraries, and adding, changing and removing items | `tests/write_pcblib.rs`, `tests/libraries.rs`, `tests/library_updates.rs`, `tests/library_edit.rs`, `tests/library_losses.rs` |
+| [EDIT.md](EDIT.md) | Changing boards in place (feature `edit`) | `tests/edit.rs`, unit tests in `src/edit/` |
 | [LIMITS.md](LIMITS.md) | Errors, limits, diagnostics, features | `tests/sch_records.rs`, `tests/board_records.rs`, `tests/library_updates.rs` |
 
 ## Conventions

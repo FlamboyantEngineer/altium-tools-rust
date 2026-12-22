@@ -71,3 +71,4 @@ messages are for people.
   `DocumentTime::now`.
 - **AT-LIM-4.2** The crate builds for `wasm32-unknown-unknown`. There an application that keeps `clock`
   must enable the `js` feature of `jiff` itself, else `DocumentTime::now` panics.
+- **AT-LIM-4.3** `edit` changes boards in place, see [EDIT.md](EDIT.md). It needs `ecad-edit`.

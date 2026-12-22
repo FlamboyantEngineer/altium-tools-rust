@@ -75,14 +75,14 @@ pub struct Written {
 }
 
 /// Altium internal units (1/10 000 mil) from nanometres.
-fn iu(nm: Coord) -> i32 {
+pub(crate) fn iu(nm: Coord) -> i32 {
     (nm as f64 / 2.54)
         .round()
         .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
 /// A length as Altium writes it in property text, such as `35.4331mil`.
-fn mil(nm: Coord) -> String {
+pub(crate) fn mil(nm: Coord) -> String {
     let v = nm as f64 / 25_400.0;
     let mut s = format!("{v:.4}");
     while s.ends_with('0') {
@@ -262,6 +262,51 @@ fn head(out: &mut Vec<u8>, layer: u8, keepout: bool) {
     out.extend_from_slice(&[0xFF; 10]);
 }
 
+/// A track's block: `layer` and `id` are the layer's byte and V7 id, `keepout` its restriction bits.
+pub(crate) fn track_record(
+    layer: u8,
+    id: u32,
+    keepout: Option<u8>,
+    a: Point,
+    b: Point,
+    width: Coord,
+) -> Vec<u8> {
+    let mut r = Vec::with_capacity(49);
+    head(&mut r, layer, keepout.is_some());
+    for v in [a.x, a.y, b.x, b.y, width] {
+        puti(&mut r, iu(v));
+    }
+    r.extend_from_slice(&[0; 8]);
+    put32(&mut r, id);
+    r.extend_from_slice(&[keepout.unwrap_or(0), 0, 0, 0]);
+    r
+}
+
+/// An arc's block, from one angle counterclockwise to the other. The rest is as in [`track_record`].
+pub(crate) fn arc_record(
+    layer: u8,
+    id: u32,
+    keepout: Option<u8>,
+    center: Point,
+    radius: Coord,
+    angles: [f64; 2],
+    width: Coord,
+) -> Vec<u8> {
+    let mut r = Vec::with_capacity(60);
+    head(&mut r, layer, keepout.is_some());
+    for v in [center.x, center.y, radius] {
+        puti(&mut r, iu(v));
+    }
+    for angle in angles {
+        r.extend_from_slice(&angle.to_le_bytes());
+    }
+    puti(&mut r, iu(width));
+    r.extend_from_slice(&[0; 7]);
+    put32(&mut r, id);
+    r.extend_from_slice(&[keepout.unwrap_or(0), 0, 0, 0]);
+    r
+}
+
 /// Flags Altium sets on library primitives (unlocked, selectable).
 const FLAGS: u8 = 0x0C;
 /// Pad flags: solder mask tented on the top and the bottom.
@@ -285,7 +330,7 @@ const PAD_STACK_TAIL: &str = "00000000000000000000000000000000000000000000000000
 const PACKAGE_LENGTH: std::ops::Range<usize> = 158..162;
 const PACKAGE_DELAY: std::ops::Range<usize> = 194..202;
 
-fn hex(text: &str) -> Vec<u8> {
+pub(crate) fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap_or(0))
@@ -310,31 +355,15 @@ impl Footprint<'_> {
 
     fn track(&mut self, on: On, a: Point, b: Point, width: Coord) {
         self.data.push(kind::TRACK);
-        let mut r = Vec::with_capacity(49);
-        head(&mut r, on.layer, on.keepout.is_some());
-        for v in [a.x, a.y, b.x, b.y, width] {
-            puti(&mut r, iu(v));
-        }
-        r.extend_from_slice(&[0; 8]);
-        put32(&mut r, on.id);
-        r.extend_from_slice(&[on.keepout.unwrap_or(0), 0, 0, 0]);
+        let r = track_record(on.layer, on.id, on.keepout, a, b, width);
         block(&mut self.data, &r);
         self.count += 1;
     }
 
     fn arc(&mut self, on: On, center: Point, radius: Coord, start: f64, end: f64, width: Coord) {
         self.data.push(kind::ARC);
-        let mut r = Vec::with_capacity(60);
-        head(&mut r, on.layer, on.keepout.is_some());
-        for v in [center.x, center.y, radius] {
-            puti(&mut r, iu(v));
-        }
-        r.extend_from_slice(&start.to_le_bytes());
-        r.extend_from_slice(&end.to_le_bytes());
-        puti(&mut r, iu(width));
-        r.extend_from_slice(&[0; 7]);
-        put32(&mut r, on.id);
-        r.extend_from_slice(&[on.keepout.unwrap_or(0), 0, 0, 0]);
+        let angles = [start, end];
+        let r = arc_record(on.layer, on.id, on.keepout, center, radius, angles, width);
         block(&mut self.data, &r);
         self.count += 1;
     }

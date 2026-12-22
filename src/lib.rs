@@ -3,7 +3,7 @@
 //!
 //! | File | Read with | Result in [`Design`] | Written with |
 //! | --- | --- | --- | --- |
-//! | `.PcbDoc` board | [`read_pcbdoc`] | `board` | |
+//! | `.PcbDoc` board | [`read_pcbdoc`] | `board` | changed in place with the feature `edit` |
 //! | `.PcbLib` footprints | [`read_pcblib`] | `footprints`, one board each | [`write::pcblib`], [`write::add_footprint`] |
 //! | `.SchDoc`, `.SchDot` sheet | [`read_schdoc`] | `schematic` with one sheet | |
 //! | `.SchLib` symbols | [`read_schlib`] | `symbols` | [`write::schlib`], [`write::add_symbol`] |
@@ -42,6 +42,8 @@
 mod binary;
 mod compound;
 mod compound_writer;
+#[cfg(feature = "edit")]
+pub mod edit;
 mod parameters;
 pub mod pcb;
 pub mod project;

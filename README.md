@@ -53,6 +53,7 @@ ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
 | Feature | Default | Adds | Cost |
 | --- | --- | --- | --- |
 | `clock` | Yes | The current date and time for sheets and boards that print them | The crate `jiff` |
+| `edit` | No | `edit`: moves parts and changes tracks and vias of a `.PcbDoc` in place, many at once | The crate `ecad-edit` of pcb-viewer-rust |
 
 Without `clock`, pass a `DocumentTime` to `read_any_at` or `read_project_with_time`; the other
 readers leave such fields as written. In a browser, an application that keeps `clock` must enable
