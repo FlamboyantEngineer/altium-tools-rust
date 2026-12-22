@@ -3,8 +3,10 @@
 `altium_tools::edit`, with the feature `edit`: changes of a `.PcbDoc` board in place. How changes are planned and merged with
 a board that changed meanwhile is specified by `ecad-edit` in pcb-viewer-rust.
 
-No file made here has been opened in Altium Designer yet. They were read back by this crate and by KiCad's Altium
-importer.
+On Windows 11 24H2, the file tests exercised edits on copies of saved boards and a Windows
+sharing lock. This crate read the edited boards back. KiCad's Altium importer has also read
+files from this crate. Altium Designer 26.3 opened two edited boards and an edited sheet and
+showed them as planned. Repouring, rule checks and saving there still need verification.
 
 ## AT-ED-1 Result
 
@@ -49,9 +51,12 @@ importer.
 
 - **AT-ED-5.1** `BoardFile` reads the file again right before it writes. When the design in it changed, the burst is refused; a file
   that was only saved again is no change.
-- **AT-ED-5.2** The new file is read back before it takes the place of the old one in one step: parts, pads and new copper have to
-  be where they were planned, and new copper has the planned sizes, layers and nets. The old one stays beside it as `<name>.bak`. Of a symbolic link the file behind it is
-  changed, and no other file is overwritten.
+- **AT-ED-5.2** The new file is read back before it takes the place of the old one in one step. Parts, pads and new
+  copper have to be where they were planned, and new copper has the planned sizes, layers and nets. The old file stays
+  beside it as `<name>.bak`. Editing through a symbolic link changes the target and preserves the link. No unrelated file is overwritten. An existing `<name>.editing`
+  blocks the edit, and the error names it: another edit is at work, or one was interrupted and the folder can hold the
+  earlier backup. If a lock prevents replacement, the board and any existing backup stay unchanged.
+  A failed first edit leaves no backup.
 - **AT-ED-5.3** Pours are not filled again. A note says so when the board has any.
 - **AT-ED-5.4** Changes in Altium Designer that are not saved are not seen, and Altium has to load the file again.
 - **AT-ED-5.5** Texts that print the time or the date are read as written, such as `.Print_Time`, so that the clock is no change.
@@ -69,5 +74,6 @@ importer.
 - **6.4** A comment such as `=Value` changes the parameter it refers to, unless `was` is that reference.
 - **6.5** Designators, locked parameters, parts that share their designator without being units of one, texts with line
   breaks or `|`, and sheets saved as text are not changed.
-- **6.6** The file before is kept with `.bak` after its name. When it was saved between reading and writing, the changes are made
+- **6.6** The file before is kept with `.bak` after its name, with the same protection as AT-ED-5.2.
+  When it was saved between reading and writing, the changes are made
   again on the new one.
