@@ -16,10 +16,12 @@ pub(super) struct Motion {
     degrees: f64,
     sin: f64,
     cos: f64,
+    /// Whether the part is on the bottom.
+    bottom: bool,
 }
 
 impl Motion {
-    pub(super) fn new(from: Point, to: Point, degrees: f64) -> Self {
+    pub(super) fn new(from: Point, to: Point, degrees: f64, bottom: bool) -> Self {
         let degrees = normalize_degrees(degrees);
         let (sin, cos) = degrees.to_radians().sin_cos();
         // Quarter turns are exact.
@@ -35,6 +37,7 @@ impl Motion {
             degrees,
             sin,
             cos,
+            bottom,
         }
     }
 
@@ -47,7 +50,13 @@ impl Motion {
     }
 }
 
-/// Fields of a record that are changed where they are. Each gives `None` when the record is too short.
+/// A coordinate, when the file can hold it.
+fn whole(value: f64) -> Option<i32> {
+    (value.abs() <= f64::from(i32::MAX)).then_some(value as i32)
+}
+
+/// Fields of a record that are changed where they are. Each gives `None` when the record is too short, or cannot hold
+/// the new value.
 struct Fields<'a>(&'a mut [u8]);
 
 impl Fields<'_> {
@@ -68,8 +77,8 @@ impl Fields<'_> {
     fn place(&mut self, at: usize, motion: &Motion) -> Option<()> {
         let old = [self.int(at)?, self.int(at + 4)?].map(f64::from);
         let [x, y] = motion.point(old);
-        self.set(at, &(x as i32).to_le_bytes())?;
-        self.set(at + 4, &(y as i32).to_le_bytes())
+        self.set(at, &whole(x)?.to_le_bytes())?;
+        self.set(at + 4, &whole(y)?.to_le_bytes())
     }
 
     fn turn(&mut self, at: usize, motion: &Motion) -> Option<()> {
@@ -181,7 +190,7 @@ fn moved(kind: u8, block: &[u8], arcs: bool, motion: &Motion) -> Option<Vec<u8>>
             let to = motion.point(middle);
             for (i, corner) in [a, b].iter().enumerate() {
                 for axis in 0..2 {
-                    let value = (to[axis] + corner[axis] - middle[axis]).round() as i32;
+                    let value = whole((to[axis] + corner[axis] - middle[axis]).round())?;
                     fields.set(PLACE + 8 * i + 4 * axis, &value.to_le_bytes())?;
                 }
             }
@@ -225,8 +234,18 @@ fn area(kind: u8, block: &[u8], arcs: bool, motion: &Motion) -> Option<Vec<u8>> 
 fn body_properties(record: &[u8], motion: &Motion) -> Vec<u8> {
     let p = Props::parse(record);
     let mut out = record.to_vec();
-    if let (Some(x), Some(y)) = (p.length("MODEL.2D.X"), p.length("MODEL.2D.Y")) {
-        let [x, y] = motion.point([iu(x), iu(y)].map(f64::from));
+    let place = ["MODEL.2D.X", "MODEL.2D.Y"].map(|key| p.length(key).map(|v| f64::from(iu(v))));
+    // The reader takes a missing one of a model from the part.
+    let place = match place {
+        [None, None] => None,
+        [Some(x), Some(y)] => Some([x, y]),
+        [x, y] if p.int("MODEL.MODELTYPE") == Some(1) => {
+            Some([x.unwrap_or(motion.from[0]), y.unwrap_or(motion.from[1])])
+        }
+        _ => None,
+    };
+    if let Some(place) = place {
+        let [x, y] = motion.point(place);
         let nm = |v: f64| (v * 2.54).round() as i64;
         out = set_property(&out, "MODEL.2D.X", &mil(nm(x)));
         out = set_property(&out, "MODEL.2D.Y", &mil(nm(y)));
@@ -235,7 +254,11 @@ fn body_properties(record: &[u8], motion: &Motion) -> Vec<u8> {
         return out;
     }
     // The model is turned by ROTZ less 2D.ROTATION as seen from the side it is on.
-    let turn = if p.int("BODYPROJECTION") == Some(1) {
+    // Without the key it is on the side of its part.
+    let turn = if p
+        .int("BODYPROJECTION")
+        .map_or(motion.bottom, |side| side == 1)
+    {
         -motion.degrees
     } else {
         motion.degrees
@@ -250,5 +273,32 @@ fn body_properties(record: &[u8], motion: &Motion) -> Vec<u8> {
         set("MODEL.2D.ROTATION", -turn)
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AT-ED-3.3
+    #[test]
+    fn a_model_without_all_its_keys_turns_with_its_part() {
+        let part = Point::new(254_000, 0);
+        let turned = |record: &str, bottom| {
+            let motion = Motion::new(part, part, 90.0, bottom);
+            let record = body_properties(record.as_bytes(), &motion);
+            String::from_utf8(record).unwrap()
+        };
+        let angle = "MODEL.3D.ROTZ=30.000";
+        assert_eq!(turned(angle, false), "MODEL.3D.ROTZ=120.000");
+        assert_eq!(turned(angle, true), "MODEL.3D.ROTZ=300.000");
+        let top = "BODYPROJECTION=0|MODEL.3D.ROTZ=30.000";
+        assert!(turned(top, true).ends_with("ROTZ=120.000"));
+        // The part is at 10 mil, and so is the model that does not say its X.
+        assert_eq!(
+            turned("MODEL.MODELTYPE=1|MODEL.2D.Y=5mil", false),
+            "MODEL.MODELTYPE=1|MODEL.2D.Y=0mil|MODEL.2D.X=5mil"
+        );
+        assert_eq!(turned("MODEL.MODELTYPE=1", false), "MODEL.MODELTYPE=1");
     }
 }

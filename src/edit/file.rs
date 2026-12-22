@@ -1,11 +1,15 @@
 //! A board file on disk.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use ecad_edit::{Access, Applied, ApplyError, Change, Snapshot, Target};
+use ecad_model::geometry::{Point, Shape};
 
-use super::{EditError, FieldChange, FieldsChanged, change_board, change_fields, read_board};
+use super::{
+    EditError, FieldChange, FieldsChanged, change_board, change_fields, read_board, unbroken,
+};
 
 /// A `.PcbDoc` file as a [`Target`] for bursts of changes.
 ///
@@ -29,7 +33,7 @@ impl BoardFile {
 
     /// Where the file as it was before the last burst is.
     pub fn backup(&self) -> PathBuf {
-        beside(&self.path, "bak")
+        beside(&real(&self.path), "bak")
     }
 
     fn name(&self) -> String {
@@ -38,8 +42,97 @@ impl BoardFile {
     }
 
     fn snapshot(&self, bytes: &[u8]) -> Result<Snapshot, EditError> {
-        read_board(&self.name(), bytes).map_err(EditError::Read)
+        let read = read_board(&self.name(), bytes).map_err(EditError::Read)?;
+        // A plan for a board that lacks some of its copper would short it.
+        unbroken(bytes)?;
+        Ok(read)
     }
+}
+
+/// The file that a link stands for, so that the link stays one.
+fn real(path: &Path) -> PathBuf {
+    let link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let real = link.then(|| fs::canonicalize(path).ok()).flatten();
+    real.unwrap_or_else(|| path.to_owned())
+}
+
+/// A new file beside another one, with a name that nothing has yet.
+fn create_beside(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    let mut count = 0;
+    loop {
+        let end = if count == 0 {
+            "new".to_owned()
+        } else {
+            format!("new{count}")
+        };
+        let name = beside(path, &end);
+        match File::create_new(&name) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && count < 100 => count += 1,
+            created => return created.map(|file| (name, file)),
+        }
+    }
+}
+
+/// Whether two shapes of copper are the same, but for Altium's steps of 2.54 nm.
+fn near(a: &Shape, b: &Shape) -> bool {
+    let close = |a: Point, b: Point| a.distance(b) < 10.0;
+    match (a, b) {
+        (Shape::Line { start: a, end: b }, Shape::Line { start: c, end: d }) => {
+            close(*a, *c) && close(*b, *d)
+        }
+        (
+            Shape::Arc {
+                center: a,
+                radius: r,
+                sweep: s,
+                ..
+            },
+            Shape::Arc {
+                center: b,
+                radius: q,
+                sweep: t,
+                ..
+            },
+        ) => close(*a, *b) && (r - q).abs() < 10 && (s.abs() - t.abs()).abs() < 0.001,
+        _ => false,
+    }
+}
+
+/// Whether a file that was written holds what was planned. `added` are the ids of the new copper in it.
+fn as_planned(written: &Snapshot, planned: &Snapshot, added: &[String]) -> bool {
+    let (w, p) = (&written.board, &planned.board);
+    let count = |b: &ecad_model::Board| {
+        let copper = (b.tracks.len(), b.vias.len(), b.pads.len());
+        (copper, b.components.len(), b.zones.len(), b.graphics.len())
+    };
+    if count(w) != count(p) {
+        return false;
+    }
+    let close = |a: Point, b: Point| a.distance(b) < 10.0;
+    let mut parts = w.components.iter().zip(&p.components);
+    let mut pads = w.pads.iter().zip(&p.pads);
+    if !parts.all(|(a, b)| close(a.position, b.position))
+        || !pads.all(|(a, b)| close(a.position, b.position))
+    {
+        return false;
+    }
+    // New copper comes last in the plan.
+    let (vias, tracks): (Vec<&String>, Vec<_>) = added.iter().partition(|id| id.starts_with("via"));
+    let find =
+        |ids: &[Option<String>], id: &String| ids.iter().position(|i| i.as_ref() == Some(id));
+    let mut new_tracks = tracks
+        .iter()
+        .zip(&p.tracks[p.tracks.len() - tracks.len()..]);
+    let mut new_vias = vias.iter().zip(&p.vias[p.vias.len() - vias.len()..]);
+    new_tracks.all(|(id, planned)| {
+        let index = find(&written.ids.tracks, id);
+        index.is_some_and(|i| {
+            w.tracks[i].layer == planned.layer && near(&w.tracks[i].shape, &planned.shape)
+        })
+    }) && new_vias.all(|(id, planned)| {
+        let index = find(&written.ids.vias, id);
+        index.is_some_and(|i| close(w.vias[i].position, planned.position))
+    })
 }
 
 fn beside(path: &Path, end: &str) -> PathBuf {
@@ -51,14 +144,16 @@ fn beside(path: &Path, end: &str) -> PathBuf {
 
 /// Puts `new` in the place of `old` and keeps that as the backup. `false` when the file is no longer `old`.
 fn replace(path: &Path, old: &[u8], new: &[u8]) -> Result<bool, EditError> {
+    let path = &real(path);
     let permissions = fs::metadata(path).map_err(EditError::Io)?.permissions();
     if permissions.readonly() {
         let why = format!("{} is read-only", path.display());
         return Err(EditError::Unsupported(why));
     }
-    let written = beside(path, "new");
+    let (written, mut file) = create_beside(path).map_err(EditError::Io)?;
     let swap = || {
-        fs::write(&written, new)?;
+        file.write_all(new)?;
+        drop(file);
         fs::set_permissions(&written, permissions)?;
         // Someone may have saved while this was at work.
         if fs::read(path)? != old {
@@ -124,16 +219,11 @@ impl Target for BoardFile {
             return Err(ApplyError::Changed);
         }
         let changed = change_board(&self.name(), &bytes, changes)?;
-        let written = self.snapshot(&changed.bytes)?.board;
+        let written = self.snapshot(&changed.bytes)?;
         let planned = now
             .with(changes)
-            .map_err(|e| EditError::Unsupported(e.to_string()))?
-            .board;
-        let count = |b: &ecad_model::Board| {
-            let copper = (b.tracks.len(), b.vias.len(), b.pads.len());
-            (copper, b.components.len(), b.zones.len(), b.graphics.len())
-        };
-        if count(&written) != count(&planned) {
+            .map_err(|e| EditError::Unsupported(e.to_string()))?;
+        if !as_planned(&written, &planned, &changed.added) {
             let why = "the changed file does not read back as planned; the board is as before";
             return Err(EditError::Unsupported(why.to_owned()).into());
         }

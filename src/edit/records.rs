@@ -95,6 +95,21 @@ pub(super) fn split(data: &[u8]) -> Option<Vec<Record>> {
     Some(out)
 }
 
+/// Splits a stream of property records, as [`raw_records`] does. `None` when it is damaged.
+pub(super) fn split_properties(data: &[u8]) -> Option<Vec<(u32, &[u8])>> {
+    let records: Vec<_> = raw_records(data).collect();
+    let mut at = 0;
+    for (_, record) in &records {
+        let length = data.get(at..)?.first_chunk::<4>()?;
+        // The last one is cut where the data ends.
+        if (u32::from_le_bytes(*length) & 0x00FF_FFFF) as usize != record.len() {
+            return None;
+        }
+        at += 4 + record.len();
+    }
+    (at == data.len()).then_some(records)
+}
+
 /// The stream without some of its records.
 pub(super) fn without(data: &[u8], records: &[Record], gone: &BTreeSet<usize>) -> Vec<u8> {
     let kept = records
@@ -107,13 +122,11 @@ pub(super) fn without(data: &[u8], records: &[Record], gone: &BTreeSet<usize>) -
 }
 
 /// Leaves out of a stream of property records what is about removed primitives and counts the others down. Gives the
-/// data and how many records it has more. `None` when a removed one is followed by records of its own.
+/// data and how many records it has more. `None` when it is damaged, or a removed one is followed by records of its own.
 pub(super) fn renumber(data: &[u8], kind: Kind, gone: &BTreeSet<usize>) -> Option<(Vec<u8>, i64)> {
     let mut out = Vec::with_capacity(data.len());
     let mut more = 0;
-    let mut read = 0;
-    for (flags, record) in raw_records(data) {
-        read += 4 + record.len();
+    for (flags, record) in split_properties(data)? {
         let p = Props::parse(record);
         let about = p.str("PRIMITIVEOBJECTID").trim();
         let index = p
@@ -136,7 +149,7 @@ pub(super) fn renumber(data: &[u8], kind: Kind, gone: &BTreeSet<usize>) -> Optio
         out.extend_from_slice(&(record.len() as u32 | flags << 24).to_le_bytes());
         out.extend_from_slice(&record);
     }
-    (read == data.len()).then_some((out, more))
+    Some((out, more))
 }
 
 /// Sets one property of a record `|KEY=value|KEY=value` with or without a NUL at the end. All others stay as
