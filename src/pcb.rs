@@ -75,6 +75,18 @@ mod legacy {
 /// # Errors
 ///
 /// Fails when the bytes are not a compound file or have no `Board6` stream.
+///
+/// # Examples
+///
+/// ```
+/// use ecad_model::layer::Layer;
+///
+/// let bytes = std::fs::read("tests/samples/simple.PcbDoc")?;
+/// let board = altium_tools::read_pcbdoc("simple.PcbDoc", &bytes)?.board.unwrap();
+/// assert_eq!(board.copper_layer_count, 2);
+/// assert!(board.tracks.iter().any(|t| t.layer == Layer::BOTTOM_COPPER));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let params = crate::parameters::Parameters::new(
         &std::collections::BTreeMap::new(),
@@ -200,6 +212,21 @@ pub(crate) fn read_document(
 /// # Errors
 ///
 /// Fails when the bytes are not a compound file.
+///
+/// # Examples
+///
+/// ```
+/// let bytes = std::fs::read("tests/samples/Simple.PcbLib")?;
+/// let library = altium_tools::read_pcblib("Simple.PcbLib", &bytes)?;
+/// let chip = library
+///     .footprints
+///     .iter()
+///     .find(|b| b.components[0].footprint == "CAPC1608X09L")
+///     .unwrap();
+/// assert_eq!(chip.pads.len(), 2);
+/// assert_eq!(chip.components[0].models.len(), 1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
     let mut design = Design::new(SourceFormat::Altium, file_name);

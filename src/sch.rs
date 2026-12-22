@@ -129,7 +129,27 @@ mod rec {
 ///
 /// # Errors
 ///
-/// Fails when the data is neither a schematic text document nor a readable compound document.
+/// Fails when the data is neither a schematic text document nor a readable compound document,
+/// or when the compound document has no `FileHeader` stream.
+///
+/// # Examples
+///
+/// ```
+/// use ecad_model::schematic::LabelKind;
+///
+/// let bytes = std::fs::read("tests/samples/simple.SchDoc")?;
+/// let design = altium_tools::read_schdoc("simple.SchDoc", &bytes)?;
+/// let sheet = &design.schematic.unwrap().sheets[0];
+/// let power: Vec<&str> = sheet
+///     .labels
+///     .iter()
+///     .filter(|l| l.kind == LabelKind::Power)
+///     .map(|l| l.text.text.as_str())
+///     .collect();
+/// assert_eq!(power.len(), 2);
+/// assert!(power.contains(&"VCC") && power.contains(&"GND"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn read_schdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     read_document(file_name, bytes, &crate::DocumentTime::now())
 }
@@ -332,6 +352,17 @@ fn append_additional(records: &mut Vec<Props>, mut more: Vec<Props>) {
 /// # Errors
 ///
 /// Fails when the bytes are not a compound file.
+///
+/// # Examples
+///
+/// ```
+/// let bytes = std::fs::read("tests/samples/simple.SchLib")?;
+/// let library = altium_tools::read_schlib("simple.SchLib", &bytes)?;
+/// let symbol = library.symbols.iter().find(|s| s.lib_id == "Multipart 1").unwrap();
+/// // Part 1 is the symbol itself, the others follow it.
+/// assert_eq!((symbol.unit, symbol.other_units.len()), (1, 2));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
@@ -856,8 +887,6 @@ fn line_width(p: &Props) -> Coord {
     width_of(p.int("LINEWIDTH").unwrap_or(0))
 }
 
-/// The width of a pin's decoration marks (`SYMBOL_LINEWIDTH`, AS6), on the same scale as
-/// [`line_width`].
 /// The Inside (`SYMBOL_INNER`) and Outside (`SYMBOL_OUTER`) symbols of a pin as graphics:
 /// the IEEE mark of the code inside the body past an inner-edge clock, or outside it past an
 /// outer-edge mark, in the pin's colour and symbol line width (AS5-7). An Outside 6 that the
@@ -887,6 +916,8 @@ fn pin_symbols(p: &Props, pin: &Pin) -> Vec<SchGraphic> {
     out
 }
 
+/// The width of a pin's decoration marks (`SYMBOL_LINEWIDTH`, AS6), on the same scale as
+/// [`line_width`].
 fn symbol_line_width(p: &Props) -> Coord {
     width_of(p.int("SYMBOL_LINEWIDTH").unwrap_or(0))
 }
@@ -931,10 +962,6 @@ fn dash(p: &Props) -> Dash {
     }
 }
 
-/// Altium does not write properties whose value is zero, and colour 0 is black: an absent
-/// `COLOR`, `AREACOLOR` or `TEXTCOLOR` is explicit black, not the viewer's theme colour. This
-/// holds for strokes, solid fills, texts, junctions and the sheet border (KiCad's importer
-/// also reads every colour with default 0).
 /// A text frame or note as read: see `SheetReader::text_frame`.
 enum Frame {
     /// A word-wrapping frame, wrapped by the consumer.
@@ -943,6 +970,10 @@ enum Frame {
     Plain(Option<SchGraphic>, Text),
 }
 
+/// Altium does not write properties whose value is zero, and colour 0 is black: an absent
+/// `COLOR`, `AREACOLOR` or `TEXTCOLOR` is explicit black, not the viewer's theme colour. This
+/// holds for strokes, solid fills, texts, junctions and the sheet border (KiCad's importer
+/// also reads every colour with default 0).
 const ABSENT_COLOR: Color = Color::rgb(0, 0, 0);
 
 /// The most sheet frame zones read per side; ecad-draw draws at most this many.

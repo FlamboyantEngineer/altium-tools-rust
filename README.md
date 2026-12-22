@@ -1,122 +1,152 @@
 # Altium Tools Rust
 
-Reads Altium Designer files into the format-neutral `ecad-model`:
+[![CI](https://github.com/FlamboyantEngineer/altium-tools-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/FlamboyantEngineer/altium-tools-rust/actions/workflows/ci.yml)
 
-- `PcbDoc` and `PcbLib`: layers and stack-up, board outline and cut-outs, pads (including
-  per-layer shapes and holes), tracks, arcs, vias, fills, regions and polygon pours, text,
-  component bodies with embedded STEP models or extruded shapes;
-- `SchDoc` and `SchLib`: components with parts and display modes, pins, wires, buses, net
-  labels, power ports, ports, sheet symbols and entries, text frames and images;
-- `PrjPcb` projects with variants (not-fitted parts and parameter overrides).
+A Rust library that reads Altium Designer files: boards, schematics, libraries and projects. The
+result is the format-neutral design model `ecad-model`, with plain structs for pads, tracks,
+symbols, pins and wires, so that code written for the model does not need to know the file
+format. The library also writes footprint and symbol libraries, and adds, changes and removes
+single items in existing ones. It is pure Rust without `unsafe` code and builds for WebAssembly.
 
-```rust
-let design = altium_tools::read_any("board.PcbDoc", &std::fs::read(path)?)?;
-let project = altium_tools::read_project(std::path::Path::new("design.PrjPcb"))?;
-```
+![A small two-layer board read from a PcbDoc, with its pads, tracks, vias and silkscreen text labelled](docs/images/board.png)
 
-It also writes footprint libraries: `altium_tools::write::pcblib` turns footprints (one
-component per board, as the readers produce them) into a `.PcbLib` with pads, lines, arcs,
-regions and embedded STEP bodies. Pads Altium has no shape for (chamfered, trapezoid, custom)
-become a small pad plus exact copper, mask and paste regions. `examples/pcblib_roundtrip.rs`
-reads libraries, writes them again and compares.
+![A schematic sheet read from a SchDoc: three symbols connected by wires, with power ports](docs/images/sheet.png)
 
-`write::schlib` writes `.SchLib` symbol libraries, with the footprint each symbol uses.
-`write::add_symbol` and `write::add_footprint` add one item to a library that exists, or
-replace the one of the same name, and copy everything else byte for byte.
-`write::update_symbol` and `write::update_footprint` change an item in place: pass a changed copy
-of what the reader gives, and only what differs is written, so its other settings stay.
-`write::remove_symbol` and `write::remove_footprint` take an item out. Names are compared
-without case. What cannot be written (a footprint's free texts and holes outside pads, a
-symbol's images and text boxes, model scale and others) is reported in the returned
-diagnostics. A symbol named like an earlier one in the same call gets a `~1` suffix. Symbol
-names lose a KiCad library prefix (`Device:R`); names read from an Altium file are kept whole,
-since a colon can be part of them. A footprint name outside Windows-1252 is listed with
-`_` for the characters Altium's lists cannot hold, and kept in full in the footprint's record.
+![Three symbols of a SchLib: one with every pin property, one with shapes and text, and a resistor](docs/images/symbols.png)
 
-Open the project to include project parameters, physical designators from
-`.Annotation`, and signal harness connections across sheets. A hidden connector
-type still identifies its bundle. A hidden pin's `HiddenNetName` parameter overrides
-the pin name for connectivity. For indexed channels the compiled instance
-name is the numeric net suffix. The parent sheet symbol retains its drawn caption.
-The reader uses PCB placement order only when the full component paths establish
-a complete, consistent set of indices for the repeated sheet.
+![A 32-pin SQFP footprint as read from a PcbLib, next to the same footprint after writing and reading it again](docs/images/footprint.png)
 
-For a renamed harness, the project reader checks the child port, connector
-members and project `.Harness` declarations before replacing an unknown sheet
-entry type. It reports the replacement and keeps the saved spelling in
-`SourceHarnessType`. A conflicting definition or missing declaration file
-prevents the replacement.
+The pictures are [made from the test samples](docs/images/README.md). Drawing is not part of this
+library.
 
-The reader resolves schematic expressions such as `=Title+', Schematic'` and
-PCB special strings such as `'.PartNumber'-'.Revision'` before drawing. Sheet
-parameters take precedence over project defaults. Unknown parameters stay visible.
-The reader captures the local date and time once per project. For repeatable exports,
-pass a fixed `DocumentTime` to `read_any_at` or `read_project_with_time`.
+## What is supported
 
-The local clock is behind the default feature `clock`. A caller that supplies the time, or only
-writes libraries, can depend on this crate with `default-features = false` and build without
-`jiff`: the readers that take no `DocumentTime` then leave date and time fields as written. In
-a browser (`wasm32-unknown-unknown`) an application that keeps `clock` must enable jiff's `js`
-feature itself; without it `DocumentTime::now` panics there. A library cannot make that choice,
-since not every wasm host is a browser.
+| File | Read | Written | Not supported |
+| --- | --- | --- | --- |
+| Board `.PcbDoc` | Stack-up, outline and cut-outs, pads with per-layer shapes, tracks, arcs, vias, fills, regions, polygon pours, text, components, length rules, embedded STEP models and extruded bodies | No | Design rules except lengths; dimensions other than linear ones |
+| Footprints `.PcbLib` | As boards, one board for each footprint | Pads, lines, arcs, regions, STEP bodies; new files, and items added, changed or removed in a file | Writing texts and vias |
+| Schematic `.SchDoc`, `.SchDot` | Symbols with parts, pins, wires, buses, net labels, power ports, ports, sheet symbols, harnesses, text, images | No | |
+| Symbols `.SchLib` | As schematics, every part of a symbol | Parts, pins, shapes, texts, parameters, footprint name; new files, and items added, changed or removed in a file | Writing images and text frames |
+| Project `.PrjPcb` | Its sheets and board, parameters, variants, channels, net names across sheets | No | Integrated and database libraries |
 
-Test samples in `tests/samples` come from the Apache-2.0 `altium` crate; see `NOTICE.md`.
+Only the binary files of Altium Designer are read, not ASCII ones, except for schematic sheets
+saved as text. What a reader skips or a writer leaves out is listed in the diagnostics of the
+result. The [specifications](specs/README.md) have the details, including the
+[known gaps of the writers](specs/WRITING.md).
 
-To serialize a parsed design, depend on `ecad-model` directly with its default
-`serde` feature. The reader leaves that feature off.
+## Install
 
-## Building
-
-Use Rust 1.95 or newer and Python 3.11 or newer. Keep a sibling checkout of
-[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) so Cargo can
-resolve `../pcb-viewer-rust/crates/ecad-model`. Run the following commands from
-`altium-tools-rust`. This repository includes its own build script.
-
-### PowerShell
-
-```powershell
-python scripts/clean-build.py --preview build --locked
-python scripts/clean-build.py build --locked
-python scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
-python scripts/clean-build.py test --locked --test input_integrity
-python scripts/clean-build.py run --locked --example summary -- tests/samples/simple.PcbDoc
-python scripts/test_clean_build.py
-```
-
-### Linux and WSL
+The crate is not published. It uses `ecad-model` from a checkout of
+[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) next to its own:
 
 ```sh
-python3 scripts/clean-build.py --preview build --locked
-python3 scripts/clean-build.py build --locked
-python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
-python3 scripts/clean-build.py test --locked --test input_integrity
-python3 scripts/clean-build.py run --locked --example summary -- tests/samples/simple.PcbDoc
-python3 scripts/test_clean_build.py
+git clone https://github.com/FlamboyantEngineer/pcb-viewer-rust
+git clone https://github.com/FlamboyantEngineer/altium-tools-rust
 ```
 
-Every top-level compilation starts with a clean local `target`. The script takes
-an exclusive lock before cleanup and keeps it through the last stage. Use
-`--preview` to inspect the planned cleanup without modifying files. A literal
-`:::` separates Cargo stages sharing one cleanup. The Clippy and test command
-above reuses its own intermediates. Separate invocations clean again, even for
-identical arguments. Finished outputs remain available until the next invocation.
+```toml
+[dependencies]
+altium-tools = { path = "../altium-tools-rust" }
+ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
+```
 
-Use the same script for `check`, `run`, `bench`, examples, release builds
-(`build --locked --release`) and WebAssembly
-(`check --locked --target wasm32-unknown-unknown` with that Rust target installed).
-Plain Cargo and IDE tasks that launch Cargo directly bypass cleanup. Configure
-compiling tasks to use this script. Formatting alone can use
-`cargo fmt --all --check`.
+| Feature | Default | Adds | Cost |
+| --- | --- | --- | --- |
+| `clock` | Yes | The current date and time for sheets and boards that print them | The crate `jiff` |
 
-Inherited Cargo output directory settings are ignored. Only the private local
-`target` is cleaned. Keep project files and anything you need to retain outside
-it. If cleanup is blocked, wait for other builds to finish and inspect the
-reported paths before retrying. Compiling this reader as a dependency never
-starts cleanup. A standalone build leaves sibling targets alone.
+Without `clock`, pass a `DocumentTime` to `read_any_at` or `read_project_with_time`; the other
+readers leave such fields as written. In a browser, an application that keeps `clock` must enable
+the `js` feature of `jiff` itself, or `DocumentTime::now` panics.
 
-Keep Altium documents, libraries, examples, expected hashes and `tests/samples` read-only. Run sample comparisons in memory. Discard generated comparison data even when parsing or comparison fails. The
-`input_integrity` integration test checks the Altium input hashes after
-successful and failed operations.
+To serialize a design, enable the `serde` feature of `ecad-model`, which is on by default there.
+
+## Use
+
+Read one file. The extension of the name chooses the reader:
+
+```rust
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = std::fs::read("tests/samples/simple.PcbDoc")?;
+    let design = altium_tools::read_any("simple.PcbDoc", &bytes)?;
+    let board = design.board.expect("a PcbDoc holds a board");
+    for component in &board.components {
+        println!("{} at {:?}", component.designator, component.position);
+    }
+    for note in &design.diagnostics {
+        println!("{}: {}", note.code, note.message);
+    }
+    Ok(())
+}
+```
+
+Open a project with all its documents, which also resolves net names across sheets:
+
+```rust,no_run
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let design = altium_tools::read_project("design.PrjPcb".as_ref())?;
+    for variant in &design.variants {
+        println!("variant {}", variant.name);
+    }
+    Ok(())
+}
+```
+
+Write a library, and add a symbol to an existing one:
+
+```rust
+use altium_tools::write::{LibraryOptions, add_symbol, pcblib};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = std::fs::read("tests/samples/Simple.PcbLib")?;
+    let footprints = altium_tools::read_pcblib("Simple.PcbLib", &bytes)?.footprints;
+    let written = pcblib(&footprints, &LibraryOptions { file_name: "new.PcbLib".into() });
+    println!("{} bytes, {} notes", written.bytes.len(), written.diagnostics.len());
+
+    let library = std::fs::read("tests/samples/simple.SchLib")?;
+    let mut symbol = altium_tools::read_schlib("simple.SchLib", &library)?.symbols[0].clone();
+    symbol.lib_id = "My symbol".into();
+    let changed = add_symbol(&library, &symbol, false)?;
+    assert!(changed.bytes.len() > library.len());
+    Ok(())
+}
+```
+
+`write::update_symbol` and `write::update_footprint` change an item in place: pass a changed copy of
+what the reader gives, and only what differs is written, so its other settings stay.
+`write::remove_symbol` and `write::remove_footprint` take an item out.
+
+[examples/summary.rs](examples/summary.rs) prints what a file holds, and
+[examples/pcblib_roundtrip.rs](examples/pcblib_roundtrip.rs) compares a library with its copy.
+
+## Documentation
+
+- [specs/](specs/README.md): what is read and written, area by area, with limits and diagnostics.
+- API documentation: `cargo doc --no-deps --open`. Every public item is documented.
+
+## Build and test
+
+Rust 1.95 or newer and Python 3.11 or newer are needed, with `pcb-viewer-rust` next to this
+folder. Compile through the script, which starts each run with a clean `target`:
+
+```sh
+python3 scripts/clean-build.py build --locked
+python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
+python3 scripts/clean-build.py run --locked --example summary -- tests/samples/simple.PcbDoc
+cargo fmt --check
+```
+
+In PowerShell use `python` in place of `python3`.
+
+- `:::` separates Cargo stages that share one cleanup.
+- `--preview` before the command shows what would be removed, and removes nothing.
+- Only the local `target` is cleaned; output folders set in the environment are ignored. Keep
+  nothing of yours in it. If a cleanup is blocked, let other builds finish and check the paths it
+  prints.
+- Plain Cargo and an IDE bypass the script. Building this library as a dependency never cleans.
+- `python3 scripts/test_clean_build.py` tests the script itself.
+
+Files in `tests/samples` are read-only: tests work on them in memory, and `input_integrity`
+checks that they did not change.
 
 ## License
 
@@ -125,8 +155,8 @@ Licensed under either of
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
-at your option. This is a clean-room implementation written from file format documentation
-and observed file contents; it contains no code from GPL-licensed ECAD libraries.
+at your option. The test samples and the dependencies have their own licenses, listed in
+[THIRD-PARTY.md](THIRD-PARTY.md).
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
 in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above,

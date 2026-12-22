@@ -104,6 +104,22 @@ pub(super) fn pascal_text(b: &[u8]) -> String {
 ///
 /// # Errors
 /// When `library` is not a symbol library, or the name is taken and `replace` is not set.
+///
+/// # Examples
+///
+/// ```
+/// use altium_tools::write::{UpdateError, add_symbol};
+///
+/// let library = std::fs::read("tests/samples/simple.SchLib")?;
+/// let mut symbol = altium_tools::read_schlib("", &library)?.symbols[0].clone();
+/// assert!(matches!(add_symbol(&library, &symbol, false), Err(UpdateError::Exists(_))));
+///
+/// symbol.lib_id = "Another".into();
+/// let written = add_symbol(&library, &symbol, false)?;
+/// let changed = altium_tools::read_schlib("", &written.bytes)?;
+/// assert!(changed.symbols.iter().any(|s| s.lib_id == "Another"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn add_symbol(
     library: &[u8],
     symbol: &SchSymbol,
@@ -180,6 +196,19 @@ pub fn add_symbol(
 ///
 /// # Errors
 /// When `library` is not a footprint library, or the name is taken and `replace` is not set.
+///
+/// # Examples
+///
+/// ```
+/// use altium_tools::write::add_footprint;
+///
+/// let library = std::fs::read("tests/samples/Simple.PcbLib")?;
+/// let mut footprint = altium_tools::read_pcblib("", &library)?.footprints[0].clone();
+/// footprint.components[0].footprint = "Another".into();
+/// let written = add_footprint(&library, &footprint, false)?;
+/// assert_eq!(altium_tools::read_pcblib("", &written.bytes)?.footprints.len(), 14);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn add_footprint(
     library: &[u8],
     footprint: &Board,
