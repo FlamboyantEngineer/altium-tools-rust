@@ -144,3 +144,48 @@ fn a_board_in_a_damaged_container_is_not_changed() {
         assert!(change(&bytes).is_err(), "{how}");
     }
 }
+
+/// AT-ED-1.3, AT-ED-5.2: the file stays as it is, without a backup or a staging folder beside it.
+#[cfg(feature = "edit")]
+#[test]
+fn a_damaged_board_file_is_left_alone() {
+    use altium_tools::edit::BoardFile;
+    use ecad_edit::Target as _;
+    let good = sample("simple.PcbDoc");
+    let folder = std::env::temp_dir().join(format!("altium-damaged-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("board.PcbDoc");
+    let mut file = BoardFile::new(&path);
+    let mut read = 0;
+    for (how, bytes) in damaged(&good) {
+        std::fs::write(&path, &bytes).unwrap();
+        // Damage that hides no copper is only found when the file is written.
+        let Ok(start) = file.read() else { continue };
+        let Some(id) = start.ids.components.iter().flatten().next().cloned() else {
+            continue;
+        };
+        read += 1;
+        let at = start
+            .ids
+            .components
+            .iter()
+            .position(|i| i.as_ref() == Some(&id));
+        let part = &start.board.components[at.unwrap()];
+        let mut position = part.position;
+        position.x += 2_540_000;
+        let change = ecad_edit::Change::MoveComponent {
+            id,
+            position,
+            rotation: part.rotation,
+        };
+        let error = file.apply("", &start, &[change]).err();
+        assert!(
+            matches!(error, Some(ecad_edit::ApplyError::Failed(_))),
+            "{how}: {error:?}"
+        );
+        assert!(std::fs::read(&path).unwrap() == bytes, "{how}");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "{how}");
+    }
+    assert!(read > 0, "no damage got as far as the change");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
