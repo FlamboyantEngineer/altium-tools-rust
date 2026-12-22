@@ -74,6 +74,14 @@ fn assert_near(what: &str, a: &impl std::fmt::Debug, b: &impl std::fmt::Debug) {
     }
 }
 
+// Formatting a whole board and splitting it into words at once can use several GiB.
+fn assert_items_near<T: std::fmt::Debug>(what: &str, a: &[T], b: &[T]) {
+    assert_eq!(a.len(), b.len(), "{what}");
+    for (x, y) in a.iter().zip(b) {
+        assert_near(what, x, y);
+    }
+}
+
 /// The part with only the center of round bodies, whose outline can start at any of its points, and the box
 /// of others, where rounding can add or close a gap of a nanometre.
 fn simple(part: &Component) -> Component {
@@ -114,10 +122,10 @@ fn move_all(name: &str, bytes: &[u8]) -> usize {
             let (x, y) = (&simple(x), &simple(y));
             assert_near(&format!("{name} {}", x.designator), x, y);
         }
-        assert_near("pads", &a.pads, &b.pads);
-        assert_near("tracks", &a.tracks, &b.tracks);
-        assert_near("vias", &a.vias, &b.vias);
-        assert_near("texts", &a.texts, &b.texts);
+        assert_items_near("pads", &a.pads, &b.pads);
+        assert_items_near("tracks", &a.tracks, &b.tracks);
+        assert_items_near("vias", &a.vias, &b.vias);
+        assert_items_near("texts", &a.texts, &b.texts);
         assert_eq!(a.graphics.len(), b.graphics.len());
         for (x, y) in a.graphics.iter().zip(&b.graphics) {
             // Rounding can add or close a gap of a nanometre between corners, and openings are calculated
@@ -130,7 +138,7 @@ fn move_all(name: &str, bytes: &[u8]) -> usize {
             }
             assert_near("graphics", x, y);
         }
-        assert_near("zones", &a.zones, &b.zones);
+        assert_items_near("zones", &a.zones, &b.zones);
     }
     start.ids.components.iter().flatten().count()
 }
@@ -355,6 +363,67 @@ fn a_file_is_changed_as_a_whole() {
     // Nothing else is left behind.
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// AT-ED-5.2. An editor can allow reads but prevent replacing its open file.
+#[cfg(windows)]
+#[test]
+fn a_locked_board_keeps_the_previous_backup() {
+    use std::fs;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!("altium-locked-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("board.PcbDoc");
+    let bytes = sample();
+    fs::write(&path, &bytes).unwrap();
+    let mut file = BoardFile::new(&path);
+    let start = file.read().unwrap();
+    let changes = reroute(&start);
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let error = file.apply("", &start, &changes).unwrap_err();
+    assert!(matches!(error, ecad_edit::ApplyError::Failed(_)));
+    assert!(!file.backup().exists());
+    fs::write(file.backup(), b"previous backup").unwrap();
+    let error = file.apply("", &start, &changes).unwrap_err();
+    drop(lock);
+    assert!(matches!(error, ecad_edit::ApplyError::Failed(_)));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(fs::read(file.backup()).unwrap() == b"previous backup");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+    file.apply("", &start, &changes).unwrap();
+    assert_eq!(fs::read(file.backup()).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// AT-ED-5.2. Never overwrite or clean up another editor's staging file.
+#[test]
+fn another_save_is_left_alone() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("altium-staging-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("board.PcbDoc");
+    let bytes = sample();
+    fs::write(&path, &bytes).unwrap();
+    let mut file = BoardFile::new(&path);
+    let start = file.read().unwrap();
+    let staged = dir.join("board.PcbDoc.editing");
+    fs::write(&staged, b"other save").unwrap();
+    let error = file.apply("", &start, &reroute(&start)).unwrap_err();
+    assert!(
+        matches!(&error, ecad_edit::ApplyError::Failed(e) if e.to_string().contains("board.PcbDoc.editing"))
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read(staged).unwrap(), b"other save");
+    assert!(!file.backup().exists());
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 fn stream(bytes: &[u8], name: &str) -> Vec<u8> {

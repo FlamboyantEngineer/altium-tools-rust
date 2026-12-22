@@ -56,23 +56,6 @@ fn real(path: &Path) -> PathBuf {
     real.unwrap_or_else(|| path.to_owned())
 }
 
-/// A new file beside another one, with a name that nothing has yet.
-fn create_beside(path: &Path) -> std::io::Result<(PathBuf, File)> {
-    let mut count = 0;
-    loop {
-        let end = if count == 0 {
-            "new".to_owned()
-        } else {
-            format!("new{count}")
-        };
-        let name = beside(path, &end);
-        match File::create_new(&name) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && count < 100 => count += 1,
-            created => return created.map(|file| (name, file)),
-        }
-    }
-}
-
 /// Whether two shapes of copper are the same, but for Altium's steps of 2.54 nm.
 fn near(a: &Shape, b: &Shape) -> bool {
     let close = |a: Point, b: Point| a.distance(b) < 10.0;
@@ -167,23 +150,73 @@ fn replace(path: &Path, old: &[u8], new: &[u8]) -> Result<bool, EditError> {
         let why = format!("{} is read-only", path.display());
         return Err(EditError::Unsupported(why));
     }
-    let (written, mut file) = create_beside(path).map_err(EditError::Io)?;
+    // Own the staging directory exclusively so two edits cannot share scratch files.
+    let stage = beside(path, "editing");
+    fs::create_dir(&stage).map_err(|e| {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return EditError::Io(e);
+        }
+        EditError::Unsupported(format!(
+            "{} exists: another edit is at work, or one was interrupted. In that case take out the backup if it \
+             holds one, and delete it",
+            stage.display()
+        ))
+    })?;
+    let written = stage.join("document");
+    let original = stage.join("original");
+    let previous = stage.join("previous");
+    let backup = beside(path, "bak");
     let swap = || {
-        file.write_all(new)?;
-        drop(file);
+        File::create_new(&written)?.write_all(new)?;
         fs::set_permissions(&written, permissions)?;
+        File::create_new(&original)?.write_all(old)?;
         // Someone may have saved while this was at work.
         if fs::read(path)? != old {
             return Ok(false);
         }
-        fs::write(beside(path, "bak"), old)?;
-        fs::rename(&written, path)?;
+        // Windows can allow a read but refuse replacement while an editor has the
+        // file open. Keep the previous backup until the document rename succeeds.
+        let metadata = match fs::symlink_metadata(&backup) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let saved = metadata.is_some();
+        if let Some(meta) = metadata {
+            if !meta.is_file() || meta.permissions().readonly() {
+                return Err(std::io::Error::other(format!(
+                    "cannot replace {}",
+                    backup.display()
+                )));
+            }
+            fs::rename(&backup, &previous)?;
+        }
+        if let Err(error) = fs::rename(&original, &backup) {
+            if saved {
+                fs::rename(&previous, &backup)?;
+            }
+            return Err(error);
+        }
+        if let Err(error) = fs::rename(&written, path) {
+            if saved {
+                fs::rename(&previous, &backup)?;
+            } else {
+                fs::remove_file(&backup)?;
+            }
+            return Err(error);
+        }
+        if saved {
+            let _ = fs::remove_file(&previous);
+        }
         Ok(true)
     };
     let done = swap();
     if !matches!(done, Ok(true)) {
         let _ = fs::remove_file(&written);
+        let _ = fs::remove_file(&original);
     }
+    // A backup which could not be restored must stay in the staging directory.
+    let _ = fs::remove_dir(&stage);
     done.map_err(EditError::Io)
 }
 
