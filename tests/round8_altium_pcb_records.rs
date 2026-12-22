@@ -286,3 +286,128 @@ fn a_barcode_follows_the_rules_of_designator_strings() {
         assert_eq!(board.components[0].designator, "R7");
     }
 }
+
+/// A 3D body record of component 0 with plain vertices in mils.
+fn body(props: &str, points: &[(f64, f64)]) -> Vec<u8> {
+    let mut b = head(57, 0xFFFF, 0xFFFF, 0);
+    b.resize(18, 0);
+    block(&mut b, format!("{props}\0").as_bytes());
+    b.extend(u32::try_from(points.len()).unwrap().to_le_bytes());
+    for (x, y) in points {
+        b.extend((x * 1e4).to_le_bytes());
+        b.extend((y * 1e4).to_le_bytes());
+    }
+    let mut out = vec![12];
+    block(&mut out, &b);
+    out
+}
+
+const SQUARE: [(f64, f64); 4] = [(-10., -10.), (10., -10.), (10., 10.), (-10., 10.)];
+
+fn bodies(side: &str, bodies: &[Vec<u8>]) -> Design {
+    let parts = blocks(&[&format!("|X=0mil|Y=0mil|LAYER={side}|")]);
+    let bodies = bodies.concat();
+    doc(
+        &[("Components6", &parts), ("ComponentBodies6", &bodies)],
+        TWO,
+    )
+}
+
+/// Where the extruded models of component 0 start and end.
+fn heights(design: &Design) -> Vec<(i64, i64)> {
+    let models = &design.board.as_ref().unwrap().components[0].models;
+    models
+        .iter()
+        .map(|m| match m.source {
+            ModelSource::Extruded {
+                standoff, height, ..
+            } => (standoff, height),
+            _ => panic!("{m:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn extruded_bodies_can_hang_through_the_board() {
+    // AP8-3: heights are above the component's own face, so the other side starts at -thickness.
+    let extruded = "|MODEL.MODELTYPE=0|MODEL.EXTRUDED.MINZ=5mil|MODEL.EXTRUDED.MAXZ=100mil";
+    let cylinder = "|MODEL.MODELTYPE=2|MODEL.CYLINDER.RADIUS=10mil|MODEL.CYLINDER.HEIGHT=95mil|STANDOFFHEIGHT=5mil";
+    for (side, same, other) in [("TOP", 0, 1), ("BOTTOM", 1, 0)] {
+        for shape in [extruded, cylinder] {
+            let design = bodies(
+                side,
+                &[
+                    body(&format!("{shape}|"), &SQUARE),
+                    body(&format!("{shape}|BODYPROJECTION={same}|"), &SQUARE),
+                    body(&format!("{shape}|BODYPROJECTION={other}|"), &SQUARE),
+                ],
+            );
+            let near = (5 * MIL, 100 * MIL);
+            let t = design.board.as_ref().unwrap().thickness;
+            let far = (-t - 100 * MIL, -t - 5 * MIL);
+            assert_eq!(heights(&design), [near, near, far], "{side} {shape}");
+        }
+    }
+}
+
+#[test]
+fn tilted_cylinders_are_reported() {
+    // AP8-6: the model's extrusion is always upright.
+    let cylinder = |angles: &str| {
+        body(
+            &format!(
+                "|MODEL.MODELTYPE=2|MODEL.CYLINDER.RADIUS=10mil|MODEL.CYLINDER.HEIGHT=200mil{angles}|"
+            ),
+            &SQUARE,
+        )
+    };
+    let design = bodies(
+        "TOP",
+        &[
+            cylinder("|MODEL.3D.ROTX=90"),
+            cylinder("|MODEL.3D.ROTY=-30"),
+        ],
+    );
+    assert_eq!(heights(&design), [(0, 200 * MIL); 2]);
+    assert_eq!(
+        reports(&design),
+        ["altium.pcb.approximated-body: 2 tilted cylinder 3D body(ies) drawn upright"]
+    );
+    let upright = [
+        "",
+        "|MODEL.3D.ROTX=180|MODEL.3D.ROTZ=45",
+        "|MODEL.3D.ROTY=360",
+    ];
+    let design = bodies("TOP", &upright.map(cylinder));
+    assert_eq!(reports(&design), Vec::<String>::new());
+}
+
+#[test]
+fn a_body_without_its_points_is_no_model() {
+    // AP8-13: nine vertices announced, none stored.
+    let cut = |props: &str| {
+        let mut record = body(props, &[]);
+        let at = record.len() - 4;
+        record[at..].copy_from_slice(&9_u32.to_le_bytes());
+        record
+    };
+    let size = "|MODEL.MODELTYPE=2|MODEL.CYLINDER.RADIUS=10mil|MODEL.CYLINDER.HEIGHT=20mil";
+    let design = bodies(
+        "TOP",
+        &[
+            cut("|MODEL.MODELTYPE=0|MODEL.EXTRUDED.MAXZ=100mil|"),
+            cut(&format!("{size}|")),
+            cut(&format!("{size}|MODEL.2D.X=1mil|MODEL.2D.Y=2mil|")),
+        ],
+    );
+    assert_eq!(
+        heights(&design),
+        [(0, 20 * MIL)],
+        "the cylinder with a centre"
+    );
+    assert!(
+        reported(&design, "2 3D body(ies) without complete geometry"),
+        "{:?}",
+        reports(&design)
+    );
+}

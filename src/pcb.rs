@@ -712,6 +712,8 @@ struct PcbReader<'d> {
     empty_keepouts: usize,
     /// Sphere bodies stored as the cylinder around them (the model has no sphere).
     sphere_bodies: usize,
+    /// Cylinder bodies whose axis is not upright; the model's extrusion always is.
+    tilted_cylinders: usize,
     /// Pads with a square hole, which is read as a round one.
     square_holes: usize,
     /// Models projected on the side opposite their component, whose height still lacks the
@@ -811,6 +813,7 @@ impl<'d> PcbReader<'d> {
             collapsed_openings: 0,
             empty_keepouts: 0,
             sphere_bodies: 0,
+            tilted_cylinders: 0,
             square_holes: 0,
             diagnostics,
         }
@@ -1361,12 +1364,20 @@ impl<'d> PcbReader<'d> {
         }
     }
 
-    /// Lowers bodies projected through the board by its thickness.
+    /// Lowers bodies projected through the board by its thickness. An extruded body is turned
+    /// over with it: it starts at the far face and ends below it.
     fn finish_through_bodies(&mut self) {
         let thickness = self.board.thickness;
         for (component, index) in std::mem::take(&mut self.through_bodies) {
             if let Some(model) = self.board.components[component].models.get_mut(index) {
-                model.offset.z -= thickness;
+                if let ModelSource::Extruded {
+                    standoff, height, ..
+                } = &mut model.source
+                {
+                    (*standoff, *height) = (-(thickness + *height), -(thickness + *standoff));
+                } else {
+                    model.offset.z -= thickness;
+                }
             }
         }
     }
@@ -1408,6 +1419,15 @@ impl<'d> PcbReader<'d> {
                 format!(
                     "{} sphere 3D body(ies) drawn as the cylinder around the sphere",
                     std::mem::take(&mut self.sphere_bodies)
+                ),
+            ));
+        }
+        if self.tilted_cylinders > 0 {
+            self.diagnostics.push(Diagnostic::info(
+                "altium.pcb.approximated-body",
+                format!(
+                    "{} tilted cylinder 3D body(ies) drawn upright",
+                    std::mem::take(&mut self.tilted_cylinders)
                 ),
             ));
         }
@@ -2557,6 +2577,14 @@ impl<'d> PcbReader<'d> {
             float_vertices(&mut c, &|x, y| self.pt(x, y)).unwrap_or_default()
         };
         let model_type = props.int("MODEL.MODELTYPE").unwrap_or(0);
+        // An embedded model needs no points, and a cylinder or sphere only for its centre.
+        let centred = matches!(model_type, 2 | 3)
+            && props.length("MODEL.2D.X").is_some()
+            && props.length("MODEL.2D.Y").is_some();
+        if model_type != 1 && !centred && outline.is_empty() {
+            self.skip_unsupported("3D body(ies) without complete geometry", 1);
+            return;
+        }
         let embedded = (model_type == 1)
             .then(|| {
                 self.models
@@ -2635,10 +2663,16 @@ impl<'d> PcbReader<'d> {
                 }
                 if model_type == 3 {
                     self.sphere_bodies += 1;
+                } else if ["MODEL.3D.ROTX", "MODEL.3D.ROTY"].iter().any(|key| {
+                    // Half a turn puts the cylinder upright again.
+                    let tilt = props.float(key).unwrap_or(0.0).rem_euclid(180.0);
+                    (1.0..=179.0).contains(&tilt)
+                }) {
+                    self.tilted_cylinders += 1;
                 }
                 let standoff = props.length("STANDOFFHEIGHT").unwrap_or(0);
                 // Without a stored centre, the centre of the bounding box.
-                let center = if props.has("MODEL.2D.X") && props.has("MODEL.2D.Y") {
+                let center = if centred {
                     self.mil_pt(&props, "MODEL.2D.X", "MODEL.2D.Y")
                 } else {
                     outline.bbox().center()
@@ -2655,6 +2689,10 @@ impl<'d> PcbReader<'d> {
                     .unwrap_or(0);
                 (outline, standoff, height)
             };
+            let flipped = comp.side == Side::Bottom;
+            if projected_bottom(&props, comp.side) != flipped {
+                self.through_bodies.push((component, comp.models.len()));
+            }
             Model3d {
                 source: ModelSource::Extruded {
                     outline,
@@ -2841,6 +2879,14 @@ fn via_layer_diameters(
     out
 }
 
+/// Whether a body is projected on the bottom of the board. Without the key it sits on its
+/// component's side.
+fn projected_bottom(props: &Props, side: Side) -> bool {
+    props
+        .int("BODYPROJECTION")
+        .map_or(side == Side::Bottom, |p| p == 1)
+}
+
 /// The rotation of an embedded model body in its component's frame (CONTRACT D1), and its
 /// height above the component's own surface.
 ///
@@ -2862,8 +2908,7 @@ fn body_rotation(props: &Props, angle: f64, side: Side, dz: Coord) -> ([f64; 3],
         props.float("MODEL.3D.ROTY").unwrap_or(0.0),
     );
     let flipped = side == Side::Bottom;
-    // Without the key the body sits on its component's side.
-    let projected_bottom = props.int("BODYPROJECTION").map_or(flipped, |p| p == 1);
+    let projected_bottom = projected_bottom(props, side);
     // Older records omit the absolute angle. Preserve footprint alignment
     // while still honouring an explicit opposite-side projection.
     if rotz.is_none() && rot2d.is_none() {

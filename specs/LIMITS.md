@@ -41,7 +41,7 @@ messages are for people.
 | --- | --- | --- |
 | `altium.pcb.unsupported-record` | info | Items of a kind that is not read, or without complete geometry |
 | `altium.pcb.empty-keepout` | info | Keep-outs that restrict nothing were skipped |
-| `altium.pcb.approximated-body` | info | Sphere bodies became cylinders |
+| `altium.pcb.approximated-body` | info | Sphere bodies became cylinders, or tilted cylinders were drawn upright |
 | `altium.pcb.approximated-hole` | info | Square pad holes became round |
 | `altium.pcb.collapsed-opening` | warning | Mask or paste openings shrank to nothing |
 | `altium.pcb.unmapped-layer` | warning | Items on a layer that is not in the stack were skipped |

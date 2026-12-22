@@ -169,9 +169,12 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-12.2** Embedded models become `ModelSource::Embedded`. One without readable data becomes
   a `ModelSource::Path` with its file name.
 - **AT-PCB-12.3** Offset and rotation are in the component's own frame. A body projected on the other
-  side hangs through the board by its thickness.
+  side hangs through the board by its thickness. An extruded one then has negative heights, from
+  the far face away from the board.
 - **AT-PCB-12.4** Extruded bodies and cylinders become `Extruded` with outline, standoff, height and
-  colour. A sphere becomes the cylinder around it (`altium.pcb.approximated-body`).
+  colour. A sphere becomes the cylinder around it, and a cylinder tilted by `MODEL.3D.ROTX` or
+  `ROTY` is drawn upright (both `altium.pcb.approximated-body`). An extruded body without its
+  points is skipped and reported.
 - **AT-PCB-12.5** Bodies without a component are not supported and reported.
 
 ## AT-PCB-13 Rules and signals
