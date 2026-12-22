@@ -145,6 +145,25 @@ impl DocumentTime {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_any_at(file_name: &str, bytes: &[u8], at: &DocumentTime) -> Result<Design, Error> {
+    let design = read_by_extension(file_name, bytes, at)?;
+    Ok(with_damage(design, bytes))
+}
+
+/// Adds what [`compound::Compound::damage`] tells about the container of `bytes`, unless the
+/// reader of `design` has.
+pub(crate) fn with_damage(mut design: Design, bytes: &[u8]) -> Design {
+    if !design
+        .diagnostics
+        .iter()
+        .any(|d| d.code == compound::DAMAGED)
+        && let Ok(cf) = compound::Compound::open(bytes)
+    {
+        design.diagnostics.extend(cf.damage());
+    }
+    design
+}
+
+fn read_by_extension(file_name: &str, bytes: &[u8], at: &DocumentTime) -> Result<Design, Error> {
     let lower = file_name.to_ascii_lowercase();
     if lower.ends_with(".pcbdoc") {
         pcb::read_document(

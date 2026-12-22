@@ -74,6 +74,7 @@ messages are for people.
 | `altium.pcb.size-limit` | warning | One of the limits AT-LIM-2.1 and AT-LIM-2.13 to 2.17 was reached: what is past it is left out, or left unresolved (texts, rules, class lists) |
 | `altium.sch.part-limit` | warning | Limit AT-LIM-2.5 or AT-LIM-2.14 was reached |
 | `altium.sch.junction-limit` | warning | Limit AT-LIM-2.13 was reached |
+| `altium.container.damaged-stream` | warning | Streams of the file are damaged, cut or hidden behind another of the same name |
 
 ## AT-LIM-4 Features and targets
 
