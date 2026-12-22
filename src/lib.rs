@@ -5,7 +5,7 @@
 //! | --- | --- | --- | --- |
 //! | `.PcbDoc` board | [`read_pcbdoc`] | `board` | changed in place with the feature `edit` |
 //! | `.PcbLib` footprints | [`read_pcblib`] | `footprints`, one board each | [`write::pcblib`], [`write::add_footprint`] |
-//! | `.SchDoc`, `.SchDot` sheet | [`read_schdoc`] | `schematic` with one sheet | |
+//! | `.SchDoc`, `.SchDot` sheet | [`read_schdoc`] | `schematic` with one sheet | fields of parts changed in place with the feature `edit` |
 //! | `.SchLib` symbols | [`read_schlib`] | `symbols` | [`write::schlib`], [`write::add_symbol`] |
 //! | `.PrjPcb` project | [`read_project`], [`read_project_with`] | `schematic`, `board`, `variants` | |
 //!
