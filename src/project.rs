@@ -9,10 +9,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ecad_model::geometry::{Point, Text, TextStyle};
-use ecad_model::schematic::{LabelKind, LabelShape, NetLabel, Schematic, Sheet};
+use ecad_model::schematic::{LabelKind, LabelShape, NetLabel, Schematic, Sheet, SheetSymbol};
 use ecad_model::{AlternatePart, Design, Diagnostic, SourceFormat, Variant};
 
 use crate::Error;
+use crate::compound::Listed;
 use crate::props::fold;
 
 mod harness;
@@ -794,6 +795,8 @@ pub fn read_project_with_time(
     }
     let (documents, mut loaded) = distinct_documents(spellings, &mut load);
     let targets = SheetTargets::new(&documents);
+    // Whether a sheet or board is missing here, so that parts can be too.
+    let mut incomplete = false;
     let mut sheets = Vec::new();
     let mut ports: Vec<Vec<usize>> = Vec::new();
     let mut physical_names = Vec::new();
@@ -809,6 +812,7 @@ pub fn read_project_with_time(
             Ok(d) => d,
             Err(e) => {
                 missing_harness |= is_harness;
+                incomplete |= !is_harness && !is_annotation;
                 design.diagnostics.push(Diagnostic::warning(
                     "altium.project.missing-document",
                     format!("{doc}: {e}"),
@@ -851,13 +855,37 @@ pub fn read_project_with_time(
                     design.board = d.board;
                 }
             }
-            Err(e) => design.diagnostics.push(Diagnostic::error(
-                "altium.project.document",
-                format!("{doc}: {e}"),
-            )),
+            Err(e) => {
+                incomplete = true;
+                design.diagnostics.push(Diagnostic::error(
+                    "altium.project.document",
+                    format!("{doc}: {e}"),
+                ));
+            }
         }
     }
     if !sheets.is_empty() {
+        let mut copies = MAX_REPEATED_ITEMS;
+        let mut missing_sheets = Listed::default();
+        for sheet in &mut sheets {
+            if !split_sheet_lists(
+                sheet,
+                &documents,
+                &targets,
+                &mut copies,
+                &mut missing_sheets,
+            ) {
+                design.diagnostics.push(repeat_limit(&sheet.name));
+            }
+        }
+        if !missing_sheets.is_empty() {
+            design.diagnostics.push(Diagnostic::warning(
+                "altium.project.missing-sheet",
+                format!(
+                    "Sheet symbols name files that are not among the documents: {missing_sheets}"
+                ),
+            ));
+        }
         // Select the top sheet using the same path match as the hierarchy.
         let placed = placed_sheets(&sheets);
         if let Some(top) = placed.iter().position(|&p| !p) {
@@ -877,15 +905,8 @@ pub fn read_project_with_time(
             params.sheet(sheet);
         }
         for sheet in &mut sheets {
-            if !expand_repeated_sheet_symbols(sheet) {
-                design.diagnostics.push(Diagnostic::warning(
-                    "altium.sch.repeat-limit",
-                    format!(
-                        "{}: more than {MAX_REPEATED_CHANNELS} repeated channels; the rest are \
-                         left as single sheet symbols",
-                        sheet.name
-                    ),
-                ));
+            if !expand_repeated_sheet_symbols(sheet, &mut copies) {
+                design.diagnostics.push(repeat_limit(&sheet.name));
             }
         }
         let mut schematic = Schematic {
@@ -924,12 +945,22 @@ pub fn read_project_with_time(
                     .or_insert(c.designator.as_str());
             }
         }
-        channel_designators(
+        let named = channel_designators(
             &mut schematic,
             format,
             project.channel_room_separator.as_deref().unwrap_or("_"),
             &placements,
         );
+        if !named {
+            incomplete = true;
+            design.diagnostics.push(Diagnostic::warning(
+                "altium.sch.repeat-limit",
+                format!(
+                    "Repeated sheets have more than {MAX_CHANNEL_DESIGNATORS} parts, or very long \
+                     designators; the rest have the designator of the sheet"
+                ),
+            ));
+        }
         apply_annotations(&mut schematic, &physical_names);
         design.diagnostics.push(Diagnostic::info(
             "altium.project.net-scope",
@@ -940,8 +971,46 @@ pub fn read_project_with_time(
         ));
         design.schematic = Some(schematic);
     }
+    if !incomplete {
+        design.diagnostics.extend(unknown_variant_parts(&design));
+    }
     design.diagnostics.extend(params.limit());
     design
+}
+
+/// Tells which parts of the variants no part of the design is: a variant changes only the parts
+/// whose designator it names.
+fn unknown_variant_parts(design: &Design) -> Option<Diagnostic> {
+    let mut known: HashSet<&str> = HashSet::new();
+    if let Some(board) = &design.board {
+        known.extend(board.components.iter().map(|c| c.designator.as_str()));
+    }
+    if let Some(schematic) = &design.schematic {
+        for symbol in schematic.sheets.iter().flat_map(|sheet| &sheet.symbols) {
+            // On a sheet placed more than once these are the parts, not the symbol itself.
+            if symbol.instance_designators.is_empty() {
+                known.insert(&symbol.designator);
+            }
+            known.extend(symbol.instance_designators.values().map(String::as_str));
+        }
+    }
+    if design.board.is_none() && design.schematic.is_none() {
+        return None;
+    }
+    let mut unknown = Listed::default();
+    for variant in &design.variants {
+        for part in variant.parts.keys() {
+            if !known.contains(part.as_str()) {
+                unknown.add(|| format!("{part} in {}", variant.name));
+            }
+        }
+    }
+    (!unknown.is_empty()).then(|| {
+        Diagnostic::info(
+            "altium.project.variant-part",
+            format!("Variants change parts that the design does not have: {unknown}"),
+        )
+    })
 }
 
 /// `Repeat(Name, First, Last)` in `text` (ASCII case-insensitive, spaces allowed):
@@ -1002,6 +1071,149 @@ fn fresh_id(reserved: &mut HashSet<String>, key: &str, next: &mut usize) -> Stri
     }
 }
 
+/// The warning that `sheet` keeps sheet symbols that stand for several sheets.
+fn repeat_limit(sheet: &str) -> Diagnostic {
+    Diagnostic::warning(
+        "altium.sch.repeat-limit",
+        format!(
+            "{sheet}: more than {MAX_REPEATED_CHANNELS} repeated channels, or more than \
+             {MAX_REPEATED_ITEMS} sheet entries of them in the project; the rest are left as \
+             single sheet symbols"
+        ),
+    )
+}
+
+/// What a copy of `symbol` costs of [`MAX_REPEATED_ITEMS`]: itself, its entries with their drawing, and
+/// one more for every 256 bytes of text.
+fn copy_cost(symbol: &SheetSymbol) -> usize {
+    let text = |t: &Option<Text>| t.as_ref().map_or(0, |t| t.text.len());
+    let mut bytes = symbol.name.len()
+        + symbol.file_name.len()
+        + symbol.uid.as_ref().map_or(0, String::len)
+        + text(&symbol.name_text)
+        + text(&symbol.file_text);
+    let mut items = 1 + symbol.pins.len();
+    for pin in &symbol.pins {
+        items += pin.graphics.len();
+        bytes += pin.text.text.len();
+        bytes += pin
+            .parameters
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>();
+    }
+    items + bytes / 256
+}
+
+/// Takes `count` copies of `symbol` from both limits, or nothing when one is too small.
+fn take_copies(
+    count: usize,
+    symbol: &SheetSymbol,
+    channels: &mut usize,
+    items: &mut usize,
+) -> bool {
+    let cost = count.saturating_mul(copy_cost(symbol));
+    let (Some(c), Some(i)) = (channels.checked_sub(count), items.checked_sub(cost)) else {
+        return false;
+    };
+    (*channels, *items) = (c, i);
+    true
+}
+
+/// Makes `symbol` a copy that draws nothing over the first one.
+fn hide_copy(symbol: &mut SheetSymbol) {
+    // A missing caption makes the renderer draw a default one.
+    for caption in [&mut symbol.name_text, &mut symbol.file_text] {
+        caption
+            .get_or_insert_with(|| caption_at(symbol.position, String::new()))
+            .visible = false;
+    }
+    for pin in &mut symbol.pins {
+        pin.text.visible = false;
+    }
+}
+
+fn caption_at(position: Point, text: String) -> Text {
+    Text {
+        text,
+        position,
+        rotation: 0.0,
+        style: TextStyle::default(),
+        visible: true,
+    }
+}
+
+/// A sheet symbol can name several files, with `;` between them: each gets a sheet symbol of its
+/// own here, at the same place and with the same entries, so that each file is placed. The first
+/// keeps the drawing. Names of files that are not among `documents` go to `missing`.
+///
+/// The limits are those of [`expand_repeated_sheet_symbols`]; false when one is passed.
+fn split_sheet_lists(
+    sheet: &mut Sheet,
+    documents: &[String],
+    targets: &SheetTargets<'_>,
+    items: &mut usize,
+    missing: &mut Listed,
+) -> bool {
+    let declared: HashSet<&str> = documents.iter().map(String::as_str).collect();
+    // The sheet's own reader has resolved every name that is one file.
+    if sheet
+        .sheet_symbols
+        .iter()
+        .all(|s| declared.contains(s.file_name.as_str()))
+    {
+        return true;
+    }
+    let mut channels = MAX_REPEATED_CHANNELS;
+    let mut within = true;
+    let mut out = Vec::with_capacity(sheet.sheet_symbols.len());
+    let mut reserved = sheet_ids(sheet);
+    let mut suffix = 1;
+    for mut symbol in std::mem::take(&mut sheet.sheet_symbols) {
+        let list = symbol.file_name.clone();
+        if declared.contains(list.as_str()) || list.trim().is_empty() {
+            out.push(symbol);
+            continue;
+        }
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        for name in list.split(';').map(str::trim).filter(|n| !n.is_empty()) {
+            match targets.resolve(&sheet.file_name, name, "") {
+                Some(file) if seen.insert(file) => files.push(file),
+                Some(_) => {}
+                None => missing.add(|| name.to_owned()),
+            }
+        }
+        if files.is_empty() || !take_copies(files.len(), &symbol, &mut channels, items) {
+            within &= files.is_empty();
+            out.push(symbol);
+            continue;
+        }
+        symbol
+            .file_text
+            .get_or_insert_with(|| caption_at(symbol.position, list));
+        for (k, file) in files.into_iter().enumerate() {
+            let mut copy = symbol.clone();
+            file.clone_into(&mut copy.file_name);
+            if k > 0 {
+                let base = symbol.uid.as_deref().unwrap_or(&symbol.name);
+                copy.uid = Some(fresh_id(&mut reserved, base, &mut suffix));
+                hide_copy(&mut copy);
+            }
+            out.push(copy);
+        }
+    }
+    sheet.sheet_symbols = out;
+    within
+}
+
+/// The ids that tell the sheet symbols of `sheet` apart.
+fn sheet_ids(sheet: &Sheet) -> HashSet<String> {
+    let ids = sheet.sheet_symbols.iter();
+    ids.map(|s| s.uid.as_ref().unwrap_or(&s.name).clone())
+        .collect()
+}
+
 /// Expands every sheet symbol named `Repeat(Name, First, Last)` into one sheet symbol per
 /// channel index `i`, named `Name<i>` (Altium's multi-channel design: the channel designator
 /// is the identifier followed by the index), so each channel becomes its own sheet instance.
@@ -1013,9 +1225,10 @@ fn fresh_id(reserved: &mut HashSet<String>, key: &str, next: &mut usize) -> Stri
 /// channels. The first channel keeps the drawing; the copies draw nothing new (their texts are
 /// hidden and their shapes coincide with the first).
 ///
-/// At most [`MAX_REPEATED_CHANNELS`] channels are made per sheet; a symbol that would pass that
-/// stays one sheet symbol with its name as written, and the result is false (AS6-3).
-fn expand_repeated_sheet_symbols(sheet: &mut Sheet) -> bool {
+/// At most [`MAX_REPEATED_CHANNELS`] channels are made per sheet, and `items` limits what is
+/// copied; a symbol that would pass one stays one sheet symbol with its name as written, and the
+/// result is false (AS6-3).
+fn expand_repeated_sheet_symbols(sheet: &mut Sheet, items: &mut usize) -> bool {
     if !sheet
         .sheet_symbols
         .iter()
@@ -1023,15 +1236,11 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) -> bool {
     {
         return true;
     }
-    let mut budget = MAX_REPEATED_CHANNELS;
+    let mut channels = MAX_REPEATED_CHANNELS;
     let mut within = true;
     let mut expanded = Vec::with_capacity(sheet.sheet_symbols.len());
     let mut hidden_labels = Vec::new();
-    let mut reserved: HashSet<_> = sheet
-        .sheet_symbols
-        .iter()
-        .map(|s| s.uid.as_ref().unwrap_or(&s.name).clone())
-        .collect();
+    let mut reserved = sheet_ids(sheet);
     let mut suffix = 1;
     for symbol in std::mem::take(&mut sheet.sheet_symbols) {
         let Some((name, first, last)) = parse_repeat(&symbol.name) else {
@@ -1040,12 +1249,11 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) -> bool {
         };
         // `parse_repeat` keeps `last - first` below 1024, so this fits.
         let count = (last - first + 1) as usize;
-        if count > budget {
+        if !take_copies(count, &symbol, &mut channels, items) {
             within = false;
             expanded.push(symbol);
             continue;
         }
-        budget -= count;
         for (k, index) in (first..=last).enumerate() {
             let mut channel = symbol.clone();
             channel.name = format!("{name}{index}");
@@ -1056,23 +1264,10 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) -> bool {
             } else {
                 fresh_id(&mut reserved, &id, &mut suffix)
             });
-            let copy = k > 0;
-            if copy {
-                // A missing caption makes the renderer draw a default one.
-                for caption in [&mut channel.name_text, &mut channel.file_text] {
-                    caption
-                        .get_or_insert_with(|| Text {
-                            text: String::new(),
-                            position: symbol.position,
-                            rotation: 0.0,
-                            style: TextStyle::default(),
-                            visible: false,
-                        })
-                        .visible = false;
-                }
+            if k > 0 {
+                hide_copy(&mut channel);
             }
             for pin in &mut channel.pins {
-                pin.text.visible &= !copy;
                 let Some(port) = repeat_entry(&pin.text.text).map(str::to_owned) else {
                     continue;
                 };
@@ -1107,6 +1302,15 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) -> bool {
 /// The most channels `Repeat(…)` sheet symbols make on one sheet: far above any real design,
 /// and it keeps a small hostile sheet from cloning its symbols a thousand times each.
 const MAX_REPEATED_CHANNELS: usize = 4096;
+/// The most sheet symbols, entries and drawing items that the copies of a project hold: a sheet symbol can have
+/// thousands of entries, and each copy has them all.
+const MAX_REPEATED_ITEMS: usize = 262_144;
+/// The most designators for the parts of repeated sheets in a project, which are channels times
+/// parts, and the most bytes of them with their paths.
+const MAX_CHANNEL_DESIGNATORS: usize = 1_000_000;
+const MAX_CHANNEL_DESIGNATOR_BYTES: usize = 128 << 20;
+/// The longest such designator. The format can name the room any number of times.
+const MAX_DESIGNATOR: usize = 4096;
 
 /// Gives ports, net labels and power ports the reach the project's net identifier scope gives
 /// them, and returns the scope used (automatic resolved). `ports[i]` lists the port labels of
@@ -1180,12 +1384,17 @@ fn promote_net_labels(schematic: &mut Schematic) {
 /// room names of enclosing channels (sheets that are themselves placed more than once) joined
 /// by `separator`. An indexed channel uses its placement number when known, otherwise
 /// the sheet's one-based instance order. The prefix is the sheet symbol's name.
+///
+/// False when a limit is reached; the parts from there on keep the designator of the sheet.
 fn channel_designators(
     schematic: &mut Schematic,
     format: &str,
     separator: &str,
     placements: &HashMap<String, &str>,
-) {
+) -> bool {
+    let mut left = MAX_CHANNEL_DESIGNATORS;
+    let mut bytes_left = MAX_CHANNEL_DESIGNATOR_BYTES;
+    let mut within = true;
     let mut count = vec![0usize; schematic.sheets.len()];
     for inst in &schematic.instances {
         count[inst.sheet] += 1;
@@ -1200,11 +1409,14 @@ fn channel_designators(
         }
         ordinal[inst.sheet] += 1;
         let mut rooms = Vec::new();
+        let mut length = 0;
         let mut cur = Some(i);
-        while let Some(c) = cur {
+        // A room beyond the longest designator is not needed whole.
+        while let Some(c) = cur.filter(|_| length <= MAX_DESIGNATOR) {
             let x = &schematic.instances[c];
             if x.parent.is_some() && count[x.sheet] > 1 {
                 rooms.push(x.name.as_str());
+                length += x.name.len() + separator.len();
             }
             cur = x.parent;
         }
@@ -1216,11 +1428,23 @@ fn channel_designators(
         };
         let path = inst.path.clone();
         for sym in &mut schematic.sheets[inst.sheet].symbols {
+            if !within {
+                break;
+            }
             if sym.designator.is_empty() {
                 continue;
             }
             let name = channel.designator(format, &sym.designator);
-            sym.instance_designators.insert(path.clone(), name);
+            let taken = name.and_then(|name| {
+                left = left.checked_sub(1)?;
+                bytes_left = bytes_left.checked_sub(name.len() + path.len())?;
+                Some(name)
+            });
+            if let Some(name) = taken {
+                sym.instance_designators.insert(path.clone(), name);
+            } else {
+                within = false;
+            }
         }
         if indexed {
             // Use the compiled channel suffix for local net names. The parent
@@ -1228,6 +1452,7 @@ fn channel_designators(
             schematic.instances[i].name = channel.index.to_string();
         }
     }
+    within
 }
 
 // The order of repeated sheet symbols can change after the board was placed.
@@ -1290,8 +1515,8 @@ struct Channel {
 impl Channel {
     /// Expands `$Component`, `$ComponentPrefix`, `$ComponentIndex`, `$RoomName`,
     /// `$ChannelPrefix`, `$ChannelIndex` and `$ChannelAlpha` (ASCII case-insensitive) in
-    /// `format`; other text is copied.
-    fn designator(&self, format: &str, component: &str) -> String {
+    /// `format`; other text is copied. `None` when it is longer than [`MAX_DESIGNATOR`].
+    fn designator(&self, format: &str, component: &str) -> Option<String> {
         let digits = component.len()
             - component
                 .bytes()
@@ -1314,6 +1539,9 @@ impl Channel {
         let mut out = String::new();
         let mut rest = format;
         while let Some(at) = rest.find('$') {
+            if out.len() + at > MAX_DESIGNATOR {
+                return None;
+            }
             out.push_str(&rest[..at]);
             rest = &rest[at..];
             let hit = tokens.iter().find(|(name, _)| {
@@ -1328,8 +1556,11 @@ impl Channel {
                 rest = &rest[1..];
             }
         }
+        if out.len() + rest.len() > MAX_DESIGNATOR {
+            return None;
+        }
         out.push_str(rest);
-        out
+        Some(out)
     }
 }
 
@@ -1514,15 +1745,22 @@ mod tests {
             prefix: "CH2".to_owned(),
             index: 28,
         };
-        assert_eq!(ch.designator("$Component_$RoomName", "R12"), "R12_CH2");
         assert_eq!(
-            ch.designator("$ComponentPrefix$ChannelAlpha$ComponentIndex", "R12"),
-            "RAB12"
+            ch.designator("$Component_$RoomName", "R12").as_deref(),
+            Some("R12_CH2")
         );
         assert_eq!(
-            ch.designator("$COMPONENT.$channelindex$ChannelPrefix$x", "U1"),
-            "U1.28CH2$x"
+            ch.designator("$ComponentPrefix$ChannelAlpha$ComponentIndex", "R12")
+                .as_deref(),
+            Some("RAB12")
         );
+        assert_eq!(
+            ch.designator("$COMPONENT.$channelindex$ChannelPrefix$x", "U1")
+                .as_deref(),
+            Some("U1.28CH2$x")
+        );
+        assert_eq!(ch.designator(&"$RoomName".repeat(2000), "R1"), None);
+        assert_eq!(ch.designator(&"x".repeat(5000), "R1"), None);
         assert_eq!(alpha(1), "A");
         assert_eq!(alpha(26), "Z");
         assert_eq!(alpha(27), "AA");

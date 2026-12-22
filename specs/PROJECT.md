@@ -34,6 +34,11 @@ source), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alon
 - **AT-PRJ-2.7** A sheet symbol finds its child by revision folder, by path relative to its sheet, by
   path from the project, then by a base name that is unique in the project. Each path matches as
   spelled, else without regard to case when one document has it.
+- **AT-PRJ-2.9** A sheet symbol can name several files with `;` between them. Each one becomes a sheet
+  symbol of its own with the same entries; the first keeps the drawing. A text that is one
+  document's name as a whole is not split. The limits of AT-PRJ-4.2 count.
+- **AT-PRJ-2.10** Sheet symbols that name a file which is not among the documents are reported once,
+  with the names (`altium.project.missing-sheet`).
 - **AT-PRJ-2.8** `read_project` fails only when the project file itself cannot be read.
 
 ## AT-PRJ-3 Net naming
@@ -52,11 +57,14 @@ source), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alon
 
 - **AT-PRJ-4.1** A sheet placed more than once has one instance per placement.
 - **AT-PRJ-4.2** A sheet symbol named `Repeat(Name, First, Last)` becomes one symbol per index, up to
-  1024 per symbol and 4096 per sheet (`altium.sch.repeat-limit`). The entry `Repeat(Port)` joins
+  1024 per symbol and 4096 per sheet, while all copies of the project hold at most 262 144 sheet
+  symbols, entries and drawing items of entries (`altium.sch.repeat-limit`). The entry `Repeat(Port)` joins
   the parent net `Port<i>`.
 - **AT-PRJ-4.3** Designators per instance follow the format, by default `$Component_$RoomName`.
   Fields are `$Component`, `$ComponentPrefix`, `$ComponentIndex`, `$RoomName`, `$ChannelPrefix`,
   `$ChannelIndex` and `$ChannelAlpha`. Nested rooms join with `_` or the project's separator.
+  Past 1 000 000 designators, 128 MiB of them, or 4096 bytes in one, the rest of the parts keep
+  the designator of the sheet (`altium.sch.repeat-limit`).
 - **AT-PRJ-4.4** With `$Component_$ChannelIndex` the instance is named by its index. The index comes
   from the placed board when that gives each instance of the sheet a different one, else from the
   order of the instances.
@@ -77,6 +85,9 @@ source), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alon
 - **AT-PRJ-6.2** `Variation<n>` with `Kind=1` marks a part as not fitted. An alternate part gives
   library reference, library, footprint and other fields, for kinds 0 and 2.
 - **AT-PRJ-6.3** `ParamVariation<n>` with `ParamDesignator<n>` gives parameter values of a part.
+- **AT-PRJ-6.4** Parts are known by the `Designator` as written; the `UniqueId` path is not used. When all
+  sheets and the board were read, parts that no designator of the design matches are reported
+  once (`altium.project.variant-part`).
 
 ## Known gaps
 
