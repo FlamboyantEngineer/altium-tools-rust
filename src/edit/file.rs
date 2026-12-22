@@ -98,6 +98,10 @@ fn near(a: &Shape, b: &Shape) -> bool {
     }
 }
 
+fn net_name(board: &ecad_model::Board, net: Option<ecad_model::board::NetId>) -> Option<&str> {
+    net.and_then(|n| board.nets.get(n)).map(|n| n.name.as_str())
+}
+
 /// Whether a file that was written holds what was planned. `added` are the ids of the new copper in it.
 fn as_planned(written: &Snapshot, planned: &Snapshot, added: &[String]) -> bool {
     let (w, p) = (&written.board, &planned.board);
@@ -108,6 +112,7 @@ fn as_planned(written: &Snapshot, planned: &Snapshot, added: &[String]) -> bool 
     if count(w) != count(p) {
         return false;
     }
+    let same = |a: i64, b: i64| (a - b).abs() < 10;
     let close = |a: Point, b: Point| a.distance(b) < 10.0;
     let mut parts = w.components.iter().zip(&p.components);
     let mut pads = w.pads.iter().zip(&p.pads);
@@ -127,11 +132,23 @@ fn as_planned(written: &Snapshot, planned: &Snapshot, added: &[String]) -> bool 
     new_tracks.all(|(id, planned)| {
         let index = find(&written.ids.tracks, id);
         index.is_some_and(|i| {
-            w.tracks[i].layer == planned.layer && near(&w.tracks[i].shape, &planned.shape)
+            let track = &w.tracks[i];
+            track.layer == planned.layer
+                && net_name(w, track.net) == net_name(p, planned.net)
+                && same(track.width, planned.width)
+                && near(&track.shape, &planned.shape)
         })
     }) && new_vias.all(|(id, planned)| {
         let index = find(&written.ids.vias, id);
-        index.is_some_and(|i| close(w.vias[i].position, planned.position))
+        index.is_some_and(|i| {
+            let via = &w.vias[i];
+            close(via.position, planned.position)
+                && via.span == planned.span
+                && net_name(w, via.net) == net_name(p, planned.net)
+                && same(via.diameter, planned.diameter)
+                && same(via.drill, planned.drill)
+                && via.layer_diameters.is_empty()
+        })
     })
 }
 
