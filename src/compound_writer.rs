@@ -145,6 +145,13 @@ impl Writer {
             child[n] = root.map_or(NO_ENTRY, |r| id_of[r]);
         }
 
+        // The tree links node indices; the file holds directory ids.
+        for link in left.iter_mut().chain(&mut right) {
+            if *link != NO_ENTRY {
+                *link = id_of[*link as usize];
+            }
+        }
+
         // Stream placement: small streams in the mini stream, the rest in sectors.
         let mut mini_stream = Vec::new();
         let mut mini_fat: Vec<u32> = Vec::new();
@@ -334,7 +341,7 @@ struct Tree<'a> {
 
 impl Tree<'_> {
     /// Links `sorted` (node indices) into a balanced tree and returns its root. Links hold node
-    /// indices here and are turned into directory ids by the caller.
+    /// indices here; [`Writer::finish`] turns them into directory ids.
     fn build(&mut self, sorted: &[usize], depth: u32) -> Option<usize> {
         if sorted.is_empty() {
             return None;

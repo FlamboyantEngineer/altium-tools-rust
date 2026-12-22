@@ -1,5 +1,6 @@
 //! Readers for Altium Designer files (`PcbDoc`, `PcbLib`) into the generic
-//! [`ecad_model`] design model, and a `PcbLib` footprint library writer ([`write`]).
+//! [`ecad_model`] design model, and writers for `PcbLib` footprint and `SchLib` symbol
+//! libraries ([`write`]).
 //!
 //! This is a clean-room implementation written from format observations and
 //! permissively licensed references. It is dual-licensed MIT OR Apache-2.0.

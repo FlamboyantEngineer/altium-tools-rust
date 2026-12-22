@@ -20,6 +20,10 @@ regions and embedded STEP bodies. Pads Altium has no shape for (chamfered, trape
 become a small pad plus exact copper, mask and paste regions. `examples/pcblib_roundtrip.rs`
 reads libraries, writes them again and compares.
 
+`write::schlib` writes `.SchLib` symbol libraries, with the footprint each symbol uses.
+`write::add_symbol` and `write::add_footprint` add one item to a library that exists, or
+replace the one of the same name, and copy everything else byte for byte.
+
 Open the project to include project parameters, physical designators from
 `.Annotation`, and signal harness connections across sheets. A hidden connector
 type still identifies its bundle. A hidden pin's `HiddenNetName` parameter overrides

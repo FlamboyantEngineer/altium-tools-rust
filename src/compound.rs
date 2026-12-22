@@ -336,6 +336,27 @@ impl<'a> Compound<'a> {
             .collect()
     }
 
+    /// Paths of every stream, such as `Board6/Data`, sorted.
+    pub fn stream_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut storages = vec![(0, String::new())];
+        while let Some((at, path)) = storages.pop() {
+            for (&(parent, _), &i) in &self.index {
+                if parent != at {
+                    continue;
+                }
+                let path = format!("{path}{}", self.entries[i].name);
+                match self.entries[i].kind {
+                    STORAGE => storages.push((i, path + "/")),
+                    STREAM => out.push(path),
+                    _ => {}
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// Reads the stream at `path`, such as `/Board6/Data`. Names match without regard to
     /// case, as in the format.
     pub fn stream(&self, path: &str) -> Option<Vec<u8>> {
