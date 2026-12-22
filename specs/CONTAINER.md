@@ -36,7 +36,8 @@ Altium's binary documents are OLE compound files (MS-CFB) that hold streams of r
 - **AT-CF-3.1** A property record is `|KEY=VALUE|KEY=VALUE`. It ends at the first NUL. A field
   without `=` is ignored. The last value of a repeated key wins.
 - **AT-CF-3.2** Values are Windows-1252. A `%UTF8%KEY` twin holds UTF-8 and replaces the plain value,
-  in any order. In a text schematic with a UTF-8 byte order mark every value is UTF-8.
+  in any order. A twin that is not UTF-8 counts only when there is no plain value.
+  In a text schematic with a UTF-8 byte order mark every value is UTF-8.
 - **AT-CF-3.3** Text on boards and in footprints can have a `UNICODE__KEY` twin: UTF-16 code units,
   or single code points, in decimal with commas between. It wins over the plain value. A twin with
   an invalid number or a broken surrogate pair is ignored.

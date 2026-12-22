@@ -12,7 +12,7 @@ pub struct Props {
 
 impl Props {
     /// Parses a record such as `|RECORD=1|X=10|`. Values marked with a `%UTF8%` key prefix
-    /// replace their Windows-1252 twin.
+    /// replace their Windows-1252 twin, unless they are not UTF-8.
     pub fn parse(bytes: &[u8]) -> Self {
         Self::parse_with(bytes, windows_1252)
     }
@@ -40,7 +40,14 @@ impl Props {
             }
         }
         for (k, v) in utf8 {
-            map.insert(k, String::from_utf8_lossy(v).into_owned());
+            // A tool may add the key and leave the value in Windows-1252: then the plain one is
+            // the good one.
+            if let Ok(text) = std::str::from_utf8(v) {
+                map.insert(k, text.to_owned());
+            } else {
+                map.entry(k)
+                    .or_insert_with(|| String::from_utf8_lossy(v).into_owned());
+            }
         }
         Self { map }
     }
@@ -306,6 +313,13 @@ mod tests {
         let mut q = Props::default();
         q.set("owner", "3");
         assert_eq!(q.int("OWNER"), Some(3));
+    }
+
+    #[test]
+    fn a_twin_that_is_not_utf8_leaves_the_plain_value() {
+        let p = Props::parse(b"|TEXT=caf\xe9|%UTF8%TEXT=caf\xe9|%UTF8%NAME=caf\xe9|");
+        assert_eq!(p.str("TEXT"), "caf\u{e9}");
+        assert_eq!(p.str("NAME"), "caf\u{fffd}");
     }
 
     #[test]
