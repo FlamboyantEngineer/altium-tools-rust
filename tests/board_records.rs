@@ -2182,16 +2182,26 @@ fn a_project_resolves_document_expressions_in_schematic_and_silk_text() {
         &values[..3],
         ["Controller, Schematic", "BRD-09-SCH", "2 of 4"]
     );
-    assert!(
-        values[3].contains('/') && values[4].contains(':'),
-        "{values:?}"
-    );
+    if cfg!(feature = "clock") {
+        assert!(
+            values[3].contains('/') && values[4].contains(':'),
+            "{values:?}"
+        );
+    } else {
+        // Nobody gave a time, so the fields stay as written.
+        assert_eq!(values[3..5], ["=CurrentDate", "=CurrentTime"]);
+    }
     assert_eq!(values[5], "=Unknown");
     let t = &d.board.as_ref().unwrap().texts;
     assert_eq!(t[0].text.text, "BRD-009");
     assert_eq!(t[1].text.text, "BRD-09");
+    let print_date = if cfg!(feature = "clock") {
+        "/"
+    } else {
+        "'.Print_Date'"
+    };
     assert!(
-        t[2].text.text.contains('/') && t[2].text.text.ends_with("_'.Unknown'"),
+        t[2].text.text.contains(print_date) && t[2].text.text.ends_with("_'.Unknown'"),
         "{t:?}"
     );
 }

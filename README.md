@@ -47,6 +47,13 @@ parameters take precedence over project defaults. Unknown parameters stay visibl
 The reader captures the local date and time once per project. For repeatable exports,
 pass a fixed `DocumentTime` to `read_any_at` or `read_project_with_time`.
 
+The local clock is behind the default feature `clock`. A caller that supplies the time, or only
+writes libraries, can depend on this crate with `default-features = false` and build without
+`jiff`: the readers that take no `DocumentTime` then leave date and time fields as written. In
+a browser (`wasm32-unknown-unknown`) an application that keeps `clock` must enable jiff's `js`
+feature itself; without it `DocumentTime::now` panics there. A library cannot make that choice,
+since not every wasm host is a browser.
+
 Test samples in `tests/samples` come from the Apache-2.0 `altium` crate; see `NOTICE.md`.
 
 To serialize a parsed design, depend on `ecad-model` directly with its default
