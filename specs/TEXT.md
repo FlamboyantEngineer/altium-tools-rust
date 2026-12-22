@@ -6,19 +6,26 @@ Altium prints computed text: `=Title` on sheets, `.Designator` on boards.
 
 - **AT-TXT-1.1** Text that starts with `=` is an expression: parameter names and `'quoted'` text joined
   with `+`. A doubled apostrophe inside quotes is one apostrophe. Names match without regard to
-  case.
+  case, by the rule of [AT-CF-1.2](CONTAINER.md).
 - **AT-TXT-1.2** An expression with an unknown or empty name, a syntax error or a loop stays as
   written, whole.
 - **AT-TXT-1.3** Values nest up to 16 levels and 512 lookups per text, and give at most 65 536 bytes.
+  All texts of a document, or of a project, together may read and write 64 MiB of values. The
+  rest stay as written and are reported once (`altium.text.limit`).
 - **AT-TXT-1.4** A component field looks in the component's own fields, then the sheet, then the
   project. A sheet value of `*` (not set) gives way to a project value.
 - **AT-TXT-1.5** `DocumentName` and `DocumentFullPathAndName` come from the file name.
   `CurrentDate`, `CurrentTime`, `Print_Date` and `Print_Time` come from the `DocumentTime`.
 - **AT-TXT-1.6** `Item`, `ItemRevision` and `ItemAndRevision` without a value print
   `Item not interpreted` and so on, as Altium does.
-- **AT-TXT-1.7** Resolved values of `Title`, `Revision`, `Date`, `CompanyName`, `SheetNumber` and
-  `SheetTotal` are also stored under `title`, `revision`, `date`, `company`, `sheet_number` and
-  `sheet_count` in the title block, unless blank or `*`.
+- **AT-TXT-1.7** Resolved values of `Title`, `Revision`, `Date`, `CompanyName`, `SheetNumber`,
+  `SheetTotal`, `DocumentNumber` and `DrawnBy` are also stored under `title`, `revision`, `date`,
+  `company`, `sheet_number`, `sheet_count`, `document_number` and `drawn_by` in the title block,
+  unless blank or `*`.
+- **AT-TXT-1.8** A parameter shown with its name on a sheet (`SHOWNAME`) reads `Name: Value`, with the
+  resolved value. The value of a parameter set's parameter looks in the set first. In a project
+  the project's parameters, date and time count too. An expression that nothing resolves stays as
+  written, without the name.
 
 ## AT-TXT-2 Component values
 

@@ -24,31 +24,45 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   before in the same call gets a `~1` suffix (`altium.lib.name-changed`).
 - **AT-WR-2.2** A name outside Windows-1252 or over 255 characters is listed under its storage name,
   with `_` for characters that do not fit, and kept whole in the footprint's record
-  (`altium.lib.name-changed`).
+  (`altium.lib.name-changed`). Listed names are unique without regard to case: names that fit keep
+  theirs, others get a `~1` suffix. Bars and line breaks in a name end a field, so they become
+  spaces, reported.
 - **AT-WR-2.3** Circle, oval, rectangle, octagon and rounded rectangle pads are native, with hole, slot,
-  offset, plating, mask and paste margins, and pin package length and delay.
-- **AT-WR-2.4** Chamfered, trapezoid and custom pads become a square pad of half the shorter side plus
-  regions of the exact shape on copper, mask and paste.
-- **AT-WR-2.5** Pads without copper become regions on the mask and paste layers they open.
+  offset, plating, mask and paste margins, and pin package length and delay. A circle is as wide as
+  its longer side.
+- **AT-WR-2.4** Chamfered, trapezoid and custom pads become a square pad inside the copper, of half the
+  shorter side at most, plus regions of the exact shape on copper, mask and paste. The square is
+  moved where the middle of the shape has no copper, by the hole offset for pads with a hole. Its
+  own openings add nothing to the exact ones. The place is looked for on 16 lines in each direction,
+  with the 4 widest spans of copper on each (`ANCHOR_LINES`, `ANCHOR_SPANS`). A shape without room
+  for a square of 10 µm there is left out and reported.
+- **AT-WR-2.5** Pads without copper become regions on the mask and paste layers they open, larger or
+  smaller by the pad's margins.
 - **AT-WR-2.6** A pad without a mask margin gets the rule mode with 4 mil. One without a paste margin
   gets the rule mode with 0. Different paste margins for width and height become the smaller one,
   reported.
 - **AT-WR-2.7** Graphics and tracks are written on both outer copper layers, silkscreen, paste, mask,
   assembly (mechanical 13 and 14), courtyard (15 and 16) and mechanical 1 to 16. Outlines are tracks
-  and arcs, filled shapes regions, Béziers 16 straight pieces.
+  and arcs, filled shapes regions, Béziers 16 straight pieces. An arc without a sweep is a dot, and
+  one of 360° or more a circle, since equal angles are a full turn to Altium.
 - **AT-WR-2.8** Zones become regions of their fill, else of their outline. Holes are kept. Arcs in
   regions become straight pieces within 1 µm.
 - **AT-WR-2.9** Embedded STEP models are written as 3D bodies with offset, rotation and opacity. The
-  body outline is the box around the top assembly drawing, else around the pad positions.
+  body outline is the box around the top assembly drawing, else around the pad positions. A model
+  name without a STEP extension gets `.step`, reported, since the extension tells the format.
 - **AT-WR-2.10** Left out and reported (`altium.lib.not-written`): items on other layers, pads on inner
   layers, shapes per layer (the top shape is written), ellipses, vias, plain texts, holes outside
   pads, holes of pads without copper, board outlines and cut-outs, models that are not embedded STEP,
   model scale, a hidden model (written as shown), dash styles (written solid), drawings that clear
-  what is under them, net names, the names and models of components after the first, and a component
-  that is not at the origin.
+  what is under them, net names, the names and models of components after the first, a component
+  that is not at the origin, items more than 5.4 m from the origin (Altium's coordinates end
+  there), angles that are not numbers (0 is written), and bars and line breaks in the description
+  (spaces are written). Paste openings that Altium's pads lack, those of pads with a hole and on
+  the far side, become regions.
 - **AT-WR-2.11** Designator and comment texts are left out and not reported, since Altium adds them.
 - **AT-WR-2.12** A new library has a two-layer stack: copper 1.4 mil, FR-4 12.6 mil, solder mask
-  0.4 mil. Mechanical 13 to 16 have their assembly or courtyard role when a footprint uses it.
+  0.4 mil. Mechanical 13 to 16 have their assembly or courtyard role when a footprint uses it. A
+  drawing on the mechanical layer that holds such a role joins it, reported.
 - **AT-WR-2.13** A keep-out never becomes copper. Drawings and zones with `keepout`, and all drawings
   on the Keep-Out layer, are tracks, arcs and regions with Altium's keep-out mark and the
   restriction bits of AT-PCB-10.2, on their own layer or the Keep-Out layer. Altium cannot restrict
@@ -57,21 +71,25 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 ## AT-WR-3 Symbol libraries
 
 - **AT-WR-3.1** The name is `lib_id`. A KiCad library prefix (`Device:R`) is removed. A symbol read from
-  an Altium file, known by a reference field called `Designator`, keeps its colon. An empty name
-  is `Unnamed`.
+  an Altium file, known by a reference field called `Designator`, or without a reference field by
+  Altium's own properties or a field `Comment`, keeps its colon. An empty name is `Unnamed`,
+  reported.
 - **AT-WR-3.2** A name used before in the same call gets a `~1` suffix (`altium.lib.name-changed`).
 - **AT-WR-3.3** Graphics become the matching records. Bézier curves become polylines, turned ellipses
   polygons of 36 corners. Line widths become the four Altium widths of 2, 10, 30 and 50 mil: under
-  6, up to 15 and 30 mil, and above.
+  6, up to 15 and 30 mil, and above. A shape without an outline has none in the file either. Arcs
+  follow AT-WR-2.7.
 - **AT-WR-3.4** Pins are binary records on the 10 mil grid with names and numbers in Windows-1252, 255
   bytes at most. A pin that changes is reported (`altium.lib.pin-rounded`). `~{RST}` becomes
   Altium's backslash overbar. Power outputs become power pins. Unspecified, free and
-  not-connected pins become passive, which is reported.
+  not-connected pins become passive, which is reported. Pins past 8.3 m from the origin, where
+  16-bit places end, are moved there, reported.
 - **AT-WR-3.5** A hidden pin on the end of a shown pin is written as shown, with its name and number
   hidden, so that Altium joins the two.
 - **AT-WR-3.6** The designator gets a `?` unless it ends in `?` or `*`. The value is the `Comment`
   parameter. Other properties are parameters, except KiCad's `ki_` keys and copies of a value
-  written elsewhere.
+  written elsewhere. So are fields without a property, and empty ones. Of fields with one name the
+  first is written and the others are reported.
 - **AT-WR-3.7** The footprint is a `PCBLIB` model by name. When a pin has `pad_numbers` other than its
   number, the model holds the pads of all pins. Pins that share a number share their pads; other
   pads, and a map without a footprint, are reported. A simulation model is a `SIM` model with pin
@@ -79,7 +97,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-3.8** Left out and reported: images, text boxes, polygon holes, line breaks in texts, a
   placement that is not at the origin, fields named `Designator` or `Comment` whose value
   differs, `do_not_populate`, line endings, fills of open shapes, dash styles of curves and polygons,
-  and opacities other than none, half and full.
+  opacities other than none, half and full, text angles between quarter turns, angles that are not
+  numbers, and bars, line breaks and such in values, which become spaces.
 - **AT-WR-3.9** A text that names a font, or a height other than 1.27 mm, gets a font of the library's
   list with its name, bold, italic and height in whole points. Without a name it is Times New
   Roman. Other texts use font 1, which is Times New Roman of 10 points in a new library.
@@ -97,10 +116,13 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-4.1** `add_symbol` and `add_footprint` add one item, or replace the item of the same name when
   `replace` is set. Else a used name is `UpdateError::Exists`.
 - **AT-WR-4.2** All other items and unknown streams are copied byte for byte. The library's lists,
-  counts, contents and models are brought up to date.
+  counts, contents and models are brought up to date. A new footprint's assembly and courtyard go
+  to the layers that have the role in the library. Only a role no layer has goes to its layer of
+  AT-WR-2.12, when that layer is free; else the drawings are written there and the role reported.
 - **AT-WR-4.3** Replacing a footprint removes the 3D models that only it used.
 - **AT-WR-4.4** A file that is no library of the kind, or damaged so that data would be lost, is
-  `UpdateError::NotLibrary`. The input is never changed.
+  `UpdateError::NotLibrary`. So is every change of a library with an item whose records, or whose
+  name, are cut. The input is never changed.
 - **AT-WR-4.5** `remove_symbol` and `remove_footprint` take out one item, with its places in the
   library's lists and the 3D models only it used. An unknown name is `UpdateError::Missing`.
 
@@ -124,7 +146,24 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   field's text without its property, a pin's text sizes, name offset and decoration width, "do not
   populate", the placement, other component attributes of a footprint, and what a pad cannot hold.
 - **AT-WR-5.6** A pin's long texts in `PinWideText` and its fractions in `PinFrac` go when the pin's
-  record gets a new value for them. The other settings beside the records follow their pin.
+  record gets a new value for them. The other settings beside the records follow their pin,
+  also when it gets a new number and a new place at once.
+- **AT-WR-5.7** A pad's fields are written by groups (place, size, hole, margins, openings, number), only
+  those that changed. A place counts from what the reader gives, so the offset of a pad without a
+  hole stays. A square hole stays square, and flags the reader does not give stay. A changed
+  plating or margin also sets the mode that makes it count.
+- **AT-WR-5.8** An item is found by the name the reader gives, also when its record has none. A new name
+  is written like that of a new item, but keeps a colon; what changes in it is reported
+  (`altium.lib.name-changed`).
+- **AT-WR-5.9** Parameters are found by their exact name first, then without regard to case, so names
+  that differ only in case stay apart.
+- **AT-WR-5.10** With several footprints, `footprint` is the current one. `None` removes that one and
+  reports that the next is current. The name of another makes that one current; any other name
+  renames the current one.
+- **AT-WR-5.11** The changed item is read again and compared with what was asked. A name or pads that
+  differ without a report are `UpdateError::Unsupported`; other differences are reported.
+- **AT-WR-5.12** A record of properties ends at its first NUL (AT-CF-3.1). A record that is written again
+  loses what the file has behind it, which no reader sees.
 
 ## Known gaps
 

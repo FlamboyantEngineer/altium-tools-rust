@@ -10,17 +10,31 @@
 //! A point that reaches 3 gets a dot unless one is stored there. A plain crossing (two segment
 //! interiors, no end) is never a candidate, so it gets no dot.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Color, Junction, Point, Sheet, Wire, mil};
 
+/// The most looks at one direction of diagonal segments for all points of one sheet. Real
+/// sheets draw diagonals in two directions; a hostile sheet with thousands of different ones
+/// would otherwise cost their product with the wire ends.
+const MAX_DIRECTION_CHECKS: usize = 1 << 22;
+
+/// Intervals along one line.
+type Runs = Vec<(i64, i64)>;
+
 /// The segments of a set of polylines, indexed for "is this point inside a segment" queries:
-/// horizontal segments by y, vertical ones by x and the rest in a list.
+/// horizontal segments by y, vertical ones by x and the rest by the line they lie on: its
+/// direction in lowest terms (x positive), then `dx * y - dy * x`, with intervals of x.
 #[derive(Default)]
 struct Segments {
-    horizontal: HashMap<i64, Vec<(i64, i64)>>,
-    vertical: HashMap<i64, Vec<(i64, i64)>>,
-    other: Vec<(Point, Point)>,
+    horizontal: HashMap<i64, Runs>,
+    vertical: HashMap<i64, Runs>,
+    diagonal: BTreeMap<(i128, i128), HashMap<i128, Runs>>,
+}
+
+/// Which line of direction `(dx, dy)` point `p` lies on.
+fn line_through(p: Point, (dx, dy): (i128, i128)) -> i128 {
+    dx * i128::from(p.y) - dy * i128::from(p.x)
 }
 
 impl Segments {
@@ -39,7 +53,20 @@ impl Segments {
                 .or_default()
                 .push((a.y.min(b.y), a.y.max(b.y)));
         } else {
-            self.other.push((a, b));
+            let (a, b) = if a.x < b.x { (a, b) } else { (b, a) };
+            let dx = i128::from(b.x) - i128::from(a.x);
+            let dy = i128::from(b.y) - i128::from(a.y);
+            let (mut gcd, mut rest) = (dx, dy.abs());
+            while rest != 0 {
+                (gcd, rest) = (rest, gcd % rest);
+            }
+            let direction = (dx / gcd, dy / gcd);
+            self.diagonal
+                .entry(direction)
+                .or_default()
+                .entry(line_through(a, direction))
+                .or_default()
+                .push((a.x, b.x));
         }
     }
 
@@ -51,6 +78,7 @@ impl Segments {
             .horizontal
             .values_mut()
             .chain(self.vertical.values_mut())
+            .chain(self.diagonal.values_mut().flat_map(HashMap::values_mut))
         {
             runs.sort_unstable();
             let mut furthest = i64::MIN;
@@ -62,8 +90,8 @@ impl Segments {
     }
 
     /// Strictly interior points only. Intervals sharing just an endpoint
-    /// must remain separate at that point.
-    fn through(&self, p: Point) -> bool {
+    /// must remain separate at that point. `None` when `checks` ran out before an answer.
+    fn through(&self, p: Point, checks: &mut usize) -> Option<bool> {
         let inside = |runs: &[(i64, i64)], at| {
             let n = runs.partition_point(|&(lo, _)| lo < at);
             n > 0 && at < runs[n - 1].1
@@ -71,21 +99,18 @@ impl Segments {
         if self.horizontal.get(&p.y).is_some_and(|r| inside(r, p.x))
             || self.vertical.get(&p.x).is_some_and(|r| inside(r, p.y))
         {
-            return true;
+            return Some(true);
         }
-        self.other.iter().any(|&(a, b)| {
-            if p.x <= a.x.min(b.x)
-                || p.x >= a.x.max(b.x)
-                || p.y <= a.y.min(b.y)
-                || p.y >= a.y.max(b.y)
+        for (&direction, lines) in &self.diagonal {
+            *checks = checks.checked_sub(1)?;
+            if lines
+                .get(&line_through(p, direction))
+                .is_some_and(|r| inside(r, p.x))
             {
-                return false;
+                return Some(true);
             }
-            let d = |u: i64, v: i64| i128::from(u) - i128::from(v);
-            let (dx, dy) = (d(b.x, a.x), d(b.y, a.y));
-            let (px, py) = (d(p.x, a.x), d(p.y, a.y));
-            px * dy == py * dx
-        })
+        }
+        Some(false)
     }
 }
 
@@ -100,8 +125,14 @@ pub(super) fn automatic(position: Point) -> Junction {
 }
 
 /// The junctions three or more connections need among `lines` (wires or buses) and the extra
-/// end points `ends` (pin ends).
-fn needed(lines: &[Wire], ends: &[Point], stored: &HashSet<Point>) -> Vec<Junction> {
+/// end points `ends` (pin ends). `checks` is what remains of [`MAX_DIRECTION_CHECKS`]; the
+/// second value tells whether it ran out, so some dots can be missing.
+fn needed(
+    lines: &[Wire],
+    ends: &[Point],
+    stored: &HashSet<Point>,
+    checks: &mut usize,
+) -> (Vec<Junction>, bool) {
     let mut counts: HashMap<Point, (usize, bool)> = HashMap::new();
     let mut segments = Segments::default();
     for line in lines {
@@ -125,20 +156,28 @@ fn needed(lines: &[Wire], ends: &[Point], stored: &HashSet<Point>) -> Vec<Juncti
     // Deterministic output order.
     points.sort_by_key(|(p, _)| (p.x, p.y));
     let mut out = Vec::new();
+    let mut exhausted = false;
     for (p, (count, on_line)) in points {
         if stored.contains(&p) {
             continue;
         }
         // Only a point a line reaches can need a dot.
-        if (on_line && count >= 3) || segments.through(p) {
+        let dot = (on_line && count >= 3)
+            || segments.through(p, checks).unwrap_or_else(|| {
+                exhausted = true;
+                false
+            });
+        if dot {
             out.push(automatic(p));
         }
     }
-    out
+    (out, exhausted)
 }
 
 /// Adds the junctions Altium draws on its own to `sheet` (after all records are read).
-pub(super) fn add_automatic(sheet: &mut Sheet) {
+/// Returns whether the limit on diagonal segments left some out.
+pub(super) fn add_automatic(sheet: &mut Sheet) -> bool {
+    let mut checks = MAX_DIRECTION_CHECKS;
     let mut stored: HashSet<Point> = sheet.junctions.iter().map(|j| j.position).collect();
     let pins: Vec<Point> = sheet
         .symbols
@@ -147,11 +186,13 @@ pub(super) fn add_automatic(sheet: &mut Sheet) {
         .filter(|p| !p.hidden)
         .map(|p| p.position)
         .collect();
-    let mut added = needed(&sheet.wires, &pins, &stored);
+    let (mut added, wires_cut) = needed(&sheet.wires, &pins, &stored, &mut checks);
     stored.extend(added.iter().map(|j| j.position));
     // Bus entries add no ends: where one meets its bus Altium draws no dot (AS6-2).
-    added.extend(needed(&sheet.buses, &[], &stored));
+    let (on_buses, buses_cut) = needed(&sheet.buses, &[], &stored, &mut checks);
+    added.extend(on_buses);
     sheet.junctions.extend(added);
+    wires_cut || buses_cut
 }
 
 #[cfg(test)]
@@ -168,7 +209,8 @@ mod tests {
 
     fn at(lines: &[Wire], ends: &[(i64, i64)]) -> Vec<(i64, i64)> {
         let ends: Vec<Point> = ends.iter().map(|&(x, y)| Point::new(x, y)).collect();
-        needed(lines, &ends, &HashSet::new())
+        needed(lines, &ends, &HashSet::new(), &mut 1000)
+            .0
             .iter()
             .map(|j| (j.position.x, j.position.y))
             .collect()
@@ -198,7 +240,7 @@ mod tests {
             buses: tee,
             ..Sheet::default()
         };
-        add_automatic(&mut sheet);
+        assert!(!add_automatic(&mut sheet));
         assert_eq!(sheet.junctions, [automatic(Point::new(4, 0))]);
     }
 
@@ -226,5 +268,21 @@ mod tests {
         assert_eq!(at(&cross[..1], &[(3, 5)]), [(3, 5)]);
         let diagonal = [wire(&[(0, 0), (10, 10)]), wire(&[(5, 5), (5, 20)])];
         assert_eq!(at(&diagonal, &[]), [(5, 5)]);
+        // Falling, drawn from either end, and beside the line or at its ends.
+        for line in [[(0, 9), (6, 0)], [(6, 0), (0, 9)]] {
+            let ends = [(2, 6), (4, 3), (3, 4), (8, -3), (0, 9)];
+            assert_eq!(at(&[wire(&line)], &ends), [(2, 6), (4, 3)]);
+        }
+    }
+
+    #[test]
+    fn the_limit_on_directions_is_reported() {
+        let lines = [
+            wire(&[(0, 0), (10, 10)]),
+            wire(&[(0, 0), (10, 20)]),
+            wire(&[(0, 0), (10, 30)]),
+        ];
+        assert!(needed(&lines, &[], &HashSet::new(), &mut 5).1);
+        assert!(!needed(&lines, &[], &HashSet::new(), &mut 12).1);
     }
 }

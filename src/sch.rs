@@ -5,7 +5,7 @@
 //! its owner with `OWNERINDEX`. Symbol primitives in a `SchDoc` are already in sheet coordinates.
 //! Lengths are in units of 10 mil with an optional `_FRAC` part in 1/100 000 of a unit, Y-up.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ecad_model::geometry::{
     Color, Contour, Coord, Dash, Fill, FontFamily, HAlign, Point, Polygon, Shape, Size, Stroke,
@@ -120,6 +120,7 @@ pub(crate) mod rec {
             SHEET_ENTRY | SHEET_NAME | SHEET_FILE_NAME => {
                 "sheet symbol part without a sheet symbol"
             }
+            BEZIER => "curve with fewer than two points",
             _ => "unknown",
         }
     }
@@ -159,13 +160,18 @@ pub(crate) fn read_document(
     bytes: &[u8],
     at: &crate::DocumentTime,
 ) -> Result<Design, Error> {
-    let (mut design, _) =
-        read_project_schdoc(file_name, bytes, &crate::project::SheetTargets::default())?;
+    let (mut design, _) = read_sheet_document(
+        file_name,
+        bytes,
+        &crate::project::SheetTargets::default(),
+        at.clone(),
+    )?;
     if let Some(schematic) = &mut design.schematic {
         let params = crate::parameters::Parameters::new(&BTreeMap::new(), at);
         for sheet in &mut schematic.sheets {
             params.sheet(sheet);
         }
+        design.diagnostics.extend(params.limit());
     }
     Ok(design)
 }
@@ -176,12 +182,30 @@ pub(super) struct SheetFacts {
     /// Indices into `Sheet::labels` of the labels made from ports (as opposed to off-sheet
     /// connectors, which are global labels too).
     pub ports: Vec<usize>,
+    /// Indices into `Sheet::texts` of the texts that only a project may resolve, with the
+    /// expression that gives each one with its name and the values of its own directive.
+    pub open_texts: Vec<(usize, String)>,
 }
 
 pub(super) fn read_project_schdoc(
     file_name: &str,
     bytes: &[u8],
     documents: &crate::project::SheetTargets<'_>,
+) -> Result<(Design, SheetFacts), Error> {
+    // The project resolves the date and time later, and they may be unknown then too.
+    let at = crate::DocumentTime {
+        date: String::new(),
+        time: String::new(),
+    };
+    read_sheet_document(file_name, bytes, documents, at)
+}
+
+/// Reads one sheet. `at` tells which dates and times its expressions can be answered with.
+fn read_sheet_document(
+    file_name: &str,
+    bytes: &[u8],
+    documents: &crate::project::SheetTargets<'_>,
+    at: crate::DocumentTime,
 ) -> Result<(Design, SheetFacts), Error> {
     let utf8 = bytes.strip_prefix(b"\xef\xbb\xbf");
     let data = utf8.unwrap_or(bytes);
@@ -191,6 +215,7 @@ pub(super) fn read_project_schdoc(
         Props::parse
     };
     let mut unreadable_images = 0;
+    let mut damage = None;
     let mut header_text = String::new();
     let (records, images) = if data
         .get(..8)
@@ -235,12 +260,19 @@ pub(super) fn read_project_schdoc(
         (records, images)
     } else {
         let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+        damage = cf.damage();
         let header = cf
             .stream("/FileHeader")
             .ok_or(Error::MissingStream("FileHeader"))?;
+        if is_pcb_header(&header) {
+            return Err(Error::Unsupported);
+        }
         let mut records = sch_records(&header);
         if !records.is_empty() {
             header_text = records.remove(0).str("HEADER").to_owned();
+        }
+        if header_kind(&header_text) == Some(HeaderKind::Library) {
+            return Err(Error::Unsupported);
         }
         if let Some(extra) = cf.stream("/Additional") {
             let mut more = sch_records(&extra);
@@ -260,6 +292,7 @@ pub(super) fn read_project_schdoc(
     };
     let mut design = Design::new(SourceFormat::Altium, file_name);
     design.source.version = header_version(&header_text);
+    design.diagnostics.extend(damage);
     report_unreadable_images(&mut design, unreadable_images);
     let stem = std::path::Path::new(crate::project::file_part(file_name))
         .file_stem()
@@ -267,9 +300,12 @@ pub(super) fn read_project_schdoc(
         .unwrap_or(file_name)
         .to_owned();
     let mut reader = SheetReader::new(&records, &images, &mut design.diagnostics);
+    reader.at = at;
     let mut sheet = reader.read_sheet();
+    reader.report();
     let facts = SheetFacts {
         ports: std::mem::take(&mut reader.port_labels),
+        open_texts: std::mem::take(&mut reader.open_texts),
     };
     for (symbol, record) in sheet.sheet_symbols.iter_mut().zip(
         records
@@ -322,6 +358,34 @@ fn near_segment(p: Point, a: Point, b: Point) -> bool {
     (px - t * dx).hypot(py - t * dy) < 1_000.0
 }
 
+/// Boards and footprint libraries have a `FileHeader` too: a text such as `PCB 6.0 Binary File`
+/// and no records.
+fn is_pcb_header(data: &[u8]) -> bool {
+    // Some versions write it with 16-bit characters.
+    let start: Vec<u8> = data.iter().copied().take(64).filter(|&c| c != 0).collect();
+    start.windows(4).any(|w| w == b"PCB ")
+}
+
+/// What a schematic header says the file is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderKind {
+    Sheet,
+    Library,
+}
+
+/// `None` when the header names neither.
+fn header_kind(header: &str) -> Option<HeaderKind> {
+    let header = header.to_ascii_lowercase();
+    match (
+        header.contains("schematic capture"),
+        header.contains("library"),
+    ) {
+        (true, false) => Some(HeaderKind::Sheet),
+        (false, true) => Some(HeaderKind::Library),
+        _ => None,
+    }
+}
+
 /// Extract the format version from a schematic header.
 fn header_version(header: &str) -> Option<String> {
     let at = header.to_ascii_lowercase().rfind("version ")?;
@@ -351,7 +415,8 @@ fn append_additional(records: &mut Vec<Props>, mut more: Vec<Props>) {
 ///
 /// # Errors
 ///
-/// Fails when the bytes are not a compound file.
+/// Fails when the bytes are not a compound file or hold no symbol library, or when
+/// its `FileHeader` is that of another kind of file.
 ///
 /// # Examples
 ///
@@ -365,12 +430,27 @@ fn append_additional(records: &mut Vec<Props>, mut more: Vec<Props>) {
 /// ```
 pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    // Another kind of file. A missing or damaged header does not stop reading the symbols.
+    let symbols = || {
+        let mut storages = cf.root_storages().into_iter();
+        storages.any(|name| cf.has(&format!("/{name}/Data")))
+    };
+    if !cf.has("/FileHeader") && !symbols() {
+        return Err(Error::MissingStream("FileHeader"));
+    }
+    if cf.stream("/FileHeader").is_some_and(|h| is_pcb_header(&h)) {
+        return Err(Error::Unsupported);
+    }
     let mut design = Design::new(SourceFormat::Altium, file_name);
+    design.diagnostics.extend(cf.damage());
     // The library header carries the font table, like a sheet record.
     let header = cf
         .stream("/FileHeader")
         .map(|d| sch_records(&d).into_iter().next().unwrap_or_default())
         .unwrap_or_default();
+    if header_kind(header.str("HEADER")) == Some(HeaderKind::Sheet) {
+        return Err(Error::Unsupported);
+    }
     design.source.version = header_version(header.str("HEADER"));
     let (images, failed) = cf
         .stream("/Storage")
@@ -378,7 +458,11 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         .unwrap_or_default();
     report_unreadable_images(&mut design, failed);
     let storages = cf.root_storages();
+    // One allowance for the texts of all symbols.
+    let params = crate::parameters::Parameters::default();
     let mut with_modes = 0;
+    let mut repeats = MAX_REPEATED_BYTES;
+    let (mut parts_left_out, mut short_symbols) = (0u64, 0);
     let mut side = SideBudget {
         left: MAX_PIN_SIDE_BYTES,
         exhausted: false,
@@ -460,37 +544,34 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
                 r
             })
             .collect();
-        let read_part = |part: i64, diagnostics: &mut Vec<Diagnostic>| {
-            let mut reader = SheetReader::new(&records, &images, diagnostics);
-            reader.part_override = Some(part);
-            reader.read_fonts(&header);
-            let mut sheet = reader.read_sheet();
-            let mut sym = sheet.symbols.pop()?;
-            sym.graphics.append(&mut sheet.graphics);
-            sym.images.append(&mut sheet.images);
-            Some(sym)
-        };
-        if let Some(mut sym) = read_part(1, &mut design.diagnostics) {
-            crate::parameters::Parameters::default().component(&mut sym);
+        let mut reader = SheetReader::new(&records, &images, &mut design.diagnostics);
+        reader.read_fonts(&header);
+        if let Some(mut sym) = reader.library_symbol(&mut repeats) {
+            reader.report();
+            // Units are what follows the symbol's own, up to its part count.
+            let left_out =
+                u64::from(sym.unit_count.saturating_sub(1)) - sym.other_units.len() as u64;
+            parts_left_out += left_out;
+            short_symbols += usize::from(left_out > 0);
+            params.component(&mut sym);
             if sym.lib_id.is_empty() {
                 sym.lib_id.clone_from(&name);
-            }
-            // A library symbol lists its other parts too (AS5-3). They are read again with
-            // the part chosen; what that reports was already reported for part 1. The model's
-            // unit bodies carry no images, so images owned by parts 2..N are not kept.
-            let mut repeated = Vec::new();
-            for part in 2..=sym.unit_count.min(MAX_LIBRARY_PARTS) {
-                if let Some(other) = read_part(i64::from(part), &mut repeated) {
-                    sym.other_units.push(UnitBody {
-                        unit: part,
-                        graphics: other.graphics,
-                        pins: other.pins,
-                    });
-                }
             }
             design.symbols.push(sym);
         }
     }
+    if short_symbols > 0 {
+        design.diagnostics.push(Diagnostic::warning(
+            "altium.sch.part-limit",
+            format!(
+                "{parts_left_out} part(s) of {short_symbols} symbol(s) not read: a symbol gives at \
+                 most {MAX_LIBRARY_PARTS}, and what is common to all parts is repeated up to {} \
+                 MiB in a library",
+                MAX_REPEATED_BYTES >> 20
+            ),
+        ));
+    }
+    design.diagnostics.extend(params.limit());
     if with_modes > 0 {
         design.diagnostics.push(Diagnostic::info(
             "altium.sch.display-mode",
@@ -526,6 +607,11 @@ struct SideBudget {
 /// not read the symbol millions of times.
 const MAX_LIBRARY_PARTS: u32 = 256;
 
+/// The most record bytes read again for the parts of the symbols of one library, together:
+/// what is common to all parts is read once per part, so a small symbol with many parts would
+/// otherwise cost their product in time and memory. Real libraries repeat a few pins.
+const MAX_REPEATED_BYTES: usize = 64 << 20;
+
 /// Splits schematic records. The `u32` prefix holds the length in its low 24 bits and the
 /// record kind in its high byte: 0 for text properties, 1 for a binary pin.
 fn sch_records(data: &[u8]) -> Vec<Props> {
@@ -534,10 +620,30 @@ fn sch_records(data: &[u8]) -> Vec<Props> {
             if kind == 1 {
                 binary_pin(body)
             } else {
-                Props::parse(body)
+                let mut p = Props::parse(body);
+                keep_plain_file_name(&mut p, body);
+                p
             }
         })
         .collect()
+}
+
+/// Where [`keep_plain_file_name`] puts an image's file name as the plain key spells it.
+const PLAIN_FILE_NAME: &str = "%ANSI%FILENAME";
+
+/// An image record names its file in UTF-8 and in the system's code page. The `Storage` stream
+/// has the second spelling only, so it is kept beside the first (AS8-11).
+fn keep_plain_file_name(p: &mut Props, body: &[u8]) {
+    if p.int("RECORD") != Some(rec::IMAGE) || p.str("FILENAME").is_ascii() {
+        return;
+    }
+    let plain = body
+        .split(|&b| b == b'|' || b == 0)
+        .filter_map(|field| field.split_at_checked(b"FILENAME=".len()))
+        .find(|(key, _)| key.eq_ignore_ascii_case(b"FILENAME="));
+    if let Some((_, name)) = plain {
+        p.set(PLAIN_FILE_NAME, &crate::props::windows_1252(name));
+    }
 }
 
 /// Decodes a binary pin record (used by symbol libraries) into the text property form.
@@ -877,20 +983,22 @@ fn pt(p: &Props, prefix: &str) -> Point {
 }
 
 fn points(p: &Props) -> Vec<Point> {
+    use std::fmt::Write;
     // Every vertex but one at the origin needs a key, so the record's size bounds the count.
-    let n = p
-        .int("LOCATIONCOUNT")
-        .unwrap_or(0)
-        .clamp(0, i64::try_from(p.len()).unwrap_or(i64::MAX));
+    let most = i64::try_from(p.len()).unwrap_or(i64::MAX);
+    let count = |key| p.int(key).unwrap_or(0).clamp(0, most);
+    let first = count("LOCATIONCOUNT");
+    // Altium numbers 50 vertices as `X<n>`, `Y<n>` and goes on with `EX51`, `EY51`.
+    let all = (first + count("EXTRALOCATIONCOUNT")).min(most);
     let mut key = String::new();
-    (1..=n)
+    (1..=all)
         .map(|i| {
-            use std::fmt::Write;
             key.clear();
             let _ = write!(key, "{i}");
+            let (x, y) = if i > first { ("EX", "EY") } else { ("X", "Y") };
             Point::new(
-                with_key("X", &key, |k| len(p, k)),
-                with_key("Y", &key, |k| len(p, k)),
+                with_key(x, &key, |k| len(p, k)),
+                with_key(y, &key, |k| len(p, k)),
             )
         })
         .collect()
@@ -904,8 +1012,9 @@ fn line_width(p: &Props) -> Coord {
 /// The Inside (`SYMBOL_INNER`) and Outside (`SYMBOL_OUTER`) symbols of a pin as graphics:
 /// the IEEE mark of the code inside the body past an inner-edge clock, or outside it past an
 /// outer-edge mark, in the pin's colour and symbol line width (AS5-7). An Outside 6 that the
-/// pin's decoration already shows as the non-logic cross is not drawn again.
-fn pin_symbols(p: &Props, pin: &Pin) -> Vec<SchGraphic> {
+/// pin's decoration already shows as the non-logic cross is not drawn again. The second value
+/// tells whether a code has no drawn shape.
+fn pin_symbols(p: &Props, pin: &Pin) -> (Vec<SchGraphic>, bool) {
     let body = pt(p, "LOCATION");
     let outward = normalize_degrees(pin.direction + 180.0);
     let ink = Stroke {
@@ -913,21 +1022,24 @@ fn pin_symbols(p: &Props, pin: &Pin) -> Vec<SchGraphic> {
         ..stroke(p)
     };
     let mut out = Vec::new();
+    let mut unknown = false;
+    let mut add = |mark: Option<Vec<SchGraphic>>| match mark {
+        Some(mark) => out.extend(mark),
+        None => unknown = true,
+    };
     let inner_edge = p.int("SYMBOL_INNEREDGE").unwrap_or(0) != 0;
     let outer_edge = p.int("SYMBOL_OUTEREDGE").unwrap_or(0) != 0;
     if let Some(code) = p.int("SYMBOL_INNER").filter(|&c| c != 0) {
         let gap = if inner_edge { 30.0 } else { 5.0 };
-        out.extend(directives::pin_symbol(code, body, outward, true, gap, ink).unwrap_or_default());
+        add(directives::pin_symbol(code, body, outward, true, gap, ink));
     }
     if let Some(code) = p.int("SYMBOL_OUTER").filter(|&c| c != 0)
         && pin.decoration != PinDecoration::NonLogic
     {
         let gap = if outer_edge { 60.0 } else { 5.0 };
-        out.extend(
-            directives::pin_symbol(code, body, outward, false, gap, ink).unwrap_or_default(),
-        );
+        add(directives::pin_symbol(code, body, outward, false, gap, ink));
     }
-    out
+    (out, unknown)
 }
 
 /// The width of a pin's decoration marks (`SYMBOL_LINEWIDTH`, AS6), on the same scale as
@@ -1068,10 +1180,21 @@ struct SheetReader<'a, 'd> {
     part_override: Option<i64>,
     /// Indices into `Sheet::labels` of the labels made from ports.
     port_labels: Vec<usize>,
-    /// Records skipped because the reader cannot show them, by kind.
-    dropped: BTreeMap<i64, usize>,
+    /// See `SheetFacts::open_texts`.
+    open_texts: Vec<(usize, String)>,
+    /// Records skipped because the reader cannot show them, by kind and what they are. Parts
+    /// of a library symbol share records, so each is kept by its index and counted once.
+    dropped: BTreeMap<(i64, &'static str), BTreeSet<usize>>,
+    /// The pin map of each footprint model used, by its record.
+    pin_maps: HashMap<usize, HashMap<&'a str, Vec<String>>>,
+    /// The date and time known now for the document's expressions.
+    at: crate::DocumentTime,
     /// Linked images that the document does not embed.
     missing_images: Vec<String>,
+    /// Images that should be embedded, without usable data among the embedded files.
+    lost_images: Vec<String>,
+    /// Embedded images in a format that is none of AT-SCH-7.5's.
+    odd_images: Vec<String>,
     ambiguous_images: Vec<String>,
     diagnostics: &'d mut Vec<Diagnostic>,
 }
@@ -1111,8 +1234,16 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             system_font: 1,
             part_override: None,
             port_labels: Vec::new(),
+            open_texts: Vec::new(),
             dropped: BTreeMap::new(),
+            pin_maps: HashMap::new(),
+            at: crate::DocumentTime {
+                date: String::new(),
+                time: String::new(),
+            },
             missing_images: Vec::new(),
+            lost_images: Vec::new(),
+            odd_images: Vec::new(),
             ambiguous_images: Vec::new(),
             diagnostics,
         }
@@ -1124,6 +1255,105 @@ impl<'a, 'd> SheetReader<'a, 'd> {
 
     fn owner(&self, i: usize) -> Option<usize> {
         self.owners[i]
+    }
+
+    /// Notes that record `i` is not shown.
+    fn drop_record(&mut self, i: usize) {
+        self.drop_part(i, rec::name(self.kind(i)));
+    }
+
+    /// Notes that `what`, all or a part of record `i`, is not shown.
+    fn drop_part(&mut self, i: usize, what: &'static str) {
+        self.dropped
+            .entry((self.kind(i), what))
+            .or_default()
+            .insert(i);
+    }
+
+    /// Reads the records as one library symbol: the component at the origin with part 1, and
+    /// its other parts in `other_units` (AS5-3). The model's unit bodies hold pins and graphics
+    /// only, so texts and images of parts 2 and up are not read. `repeats` bounds what is read
+    /// more than once; parts past it or past [`MAX_LIBRARY_PARTS`] are missing from the result.
+    fn library_symbol(&mut self, repeats: &mut usize) -> Option<SchSymbol> {
+        self.part_override = Some(1);
+        let mut sheet = self.read_sheet();
+        let mut sym = sheet.symbols.pop()?;
+        sym.graphics.append(&mut sheet.graphics);
+        sym.images.append(&mut sheet.images);
+        if sym.unit_count < 2 {
+            return Some(sym);
+        }
+        let main = self.kinds.iter().rposition(|&k| k == rec::COMPONENT)?;
+        let (common, own) = self.records_by_part(main);
+        let bytes = |i: usize| -> usize {
+            // A key takes about as much room as its value.
+            self.records[i].iter().map(|(k, v)| k.len() + v.len()).sum()
+        };
+        let cost = common
+            .iter()
+            .filter(|&&i| i != main)
+            .map(|&i| bytes(i))
+            .sum();
+        for part in 2..=sym.unit_count.min(MAX_LIBRARY_PARTS) {
+            let Some(left) = repeats.checked_sub(cost) else {
+                break;
+            };
+            *repeats = left;
+            self.part_override = Some(i64::from(part));
+            let mut order = common.clone();
+            order.extend(own.get(&i64::from(part)).into_iter().flatten());
+            order.sort_unstable();
+            let mut sheet = Sheet::default();
+            self.read_records(&mut sheet, &order);
+            let Some(mut other) = sheet.symbols.pop() else {
+                break;
+            };
+            other.graphics.append(&mut sheet.graphics);
+            let pads: usize = other.pins.iter().map(|p| p.pad_numbers.len()).sum();
+            *repeats = repeats.saturating_sub(pads * size_of::<String>());
+            sym.other_units.push(UnitBody {
+                unit: part,
+                graphics: other.graphics,
+                pins: other.pins,
+            });
+        }
+        Some(sym)
+    }
+
+    /// The records of component `main` that can give pins or graphics: those common to all
+    /// parts, and the others by their part.
+    fn records_by_part(&self, main: usize) -> (Vec<usize>, HashMap<i64, Vec<usize>>) {
+        let mut common = vec![main];
+        let mut own: HashMap<i64, Vec<usize>> = HashMap::new();
+        let mode = self.records[main].int("DISPLAYMODE").unwrap_or(0);
+        for (i, p) in self.records.iter().enumerate() {
+            let kind = self.kind(i);
+            match self.placement(i) {
+                // Which part a footprint model belongs to is looked at again for each part.
+                _ if kind == rec::IMPLEMENTATION => common.push(i),
+                Placement::Symbol(owner) if owner == main => {
+                    let texts = [rec::DESIGNATOR, rec::LABEL, rec::IMAGE];
+                    if rec::QUIET.contains(&kind)
+                        || texts.contains(&kind)
+                        || p.int("OWNERPARTDISPLAYMODE").unwrap_or(0) != mode
+                    {
+                        continue;
+                    }
+                    match p.int("OWNERPARTID").unwrap_or(-1) {
+                        ..=0 => common.push(i),
+                        part => own.entry(part).or_default().push(i),
+                    }
+                }
+                Placement::Sheet
+                    if rec::DRAWINGS.contains(&kind)
+                        || [rec::IEEE_SYMBOL, rec::TEXT_FRAME, rec::NOTE].contains(&kind) =>
+                {
+                    common.push(i);
+                }
+                _ => {}
+            }
+        }
+        (common, own)
     }
 
     /// Where record `i` belongs. Only records owned directly by a component are symbol
@@ -1287,7 +1517,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     .min(MAX_FRAME_ZONES)
             };
             sheet.frame = Some(PageFrame {
-                border: !p.has("BORDERON") || p.bool("BORDERON"),
+                border: p.bool("BORDERON"),
                 title_block: p.bool("TITLEBLOCKON"),
                 zones_x: zones("CUSTOMXZONES", w),
                 zones_y: zones("CUSTOMYZONES", h),
@@ -1300,13 +1530,26 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     .map(|f| FontFamily::from_name(f.name.as_deref().unwrap_or("Times New Roman"))),
             });
         }
+        let all: Vec<usize> = (0..self.records.len()).collect();
+        self.read_records(&mut sheet, &all);
+        sheet
+    }
+
+    /// Reads the records at the indices `order` into `sheet`.
+    fn read_records(&mut self, sheet: &mut Sheet, order: &[usize]) {
         // Collect owners before attaching children, even for out-of-order records.
         let mut sheet_slot = HashMap::new();
         let mut component_slot: HashMap<usize, usize> = HashMap::new();
-        for i in 0..self.records.len() {
+        // The further parts of a library symbol need no copy of its properties.
+        let further_part = self.part_override.is_some_and(|part| part > 1);
+        for &i in order {
             if self.kind(i) == rec::COMPONENT {
                 component_slot.insert(i, sheet.symbols.len());
-                sheet.symbols.push(self.component(&self.records[i]));
+                sheet.symbols.push(if further_part {
+                    SchSymbol::default()
+                } else {
+                    self.component(&self.records[i])
+                });
             } else if self.kind(i) == rec::SHEET_SYMBOL {
                 let p = &self.records[i];
                 sheet_slot.insert(i, sheet.sheet_symbols.len());
@@ -1334,15 +1577,16 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         }
         let mut ports = Vec::new();
         let mut footprints = vec![None; sheet.symbols.len()];
-        // Shown sheet parameters with SHOWNAME: (index in `sheet.texts`, parameter name).
-        let mut named = Vec::new();
-        for i in 0..self.records.len() {
-            let p = &self.records[i];
+        // Shown parameters whose text depends on others: see `Computed`.
+        let mut computed = Vec::new();
+        let records = self.records;
+        for &i in order {
+            let p = &records[i];
             let kind = self.kind(i);
             match self.placement(i) {
                 Placement::Symbol(ci) => {
                     if let Some(&slot) = component_slot.get(&ci)
-                        && self.visible_in_part(p, kind, &self.records[ci])
+                        && self.visible_in_part(p, kind, &records[ci])
                     {
                         self.add_symbol_child(&mut sheet.symbols[slot], i);
                     }
@@ -1358,14 +1602,13 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     }
                     continue;
                 }
+                Placement::SheetSymbol(_) if kind == rec::PARAMETER => {
+                    self.shown_parameter(p, sheet, &mut computed);
+                    continue;
+                }
                 Placement::SheetSymbol(o) => {
                     if let Some(&slot) = sheet_slot.get(&o) {
-                        self.add_sheet_symbol_child(
-                            &mut sheet.sheet_symbols[slot],
-                            &self.records[o],
-                            kind,
-                            p,
-                        );
+                        self.add_sheet_symbol_child(&mut sheet.sheet_symbols[slot], &records[o], i);
                     }
                     continue;
                 }
@@ -1373,7 +1616,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 Placement::Sheet => {}
             }
             match kind {
-                rec::HARNESS_CONNECTOR => self.harness_connector(&mut sheet, i),
+                rec::HARNESS_CONNECTOR => self.harness_connector(sheet, i),
                 rec::SIGNAL_HARNESS => sheet.harnesses.push(Wire {
                     points: points(p),
                     // The harness stroke uses the schematic display width scale.
@@ -1417,10 +1660,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     });
                 }
                 // Only an active generic No-ERC (suppress all) marks an intended open pin; a
-                // specific one suppresses chosen checks only. Both keys default to true.
+                // specific one suppresses chosen checks only.
                 rec::NO_ERC => {
-                    let on = |key: &str| !p.has(key) || p.bool(key);
-                    if on("ISACTIVE") && on("SUPPRESSALL") {
+                    if no_erc_flags(p) == (true, true) {
                         sheet.no_connects.push(pt(p, "LOCATION"));
                     } else {
                         sheet.labels.push(self.no_erc_directive(p));
@@ -1437,7 +1679,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         parameters: BTreeMap::new(),
                     });
                 }
-                rec::POWER_PORT => self.power_port(&mut sheet, p),
+                rec::POWER_PORT => self.power_port(sheet, p),
                 rec::PORT => ports.push(i),
                 rec::LABEL => {
                     let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
@@ -1454,9 +1696,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 },
                 rec::IMAGE => sheet.images.extend(self.image(p)),
                 rec::PARAMETER_SET => {
-                    let (label, shown) = self.parameter_set(i, p);
+                    let label = self.parameter_set(i, p, sheet, &mut computed);
                     sheet.labels.push(label);
-                    sheet.texts.extend(shown);
                 }
                 rec::COMPILE_MASK | rec::BLANKET => sheet.areas.push(self.area(i, kind, p)),
                 rec::HYPERLINK => sheet.hyperlinks.push(SchHyperlink {
@@ -1465,35 +1706,34 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }),
                 rec::IEEE_SYMBOL => match directives::ieee_symbol(p) {
                     Some(g) => sheet.graphics.extend(g),
-                    None => *self.dropped.entry(kind).or_default() += 1,
+                    None => self.drop_record(i),
                 },
-                rec::PARAMETER => {
-                    if self.owner(i).is_none() {
+                rec::PARAMETER => match self.owner(i).map(|o| self.kind(o)) {
+                    // Record 0 is the sheet: naming it as the owner is naming none.
+                    None | Some(rec::SHEET) => {
                         sheet
                             .title_block
                             .insert(p.str("NAME").to_owned(), p.str("TEXT").to_owned());
-                        if !p.bool("ISHIDDEN") && p.has("LOCATION.X") {
-                            let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
-                            if p.bool("SHOWNAME") {
-                                named.push((sheet.texts.len(), p.str("NAME")));
-                            }
-                            sheet.texts.push(t);
-                        }
+                        self.shown_parameter(p, sheet, &mut computed);
                     }
-                }
-                _ if rec::DRAWINGS.contains(&kind) => sheet.graphics.extend(graphic(kind, p)),
+                    Some(rec::PORT | rec::TEMPLATE) => {
+                        self.shown_parameter(p, sheet, &mut computed);
+                    }
+                    Some(_) => {}
+                },
+                _ if rec::DRAWINGS.contains(&kind) => match graphic(kind, p) {
+                    Some(g) => sheet.graphics.push(g),
+                    None => self.drop_record(i),
+                },
                 _ if rec::QUIET.contains(&kind) => {}
-                _ => *self.dropped.entry(kind).or_default() += 1,
+                _ => self.drop_record(i),
             }
         }
-        for (t, name) in named {
-            show_name(&mut sheet.texts[t].text, name, &sheet.title_block);
-        }
+        self.compute(sheet, computed);
         // Ports last: they connect at whichever end a wire, bus, pin or power port touches.
-        let mut reach = port_reach::PortReach::new(&sheet, sheet.labels.len());
+        let mut reach = port_reach::PortReach::new(sheet, sheet.labels.len());
         for i in ports {
-            let records = self.records;
-            self.port(&mut sheet, &records[i], &mut reach);
+            self.port(sheet, &records[i], &mut reach);
         }
         if reach.exhausted {
             self.diagnostics.push(Diagnostic::warning(
@@ -1507,19 +1747,71 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 self.apply_footprint(sym, model);
             }
         }
-        junctions::add_automatic(&mut sheet);
-        self.report();
-        sheet
+        if junctions::add_automatic(sheet) {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.sch.junction-limit",
+                "too many diagonal wires in different directions; some junction dots on \
+                 diagonal wires were not added",
+            ));
+        }
+    }
+
+    /// Adds the text of a parameter that is shown on the sheet. A zero coordinate is not
+    /// written, so one key of the location is enough to have one.
+    fn shown_parameter(&self, p: &'a Props, sheet: &mut Sheet, computed: &mut Vec<Computed>) {
+        let placed = [
+            "LOCATION.X",
+            "LOCATION.Y",
+            "LOCATION.X_FRAC",
+            "LOCATION.Y_FRAC",
+        ];
+        if p.bool("ISHIDDEN") || !placed.iter().any(|key| p.has(key)) {
+            return;
+        }
+        let name = p.bool("SHOWNAME").then(|| p.str("NAME"));
+        let text = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
+        computed.extend(Computed::new(sheet.texts.len(), name, &text.text, None));
+        sheet.texts.push(text);
+    }
+
+    /// Puts the computed texts in place once every parameter of the sheet is known. One that
+    /// cannot be resolved here keeps the text of the file, since an expression nobody can
+    /// resolve must show as written; `open_texts` holds it for a project, which may know it.
+    fn compute(&mut self, sheet: &mut Sheet, computed: Vec<Computed>) {
+        if computed.is_empty() {
+            return;
+        }
+        // The resolver answers for a copy; the texts themselves are resolved with the rest.
+        let mut trial = Sheet {
+            title_block: sheet.title_block.clone(),
+            file_name: "-".to_owned(),
+            texts: computed
+                .iter()
+                .map(|c| Text {
+                    text: c.text.clone(),
+                    ..sheet.texts[c.index].clone()
+                })
+                .collect(),
+            ..Sheet::default()
+        };
+        crate::parameters::Parameters::new(&BTreeMap::new(), &self.at).sheet(&mut trial);
+        for (c, tried) in computed.into_iter().zip(trial.texts) {
+            if !c.text.starts_with('=') || tried.text != c.text {
+                sheet.texts[c.index].text = c.text;
+            } else {
+                self.open_texts.push((c.index, c.text));
+            }
+        }
     }
 
     /// One diagnostic per kind of record left out, and one for linked images.
     fn report(&mut self) {
-        for (kind, count) in std::mem::take(&mut self.dropped) {
+        for ((kind, what), records) in std::mem::take(&mut self.dropped) {
             self.diagnostics.push(Diagnostic::warning(
                 "altium.sch.unsupported-record",
                 format!(
-                    "{count} record(s) of kind {kind} ({}) not shown",
-                    rec::name(kind)
+                    "{} record(s) of kind {kind} ({what}) not shown",
+                    records.len()
                 ),
             ));
         }
@@ -1530,6 +1822,28 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 format!(
                     "Multiple stored images match the file name of {}",
                     ambiguous.join(", ")
+                ),
+            ));
+        }
+        let odd = std::mem::take(&mut self.odd_images);
+        if !odd.is_empty() {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.sch.image-unreadable",
+                format!(
+                    "{} embedded image(s) are not PNG, JPEG, GIF or BMP: {}",
+                    odd.len(),
+                    odd.join(", ")
+                ),
+            ));
+        }
+        let lost = std::mem::take(&mut self.lost_images);
+        if !lost.is_empty() {
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.sch.image-missing",
+                format!(
+                    "{} image(s) without usable data among the embedded files: {}",
+                    lost.len(),
+                    lost.join(", ")
                 ),
             ));
         }
@@ -1619,7 +1933,14 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         match kind {
             rec::PIN => {
                 let pin = self.pin(i);
-                sym.graphics.extend(pin_symbols(p, &pin));
+                // The drawer skips a hidden pin, so its marks must not stay behind (AS8-8).
+                if !pin.hidden {
+                    let (marks, unknown) = pin_symbols(p, &pin);
+                    sym.graphics.extend(marks);
+                    if unknown {
+                        self.drop_part(i, "pin symbol without a drawn shape");
+                    }
+                }
                 sym.pins.push(pin);
             }
             rec::DESIGNATOR => {
@@ -1649,7 +1970,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             rec::IMAGE => sym.images.extend(self.image(p)),
             rec::IEEE_SYMBOL => match directives::ieee_symbol(p) {
                 Some(g) => sym.graphics.extend(g),
-                None => *self.dropped.entry(kind).or_default() += 1,
+                None => self.drop_record(i),
             },
             rec::LABEL => {
                 let t = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
@@ -1674,17 +1995,37 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     });
                 }
             },
-            _ if rec::DRAWINGS.contains(&kind) => sym.graphics.extend(graphic(kind, p)),
+            _ if rec::DRAWINGS.contains(&kind) => match graphic(kind, p) {
+                Some(g) => sym.graphics.push(g),
+                None => self.drop_record(i),
+            },
             _ if rec::QUIET.contains(&kind) => {}
-            _ => *self.dropped.entry(kind).or_default() += 1,
+            _ => self.drop_record(i),
         }
     }
 
     /// Only the selected PCB model's map applies, never a simulation model's
     /// or an alternate footprint's. Wait for every pin, including those
     /// recorded after the implementation list.
-    fn apply_footprint(&self, sym: &mut SchSymbol, model: usize) {
+    fn apply_footprint(&mut self, sym: &mut SchSymbol, model: usize) {
         sym.footprint = Some(self.records[model].str("MODELNAME").to_owned());
+        if !self.pin_maps.contains_key(&model) {
+            let map = self.pin_map(model);
+            self.pin_maps.insert(model, map);
+        }
+        let mapping = &self.pin_maps[&model];
+        for pin in &mut sym.pins {
+            if let Some(pads) = mapping.get(pin.number.trim())
+                && !(pads.len() == 1 && pads[0] == pin.number)
+            {
+                pin.pad_numbers.clone_from(pads);
+            }
+        }
+    }
+
+    /// The pads of each pin in the map of a footprint model.
+    fn pin_map(&self, model: usize) -> HashMap<&'a str, Vec<String>> {
+        let records = self.records;
         let mut mapping = HashMap::new();
         for &list in &self.children[model] {
             if self.kind(list) != rec::MAP_DEFINER_LIST {
@@ -1694,7 +2035,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 if self.kind(row) != rec::MAP_DEFINER {
                     continue;
                 }
-                let def = &self.records[row];
+                let def = &records[row];
                 let pin = def.str("DESINTF").trim();
                 let Some(count) = def
                     .int("DESIMPCOUNT")
@@ -1721,13 +2062,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }
             }
         }
-        for pin in &mut sym.pins {
-            if let Some(pads) = mapping.get(pin.number.trim())
-                && !(pads.len() == 1 && pads[0] == pin.number)
-            {
-                pin.pad_numbers.clone_from(pads);
-            }
-        }
+        mapping
     }
 
     fn pin(&self, i: usize) -> Pin {
@@ -1788,16 +2123,18 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             } else {
                 mil(50.0)
             };
+        let hidden = conglomerate & 0x04 != 0;
+        let source_name = p.str("NAME");
+        let name = overbars(source_name);
         Pin {
             number: p.str("DESIGNATOR").to_owned(),
             pad_numbers: Vec::new(),
-            name: p.str("NAME").to_owned(),
             position,
             direction: normalize_degrees(outward + 180.0),
             length,
             electrical,
             decoration,
-            hidden: conglomerate & 0x04 != 0,
+            hidden,
             // AD23 saves Connect To as a parameter owned by this pin, even when
             // a component has several hidden pins with the same name.
             hidden_net: self.children[i]
@@ -1807,7 +2144,14 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 .find(|param| param.str("NAME").eq_ignore_ascii_case("HiddenNetName"))
                 .and_then(|param| param.get("TEXT"))
                 .filter(|net| !net.trim().is_empty())
+                // A hidden power pin joins the net of its name, and nets keep Altium's
+                // spelling of an overbar.
+                .or_else(|| {
+                    (hidden && electrical == PinElectrical::PowerIn && name != source_name)
+                        .then_some(source_name)
+                })
                 .map(str::to_owned),
+            name,
             show_name: conglomerate & 0x08 != 0,
             show_number: conglomerate & 0x10 != 0,
             name_offset,
@@ -1821,7 +2165,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
     }
 
     /// Adds a sheet entry, name or file name to a sheet symbol.
-    fn add_sheet_symbol_child(&self, s: &mut SheetSymbol, owner: &Props, kind: i64, p: &Props) {
+    fn add_sheet_symbol_child(&mut self, s: &mut SheetSymbol, owner: &Props, i: usize) {
+        let p = &self.records[i];
+        let kind = self.kind(i);
         match kind {
             rec::SHEET_NAME | rec::SHEET_FILE_NAME => {
                 let value = p.str("TEXT").to_owned();
@@ -1859,7 +2205,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     parameters: harness_parameters(p),
                 });
             }
-            _ => {}
+            _ if rec::QUIET.contains(&kind) => {}
+            _ => self.drop_part(i, "part of a sheet symbol"),
         }
     }
 
@@ -2135,31 +2482,53 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         Frame::Plain(frame, t)
     }
 
+    /// The parameters record `i` owns, by name.
+    fn owned_parameters(&self, i: usize) -> BTreeMap<String, String> {
+        distinct_names(
+            self.children[i]
+                .iter()
+                .filter(|&&c| self.kind(c) == rec::PARAMETER)
+                .map(|&c| (self.records[c].str("NAME"), self.records[c].str("TEXT"))),
+        )
+    }
+
     /// A parameter-set directive (record 43): a [`LabelKind::Directive`] label named by `NAME`,
     /// with the parameters it owns, by name, and its flag. Parameters it shows (not hidden)
-    /// are returned as sheet texts, see [`show_name`] for `SHOWNAME`.
-    fn parameter_set(&self, i: usize, p: &Props) -> (NetLabel, Vec<Text>) {
-        let mut parameters = BTreeMap::new();
-        let mut shown = Vec::new();
+    /// become sheet texts.
+    fn parameter_set(
+        &self,
+        i: usize,
+        p: &Props,
+        sheet: &mut Sheet,
+        computed: &mut Vec<Computed>,
+    ) -> NetLabel {
+        let records = self.records;
+        let children = || {
+            self.children[i]
+                .iter()
+                .filter(|&&c| self.kind(c) == rec::PARAMETER)
+                .map(|&c| &records[c])
+        };
+        // A value looks in its own set first, whatever the order of the records.
+        let mut own: HashMap<String, &str> = HashMap::new();
+        for child in children() {
+            own.entry(child.str("NAME").to_ascii_uppercase())
+                .or_insert(child.str("TEXT"));
+        }
         let mut class_mark = false;
-        for &c in &self.children[i] {
-            let child = &self.records[c];
-            if self.kind(c) != rec::PARAMETER {
-                continue;
-            }
+        for child in children() {
             let (name, value) = (child.str("NAME"), child.str("TEXT"));
-            parameters.insert(name.to_owned(), value.to_owned());
             // The marker's own NAME is visible independently of its hidden ClassName
             // parameter. The child's location and colour do not place that caption.
             class_mark |= name.eq_ignore_ascii_case("ClassName") && child.bool("ISHIDDEN");
             if !child.bool("ISHIDDEN") && !value.is_empty() {
-                let mut t = self.text(child, value.to_owned(), pt(child, "LOCATION"));
-                if child.bool("SHOWNAME") {
-                    show_name(&mut t.text, name, &parameters);
-                }
-                shown.push(t);
+                let name = child.bool("SHOWNAME").then_some(name);
+                computed.extend(Computed::new(sheet.texts.len(), name, value, Some(&own)));
+                let at = pt(child, "LOCATION");
+                sheet.texts.push(self.text(child, value.to_owned(), at));
             }
         }
+        let parameters = self.owned_parameters(i);
         let mut text = self.text(p, p.str("NAME").to_owned(), pt(p, "LOCATION"));
         let (graphics, length) = if class_mark {
             if p.bool("MIRROR") || p.bool("ISMIRRORED") {
@@ -2171,15 +2540,14 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             text.visible = false;
             (directives::parameter_set_flag(p), None)
         };
-        let label = NetLabel {
+        NetLabel {
             kind: LabelKind::Directive,
             shape: LabelShape::None,
             text,
             graphics,
             length,
             parameters,
-        };
-        (label, shown)
+        }
     }
 
     /// A specific (or inactive) No-ERC mark: a [`LabelKind::Directive`] whose `NoErc`
@@ -2188,7 +2556,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
     /// `IsActive` = `F` when the mark is switched off.
     fn no_erc_directive(&self, p: &Props) -> NetLabel {
         let mut parameters = BTreeMap::new();
-        let suppress_all = !p.has("SUPPRESSALL") || p.bool("SUPPRESSALL");
+        let (active, suppress_all) = no_erc_flags(p);
         parameters.insert(
             "NoErc".to_owned(),
             if suppress_all {
@@ -2200,7 +2568,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         if let Some(pairs) = p.get("CONNECTIONPAIRSTOSUPPRESS").filter(|v| !v.is_empty()) {
             parameters.insert("ConnectionPairsToSuppress".to_owned(), pairs.to_owned());
         }
-        if p.has("ISACTIVE") && !p.bool("ISACTIVE") {
+        if !active {
             parameters.insert("IsActive".to_owned(), "F".to_owned());
         }
         let mut text = self.text(p, "No ERC".to_owned(), pt(p, "LOCATION"));
@@ -2241,14 +2609,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 Polygon::simple(Contour::from_points(&corners)),
             )
         };
-        let parameters = self.children[i]
-            .iter()
-            .filter(|&&c| self.kind(c) == rec::PARAMETER)
-            .map(|&c| {
-                let child = &self.records[c];
-                (child.str("NAME").to_owned(), child.str("TEXT").to_owned())
-            })
-            .collect();
+        let parameters = self.owned_parameters(i);
         SchArea {
             kind: if kind == rec::BLANKET {
                 SchAreaKind::Blanket
@@ -2287,18 +2648,27 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let a = pt(p, "LOCATION");
         let b = pt(p, "CORNER");
         let file = p.str("FILENAME");
-        let Some(data) = self.images.get(file).cloned() else {
-            if self.images.ambiguous(file) {
+        // The stored files are named in the system's code page only (AS8-11).
+        let plain = p.get(PLAIN_FILE_NAME).unwrap_or(file);
+        let found = self.images.get(file).or_else(|| self.images.get(plain));
+        let Some(data) = found.cloned() else {
+            if self.images.ambiguous(file) || self.images.ambiguous(plain) {
                 self.ambiguous_images.push(file.to_owned());
+            } else if p.bool("EMBEDIMAGE") {
+                self.lost_images.push(file.to_owned());
             } else {
                 self.missing_images.push(file.to_owned());
             }
             return None;
         };
+        let mime = sniff_mime(&data);
+        if mime == UNKNOWN_MIME {
+            self.odd_images.push(file.to_owned());
+        }
         Some(SchImage {
             min: Point::new(a.x.min(b.x), a.y.min(b.y)),
             max: Point::new(a.x.max(b.x), a.y.max(b.y)),
-            mime: sniff_mime(&data).to_owned(),
+            mime: mime.to_owned(),
             data,
             ..SchImage::default()
         })
@@ -2319,27 +2689,164 @@ enum Placement {
     Skip,
 }
 
-/// Writes a parameter shown with its name (`SHOWNAME=T`) the way Altium draws it,
-/// `Name: Value` (Altium knowledge base, "Component Parameter Name Appears with Value").
-///
-/// A value that is a special string (`=Other`) is first looked up among `parameters`, by
-/// name in any case; one that is not found there is left as it is, without the name, so the
-/// drawer can still resolve it later against project parameters.
-fn show_name(text: &mut String, name: &str, parameters: &BTreeMap<String, String>) {
-    let value = match text.strip_prefix('=') {
-        Some(other) => {
-            let other = other.trim();
-            match parameters
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(other))
-            {
-                Some((_, v)) => v.as_str(),
-                None => return,
+/// A shown parameter whose text is not simply its value, decided when all parameters are read.
+struct Computed {
+    /// Where the text is in `Sheet::texts`.
+    index: usize,
+    /// The text to show when it is plain or can be resolved.
+    text: String,
+}
+
+impl Computed {
+    /// What the text at `index` shows for a parameter's `value`: `name: value` when the name
+    /// shows too (`SHOWNAME=T`; Altium knowledge base, "Component Parameter Name Appears with
+    /// Value"), and the parameters of its `own` directive in place of their names. `None` when
+    /// that is the value itself. An expression stays one, for the resolver.
+    fn new(
+        index: usize,
+        name: Option<&str>,
+        value: &str,
+        own: Option<&HashMap<String, &str>>,
+    ) -> Option<Self> {
+        let Some(expr) = value.strip_prefix('=') else {
+            let text = format!("{}: {value}", name?);
+            return Some(Self { index, text });
+        };
+        let inner = own.and_then(|own| inline(expr, own, &mut 512, 0));
+        if name.is_none() && inner.is_none() {
+            return None;
+        }
+        let inner = inner.as_deref().unwrap_or(expr);
+        let text = match name {
+            Some(name) => format!("={}+{inner}", quoted(&format!("{name}: "))),
+            None => format!("={inner}"),
+        };
+        Some(Self { index, text })
+    }
+}
+
+/// `text` as a literal of an Altium expression.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// The most bytes an expression grows to when the parameters of a directive replace their
+/// names; the resolver gives up at the same size.
+const MAX_INLINE: usize = 65_536;
+
+/// Expression `expr` (without its `=`) with the names in `own` (upper case) replaced by their
+/// values. `None` for a syntax error, a loop, more than `budget` replacements or a result past
+/// [`MAX_INLINE`].
+fn inline(
+    expr: &str,
+    own: &HashMap<String, &str>,
+    budget: &mut usize,
+    depth: u8,
+) -> Option<String> {
+    if depth >= 16 {
+        return None;
+    }
+    let mut rest = expr.trim();
+    let mut out = String::new();
+    loop {
+        if let Some(literal) = rest.strip_prefix('\'') {
+            let mut end = 0;
+            loop {
+                end += literal[end..].find('\'')? + 1;
+                if !literal[end..].starts_with('\'') {
+                    break;
+                }
+                end += 1;
+            }
+            out.push('\'');
+            out.push_str(&literal[..end]);
+            rest = literal[end..].trim_start();
+        } else {
+            let end = rest.find('+').unwrap_or(rest.len());
+            let key = rest[..end].trim();
+            // `*` is "not set" and gives way to the sheet and the project.
+            match own.get(&key.to_ascii_uppercase()) {
+                Some(value) if !matches!(*value, "" | "*") => {
+                    *budget = budget.checked_sub(1)?;
+                    match value.strip_prefix('=') {
+                        Some(nested) => out.push_str(&inline(nested, own, budget, depth + 1)?),
+                        None => out.push_str(&quoted(value)),
+                    }
+                }
+                _ => out.push_str(key),
+            }
+            rest = &rest[end..];
+        }
+        if out.len() > MAX_INLINE {
+            return None;
+        }
+        if rest.is_empty() {
+            return Some(out);
+        }
+        rest = rest.strip_prefix('+')?.trim_start();
+        out.push('+');
+    }
+}
+
+/// Parameters by name. The first of several with one name (in any case) keeps it, the next
+/// ones get a number: `Rule`, `Rule 2`, `Rule 3`.
+fn distinct_names<'a>(
+    parameters: impl Iterator<Item = (&'a str, &'a str)>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut used = HashSet::new();
+    let mut next: HashMap<String, usize> = HashMap::new();
+    for (name, value) in parameters {
+        let key = name.to_ascii_uppercase();
+        let mut free = name.to_owned();
+        if !used.insert(key.clone()) {
+            let n = next.entry(key).or_insert(2);
+            loop {
+                free = format!("{name} {n}");
+                *n += 1;
+                if used.insert(free.to_ascii_uppercase()) {
+                    break;
+                }
             }
         }
-        None => text.as_str(),
-    };
-    *text = format!("{name}: {value}");
+        out.insert(free, value.to_owned());
+    }
+    out
+}
+
+/// A pin name with Altium's overbars, a backslash after each barred character, in the model's
+/// spelling: `R\S\T\` is `~{RST}`. A name with braces of its own cannot be told from markup
+/// and stays as written.
+fn overbars(name: &str) -> String {
+    if !name.contains('\\') || name.contains(['{', '}']) {
+        return name.to_owned();
+    }
+    let mut out = String::with_capacity(name.len() + 3);
+    let mut barred = false;
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        let bar = chars.next_if_eq(&'\\').is_some();
+        while bar && chars.next_if_eq(&'\\').is_some() {}
+        if bar != barred {
+            out.push_str(if bar { "~{" } else { "}" });
+            barred = bar;
+        }
+        out.push(c);
+    }
+    if barred {
+        out.push('}');
+    }
+    out
+}
+
+/// Whether a No-ERC record is active, and whether it suppresses every error kind. Altium
+/// leaves out what is false; only a record of an old version, with none of the keys that chose
+/// among error kinds, means both by leaving them out.
+fn no_erc_flags(p: &Props) -> (bool, bool) {
+    let chosen = p.has("ERRORKINDSETTOSUPPRESS") || p.has("CONNECTIONPAIRSTOSUPPRESS");
+    let all = p.bool("SUPPRESSALL") || !(p.has("SUPPRESSALL") || chosen);
+    let active = p.bool("ISACTIVE") || !(p.has("ISACTIVE") || p.has("SUPPRESSALL") || chosen);
+    (active, all)
 }
 
 fn harness_parameters(p: &Props) -> BTreeMap<String, String> {
@@ -2375,13 +2882,16 @@ fn justification(j: i64) -> (HAlign, VAlign) {
     (h, v)
 }
 
+/// The type of stored data in none of the formats Altium embeds.
+const UNKNOWN_MIME: &str = "application/octet-stream";
+
 fn sniff_mime(data: &[u8]) -> &'static str {
     match data {
         [0x89, b'P', b'N', b'G', ..] => "image/png",
         [0xFF, 0xD8, ..] => "image/jpeg",
         [b'G', b'I', b'F', ..] => "image/gif",
         [b'B', b'M', ..] => "image/bmp",
-        _ => "application/octet-stream",
+        _ => UNKNOWN_MIME,
     }
 }
 
@@ -2486,13 +2996,19 @@ fn graphic(kind: i64, p: &Props) -> Option<SchGraphic> {
         }
         rec::BEZIER => {
             let pts = points(p);
-            if pts.len() < 4 {
+            // One record can hold several joined curves: 1 + 3n points. What is left over
+            // after the last whole curve is drawn straight.
+            if pts.len() < 2 {
                 return None;
             }
-            // One record can hold several joined curves: 1 + 3n points.
-            if pts.len() > 4 {
+            if let [p0, p1, p2, p3] = pts[..] {
+                Shape::Bezier {
+                    points: [p0, p1, p2, p3],
+                }
+            } else {
                 let mut flat = vec![pts[0]];
-                for seg in pts[1..].as_chunks::<3>().0 {
+                let (curves, rest) = pts[1..].as_chunks::<3>();
+                for seg in curves {
                     let start = *flat.last().unwrap_or(&pts[0]);
                     flat.extend(
                         ecad_model::outline::flatten_bezier(&[start, seg[0], seg[1], seg[2]], 16)
@@ -2500,11 +3016,8 @@ fn graphic(kind: i64, p: &Props) -> Option<SchGraphic> {
                             .skip(1),
                     );
                 }
+                flat.extend(rest);
                 Shape::Polyline { points: flat }
-            } else {
-                Shape::Bezier {
-                    points: [pts[0], pts[1], pts[2], pts[3]],
-                }
             }
         }
         _ => return None,

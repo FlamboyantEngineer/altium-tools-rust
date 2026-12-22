@@ -9,10 +9,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ecad_model::geometry::{Point, Text, TextStyle};
-use ecad_model::schematic::{LabelKind, LabelShape, NetLabel, Schematic, Sheet};
+use ecad_model::schematic::{LabelKind, LabelShape, NetLabel, Schematic, Sheet, SheetSymbol};
 use ecad_model::{AlternatePart, Design, Diagnostic, SourceFormat, Variant};
 
 use crate::Error;
+use crate::compound::Listed;
+use crate::props::fold;
 
 mod harness;
 
@@ -91,6 +93,21 @@ impl NetScope {
 /// assert_eq!(project.variants[0].name, "Lite");
 /// ```
 pub fn parse_prjpcb(text: &str) -> ProjectFile {
+    parse(text).file
+}
+
+/// A project file with what only the project reader needs.
+#[derive(Default)]
+struct Parsed {
+    file: ProjectFile,
+    /// The documents with every spelling: two that differ in case are one file on Windows and
+    /// can be two elsewhere, which only loading them tells.
+    spellings: Vec<String>,
+    /// Whether any section is one of a project.
+    is_project: bool,
+}
+
+fn parse(text: &str) -> Parsed {
     let mut sections: Vec<(String, BTreeMap<String, String>)> = Vec::new();
     for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
@@ -102,46 +119,36 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
     }
     let mut out = ProjectFile::default();
     let mut documents = HashSet::new();
+    let mut spelled = HashSet::new();
+    let mut spellings = Vec::new();
+    let mut options: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut is_project = false;
     for (name, keys) in &sections {
         let upper = name.to_ascii_uppercase();
+        is_project |= upper == "DESIGN"
+            || ["DOCUMENT", "DEVICESHEET", "PARAMETER", "PROJECTVARIANT"]
+                .iter()
+                .any(|prefix| numbered(&upper, prefix).is_some());
         if upper == "DESIGN" {
-            out.net_scope = NetScope::from_mode(
-                keys.get("HIERARCHYMODE")
-                    .and_then(|v| v.trim().parse().ok()),
-            );
-            let text = |key: &str| {
-                keys.get(key)
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty())
-            };
-            // A number, non-zero for on (as KiCad reads it), or T / TRUE.
-            let flag = |key: &str| {
-                keys.get(key).is_some_and(|v| {
-                    let v = v.trim();
-                    v.parse::<i64>().map_or_else(
-                        |_| v.eq_ignore_ascii_case("T") || v.eq_ignore_ascii_case("TRUE"),
-                        |n| n != 0,
-                    )
-                })
-            };
-            out.power_port_names_take_priority = flag("POWERPORTNAMESTAKEPRIORITY");
-            out.allow_port_net_names = flag("ALLOWPORTNETNAMES");
-            out.name_nets_hierarchically = flag("NAMENETSHIERARCHICALLY");
-            out.channel_designator_format = text("CHANNELDESIGNATORFORMATSTRING");
-            out.channel_room_separator = text("CHANNELROOMLEVELSEPERATOR");
-        } else if ["DOCUMENT", "DEVICESHEET"].iter().any(|prefix| {
-            upper
-                .strip_prefix(prefix)
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-        }) {
+            // A merge can leave two such sections: together they are the options.
+            options.extend(keys.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        } else if ["DOCUMENT", "DEVICESHEET"]
+            .iter()
+            .any(|prefix| numbered(&upper, prefix).is_some())
+        {
             if let Some(path) = keys
                 .get("DOCUMENTPATH")
                 .map(|s| s.trim())
                 .filter(|p| !p.is_empty())
-                // Match the path identity used by the loader and SheetTargets.
-                && documents.insert(document_path(path).to_ascii_lowercase())
             {
-                out.documents.push(path.to_owned());
+                // Match the path identity used by the loader and SheetTargets.
+                let exact = document_path(path);
+                if documents.insert(fold(&exact)) {
+                    out.documents.push(path.to_owned());
+                }
+                if spelled.insert(exact) {
+                    spellings.push(path.to_owned());
+                }
             }
         } else if numbered(&upper, "PARAMETER").is_some() {
             if let Some(name) = keys.get("NAME").map(|n| n.trim()).filter(|n| !n.is_empty()) {
@@ -150,7 +157,7 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
                     keys.get("VALUE").cloned().unwrap_or_default(),
                 );
             }
-        } else if upper.starts_with("PROJECTVARIANT") {
+        } else if numbered(&upper, "PROJECTVARIANT").is_some() {
             // Altium names a variant by its description; the section name stands in when the
             // description is empty.
             let description = keys
@@ -199,9 +206,40 @@ pub fn parse_prjpcb(text: &str) -> ProjectFile {
             out.variants.push(v);
         }
     }
-    out
+    out.net_scope = NetScope::from_mode(
+        options
+            .get("HIERARCHYMODE")
+            .and_then(|v| v.trim().parse().ok()),
+    );
+    let text = |key: &str| {
+        options
+            .get(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    // A number, non-zero for on (as KiCad reads it), or T / TRUE.
+    let flag = |key: &str| {
+        options.get(key).is_some_and(|v| {
+            let v = v.trim();
+            v.parse::<i64>().map_or_else(
+                |_| v.eq_ignore_ascii_case("T") || v.eq_ignore_ascii_case("TRUE"),
+                |n| n != 0,
+            )
+        })
+    };
+    out.power_port_names_take_priority = flag("POWERPORTNAMESTAKEPRIORITY");
+    out.allow_port_net_names = flag("ALLOWPORTNETNAMES");
+    out.name_nets_hierarchically = flag("NAMENETSHIERARCHICALLY");
+    out.channel_designator_format = text("CHANNELDESIGNATORFORMATSTRING");
+    out.channel_room_separator = text("CHANNELROOMLEVELSEPERATOR");
+    Parsed {
+        file: out,
+        spellings,
+        is_project,
+    }
 }
 
+/// Unique id paths, with `/` and without case.
 fn normal_path(path: &str) -> String {
     let mut name = path.replace('\\', "/");
     name.make_ascii_lowercase();
@@ -249,6 +287,11 @@ fn project_text(bytes: &[u8]) -> Cow<'_, str> {
             })
             .collect::<Vec<_>>();
         return Cow::Owned(String::from_utf16_lossy(&words));
+    }
+    // The mark decides: one bad byte must not turn every other character of the file, and the
+    // mark before its first section, into something else.
+    if let Some(text) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        return String::from_utf8_lossy(text);
     }
     match std::str::from_utf8(bytes) {
         Ok(text) => Cow::Borrowed(text),
@@ -330,7 +373,7 @@ fn apply_annotations(schematic: &mut Schematic, rows: &[Annotation]) {
                     return None;
                 }
                 let mut matches = by_part.get(file_part(&full))?.iter().copied().filter(|r| {
-                    r.document.eq_ignore_ascii_case(file)
+                    fold(&r.document) == fold(file)
                         && r.channel.eq_ignore_ascii_case(&inst.name)
                         && r.logical.eq_ignore_ascii_case(&sym.designator)
                 });
@@ -357,24 +400,28 @@ fn apply_annotations(schematic: &mut Schematic, rows: &[Annotation]) {
     }
 }
 
-/// Index document identities once. Ambiguous file names require a matching path.
+/// Index document identities once. Paths match as spelled first, and else without case when one
+/// document has the path. Ambiguous file names require a matching path.
 #[derive(Default)]
 pub(super) struct SheetTargets<'a> {
-    paths: HashMap<String, &'a str>,
+    exact: HashMap<String, &'a str>,
+    folded: HashMap<String, Option<&'a str>>,
     names: HashMap<String, Option<&'a str>>,
 }
 
 impl<'a> SheetTargets<'a> {
     fn new(files: &'a [String]) -> Self {
         let mut targets = Self::default();
-        for file in files {
-            let path = document_path(file).to_ascii_lowercase();
-            targets
-                .names
-                .entry(file_part(&path).to_owned())
+        let index = |map: &mut HashMap<String, Option<&'a str>>, key: String, file: &'a str| {
+            map.entry(key)
                 .and_modify(|value| *value = None)
                 .or_insert(Some(file));
-            targets.paths.insert(path, file);
+        };
+        for file in files {
+            let path = document_path(file);
+            index(&mut targets.names, fold(file_part(&path)), file);
+            index(&mut targets.folded, fold(&path), file);
+            targets.exact.insert(path, file);
         }
         targets
     }
@@ -382,14 +429,20 @@ impl<'a> SheetTargets<'a> {
     /// Resolve only declared documents. The revision folder disambiguates
     /// different managed copies sharing the same name.
     pub(super) fn resolve(&self, parent: &str, target: &str, revision: &str) -> Option<&'a str> {
-        let find = |name: &str| self.paths.get(name).copied();
-        let path = normal_path(target.trim());
-        let base = path.rsplit('/').next()?;
+        let find = |path: &str| {
+            let exact = self.exact.get(path).copied();
+            exact.or_else(|| self.folded.get(&fold(path)).copied().flatten())
+        };
+        let path = target.trim().replace('\\', "/");
+        let base = file_part(&path);
         if base.is_empty() {
             return None;
         }
+        // Of several files in one name only the whole can be a path.
+        let single = base.contains(';') || !path.contains(';');
         let rev = revision.trim().trim_matches(['{', '}']);
-        if rev.len() == 36
+        if single
+            && rev.len() == 36
             && rev.bytes().enumerate().all(|(i, c)| {
                 if matches!(i, 8 | 13 | 18 | 23) {
                     c == b'-'
@@ -397,16 +450,12 @@ impl<'a> SheetTargets<'a> {
                     c.is_ascii_hexdigit()
                 }
             })
-            && let Some(found) = find(&format!(
-                "managed/sheets/{}/{base}",
-                rev.to_ascii_lowercase()
-            ))
+            && let Some(found) = find(&format!("Managed/Sheets/{rev}/{base}"))
         {
             return Some(found);
         }
-        if !path.starts_with('/')
-            && path.as_bytes().get(1) != Some(&b':')
-            && let Some((dir, _)) = normal_path(parent).rsplit_once('/')
+        if !is_absolute_document(&path)
+            && let Some((dir, _)) = parent.replace('\\', "/").rsplit_once('/')
             && let Some(found) = find(&document_path(&format!("{dir}/{path}")))
         {
             return Some(found);
@@ -417,28 +466,95 @@ impl<'a> SheetTargets<'a> {
         // A folder that matches nothing (`Lib\Child.SchDoc`, an absolute path from another
         // machine) falls back to a base name that is unique in the manifest.
         // A file which fails to load still participates in this decision.
-        self.names.get(base).copied().flatten()
+        self.names
+            .get(&fold(base))
+            .copied()
+            .flatten()
+            .filter(|_| single)
     }
 }
 
 /// `SheetTargets` has already resolved basename references against the full
 /// manifest. Only exact paths can now establish parentage among loaded sheets.
 fn placed_sheets(sheets: &[Sheet]) -> Vec<bool> {
-    let paths: HashMap<_, _> = sheets
-        .iter()
-        .enumerate()
-        .filter(|(_, sheet)| !sheet.file_name.is_empty())
-        .map(|(index, sheet)| (normal_path(&sheet.file_name), index))
-        .collect();
+    let path = |file: &str| file.replace('\\', "/");
+    let mut exact = HashMap::new();
+    let mut folded = HashMap::new();
+    for (index, sheet) in sheets.iter().enumerate() {
+        if !sheet.file_name.is_empty() {
+            let path = path(&sheet.file_name);
+            folded
+                .entry(fold(&path))
+                .and_modify(|value| *value = None)
+                .or_insert(Some(index));
+            exact.insert(path, index);
+        }
+    }
     let mut placed = vec![false; sheets.len()];
     for sheet in sheets {
         for sym in &sheet.sheet_symbols {
-            if let Some(&child) = paths.get(&normal_path(&sym.file_name)) {
+            let file = path(&sym.file_name);
+            let child = exact.get(&file).copied();
+            if let Some(child) = child.or_else(|| folded.get(&fold(&file)).copied().flatten()) {
                 placed[child] = true;
             }
         }
     }
     placed
+}
+
+/// Whether the project reader opens a document of this name.
+fn is_read(document: &str) -> bool {
+    let lower = document.to_ascii_lowercase();
+    // Sheet templates (`.SchDot`) are schematic documents of the same format.
+    [".schdoc", ".schdot", ".pcbdoc", ".annotation", ".harness"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
+
+/// The most documents whose names differ in case only.
+const MAX_SPELLINGS: usize = 4;
+
+/// Documents already loaded, by path.
+type Loaded = HashMap<String, Result<Vec<u8>, String>>;
+
+/// The documents of `spellings` without the second spellings of one file. Two that differ in case
+/// only are one file when the second does not load or holds the same bytes, as it does on
+/// Windows. Only such documents are loaded here, and at most [`MAX_SPELLINGS`] of one name: a
+/// small project file must not have one document read any number of times.
+fn distinct_documents(
+    spellings: Vec<String>,
+    load: &mut impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> (Vec<String>, Loaded) {
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    for document in &spellings {
+        let path = document_path(document);
+        groups.entry(fold(&path)).or_default().push(path);
+    }
+    let mut loaded = Loaded::new();
+    let mut documents = Vec::new();
+    for document in spellings {
+        let path = document_path(&document);
+        let group = groups.get(&fold(&path)).map_or(&[][..], Vec::as_slice);
+        if group.len() > 1 {
+            let Some(at) = group.iter().take(MAX_SPELLINGS).position(|p| *p == path) else {
+                continue;
+            };
+            let first = at == 0;
+            if is_read(&document) {
+                let data = load(&path);
+                let mut known = loaded.values();
+                if !first && (data.is_err() || known.any(|other| *other == data)) {
+                    continue;
+                }
+                loaded.insert(path, data);
+            } else if !first {
+                continue;
+            }
+        }
+        documents.push(document);
+    }
+    (documents, loaded)
 }
 
 /// The number after `prefix` in `key`, when the rest is all digits.
@@ -585,25 +701,44 @@ fn document_file(dir: &Path, rel: &str) -> PathBuf {
     }
 }
 
-/// The file at `rel` (`/` separators) under `dir`, matching every name ASCII
-/// case-insensitively where no exact match exists.
+/// The file at `rel` (`/` separators) under `dir`, matching names without case. Of several
+/// matches the exact one comes first and then the order of the names; a folder without the file
+/// gives way to the next.
 fn find_ignoring_case(dir: &Path, rel: &str) -> Option<PathBuf> {
-    let mut path = dir.to_path_buf();
-    for part in rel.split('/').filter(|p| !p.is_empty() && *p != ".") {
-        let exact = path.join(part);
-        if part == ".." || exact.exists() {
-            path = exact;
-            continue;
+    let mut dir = dir.to_path_buf();
+    let mut rest = rel;
+    let part = loop {
+        if rest.is_empty() {
+            return (!dir.is_dir()).then_some(dir);
         }
-        let found = std::fs::read_dir(&path).ok()?.flatten().find(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(part))
-        })?;
-        path = found.path();
+        let (part, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        rest = tail;
+        match part {
+            "" | "." => {}
+            ".." => dir.push(part),
+            _ => break part,
+        }
+    };
+    let exact = dir.join(part);
+    if exact.exists()
+        && let Some(found) = find_ignoring_case(&exact, rest)
+    {
+        return Some(found);
     }
-    Some(path)
+    let name = fold(part);
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let entry = entry.file_name();
+            entry.to_str().is_some_and(|n| n != part && fold(n) == name)
+        })
+        .map(|entry| entry.path())
+        .collect();
+    matches.sort();
+    matches
+        .iter()
+        .find_map(|path| find_ignoring_case(path, rest))
 }
 
 /// Reads an Altium project from any file source, such as files held in memory on the web.
@@ -638,7 +773,11 @@ pub fn read_project_with_time(
     at: &crate::DocumentTime,
     mut load: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Design {
-    let project = parse_prjpcb_bytes(bytes);
+    let Parsed {
+        file: project,
+        spellings,
+        is_project,
+    } = parse(&project_text(bytes));
     let params = crate::parameters::Parameters::new(&project.parameters, at);
     let format = project
         .channel_designator_format
@@ -648,27 +787,32 @@ pub fn read_project_with_time(
     let mut source_paths = Vec::new();
     let mut design = Design::new(SourceFormat::Altium, name);
     design.variants = project.variants;
-    let targets = SheetTargets::new(&project.documents);
+    if !is_project {
+        design.diagnostics.push(Diagnostic::warning(
+            "altium.project.empty",
+            "The file has no section of a project; it may be another kind of file",
+        ));
+    }
+    let (documents, mut loaded) = distinct_documents(spellings, &mut load);
+    let targets = SheetTargets::new(&documents);
+    // Whether a sheet or board is missing here, so that parts can be too.
+    let mut incomplete = false;
     let mut sheets = Vec::new();
-    let mut ports: Vec<Vec<usize>> = Vec::new();
+    let mut facts: Vec<crate::sch::SheetFacts> = Vec::new();
     let mut physical_names = Vec::new();
     let mut harnesses = harness::Definitions::default();
     let mut missing_harness = false;
-    for doc in &project.documents {
+    for doc in documents.iter().filter(|doc| is_read(doc)) {
         let lower = doc.to_ascii_lowercase();
-        // Sheet templates (`.SchDot`) are schematic documents of the same format.
         let is_sch = lower.ends_with(".schdoc") || lower.ends_with(".schdot");
-        let is_pcb = lower.ends_with(".pcbdoc");
         let is_annotation = lower.ends_with(".annotation");
         let is_harness = lower.ends_with(".harness");
-        if !is_sch && !is_pcb && !is_annotation && !is_harness {
-            continue;
-        }
         let rel = document_path(doc);
-        let data = match load(&rel) {
+        let data = match loaded.remove(&rel).unwrap_or_else(|| load(&rel)) {
             Ok(d) => d,
             Err(e) => {
                 missing_harness |= is_harness;
+                incomplete |= !is_harness && !is_annotation;
                 design.diagnostics.push(Diagnostic::warning(
                     "altium.project.missing-document",
                     format!("{doc}: {e}"),
@@ -699,55 +843,81 @@ pub fn read_project_with_time(
             crate::pcb::read_document(doc, &data, &params, paths).map(|d| (d, None))
         };
         match result {
-            Ok((mut d, facts)) => {
+            Ok((mut d, mut known)) => {
                 design.diagnostics.append(&mut d.diagnostics);
                 if let Some(s) = d.schematic {
                     for sheet in s.sheets {
                         sheets.push(sheet);
-                        ports.push(facts.as_ref().map(|f| f.ports.clone()).unwrap_or_default());
+                        facts.push(known.take().unwrap_or_default());
                     }
                 } else {
                     design.board = d.board;
                 }
             }
-            Err(e) => design.diagnostics.push(Diagnostic::error(
-                "altium.project.document",
-                format!("{doc}: {e}"),
-            )),
+            Err(e) => {
+                incomplete = true;
+                design.diagnostics.push(Diagnostic::error(
+                    "altium.project.document",
+                    format!("{doc}: {e}"),
+                ));
+            }
         }
     }
     if !sheets.is_empty() {
+        let mut copies = MAX_REPEATED_ITEMS;
+        let mut missing_sheets = Listed::default();
+        for sheet in &mut sheets {
+            if !split_sheet_lists(
+                sheet,
+                &documents,
+                &targets,
+                &mut copies,
+                &mut missing_sheets,
+            ) {
+                design.diagnostics.push(repeat_limit(&sheet.name));
+            }
+        }
+        if !missing_sheets.is_empty() {
+            design.diagnostics.push(Diagnostic::warning(
+                "altium.project.missing-sheet",
+                format!(
+                    "Sheet symbols name files that are not among the documents: {missing_sheets}"
+                ),
+            ));
+        }
         // Select the top sheet using the same path match as the hierarchy.
         let placed = placed_sheets(&sheets);
         if let Some(top) = placed.iter().position(|&p| !p) {
             let t = sheets.remove(top);
             sheets.insert(0, t);
-            let p = ports.remove(top);
-            ports.insert(0, p);
+            let f = facts.remove(top);
+            facts.insert(0, f);
         }
         // Project parameters answer special strings that the sheet itself does not define.
-        for sheet in &mut sheets {
+        for (sheet, facts) in sheets.iter_mut().zip(&facts) {
+            let mut own: HashSet<String> = sheet.title_block.keys().map(|k| fold(k)).collect();
             for (name, value) in &project.parameters {
-                if !sheet
-                    .title_block
-                    .keys()
-                    .any(|k| k.eq_ignore_ascii_case(name))
-                {
+                if own.insert(fold(name)) {
                     sheet.title_block.insert(name.clone(), value.clone());
                 }
             }
+            let written: Vec<String> = facts
+                .open_texts
+                .iter()
+                .map(|(i, named)| std::mem::replace(&mut sheet.texts[*i].text, named.clone()))
+                .collect();
             params.sheet(sheet);
+            // What the project does not know either shows as the file has it.
+            for ((i, named), written) in facts.open_texts.iter().zip(written) {
+                let text = &mut sheet.texts[*i].text;
+                if text == named {
+                    *text = written;
+                }
+            }
         }
         for sheet in &mut sheets {
-            if !expand_repeated_sheet_symbols(sheet) {
-                design.diagnostics.push(Diagnostic::warning(
-                    "altium.sch.repeat-limit",
-                    format!(
-                        "{}: more than {MAX_REPEATED_CHANNELS} repeated channels; the rest are \
-                         left as single sheet symbols",
-                        sheet.name
-                    ),
-                ));
+            if !expand_repeated_sheet_symbols(sheet, &mut copies) {
+                design.diagnostics.push(repeat_limit(&sheet.name));
             }
         }
         let mut schematic = Schematic {
@@ -762,7 +932,7 @@ pub fn read_project_with_time(
                 .diagnostics
                 .push(Diagnostic::error("altium.sch.instance-limit", message));
         }
-        let scope = apply_net_scope(&mut schematic, &ports, project.net_scope);
+        let scope = apply_net_scope(&mut schematic, &facts, project.net_scope);
         if !missing_harness {
             let resolved = harnesses.resolve(&mut schematic);
             if resolved > 0 {
@@ -786,12 +956,22 @@ pub fn read_project_with_time(
                     .or_insert(c.designator.as_str());
             }
         }
-        channel_designators(
+        let named = channel_designators(
             &mut schematic,
             format,
             project.channel_room_separator.as_deref().unwrap_or("_"),
             &placements,
         );
+        if !named {
+            incomplete = true;
+            design.diagnostics.push(Diagnostic::warning(
+                "altium.sch.repeat-limit",
+                format!(
+                    "Repeated sheets have more than {MAX_CHANNEL_DESIGNATORS} parts, or very long \
+                     designators; the rest have the designator of the sheet"
+                ),
+            ));
+        }
         apply_annotations(&mut schematic, &physical_names);
         design.diagnostics.push(Diagnostic::info(
             "altium.project.net-scope",
@@ -802,7 +982,46 @@ pub fn read_project_with_time(
         ));
         design.schematic = Some(schematic);
     }
+    if !incomplete {
+        design.diagnostics.extend(unknown_variant_parts(&design));
+    }
+    design.diagnostics.extend(params.limit());
     design
+}
+
+/// Tells which parts of the variants no part of the design is: a variant changes only the parts
+/// whose designator it names.
+fn unknown_variant_parts(design: &Design) -> Option<Diagnostic> {
+    let mut known: HashSet<&str> = HashSet::new();
+    if let Some(board) = &design.board {
+        known.extend(board.components.iter().map(|c| c.designator.as_str()));
+    }
+    if let Some(schematic) = &design.schematic {
+        for symbol in schematic.sheets.iter().flat_map(|sheet| &sheet.symbols) {
+            // On a sheet placed more than once these are the parts, not the symbol itself.
+            if symbol.instance_designators.is_empty() {
+                known.insert(&symbol.designator);
+            }
+            known.extend(symbol.instance_designators.values().map(String::as_str));
+        }
+    }
+    if design.board.is_none() && design.schematic.is_none() {
+        return None;
+    }
+    let mut unknown = Listed::default();
+    for variant in &design.variants {
+        for part in variant.parts.keys() {
+            if !known.contains(part.as_str()) {
+                unknown.add(|| format!("{part} in {}", variant.name));
+            }
+        }
+    }
+    (!unknown.is_empty()).then(|| {
+        Diagnostic::info(
+            "altium.project.variant-part",
+            format!("Variants change parts that the design does not have: {unknown}"),
+        )
+    })
 }
 
 /// `Repeat(Name, First, Last)` in `text` (ASCII case-insensitive, spaces allowed):
@@ -863,6 +1082,149 @@ fn fresh_id(reserved: &mut HashSet<String>, key: &str, next: &mut usize) -> Stri
     }
 }
 
+/// The warning that `sheet` keeps sheet symbols that stand for several sheets.
+fn repeat_limit(sheet: &str) -> Diagnostic {
+    Diagnostic::warning(
+        "altium.sch.repeat-limit",
+        format!(
+            "{sheet}: more than {MAX_REPEATED_CHANNELS} repeated channels, or more than \
+             {MAX_REPEATED_ITEMS} sheet entries of them in the project; the rest are left as \
+             single sheet symbols"
+        ),
+    )
+}
+
+/// What a copy of `symbol` costs of [`MAX_REPEATED_ITEMS`]: itself, its entries with their drawing, and
+/// one more for every 256 bytes of text.
+fn copy_cost(symbol: &SheetSymbol) -> usize {
+    let text = |t: &Option<Text>| t.as_ref().map_or(0, |t| t.text.len());
+    let mut bytes = symbol.name.len()
+        + symbol.file_name.len()
+        + symbol.uid.as_ref().map_or(0, String::len)
+        + text(&symbol.name_text)
+        + text(&symbol.file_text);
+    let mut items = 1 + symbol.pins.len();
+    for pin in &symbol.pins {
+        items += pin.graphics.len();
+        bytes += pin.text.text.len();
+        bytes += pin
+            .parameters
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>();
+    }
+    items + bytes / 256
+}
+
+/// Takes `count` copies of `symbol` from both limits, or nothing when one is too small.
+fn take_copies(
+    count: usize,
+    symbol: &SheetSymbol,
+    channels: &mut usize,
+    items: &mut usize,
+) -> bool {
+    let cost = count.saturating_mul(copy_cost(symbol));
+    let (Some(c), Some(i)) = (channels.checked_sub(count), items.checked_sub(cost)) else {
+        return false;
+    };
+    (*channels, *items) = (c, i);
+    true
+}
+
+/// Makes `symbol` a copy that draws nothing over the first one.
+fn hide_copy(symbol: &mut SheetSymbol) {
+    // A missing caption makes the renderer draw a default one.
+    for caption in [&mut symbol.name_text, &mut symbol.file_text] {
+        caption
+            .get_or_insert_with(|| caption_at(symbol.position, String::new()))
+            .visible = false;
+    }
+    for pin in &mut symbol.pins {
+        pin.text.visible = false;
+    }
+}
+
+fn caption_at(position: Point, text: String) -> Text {
+    Text {
+        text,
+        position,
+        rotation: 0.0,
+        style: TextStyle::default(),
+        visible: true,
+    }
+}
+
+/// A sheet symbol can name several files, with `;` between them: each gets a sheet symbol of its
+/// own here, at the same place and with the same entries, so that each file is placed. The first
+/// keeps the drawing. Names of files that are not among `documents` go to `missing`.
+///
+/// The limits are those of [`expand_repeated_sheet_symbols`]; false when one is passed.
+fn split_sheet_lists(
+    sheet: &mut Sheet,
+    documents: &[String],
+    targets: &SheetTargets<'_>,
+    items: &mut usize,
+    missing: &mut Listed,
+) -> bool {
+    let declared: HashSet<&str> = documents.iter().map(String::as_str).collect();
+    // The sheet's own reader has resolved every name that is one file.
+    if sheet
+        .sheet_symbols
+        .iter()
+        .all(|s| declared.contains(s.file_name.as_str()))
+    {
+        return true;
+    }
+    let mut channels = MAX_REPEATED_CHANNELS;
+    let mut within = true;
+    let mut out = Vec::with_capacity(sheet.sheet_symbols.len());
+    let mut reserved = sheet_ids(sheet);
+    let mut suffix = 1;
+    for mut symbol in std::mem::take(&mut sheet.sheet_symbols) {
+        let list = symbol.file_name.clone();
+        if declared.contains(list.as_str()) || list.trim().is_empty() {
+            out.push(symbol);
+            continue;
+        }
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        for name in list.split(';').map(str::trim).filter(|n| !n.is_empty()) {
+            match targets.resolve(&sheet.file_name, name, "") {
+                Some(file) if seen.insert(file) => files.push(file),
+                Some(_) => {}
+                None => missing.add(|| name.to_owned()),
+            }
+        }
+        if files.is_empty() || !take_copies(files.len(), &symbol, &mut channels, items) {
+            within &= files.is_empty();
+            out.push(symbol);
+            continue;
+        }
+        symbol
+            .file_text
+            .get_or_insert_with(|| caption_at(symbol.position, list));
+        for (k, file) in files.into_iter().enumerate() {
+            let mut copy = symbol.clone();
+            file.clone_into(&mut copy.file_name);
+            if k > 0 {
+                let base = symbol.uid.as_deref().unwrap_or(&symbol.name);
+                copy.uid = Some(fresh_id(&mut reserved, base, &mut suffix));
+                hide_copy(&mut copy);
+            }
+            out.push(copy);
+        }
+    }
+    sheet.sheet_symbols = out;
+    within
+}
+
+/// The ids that tell the sheet symbols of `sheet` apart.
+fn sheet_ids(sheet: &Sheet) -> HashSet<String> {
+    let ids = sheet.sheet_symbols.iter();
+    ids.map(|s| s.uid.as_ref().unwrap_or(&s.name).clone())
+        .collect()
+}
+
 /// Expands every sheet symbol named `Repeat(Name, First, Last)` into one sheet symbol per
 /// channel index `i`, named `Name<i>` (Altium's multi-channel design: the channel designator
 /// is the identifier followed by the index), so each channel becomes its own sheet instance.
@@ -874,9 +1236,10 @@ fn fresh_id(reserved: &mut HashSet<String>, key: &str, next: &mut usize) -> Stri
 /// channels. The first channel keeps the drawing; the copies draw nothing new (their texts are
 /// hidden and their shapes coincide with the first).
 ///
-/// At most [`MAX_REPEATED_CHANNELS`] channels are made per sheet; a symbol that would pass that
-/// stays one sheet symbol with its name as written, and the result is false (AS6-3).
-fn expand_repeated_sheet_symbols(sheet: &mut Sheet) -> bool {
+/// At most [`MAX_REPEATED_CHANNELS`] channels are made per sheet, and `items` limits what is
+/// copied; a symbol that would pass one stays one sheet symbol with its name as written, and the
+/// result is false (AS6-3).
+fn expand_repeated_sheet_symbols(sheet: &mut Sheet, items: &mut usize) -> bool {
     if !sheet
         .sheet_symbols
         .iter()
@@ -884,15 +1247,11 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) -> bool {
     {
         return true;
     }
-    let mut budget = MAX_REPEATED_CHANNELS;
+    let mut channels = MAX_REPEATED_CHANNELS;
     let mut within = true;
     let mut expanded = Vec::with_capacity(sheet.sheet_symbols.len());
     let mut hidden_labels = Vec::new();
-    let mut reserved: HashSet<_> = sheet
-        .sheet_symbols
-        .iter()
-        .map(|s| s.uid.as_ref().unwrap_or(&s.name).clone())
-        .collect();
+    let mut reserved = sheet_ids(sheet);
     let mut suffix = 1;
     for symbol in std::mem::take(&mut sheet.sheet_symbols) {
         let Some((name, first, last)) = parse_repeat(&symbol.name) else {
@@ -901,12 +1260,11 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) -> bool {
         };
         // `parse_repeat` keeps `last - first` below 1024, so this fits.
         let count = (last - first + 1) as usize;
-        if count > budget {
+        if !take_copies(count, &symbol, &mut channels, items) {
             within = false;
             expanded.push(symbol);
             continue;
         }
-        budget -= count;
         for (k, index) in (first..=last).enumerate() {
             let mut channel = symbol.clone();
             channel.name = format!("{name}{index}");
@@ -917,23 +1275,10 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) -> bool {
             } else {
                 fresh_id(&mut reserved, &id, &mut suffix)
             });
-            let copy = k > 0;
-            if copy {
-                // A missing caption makes the renderer draw a default one.
-                for caption in [&mut channel.name_text, &mut channel.file_text] {
-                    caption
-                        .get_or_insert_with(|| Text {
-                            text: String::new(),
-                            position: symbol.position,
-                            rotation: 0.0,
-                            style: TextStyle::default(),
-                            visible: false,
-                        })
-                        .visible = false;
-                }
+            if k > 0 {
+                hide_copy(&mut channel);
             }
             for pin in &mut channel.pins {
-                pin.text.visible &= !copy;
                 let Some(port) = repeat_entry(&pin.text.text).map(str::to_owned) else {
                     continue;
                 };
@@ -968,16 +1313,29 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet) -> bool {
 /// The most channels `Repeat(…)` sheet symbols make on one sheet: far above any real design,
 /// and it keeps a small hostile sheet from cloning its symbols a thousand times each.
 const MAX_REPEATED_CHANNELS: usize = 4096;
+/// The most sheet symbols, entries and drawing items that the copies of a project hold: a sheet symbol can have
+/// thousands of entries, and each copy has them all.
+const MAX_REPEATED_ITEMS: usize = 262_144;
+/// The most designators for the parts of repeated sheets in a project, which are channels times
+/// parts, and the most bytes of them with their paths.
+const MAX_CHANNEL_DESIGNATORS: usize = 1_000_000;
+const MAX_CHANNEL_DESIGNATOR_BYTES: usize = 128 << 20;
+/// The longest such designator. The format can name the room any number of times.
+const MAX_DESIGNATOR: usize = 4096;
 
 /// Gives ports, net labels and power ports the reach the project's net identifier scope gives
 /// them, and returns the scope used (automatic resolved). `ports[i]` lists the port labels of
 /// sheet `i`.
-fn apply_net_scope(schematic: &mut Schematic, ports: &[Vec<usize>], scope: NetScope) -> NetScope {
+fn apply_net_scope(
+    schematic: &mut Schematic,
+    facts: &[crate::sch::SheetFacts],
+    scope: NetScope,
+) -> NetScope {
     let has_entries = schematic
         .sheets
         .iter()
         .any(|s| s.sheet_symbols.iter().any(|x| !x.pins.is_empty()));
-    let has_ports = ports.iter().any(|p| !p.is_empty());
+    let has_ports = facts.iter().any(|f| !f.ports.is_empty());
     let scope = match scope {
         NetScope::Automatic if has_entries => NetScope::Hierarchical,
         NetScope::Automatic if has_ports => NetScope::Flat,
@@ -994,7 +1352,7 @@ fn apply_net_scope(schematic: &mut Schematic, ports: &[Vec<usize>], scope: NetSc
     }
     for (i, sheet) in schematic.sheets.iter_mut().enumerate() {
         if hierarchical && placed[i] {
-            for &l in ports.get(i).map_or(&[][..], Vec::as_slice) {
+            for &l in facts.get(i).map_or(&[][..], |f| &f.ports) {
                 if let Some(label) = sheet.labels.get_mut(l) {
                     label.kind = LabelKind::Hierarchical;
                 }
@@ -1041,12 +1399,17 @@ fn promote_net_labels(schematic: &mut Schematic) {
 /// room names of enclosing channels (sheets that are themselves placed more than once) joined
 /// by `separator`. An indexed channel uses its placement number when known, otherwise
 /// the sheet's one-based instance order. The prefix is the sheet symbol's name.
+///
+/// False when a limit is reached; the parts from there on keep the designator of the sheet.
 fn channel_designators(
     schematic: &mut Schematic,
     format: &str,
     separator: &str,
     placements: &HashMap<String, &str>,
-) {
+) -> bool {
+    let mut left = MAX_CHANNEL_DESIGNATORS;
+    let mut bytes_left = MAX_CHANNEL_DESIGNATOR_BYTES;
+    let mut within = true;
     let mut count = vec![0usize; schematic.sheets.len()];
     for inst in &schematic.instances {
         count[inst.sheet] += 1;
@@ -1061,11 +1424,14 @@ fn channel_designators(
         }
         ordinal[inst.sheet] += 1;
         let mut rooms = Vec::new();
+        let mut length = 0;
         let mut cur = Some(i);
-        while let Some(c) = cur {
+        // A room beyond the longest designator is not needed whole.
+        while let Some(c) = cur.filter(|_| length <= MAX_DESIGNATOR) {
             let x = &schematic.instances[c];
             if x.parent.is_some() && count[x.sheet] > 1 {
                 rooms.push(x.name.as_str());
+                length += x.name.len() + separator.len();
             }
             cur = x.parent;
         }
@@ -1077,11 +1443,23 @@ fn channel_designators(
         };
         let path = inst.path.clone();
         for sym in &mut schematic.sheets[inst.sheet].symbols {
+            if !within {
+                break;
+            }
             if sym.designator.is_empty() {
                 continue;
             }
             let name = channel.designator(format, &sym.designator);
-            sym.instance_designators.insert(path.clone(), name);
+            let taken = name.and_then(|name| {
+                left = left.checked_sub(1)?;
+                bytes_left = bytes_left.checked_sub(name.len() + path.len())?;
+                Some(name)
+            });
+            if let Some(name) = taken {
+                sym.instance_designators.insert(path.clone(), name);
+            } else {
+                within = false;
+            }
         }
         if indexed {
             // Use the compiled channel suffix for local net names. The parent
@@ -1089,6 +1467,7 @@ fn channel_designators(
             schematic.instances[i].name = channel.index.to_string();
         }
     }
+    within
 }
 
 // The order of repeated sheet symbols can change after the board was placed.
@@ -1151,8 +1530,8 @@ struct Channel {
 impl Channel {
     /// Expands `$Component`, `$ComponentPrefix`, `$ComponentIndex`, `$RoomName`,
     /// `$ChannelPrefix`, `$ChannelIndex` and `$ChannelAlpha` (ASCII case-insensitive) in
-    /// `format`; other text is copied.
-    fn designator(&self, format: &str, component: &str) -> String {
+    /// `format`; other text is copied. `None` when it is longer than [`MAX_DESIGNATOR`].
+    fn designator(&self, format: &str, component: &str) -> Option<String> {
         let digits = component.len()
             - component
                 .bytes()
@@ -1175,6 +1554,9 @@ impl Channel {
         let mut out = String::new();
         let mut rest = format;
         while let Some(at) = rest.find('$') {
+            if out.len() + at > MAX_DESIGNATOR {
+                return None;
+            }
             out.push_str(&rest[..at]);
             rest = &rest[at..];
             let hit = tokens.iter().find(|(name, _)| {
@@ -1189,8 +1571,11 @@ impl Channel {
                 rest = &rest[1..];
             }
         }
+        if out.len() + rest.len() > MAX_DESIGNATOR {
+            return None;
+        }
         out.push_str(rest);
-        out
+        Some(out)
     }
 }
 
@@ -1375,15 +1760,22 @@ mod tests {
             prefix: "CH2".to_owned(),
             index: 28,
         };
-        assert_eq!(ch.designator("$Component_$RoomName", "R12"), "R12_CH2");
         assert_eq!(
-            ch.designator("$ComponentPrefix$ChannelAlpha$ComponentIndex", "R12"),
-            "RAB12"
+            ch.designator("$Component_$RoomName", "R12").as_deref(),
+            Some("R12_CH2")
         );
         assert_eq!(
-            ch.designator("$COMPONENT.$channelindex$ChannelPrefix$x", "U1"),
-            "U1.28CH2$x"
+            ch.designator("$ComponentPrefix$ChannelAlpha$ComponentIndex", "R12")
+                .as_deref(),
+            Some("RAB12")
         );
+        assert_eq!(
+            ch.designator("$COMPONENT.$channelindex$ChannelPrefix$x", "U1")
+                .as_deref(),
+            Some("U1.28CH2$x")
+        );
+        assert_eq!(ch.designator(&"$RoomName".repeat(2000), "R1"), None);
+        assert_eq!(ch.designator(&"x".repeat(5000), "R1"), None);
         assert_eq!(alpha(1), "A");
         assert_eq!(alpha(26), "Z");
         assert_eq!(alpha(27), "AA");
@@ -1460,5 +1852,75 @@ mod tests {
         assert_eq!(p.documents.len(), 7);
         assert_eq!(p.variants.len(), 1);
         assert!(p.variants[0].not_fitted().any(|d| d == "CN3"));
+    }
+
+    #[test]
+    fn repeated_design_sections_are_one() {
+        let p = parse_prjpcb(
+            "[Design]\nHierarchyMode=3\nAllowPortNetNames=1\n[Design]\nFoo=1\n\
+             [design]\nAllowPortNetNames=0\nChannelRoomLevelSeperator=-\n",
+        );
+        assert_eq!(p.net_scope, NetScope::Global);
+        // The last value of a key counts, as within one section.
+        assert!(!p.allow_port_net_names);
+        assert_eq!(p.channel_room_separator.as_deref(), Some("-"));
+    }
+
+    #[test]
+    fn only_numbered_variants_are_variants() {
+        let p = parse_prjpcb(
+            "[ProjectVariantSettings]\nA=1\n[ProjectVariant]\nA=1\n[ProjectVariant2]\nA=1\n",
+        );
+        let names: Vec<_> = p.variants.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["ProjectVariant2"]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_decides_the_encoding() {
+        let mut bytes = "\u{feff}[Design]\nHierarchyMode=3\n[Document1]\n\
+                         DocumentPath=Gr\u{f6}\u{df}e.SchDoc\n[Parameter1]\nName=A\nValue=x"
+            .as_bytes()
+            .to_vec();
+        bytes.push(0xE9);
+        let p = parse_prjpcb_bytes(&bytes);
+        assert_eq!(p.net_scope, NetScope::Global);
+        assert_eq!(p.documents, ["Gr\u{f6}\u{df}e.SchDoc"]);
+        assert_eq!(p.parameters["A"], "x\u{fffd}");
+    }
+
+    #[test]
+    fn sheet_targets_prefer_the_exact_spelling() {
+        let files = ["Power.SchDoc", "power.SchDoc", "Sub/\u{e9}tage.SchDoc"].map(str::to_owned);
+        let targets = SheetTargets::new(&files);
+        let resolve = |target: &str| targets.resolve("Top.SchDoc", target, "");
+        assert_eq!(resolve("Power.SchDoc"), Some(files[0].as_str()));
+        assert_eq!(resolve("power.SchDoc"), Some(files[1].as_str()));
+        assert_eq!(resolve("POWER.SchDoc"), None);
+        assert_eq!(resolve("SUB/\u{c9}TAGE.SCHDOC"), Some(files[2].as_str()));
+        assert_eq!(resolve("\u{c9}tage.SchDoc"), Some(files[2].as_str()));
+        // The last name of a list is not the whole of it.
+        assert_eq!(resolve("Power.SchDoc;x/\u{e9}tage.SchDoc"), None);
+    }
+
+    #[test]
+    fn files_are_found_without_case_in_any_matching_folder() {
+        let root = std::env::temp_dir().join(format!("altium-case-{}", std::process::id()));
+        for dir in ["Sheets", "sheets", "SHEETS"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("sheets/a.SCHDOC"), "x").unwrap();
+        std::fs::write(root.join("\u{c9}.SchDoc"), "x").unwrap();
+        let find = |rel: &str| find_ignoring_case(&root, rel).map(|p| std::fs::read(p).unwrap());
+        let found = [
+            find("Sheets/A.SchDoc"),
+            find("Sheets/../\u{e9}.schdoc"),
+            find("Sheets/B.SchDoc"),
+            find("sheets"),
+        ];
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            found,
+            [Some(b"x".to_vec()), Some(b"x".to_vec()), None, None]
+        );
     }
 }

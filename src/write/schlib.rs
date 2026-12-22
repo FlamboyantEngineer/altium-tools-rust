@@ -20,7 +20,7 @@ use ecad_model::schematic::{
     Field, FieldRole, Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, SimModel,
 };
 
-use super::{Written, bezier_points, block, clean, puti, spelled, unique_id};
+use super::{Turn, Written, arc_start, bezier_points, block, clean, puti, turn, unique_id};
 use crate::compound_writer::{StorageNames, Writer, same_name};
 use crate::props::{Props, to_windows_1252};
 
@@ -52,9 +52,14 @@ const NAME_MARGIN: Coord = 1_270_000;
 /// The library header of a new library, between its fonts and its component list.
 const HEADER: &str = "|UseMBCS=T|IsBOC=T|SheetStyle=9|BorderOn=T|SheetNumberSpaceSize=12|AreaColor=16317695|SnapGridOn=T|SnapGridSize=10|VisibleGridOn=T|VisibleGridSize=10|CustomX=18000|CustomY=18000|UseCustomSheet=T|ReferenceZonesOn=T|Display_Unit=0";
 
-/// Property text of one record: `|Key=Value…` without the closing NUL.
+/// Property text of one record: `|Key=Value…` without the closing NUL. Then how many of its
+/// values held characters that end a field, which became spaces.
 #[derive(Default)]
-pub(super) struct Record(pub(super) Vec<u8>);
+pub(super) struct Record(pub(super) Vec<u8>, pub(super) usize);
+
+/// Said of values with characters that end a field.
+pub(super) const SEPARATORS: &str =
+    "bar(s), line breaks and such in values, which would end them (spaces are)";
 
 impl Record {
     fn new(kind: u8) -> Self {
@@ -63,7 +68,9 @@ impl Record {
 
     /// Adds a property. Text outside Windows-1252 also gets Altium's UTF-8 form.
     pub(super) fn with(mut self, key: &str, value: impl std::fmt::Display) -> Self {
-        let value = clean(&value.to_string());
+        let given = value.to_string();
+        let value = clean(&given);
+        self.1 += usize::from(value != given);
         if !value.is_ascii() {
             self.0.extend_from_slice(b"|%UTF8%");
             self.0.extend_from_slice(key.as_bytes());
@@ -211,12 +218,25 @@ fn overbar(name: &str) -> String {
 }
 
 /// Whether `s` was read from an Altium file: that reader calls the designator field
-/// `Designator`, KiCad's calls it `Reference`.
+/// `Designator`, KiCad's calls it `Reference`. A symbol without either is known by what only the
+/// Altium reader makes: the properties of the component record and the field `Comment`.
 fn from_altium(s: &SchSymbol) -> bool {
     let mut fields = s.fields.iter();
-    fields
-        .find(|f| f.role == FieldRole::Reference)
-        .is_some_and(|f| f.name == "Designator")
+    let reference = fields.find(|f| f.role == FieldRole::Reference);
+    reference.map_or_else(
+        || {
+            [
+                COMPONENT_DESCRIPTION,
+                "DESIGNITEMID",
+                "SOURCELIBRARYNAME",
+                "LIBRARYPATH",
+            ]
+            .iter()
+            .any(|key| s.properties.contains_key(*key))
+                || s.fields.iter().any(|f| f.name == "Comment")
+        },
+        |f| f.name == "Designator",
+    )
 }
 
 /// `name` without a KiCad library prefix. In Altium's own names a colon is a character like
@@ -230,9 +250,49 @@ pub(super) fn bare<'a>(s: &SchSymbol, name: &'a str) -> &'a str {
 
 /// The name a symbol gets in a library.
 pub(super) fn symbol_name(s: &SchSymbol) -> &str {
-    let name = bare(s, &s.lib_id);
-    // A storage and the lists need a name.
+    or_unnamed(bare(s, &s.lib_id))
+}
+
+/// `name`, or the one of a symbol without a name: a storage and the lists need one.
+pub(super) fn or_unnamed(name: &str) -> &str {
     if name.is_empty() { "Unnamed" } else { name }
+}
+
+/// The report of what the library's name for a symbol, `name`, does not keep of the name
+/// `given`.
+pub(super) fn name_note(given: &str, name: &str) -> Option<Diagnostic> {
+    let what = if given.is_empty() {
+        "a symbol without a name gets this one"
+    } else if clean(given) != given {
+        super::SEPARATORS_IN_NAME
+    } else {
+        return None;
+    };
+    Some(Diagnostic::warning(
+        "altium.lib.name-changed",
+        format!("{name}: {what}"),
+    ))
+}
+
+/// The report of pins that are not where, or not called what, they should.
+pub(super) fn pin_note(name: &str, rounded: usize, far: usize) -> Option<Diagnostic> {
+    let mut what = Vec::new();
+    if rounded > 0 {
+        what.push(format!(
+            "{rounded} pin(s) moved to the 10 mil grid or with characters Altium pins cannot hold"
+        ));
+    }
+    if far > 0 {
+        what.push(format!(
+            "{far} pin(s) moved to 8.3 m from the origin, where Altium's sheets end"
+        ));
+    }
+    (!what.is_empty()).then(|| {
+        Diagnostic::warning(
+            "altium.lib.pin-rounded",
+            format!("{name}: {}", what.join("; ")),
+        )
+    })
 }
 
 /// The description in Altium's component record.
@@ -268,6 +328,8 @@ impl Component {
             skipped: BTreeMap::new(),
         };
         out.write(symbol, name, fonts);
+        let given = bare(symbol, &symbol.lib_id);
+        out.diagnostics.extend(name_note(given, name));
         for (what, n) in &out.skipped {
             out.diagnostics.push(Diagnostic::warning(
                 "altium.lib.not-written",
@@ -277,9 +339,15 @@ impl Component {
         out
     }
 
-    /// The records of the footprint and the simulation model of `symbol`, to follow the
-    /// `records` of a symbol whose list of models is record `list`, or which has none.
-    pub fn models(symbol: &SchSymbol, list: Option<usize>, records: usize) -> Vec<u8> {
+    /// The records of the footprint `footprint` and the simulation model of `symbol`, to follow
+    /// the `records` of a symbol whose list of models is record `list`, or which has none. Also
+    /// counts the values with characters that end a field.
+    pub fn models(
+        symbol: &SchSymbol,
+        footprint: &str,
+        list: Option<usize>,
+        records: usize,
+    ) -> (Vec<u8>, usize) {
         let mut out = Self {
             data: Vec::new(),
             records,
@@ -287,8 +355,9 @@ impl Component {
             side: Vec::new(),
             skipped: BTreeMap::new(),
         };
-        out.implementations(symbol, symbol_name(symbol), list);
-        out.data
+        out.implementations(symbol, footprint, symbol_name(symbol), list);
+        let changed = out.skipped.get(SEPARATORS).copied().unwrap_or(0);
+        (out.data, changed)
     }
 
     fn skip(&mut self, what: &'static str, n: usize) {
@@ -298,6 +367,7 @@ impl Component {
     }
 
     fn text(&mut self, r: Record) {
+        self.skip(SEPARATORS, r.1);
         let mut bytes = r.0;
         bytes.push(0);
         block(&mut self.data, &bytes);
@@ -350,11 +420,11 @@ impl Component {
                 .with("AllPinCount", pins),
         );
         let mut index = 0;
-        let mut rounded = 0;
+        let (mut rounded, mut far) = (0, 0);
         let mut ordinal = 0;
         let (mut pin_texts, mut pin_lines) = (Vec::new(), Vec::new());
         for (unit, graphics, pins) in units {
-            let mut drawings: Vec<Record> = graphics.iter().map(graphic).collect();
+            let mut drawings: Vec<Record> = graphics.iter().filter_map(graphic).collect();
             for g in graphics {
                 self.lost(g);
             }
@@ -363,7 +433,8 @@ impl Component {
                 let texts = s.fields.iter().filter(|f| f.name.is_empty());
                 for t in texts.map(|f| &f.text).filter(|t| t.visible) {
                     self.skip("line break(s) in texts", t.text.matches('\n').count());
-                    drawings.push(placed(Record::new(4), t, fonts).with("Text", &t.text));
+                    let text = t.text.replace('\n', " ");
+                    drawings.push(placed(Record::new(4), t, fonts).with("Text", text));
                 }
             }
             for r in drawings {
@@ -389,13 +460,16 @@ impl Component {
                     show_number: false,
                     ..p.clone()
                 };
-                let (record, exact) = pin(if joined { &shown } else { p }, unit);
+                let written = pin(if joined { &shown } else { p }, unit);
+                let record = &written.bytes;
                 let own = self.records;
                 // The record kind sits in the length's top byte: 1 is a binary pin.
                 super::put32(&mut self.data, record.len() as u32 | 1 << 24);
-                self.data.extend_from_slice(&record);
+                self.data.extend_from_slice(record);
                 self.records += 1;
-                rounded += usize::from(!exact);
+                rounded += usize::from(!written.on_grid || !written.spelled);
+                far += usize::from(!written.in_reach);
+                self.skip(TURNED, usize::from(between_quarters(p.direction)));
                 index += 1;
                 self.skip(PIN_TYPE, usize::from(foreign_type(p)));
                 if let Some(net) = &p.hidden_net {
@@ -422,15 +496,7 @@ impl Component {
                 self.side.push((stream, side_stream(stream, &entries)));
             }
         }
-        if rounded > 0 {
-            self.diagnostics.push(Diagnostic::warning(
-                "altium.lib.pin-rounded",
-                format!(
-                    "{name}: {rounded} pin(s) moved to the 10 mil grid or with characters \
-                     Altium pins cannot hold"
-                ),
-            ));
-        }
+        self.diagnostics.extend(pin_note(name, rounded, far));
         self.fields(s, name, fonts);
         let map = pin_map(s);
         let mapped = map.iter().any(|(pin, pads)| pads[..] != [*pin]);
@@ -443,13 +509,23 @@ impl Component {
             "pad map(s) of pins that share a number",
             conflicting_maps(s, &map),
         );
-        self.implementations(s, name, None);
+        self.implementations(s, bare(s, footprint), name, None);
     }
 
     /// Counts what the record of `g` cannot hold.
     fn lost(&mut self, g: &SchGraphic) {
         if let Shape::Polygon(p) = &g.shape {
             self.skip("polygon hole(s)", p.holes.len());
+        }
+        if let Shape::Arc {
+            start_angle, sweep, ..
+        } = g.shape
+        {
+            let lost = !start_angle.is_finite() || !sweep.is_finite();
+            self.skip(
+                "arc(s) with an angle that is not a number",
+                usize::from(lost),
+            );
         }
         let filled = !matches!(g.fill, Fill::None);
         let open = match &g.shape {
@@ -464,7 +540,7 @@ impl Component {
             Shape::Rect { corner_radius, .. } => *corner_radius <= 0,
             _ => false,
         };
-        let dashed = g.stroke.dash != Dash::Solid;
+        let dashed = g.stroke.dash != Dash::Solid && !g.stroke.is_none();
         self.skip(
             "dash style(s) of curves and polygons",
             usize::from(dashed && !straight),
@@ -543,7 +619,10 @@ impl Component {
                 // The ki_ keys are KiCad's own.
                 _ => key.starts_with("ki_"),
             };
-            if known || value.is_empty() {
+            // KiCad gives every symbol these, set or not.
+            let standard = ["Datasheet", "Description", "Footprint"];
+            let unset = || !altium && (field(key).is_none() || standard.contains(&key.as_str()));
+            if known || value.is_empty() && unset() {
                 continue;
             }
             // Altium has one of each, written above.
@@ -560,16 +639,50 @@ impl Component {
                     .with("UniqueID", unique_id(&format!("{name}/{key}"))),
             );
         }
+        // Fields that no property has.
+        let mut seen = HashSet::new();
+        for f in s.fields.iter().filter(|f| !f.name.is_empty()) {
+            let key = f.name.as_str();
+            if !seen.insert(key) {
+                self.skip("field(s) with the name of another one", 1);
+                continue;
+            }
+            let known = match key {
+                "Reference" | "Value" | "Footprint" | "Datasheet" | "Description" => {
+                    !altium
+                        && (key != "Datasheet" && key != "Description" || f.text.text.is_empty())
+                }
+                _ => key == reference || key == value || key.starts_with("ki_"),
+            };
+            if known || s.properties.contains_key(key) {
+                continue;
+            }
+            let own = [("Designator", &s.designator), ("Comment", &s.value)];
+            if let Some((_, written)) = own.iter().find(|(n, _)| key.eq_ignore_ascii_case(n)) {
+                let what = "field(s) with a name Altium reserves (Designator, Comment)";
+                self.skip(what, usize::from(**written != f.text.text));
+                continue;
+            }
+            self.text(
+                place(Record::new(41), key)
+                    .with("Text", &f.text.text)
+                    .with("Name", key)
+                    .with("UniqueID", unique_id(&format!("{name}/{key}"))),
+            );
+        }
+        let written = |f: &&Field| f.text.visible || !f.name.is_empty();
+        let turned = s.fields.iter().filter(written);
+        let turned = turned.filter(|f| between_quarters(f.text.rotation)).count();
+        self.skip(TURNED, turned);
     }
 
     /// The list of models: the footprint and the simulation model, each current for its type.
-    fn implementations(&mut self, s: &SchSymbol, name: &str, list: Option<usize>) {
+    fn implementations(&mut self, s: &SchSymbol, footprint: &str, name: &str, list: Option<usize>) {
         let list = list.unwrap_or_else(|| {
             self.text(Record::new(44));
             self.records - 1
         });
-        if let Some(footprint) = s.footprint.as_deref().filter(|f| !f.is_empty()) {
-            let footprint = bare(s, footprint);
+        if !footprint.is_empty() {
             let own = self.records;
             self.text(
                 Record::new(45)
@@ -694,6 +807,43 @@ fn all_pins(s: &SchSymbol) -> impl Iterator<Item = &Pin> {
     s.pins
         .iter()
         .chain(s.other_units.iter().flat_map(|u| &u.pins))
+}
+
+/// The pads of every pin.
+pub(super) fn pads_of_pins(s: &SchSymbol) -> impl Iterator<Item = (&str, Vec<&str>)> {
+    all_pins(s).map(|p| (p.number.trim(), pads(p)))
+}
+
+/// `p` as the reader gives a pin that was written so, for comparing: without the looks that a
+/// report covers, and with its pads when they are `mapped`.
+pub(super) fn as_read(p: &Pin, mapped: bool) -> Pin {
+    let direction = (p.direction / 90.0).round().rem_euclid(4.0) * 90.0;
+    let pad_numbers = if mapped && pads(p)[..] != [p.number.trim()] {
+        pads(p).into_iter().map(str::to_owned).collect()
+    } else {
+        Vec::new()
+    };
+    Pin {
+        direction,
+        pad_numbers,
+        electrical: match p.electrical {
+            PinElectrical::PowerOut => PinElectrical::PowerIn,
+            e => e,
+        },
+        decoration: match p.decoration {
+            PinDecoration::FallingEdgeClock => PinDecoration::InvertedClock,
+            d => d,
+        },
+        color: Some(
+            p.color
+                .map_or(Color::rgb(0, 0, 0), |c| Color::rgb(c.r, c.g, c.b)),
+        ),
+        name_offset: 0,
+        name_size: 0,
+        number_size: 0,
+        decoration_width: None,
+        ..p.clone()
+    }
 }
 
 /// The pads a pin goes to, by its own number when it names none.
@@ -833,6 +983,15 @@ fn justification(s: &TextStyle) -> u8 {
     h + 3 * v
 }
 
+/// Said of texts and pins that Altium cannot turn as asked.
+pub(super) const TURNED: &str = "angle(s) between quarter turns (the nearest one is)";
+
+/// Whether an angle is none of the four Altium has for texts and pins.
+pub(super) fn between_quarters(degrees: f64) -> bool {
+    let past = degrees.rem_euclid(90.0);
+    past.is_nan() || past.min(90.0 - past) > 1e-6
+}
+
 /// Adds the place and look of a text.
 fn placed(r: Record, t: &Text, fonts: &mut Fonts) -> Record {
     let r = r.point("Location", t.position);
@@ -871,9 +1030,24 @@ fn closed(points: &[Point]) -> bool {
     points.len() > 3 && points.first() == points.last()
 }
 
-/// The record of one body graphic, without its place in the symbol.
-fn graphic(g: &SchGraphic) -> Record {
-    let line = g.stroke.color.map_or(BODY_LINE, color);
+/// The record of one body graphic, without its place in the symbol. `None` for one that shows
+/// nothing: without outline and fill, or with an angle that is not a number.
+fn graphic(g: &SchGraphic) -> Option<Record> {
+    let mut line = g.stroke.color.map_or(BODY_LINE, color);
+    if g.stroke.is_none() {
+        // Altium draws every outline. One in the colour of the fill does not show.
+        let open = match &g.shape {
+            Shape::Line { .. } | Shape::Arc { .. } | Shape::Bezier { .. } => true,
+            Shape::Polyline { points } => !closed(points),
+            _ => false,
+        };
+        match g.fill {
+            Fill::Background if !open => line = BODY_FILL,
+            Fill::Color(c) if !open && c.a >= HALF / 2 => line = color(c),
+            Fill::Outline if !open => {}
+            _ => return None,
+        }
+    }
     let style = |r: Record| {
         let r = match width_code(g.stroke.width) {
             0 => r,
@@ -910,10 +1084,13 @@ fn graphic(g: &SchGraphic) -> Record {
             .with("StartAngle", format!("{from:.3}"))
             .with("EndAngle", format!("{to:.3}"))
     };
-    match &g.shape {
-        Shape::Line { start, end } => dashed(style(Record::new(13)))
-            .point("Location", *start)
-            .point("Corner", *end),
+    let straight = |start: Point, end: Point| {
+        dashed(style(Record::new(13)))
+            .point("Location", start)
+            .point("Corner", end)
+    };
+    Some(match &g.shape {
+        Shape::Line { start, end } => straight(*start, *end),
         Shape::Polyline { points } => {
             if closed(points) && !matches!(g.fill, Fill::None) {
                 area(Record::new(7)).points(&points[..points.len() - 1])
@@ -955,10 +1132,15 @@ fn graphic(g: &SchGraphic) -> Record {
             start_angle,
             sweep,
         } => {
-            // Altium arcs run counter-clockwise.
-            let from = start_angle + sweep.min(0.0);
-            let normal = ecad_model::geometry::normalize_degrees;
-            arc(*center, *radius, normal(from), normal(from + sweep.abs()))
+            // The record holds thousandths of a degree.
+            match turn(*start_angle, *sweep, |a| (a * 1000.0).round() / 1000.0)? {
+                Turn::Part(from, to) => arc(*center, *radius, from, to),
+                Turn::Full => arc(*center, *radius, 0.0, 360.0),
+                Turn::Point => {
+                    let at = arc_start(*center, *radius, *start_angle);
+                    straight(at, at)
+                }
+            }
         }
         Shape::Ellipse {
             center,
@@ -983,7 +1165,7 @@ fn graphic(g: &SchGraphic) -> Record {
             }
         }
         Shape::Bezier { points } => polyline(&bezier_points(points)),
-    }
+    })
 }
 
 pub(super) const PIN_TYPE: &str = "pin type(s) Altium does not have (passive is)";
@@ -994,11 +1176,21 @@ pub(super) fn foreign_type(p: &Pin) -> bool {
     matches!(p.electrical, Unspecified | NoConnect | Free)
 }
 
-/// The binary pin record, and whether it holds the pin exactly.
-pub(super) fn pin(p: &Pin, unit: u32) -> (Vec<u8>, bool) {
+/// A binary pin record, and what it holds exactly.
+pub(super) struct PinBytes {
+    pub bytes: Vec<u8>,
+    /// Its place and length are whole steps of 10 mil.
+    pub on_grid: bool,
+    /// Its place is within Altium's 16-bit numbers.
+    pub in_reach: bool,
+    /// The record can spell its name and number.
+    pub spelled: bool,
+}
+
+pub(super) fn pin(p: &Pin, unit: u32) -> PinBytes {
     let outward = (p.direction + 180.0).rem_euclid(360.0);
     let quarter = (outward / 90.0).round() as u8 % 4;
-    let mut exact = p.position.x % UNIT == 0 && p.position.y % UNIT == 0 && p.length % UNIT == 0;
+    let on_grid = p.position.x % UNIT == 0 && p.position.y % UNIT == 0 && p.length % UNIT == 0;
     let grid = |v: Coord| (v as f64 / UNIT as f64).round() as i64;
     let length = grid(p.length).max(0);
     // Altium places a pin by its end at the body.
@@ -1007,7 +1199,8 @@ pub(super) fn pin(p: &Pin, unit: u32) -> (Vec<u8>, bool) {
     let y = grid(p.position.y) - dy * length;
     // The record holds 16-bit numbers; a pin past the sheet's reach stops at the edge.
     let place = [length, x, y].map(|v| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16);
-    exact &= place.map(i64::from) == [length, x, y];
+    let in_reach = place.map(i64::from) == [length, x, y];
+    let mut spelled = true;
     let (inner_edge, outer_edge, outer) = match p.decoration {
         PinDecoration::Line => (0, 0, 0),
         PinDecoration::Inverted => (0, 1, 0),
@@ -1045,15 +1238,20 @@ pub(super) fn pin(p: &Pin, unit: u32) -> (Vec<u8>, bool) {
     }
     out.extend_from_slice(&p.color.map_or(0, color).to_le_bytes());
     for text in [overbar(&p.name), p.number.clone()] {
-        let mut bytes = to_windows_1252(&clean(&text));
-        exact &= spelled(&text) && bytes.len() <= 255;
+        let mut bytes = to_windows_1252(&text);
+        spelled &= super::fits(&text);
         bytes.truncate(255);
         out.push(bytes.len() as u8);
         out.extend_from_slice(&bytes);
     }
     // An empty swap id for the part and pin.
     out.extend_from_slice(b"\0\x03|&|\0");
-    (out, exact)
+    PinBytes {
+        bytes: out,
+        on_grid,
+        in_reach,
+        spelled,
+    }
 }
 
 /// Writes a library of `symbols`, each as [`crate::sch::read_schlib`] reads it: at the origin,
@@ -1168,7 +1366,8 @@ pub(super) fn updated_header(
     let len = u32::from_le_bytes(old.get(..4)?.try_into().ok()?) as usize;
     let text = old.get(4..4 + len)?;
     let rest = &old[4 + len..];
-    let text = text.strip_suffix(b"\0").unwrap_or(text);
+    // The record ends at its first NUL. What a file has behind it must not come into force.
+    let text = text.split(|&b| b == 0).next().unwrap_or_default();
     let props: Vec<(&[u8], &[u8])> = text
         .split(|&b| b == b'|')
         .filter(|p| !p.is_empty())
@@ -1240,9 +1439,7 @@ pub(super) fn updated_header(
     if place < count && name == old_name {
         bytes.extend_from_slice(rest);
     } else if place < count {
-        put_names(&mut bytes, &rest[4..], |n| {
-            Some(if n == old_name { name.to_owned() } else { n })
-        });
+        put_names(&mut bytes, &rest[4..], (count, place), old_name, Some(name));
     } else {
         super::put32(&mut bytes, listed.checked_add(1)?);
         bytes.extend_from_slice(&rest[4..]);
@@ -1251,13 +1448,34 @@ pub(super) fn updated_header(
     Some(bytes)
 }
 
-/// Writes the names after a header's text, each as `keep` gives it.
-fn put_names(out: &mut Vec<u8>, names: &[u8], keep: impl Fn(String) -> Option<String>) {
+/// Writes the names after a header's text, with `new` in place of the entry of the symbol
+/// `old`, or without it. The text lists it at `place` of `count`.
+fn put_names(
+    out: &mut Vec<u8>,
+    names: &[u8],
+    (count, place): (usize, usize),
+    old: &str,
+    new: Option<&str>,
+) {
+    let names = super::update::blocks(names);
+    // The list spells names in Windows-1252, up to 255 bytes.
+    let old = super::pascal(old);
+    let at = if names.len() == count && names.get(place).is_some_and(|n| **n == old[..]) {
+        Some(place)
+    } else {
+        names.iter().position(|n| **n == old[..])
+    };
     let mut list = Vec::new();
     let mut count = 0;
-    for b in super::update::blocks(names) {
-        if let Some(n) = keep(super::update::pascal_text(b)) {
-            block(&mut list, &super::pascal(&n));
+    for (i, name) in names.into_iter().enumerate() {
+        let new = new.map(super::pascal);
+        let name = if Some(i) == at {
+            new.as_deref()
+        } else {
+            Some(name)
+        };
+        if let Some(name) = name {
+            block(&mut list, name);
             count += 1;
         }
     }
@@ -1270,14 +1488,13 @@ pub(super) fn shorter_header(old: &[u8], name: &str, records: i64) -> Option<Vec
     let len = u32::from_le_bytes(old.get(..4)?.try_into().ok()?) as usize;
     let text = old.get(4..4 + len)?;
     let rest = &old[4 + len..];
+    // As in `updated_header`.
+    let text = text.split(|&b| b == 0).next().unwrap_or_default();
     let parsed = crate::props::Props::parse(text);
     let count = usize::try_from(parsed.int("COMPCOUNT")?).ok()?;
     let place = (0..count.min(parsed.len())).find(|i| parsed.str(&format!("LIBREF{i}")) == name)?;
     let mut out = Record::default();
-    for field in text
-        .split(|&b| b == b'|' || b == 0)
-        .filter(|f| !f.is_empty())
-    {
+    for field in text.split(|&b| b == b'|').filter(|f| !f.is_empty()) {
         let at = field.iter().position(|&b| b == b'=').unwrap_or(field.len());
         let (key, value) = field.split_at(at);
         // The numbered keys of the symbols after it move down.
@@ -1291,7 +1508,7 @@ pub(super) fn shorter_header(old: &[u8], name: &str, records: i64) -> Option<Vec
             .ok()
             .and_then(|n| n.parse().ok());
         if key.eq_ignore_ascii_case(b"Weight") {
-            let weight = parsed.int("WEIGHT").unwrap_or(0) - records;
+            let weight = parsed.int("WEIGHT").unwrap_or(0).saturating_sub(records);
             out = out.with("Weight", weight.max(0));
             continue;
         }
@@ -1317,7 +1534,7 @@ pub(super) fn shorter_header(old: &[u8], name: &str, records: i64) -> Option<Vec
     let mut bytes = Vec::new();
     block(&mut bytes, &out.0);
     if let Some(names) = rest.get(4..) {
-        put_names(&mut bytes, names, |n| (n != name).then_some(n));
+        put_names(&mut bytes, names, (count, place), name, None);
     }
     Some(bytes)
 }

@@ -12,8 +12,9 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 
 - **AT-ED-1.1** Streams that no change is about stay byte for byte, and so do all records that no change is about.
 - **AT-ED-1.2** `Changed::added` has the ids of the new tracks and vias for the new bytes.
-- **AT-ED-1.3** All changes are made or none. A board with a damaged stream of parts, nets or copper is not changed, since
-  writing it again would lose data and new copper would short what is missing.
+- **AT-ED-1.3** All changes are made or none. A board with a damaged stream of parts, nets or copper is not read for a
+  change, since new copper would short what is missing. With any other damage in its container (AT-CF-1.9) the change is
+  refused, since writing the file again would lose data. The file on disk then stays as it is, and nothing is put beside it.
 - **AT-ED-1.4** Ids of parts are `UNIQUEID`, else `SOURCEUNIQUEID`, else the designator; two parts with the same have none.
   Ids of tracks, arcs and vias are their places in the file.
 - **AT-ED-1.5** No id has: what is locked, copper of a part or a polygon, a track with its own mask or paste opening or on

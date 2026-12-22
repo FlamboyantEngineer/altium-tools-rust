@@ -26,9 +26,11 @@ use crate::Error;
 use crate::binary::{Cursor, utf16_z};
 use crate::compound::Compound;
 use crate::props::{Props, records};
+use limits::{Limits, MAX_INFLATED, MAX_TEXT, Quota};
 
 mod appearance;
 mod barcode;
+mod limits;
 mod palette;
 pub(crate) mod signals;
 mod stack_regions;
@@ -92,7 +94,9 @@ pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         &std::collections::BTreeMap::new(),
         &crate::DocumentTime::now(),
     );
-    read_document(file_name, bytes, &params, None)
+    let mut design = read_document(file_name, bytes, &params, None)?;
+    design.diagnostics.extend(params.limit());
+    Ok(design)
 }
 
 pub(crate) fn read_document(
@@ -135,7 +139,8 @@ pub(crate) fn read_with_places(
         .stream("/Board6/Data")
         .ok_or(Error::MissingStream("Board6"))?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
-    let mut details = records(&board_props).into_iter();
+    design.diagnostics.extend(cf.damage());
+    let mut details = pcb_records(&board_props).into_iter();
     let mut board_props = details.next().unwrap_or_default();
     // Display settings may be stored in separate Board6 records.
     for record in details {
@@ -156,14 +161,14 @@ pub(crate) fn read_with_places(
     r.expansions = expansions(&read("ExtendedPrimitiveInformation"));
     let (via_mask_from_hole, mut length_rules) = signals::read_rules(&read("Rules6"));
     r.via_mask_from_hole = via_mask_from_hole;
-    for (i, p) in records(&read("Models")).into_iter().enumerate() {
+    for (i, p) in pcb_records(&read("Models")).into_iter().enumerate() {
         let compressed = cf.stream(&format!("/Models/{i}"));
         r.models
             .insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
     }
     // Primitives name nets by their index in Nets6; a net without a name is "no net".
     let mut interner = NetInterner::new(&r.board);
-    for p in records(&read("Nets6")) {
+    for p in pcb_records(&read("Nets6")) {
         let id = interner.intern(&mut r.board, p.str("NAME"));
         r.net_map.push(id);
     }
@@ -206,7 +211,7 @@ pub(crate) fn read_with_places(
     } else {
         r.read_primitives(&bodies, None, true);
     }
-    crate::parameters::board_texts(&mut r.board, file_name, Some(params));
+    r.resolve_texts(file_name, Some(params));
     r.read_stack_regions(&board_props, &read("BoardRegions"));
     // A rigid-flex document may acquire its first usable perimeter from
     // BoardRegions. Unsplit planes inherit that final routed outline.
@@ -223,19 +228,21 @@ pub(crate) fn read_with_places(
         let count = records(&data).iter().filter(|p| !p.is_empty()).count();
         r.skip_unsupported(what, if data.is_empty() { 0 } else { count.max(1) });
     }
-    r.report_dropped();
     // Differential pairs, xSignals and length rules, then the routed lengths.
     let mut classes = signals::Classes::default();
-    classes.read(&mut r.board, &interner, &read("Classes6"));
-    classes.read(&mut r.board, &interner, &read("SignalClasses"));
+    let named = &mut r.limits.named;
+    classes.read(&mut r.board, &interner, &read("Classes6"), named);
+    classes.read(&mut r.board, &interner, &read("SignalClasses"), named);
     signals::read_diff_pairs(
         &mut r.board,
         &interner,
         &read("DifferentialPairs6"),
         &classes,
+        named,
     );
-    signals::read_xsignals(&mut r.board, &board_props, &classes);
-    signals::resolve_length_rules(&mut length_rules, &r.board, &classes, &interner);
+    signals::read_xsignals(&mut r.board, &board_props, &classes, named);
+    signals::resolve_length_rules(&mut length_rules, &r.board, &classes, &interner, named);
+    r.report_dropped();
     r.board.length_rules = length_rules;
     r.board.update_lengths();
     let mut places = r.places;
@@ -250,7 +257,7 @@ pub(crate) fn read_with_places(
 ///
 /// # Errors
 ///
-/// Fails when the bytes are not a compound file.
+/// Fails when the bytes are not a compound file or hold no footprint library.
 ///
 /// # Examples
 ///
@@ -268,14 +275,29 @@ pub(crate) fn read_with_places(
 /// ```
 pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    // Another kind of file. Footprints without the library's own data are still read.
+    let footprints = || {
+        let mut storages = cf.root_storages().into_iter();
+        storages.any(|name| cf.has(&format!("/{name}/Data")))
+    };
+    let schematic = || {
+        let header = cf.stream("/FileHeader").unwrap_or_default();
+        header
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"|HEADER="))
+    };
+    if !cf.has("/Library/Data") && (cf.has("/Board6") || schematic() || !footprints()) {
+        return Err(Error::MissingStream("Library/Data"));
+    }
     let mut design = Design::new(SourceFormat::Altium, file_name);
+    design.diagnostics.extend(cf.damage());
     let library_props = cf
         .stream("/Library/Data")
-        .map(|d| records(&d).into_iter().next().unwrap_or_default())
+        .map(|d| pcb_records(&d).into_iter().next().unwrap_or_default())
         .unwrap_or_default();
     let mut models = HashMap::new();
     let model_list = cf.stream("/Library/Models/Data").unwrap_or_default();
-    for (i, p) in records(&model_list).into_iter().enumerate() {
+    for (i, p) in pcb_records(&model_list).into_iter().enumerate() {
         let compressed = cf.stream(&format!("/Library/Models/{i}"));
         models.insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
     }
@@ -308,12 +330,14 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         );
         // Lend the shared model table to this footprint's reader; bytes are inflated once.
         r.models = std::mem::take(&mut models);
+        // The limits are for the whole library.
+        r.limits = std::mem::take(&mut library.limits);
         let pattern = unicode_value(&params, "PATTERN")
             .filter(|value| !value.is_empty())
             .unwrap_or(name);
         r.board.components.push(Component {
             footprint: pattern,
-            height: params.length("HEIGHT"),
+            height: params.length("HEIGHT").filter(|&h| h > 0),
             properties: unicode_value(&params, "DESCRIPTION")
                 .filter(|d| !d.is_empty())
                 .into_iter()
@@ -333,10 +357,11 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         let skip = header.len() + 4;
         // Library footprints store region and body vertices as plain coordinate pairs.
         r.read_primitives(&data[skip.min(data.len())..], Some(0), false);
-        crate::parameters::board_texts(&mut r.board, file_name, None);
+        r.resolve_texts(file_name, None);
         r.finish_through_bodies();
         // Once for the whole library.
         library.square_holes += std::mem::take(&mut r.square_holes);
+        library.limits = std::mem::take(&mut r.limits);
         r.report_dropped();
         models = std::mem::take(&mut r.models);
         design.footprints.push(r.board);
@@ -345,9 +370,6 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     design.diagnostics.append(&mut library_diagnostics);
     Ok(design)
 }
-
-/// Largest inflated size accepted for one embedded file (256 MiB).
-const MAX_INFLATED: usize = 256 << 20;
 
 /// Inflates a zlib stream, as used for embedded 3D models and images. Streams that would inflate
 /// past 256 MiB are refused.
@@ -447,12 +469,30 @@ impl EmbeddedModel {
         }
     }
 
-    /// The model's file name and its inflated bytes, if they inflate.
-    fn get(&mut self) -> (String, Option<Arc<[u8]>>) {
+    /// The model's file name and its inflated bytes, if they inflate within the limits.
+    fn get(&mut self, quota: &mut Quota) -> (String, Option<Arc<[u8]>>) {
         if let Some(z) = self.compressed.take() {
-            self.data = inflate(&z).map(Arc::from);
+            self.data = inflate_model(&z, quota).map(Arc::from);
         }
         (self.props.str("NAME").to_owned(), self.data.clone())
+    }
+}
+
+/// Inflates one model within the limit of a model and what is `left` of the file's total. A
+/// stream that fails counts with what it inflated to, since that took the work.
+fn inflate_model(z: &[u8], quota: &mut Quota) -> Option<Vec<u8>> {
+    use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
+    let limit = MAX_INFLATED.min(quota.left);
+    match decompress_to_vec_zlib_with_limit(z, limit) {
+        Ok(data) => {
+            quota.left = quota.left.saturating_sub(data.len());
+            Some(data)
+        }
+        Err(e) => {
+            quota.left = quota.left.saturating_sub(e.output.len());
+            quota.refused += usize::from(e.status == TINFLStatus::HasMoreOutput);
+            None
+        }
     }
 }
 
@@ -532,6 +572,80 @@ fn inset_shape(shape: &Shape, distance: Coord) -> Option<Shape> {
     Some(Shape::Polygon(Polygon { outline, holes }))
 }
 
+/// The area a round pen `width` wide covers along a line, arc or circle. `None` without a width,
+/// and where the pen covers the centre of an arc, so that the inner edge is no arc.
+fn stroke_outline(shape: &Shape, width: Coord) -> Option<Polygon> {
+    let half = width / 2;
+    if half <= 0 {
+        return None;
+    }
+    let cap = |center: Point, to: Point| PathSegment::Arc {
+        center,
+        to,
+        sweep: 180.0,
+    };
+    match *shape {
+        Shape::Line { start, end } => {
+            let (dx, dy) = ((end.x - start.x) as f64, (end.y - start.y) as f64);
+            let length = dx.hypot(dy);
+            if length == 0.0 {
+                return Some(Polygon::simple(Contour::circle(start, half)));
+            }
+            let side = Point::from_f64(-dy / length * half as f64, dx / length * half as f64);
+            let first = start - side;
+            Some(Polygon::simple(Contour {
+                start: first,
+                segments: vec![
+                    PathSegment::Line { to: end - side },
+                    cap(end, end + side),
+                    PathSegment::Line { to: start + side },
+                    cap(start, first),
+                ],
+            }))
+        }
+        Shape::Circle { center, radius } if radius > 0 => Some(Polygon {
+            outline: Contour::circle(center, radius.saturating_add(half)),
+            holes: (radius > half)
+                .then(|| Contour::circle(center, radius - half))
+                .into_iter()
+                .collect(),
+        }),
+        Shape::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } if radius > half => {
+            let at = |radius: Coord, degrees: f64| {
+                let (sin, cos) = degrees.to_radians().sin_cos();
+                let r = radius as f64;
+                Point::from_f64(center.x as f64 + r * cos, center.y as f64 + r * sin)
+            };
+            let end_angle = start_angle + sweep;
+            let (outer, inner) = (radius.saturating_add(half), radius - half);
+            let first = at(outer, start_angle);
+            Some(Polygon::simple(Contour {
+                start: first,
+                segments: vec![
+                    PathSegment::Arc {
+                        center,
+                        to: at(outer, end_angle),
+                        sweep,
+                    },
+                    cap(at(radius, end_angle), at(inner, end_angle)),
+                    PathSegment::Arc {
+                        center,
+                        to: at(inner, start_angle),
+                        sweep: -sweep,
+                    },
+                    cap(at(radius, start_angle), first),
+                ],
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// The number `k` of a `MECHANICALk` layer name, any case.
 fn mechanical_number(name: &str) -> Option<u32> {
     let upper = name.to_ascii_uppercase();
@@ -552,6 +666,29 @@ pub(crate) fn unicode_value(p: &Props, key: &str) -> Option<String> {
     p.get(&format!("UNICODE__{key}"))
         .and_then(unicode_codes)
         .or_else(|| p.get(key).map(str::to_owned))
+}
+
+/// Splits a stream into property records whose `UNICODE__<KEY>` twins have replaced the
+/// Windows-1252 value of `<KEY>`. There every letter outside the code page is a `?`, so names
+/// that differ only in such letters would look the same.
+fn pcb_records(data: &[u8]) -> Vec<Props> {
+    let mut out = records(data);
+    out.iter_mut().for_each(prefer_unicode);
+    out
+}
+
+/// Replaces each value by its `UNICODE__<KEY>` twin, where there is one that decodes.
+fn prefer_unicode(p: &mut Props) {
+    let twins: Vec<_> = p
+        .iter()
+        .filter_map(|(key, codes)| {
+            let key = key.strip_prefix("UNICODE__")?;
+            Some((key.to_owned(), unicode_codes(codes)?))
+        })
+        .collect();
+    for (key, text) in twins {
+        p.set(&key, &text);
+    }
 }
 
 fn unicode_codes(v: &str) -> Option<String> {
@@ -609,6 +746,20 @@ struct PolygonInfo {
     pour_index: i32,
 }
 
+/// A visible barcode text (font type 2) that waits for its special strings.
+struct Barcode {
+    /// One text per layer: `.Layer_Name` differs between them.
+    texts: Vec<BoardText>,
+    /// Width and height of the record's rectangle.
+    size: (Coord, Coord),
+    /// The rectangle's margin at the sides, and above and below.
+    margin: (Coord, Coord),
+    /// Code 128 instead of Code 39.
+    code128: bool,
+    /// The rectangle is filled and the bars are left open.
+    inverted: bool,
+}
+
 /// Only these two component flags are needed after reading `Components6`.
 struct ComponentVisibility {
     designator: bool,
@@ -660,6 +811,8 @@ struct PcbReader<'d> {
     models: HashMap<String, EmbeddedModel>,
     component_visibility: Vec<ComponentVisibility>,
     polygons: Vec<PolygonInfo>,
+    /// Barcode texts, drawn once their special strings are known.
+    barcodes: Vec<Barcode>,
     /// Model net of each `Nets6` record (`None` for a net without a name).
     net_map: Vec<Option<NetId>>,
     /// Manual or rule mask and paste expansions of tracks, arcs, fills and regions from
@@ -673,6 +826,8 @@ struct PcbReader<'d> {
     empty_keepouts: usize,
     /// Sphere bodies stored as the cylinder around them (the model has no sphere).
     sphere_bodies: usize,
+    /// Cylinder bodies whose axis is not upright; the model's extrusion always is.
+    tilted_cylinders: usize,
     /// Pads with a square hole, which is read as a round one.
     square_holes: usize,
     /// Models projected on the side opposite their component, whose height still lacks the
@@ -682,6 +837,8 @@ struct PcbReader<'d> {
     dropped: std::collections::BTreeMap<&'static str, (usize, std::collections::BTreeSet<u32>)>,
     /// Input with geometry the reader does not model: description → count.
     unsupported: std::collections::BTreeMap<&'static str, usize>,
+    /// Totals that keep small files from asking for huge output.
+    limits: Limits,
     diagnostics: &'d mut Vec<Diagnostic>,
 }
 
@@ -762,8 +919,10 @@ impl<'d> PcbReader<'d> {
             models: HashMap::new(),
             component_visibility: Vec::new(),
             polygons: Vec::new(),
+            barcodes: Vec::new(),
             dropped: std::collections::BTreeMap::new(),
             unsupported: std::collections::BTreeMap::new(),
+            limits: Limits::default(),
             through_bodies: Vec::new(),
             expansions: HashMap::new(),
             net_map: Vec::new(),
@@ -771,6 +930,7 @@ impl<'d> PcbReader<'d> {
             collapsed_openings: 0,
             empty_keepouts: 0,
             sphere_bodies: 0,
+            tilted_cylinders: 0,
             square_holes: 0,
             diagnostics,
         }
@@ -933,8 +1093,25 @@ impl<'d> PcbReader<'d> {
             self.board.thickness = total;
         }
         // Mechanical layer roles (assembly, courtyard, …) from the layer cache.
-        for (i, id) in layer_rows(p, "V9_CACHE_LAYER", "_LAYERID") {
-            k.at("V9_CACHE_LAYER", i, "_");
+        // Older files name them in the rows of the version 8 stack, the oldest under the native
+        // layer numbers.
+        let mut cached = (
+            "V9_CACHE_LAYER",
+            "_",
+            layer_rows(p, "V9_CACHE_LAYER", "_LAYERID"),
+        );
+        if cached.2.is_empty() {
+            cached = ("LAYER_V8_", "", layer_rows(p, "LAYER_V8_", "LAYERID"));
+            if !cached.2.iter().any(|(_, id)| (id >> 16) & 0xFF == 2) {
+                let native = (legacy::MECH1..=legacy::MECH16)
+                    .filter(|&b| p.bool(k.at("LAYER", b, "").key("MECHENABLED")))
+                    .map(|b| (usize::from(b), (2 << 16) + i64::from(b - legacy::MECH1 + 1)));
+                cached = ("LAYER", "", native.collect());
+            }
+        }
+        let (family, separator, rows) = cached;
+        for (i, id) in rows {
+            k.at(family, i, separator);
             if (id >> 16) & 0xFF != 2 {
                 continue;
             }
@@ -1184,7 +1361,7 @@ impl<'d> PcbReader<'d> {
             rotation: normalize_degrees(p.float("ROTATION").unwrap_or(0.0)),
             side,
             properties,
-            height: p.length("HEIGHT"),
+            height: p.length("HEIGHT").filter(|&h| h > 0),
             uid: component_uid(p),
             ..Component::default()
         });
@@ -1321,12 +1498,20 @@ impl<'d> PcbReader<'d> {
         }
     }
 
-    /// Lowers bodies projected through the board by its thickness.
+    /// Lowers bodies projected through the board by its thickness. An extruded body is turned
+    /// over with it: it starts at the far face and ends below it.
     fn finish_through_bodies(&mut self) {
         let thickness = self.board.thickness;
         for (component, index) in std::mem::take(&mut self.through_bodies) {
             if let Some(model) = self.board.components[component].models.get_mut(index) {
-                model.offset.z -= thickness;
+                if let ModelSource::Extruded {
+                    standoff, height, ..
+                } = &mut model.source
+                {
+                    (*standoff, *height) = (-(thickness + *height), -(thickness + *standoff));
+                } else {
+                    model.offset.z -= thickness;
+                }
             }
         }
     }
@@ -1347,6 +1532,7 @@ impl<'d> PcbReader<'d> {
 
     /// Emits one diagnostic per kind of skipped primitive.
     fn report_dropped(&mut self) {
+        self.limits.report(self.diagnostics);
         for (what, count) in std::mem::take(&mut self.unsupported) {
             self.diagnostics.push(Diagnostic::info(
                 "altium.pcb.unsupported-record",
@@ -1368,6 +1554,15 @@ impl<'d> PcbReader<'d> {
                 format!(
                     "{} sphere 3D body(ies) drawn as the cylinder around the sphere",
                     std::mem::take(&mut self.sphere_bodies)
+                ),
+            ));
+        }
+        if self.tilted_cylinders > 0 {
+            self.diagnostics.push(Diagnostic::info(
+                "altium.pcb.approximated-body",
+                format!(
+                    "{} tilted cylinder 3D body(ies) drawn upright",
+                    std::mem::take(&mut self.tilted_cylinders)
                 ),
             ));
         }
@@ -1591,8 +1786,20 @@ impl<'d> PcbReader<'d> {
             .contains_key(&(record, self.primitive_index));
         let alone = !opened && matches!(placement, Placement::One(_));
         let id = (head.free() && alone).then(|| format!("{kind}:{}", self.primitive_index));
+        // The lines of a hatched pour are its copper, not routing: they fill the zone. One that
+        // has no plain outline stays a graphic, which is copper without a length as well.
+        let pour = match placement {
+            Placement::One(layer) => self.pour_zone(head, layer),
+            Placement::AllCopper => None,
+        };
+        if let Some(zone) = pour
+            && let Some(copper) = stroke_outline(shape, width)
+        {
+            self.board.zones[zone].fill.push(copper);
+            return;
+        }
         for layer in self.layers_of(&placement) {
-            if layer.is_copper() && !matches!(shape, Shape::Circle { .. }) {
+            if layer.is_copper() && pour.is_none() && !matches!(shape, Shape::Circle { .. }) {
                 self.places.tracks.push(id.clone());
                 self.board.tracks.push(Track {
                     layer,
@@ -1617,6 +1824,18 @@ impl<'d> PcbReader<'d> {
                 });
             }
         }
+    }
+
+    /// The zone whose poured copper a line on `layer` belongs to: that of the polygon its record
+    /// names. Artwork on a plane is no pour but a void.
+    fn pour_zone(&self, head: &Head, layer: Layer) -> Option<usize> {
+        let info = self.polygons.get(usize::from(head.polygon))?;
+        (head.polygon != 0xFFFF
+            && info.zone != usize::MAX
+            && info.layer == Some(layer)
+            && layer.is_copper()
+            && !self.board.negative_planes.contains(&layer))
+        .then_some(info.zone)
     }
 
     fn via(&mut self, b: &[u8]) {
@@ -1833,6 +2052,9 @@ impl<'d> PcbReader<'d> {
         // Altium places the pad at its hole; the copper may be offset from it.
         let offset = hole_offset.rotated(Point::ZERO, rotation);
         self.square_holes += usize::from(hole > 0 && through && hole_shape == 1);
+        if hole > 0 && !through {
+            self.skip_unsupported("hole(s) of single-layer pads", 1);
+        }
         let drill = (hole > 0 && through).then(|| Drill {
             diameter: hole,
             slot_length: (hole_shape == 2 && slot_length > hole).then_some(slot_length),
@@ -1957,23 +2179,23 @@ impl<'d> PcbReader<'d> {
             return;
         };
         let layers = self.layers_of(&placement);
-        let mut content = self
+        let wide = self
             .wide_strings
             .get(&wide_index)
-            .filter(|w| !w.is_empty() && b.len() >= 119)
+            .filter(|w| !w.is_empty() && b.len() >= 119);
+        // Many texts can name one long string: weigh it before copying it.
+        let bytes = wide.map_or(s.len(), String::len);
+        if bytes > MAX_TEXT {
+            self.limits.texts.refused += 1;
+            return;
+        }
+        if !self.limits.texts.take(bytes * layers.len()) {
+            return;
+        }
+        let mut content = wide
             .cloned()
             .unwrap_or_else(|| Cursor::new(s).pascal_string());
         content = content.replace("\r\n", "\n");
-        if font_kind == 2 {
-            self.barcode(
-                b,
-                &content,
-                &layers,
-                (position, rotation, mirrored),
-                component,
-            );
-            return;
-        }
         let role = if is_designator {
             TextRole::Designator
         } else if is_comment {
@@ -2032,21 +2254,45 @@ impl<'d> PcbReader<'d> {
             (TextRole::Value, Some(ci)) => self.component_visibility[ci].comment,
             _ => true,
         };
-        for layer in layers {
-            self.board.texts.push(BoardText {
-                layer,
-                text: Text {
-                    text: content.clone(),
-                    position,
-                    rotation,
-                    style: style.clone(),
-                    visible,
-                },
-                role,
-                component,
-                knockout: inverted,
-                frame,
-            });
+        let texts = layers.into_iter().map(|layer| BoardText {
+            layer,
+            text: Text {
+                text: content.clone(),
+                position,
+                rotation,
+                style: style.clone(),
+                visible,
+            },
+            role,
+            component,
+            knockout: inverted,
+            frame,
+        });
+        if font_kind != 2 {
+            self.board.texts.extend(texts);
+        } else if visible {
+            let barcode = Barcode::new(b, texts.collect());
+            self.barcodes.push(barcode);
+        }
+    }
+
+    /// Resolves the special strings of the texts, then those of the barcodes, and draws the
+    /// barcodes.
+    fn resolve_texts(&mut self, file: &str, params: Option<&crate::parameters::Parameters>) {
+        // Many texts can print one long name: weigh the results group by group.
+        let mut texts = std::mem::take(&mut self.board.texts).into_iter();
+        let mut resolved = Vec::with_capacity(texts.len());
+        while texts.len() > 0 {
+            let group = texts.by_ref().take(64).collect();
+            resolved.extend(self.resolve_group(group, file, params));
+        }
+        self.board.texts = resolved;
+        for mut barcode in std::mem::take(&mut self.barcodes) {
+            barcode.texts = self.resolve_group(barcode.texts, file, params);
+            let drawn = barcode.texts.iter().filter(|t| self.barcode(&barcode, t));
+            if drawn.count() < barcode.texts.len() {
+                self.skip_unsupported("barcode(s) with text the symbology cannot encode", 1);
+            }
         }
     }
 
@@ -2061,10 +2307,11 @@ impl<'d> PcbReader<'d> {
         let mut c = Cursor::new(data);
         while c.remaining() >= 6 {
             c.skip(2);
-            let p = Props::parse(c.block());
+            let mut p = Props::parse(c.block());
             if p.is_empty() {
                 continue;
             }
+            prefer_unicode(&mut p);
             if p.int("DIMENSIONKIND") != Some(1) || !self.linear_dimension(&p) {
                 self.skip_unsupported("dimension(s)", 1);
             }
@@ -2192,41 +2439,64 @@ impl<'d> PcbReader<'d> {
         true
     }
 
-    /// Draws a barcode text (font type 2) as filled bars (AP5-2): Code 39 (byte 157 = 0) or
-    /// Code 128 (1) of the text, filling the record's rectangle (`i32` 124/128, corner at the
-    /// text position, turned and mirrored with the text) less the margin (`i32` 145/149) on
-    /// each side. Byte 159 inverts it: the rectangle is filled and the bars are left open.
-    /// Text the symbology cannot encode is skipped and reported.
-    fn barcode(
+    /// Resolves the special strings of a few texts, while the limit allows. The board lends its
+    /// component names and layers to them.
+    fn resolve_group(
         &mut self,
-        b: &[u8],
-        content: &str,
-        layers: &[Layer],
-        (position, rotation, mirrored): (Point, f64, bool),
-        component: Option<ComponentId>,
-    ) {
-        let mut c = Cursor::new(b);
-        let mut length = |at: usize| {
-            c.seek(at);
-            units(i64::from(c.i32()))
-        };
-        let size = (length(124), length(128));
-        let margin = (length(145), length(149));
-        let kind = b.get(157).copied().unwrap_or(0);
-        let inverted = b.get(159).is_some_and(|&v| v != 0);
-        let modules = if kind == 1 {
-            barcode::code128(content)
+        group: Vec<BoardText>,
+        file: &str,
+        params: Option<&crate::parameters::Parameters>,
+    ) -> Vec<BoardText> {
+        let quota = &mut self.limits.resolved;
+        if quota.left == 0 {
+            quota.refused += 1;
+            return group;
+        }
+        let kept = std::mem::replace(&mut self.board.texts, group);
+        crate::parameters::board_texts(&mut self.board, file, params);
+        let texts = std::mem::replace(&mut self.board.texts, kept);
+        let bytes = texts.iter().map(|t| t.text.text.len()).sum::<usize>();
+        quota.left = quota.left.saturating_sub(bytes);
+        texts
+    }
+
+    /// Draws one text of a barcode as filled bars (AP5-2) that fill the record's rectangle,
+    /// turned and mirrored with the text, less the margin on each side. `false` when the
+    /// symbology cannot encode the text. A text past the limit is left out.
+    fn barcode(&mut self, barcode: &Barcode, item: &BoardText) -> bool {
+        let Text {
+            text,
+            position,
+            rotation,
+            style,
+            ..
+        } = &item.text;
+        let &Barcode {
+            size,
+            margin,
+            inverted,
+            ..
+        } = barcode;
+        // Five bars a character at most, and those around the text. A refusal has its own report.
+        if !self
+            .limits
+            .bars
+            .take(text.len().saturating_add(4).saturating_mul(5))
+        {
+            return true;
+        }
+        let modules = if barcode.code128 {
+            barcode::code128(text)
         } else {
-            barcode::code39(content)
+            barcode::code39(text)
         };
         let Some(modules) = modules.filter(|_| size.0 > 0 && size.1 > 0) else {
-            self.skip_unsupported("barcode(s) with text the symbology cannot encode", 1);
-            return;
+            return false;
         };
         // The frame's own axes, as the drawing places a text frame: mirrored, then turned.
         let (sin, cos) = rotation.to_radians().sin_cos();
         let local = |x: f64, y: f64| {
-            let x = if mirrored { -x } else { x };
+            let x = if style.mirrored { -x } else { x };
             Point::from_f64(
                 position.x as f64 + cos * x - sin * y,
                 position.y as f64 + sin * x + cos * y,
@@ -2241,19 +2511,18 @@ impl<'d> PcbReader<'d> {
                 outline: corners(&polygon[0]),
                 holes: polygon[1..].iter().map(|h| corners(h)).collect(),
             };
-            for &layer in layers {
-                self.board.graphics.push(Graphic {
-                    clear: false,
-                    keepout: None,
-                    layer,
-                    shape: Shape::Polygon(polygon.clone()),
-                    stroke: Stroke::default(),
-                    filled: true,
-                    component,
-                    net: None,
-                });
-            }
+            self.board.graphics.push(Graphic {
+                clear: false,
+                keepout: None,
+                layer: item.layer,
+                shape: Shape::Polygon(polygon),
+                stroke: Stroke::default(),
+                filled: true,
+                component: item.component,
+                net: None,
+            });
         }
+        true
     }
 
     fn fill(&mut self, b: &[u8], fixed: Option<ComponentId>) {
@@ -2513,19 +2782,35 @@ impl<'d> PcbReader<'d> {
             float_vertices(&mut c, &|x, y| self.pt(x, y)).unwrap_or_default()
         };
         let model_type = props.int("MODEL.MODELTYPE").unwrap_or(0);
-        let embedded = (model_type == 1)
-            .then(|| {
-                self.models
-                    .get_mut(props.str("MODELID"))
-                    .map(EmbeddedModel::get)
-            })
-            .flatten();
+        // An embedded model needs no points, and a cylinder or sphere only for its centre.
+        let centred = matches!(model_type, 2 | 3)
+            && props.length("MODEL.2D.X").is_some()
+            && props.length("MODEL.2D.Y").is_some();
+        if model_type != 1 && !centred && outline.is_empty() {
+            self.skip_unsupported("3D body(ies) without complete geometry", 1);
+            return;
+        }
+        let embedded = if model_type == 1
+            && let Some(model) = self.models.get_mut(props.str("MODELID"))
+        {
+            // Many bodies can name one model with a long name.
+            if !self.limits.texts.take(model.props.str("NAME").len()) {
+                return;
+            }
+            Some(model.get(&mut self.limits.models))
+        } else {
+            None
+        };
         let comp = &self.board.components[component];
         let opacity = props.float("BODYOPACITY3D").unwrap_or(1.0);
         let color = props.color("BODYCOLOR3D");
         let model = if model_type == 1 {
-            let (name, data) =
-                embedded.unwrap_or_else(|| (props.str("MODEL.NAME").to_owned(), None));
+            let (name, data) = embedded.unwrap_or_else(|| {
+                (
+                    unicode_value(&props, "MODEL.NAME").unwrap_or_default(),
+                    None,
+                )
+            });
             // MODEL.2D coordinates are absolute. Omitted axes inherit the
             // owner's placement instead of moving every model to file zero.
             let owner = comp.position + self.origin;
@@ -2587,10 +2872,16 @@ impl<'d> PcbReader<'d> {
                 }
                 if model_type == 3 {
                     self.sphere_bodies += 1;
+                } else if ["MODEL.3D.ROTX", "MODEL.3D.ROTY"].iter().any(|key| {
+                    // Half a turn puts the cylinder upright again.
+                    let tilt = props.float(key).unwrap_or(0.0).rem_euclid(180.0);
+                    (1.0..=179.0).contains(&tilt)
+                }) {
+                    self.tilted_cylinders += 1;
                 }
                 let standoff = props.length("STANDOFFHEIGHT").unwrap_or(0);
                 // Without a stored centre, the centre of the bounding box.
-                let center = if props.has("MODEL.2D.X") && props.has("MODEL.2D.Y") {
+                let center = if centred {
                     self.mil_pt(&props, "MODEL.2D.X", "MODEL.2D.Y")
                 } else {
                     outline.bbox().center()
@@ -2607,6 +2898,10 @@ impl<'d> PcbReader<'d> {
                     .unwrap_or(0);
                 (outline, standoff, height)
             };
+            let flipped = comp.side == Side::Bottom;
+            if projected_bottom(&props, comp.side) != flipped {
+                self.through_bodies.push((component, comp.models.len()));
+            }
             Model3d {
                 source: ModelSource::Extruded {
                     outline,
@@ -2623,6 +2918,25 @@ impl<'d> PcbReader<'d> {
             }
         };
         self.board.components[component].models.push(model);
+    }
+}
+
+impl Barcode {
+    /// Reads the barcode fields of a text record: the rectangle (`i32` 124/128), the margin
+    /// (`i32` 145/149), the code (byte 157: 0 Code 39, 1 Code 128) and the inversion (byte 159).
+    fn new(b: &[u8], texts: Vec<BoardText>) -> Self {
+        let mut c = Cursor::new(b);
+        let mut length = |at: usize| {
+            c.seek(at);
+            units(i64::from(c.i32()))
+        };
+        Self {
+            texts,
+            size: (length(124), length(128)),
+            margin: (length(145), length(149)),
+            code128: b.get(157) == Some(&1),
+            inverted: b.get(159).is_some_and(|&v| v != 0),
+        }
     }
 }
 
@@ -2774,6 +3088,14 @@ fn via_layer_diameters(
     out
 }
 
+/// Whether a body is projected on the bottom of the board. Without the key it sits on its
+/// component's side.
+fn projected_bottom(props: &Props, side: Side) -> bool {
+    props
+        .int("BODYPROJECTION")
+        .map_or(side == Side::Bottom, |p| p == 1)
+}
+
 /// The rotation of an embedded model body in its component's frame (CONTRACT D1), and its
 /// height above the component's own surface.
 ///
@@ -2795,8 +3117,7 @@ fn body_rotation(props: &Props, angle: f64, side: Side, dz: Coord) -> ([f64; 3],
         props.float("MODEL.3D.ROTY").unwrap_or(0.0),
     );
     let flipped = side == Side::Bottom;
-    // Without the key the body sits on its component's side.
-    let projected_bottom = props.int("BODYPROJECTION").map_or(flipped, |p| p == 1);
+    let projected_bottom = projected_bottom(props, side);
     // Older records omit the absolute angle. Preserve footprint alignment
     // while still honouring an explicit opposite-side projection.
     if rotz.is_none() && rot2d.is_none() {
@@ -3085,5 +3406,25 @@ mod contour_tests {
         assert_eq!(c.bbox().width(), 100 * MIL);
         let lone = build_contour(&[(p(10, 0), Some((p(0, 0), 10 * MIL, 0.0, 0.0)))]);
         assert_eq!(lone.bbox().width(), 20 * MIL);
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::{Quota, inflate_model};
+
+    #[test]
+    fn models_share_one_total() {
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&[7; 10_000], 9);
+        let mut quota = Quota::new(25_000);
+        let sizes: Vec<_> = (0..4)
+            .map(|_| inflate_model(&z, &mut quota).map(|data| data.len()))
+            .collect();
+        assert_eq!(sizes, [Some(10_000), Some(10_000), None, None]);
+        assert_eq!((quota.left, quota.refused), (0, 2));
+        // A damaged stream is no limit, but its work counts.
+        let mut quota = Quota::new(1_000_000);
+        assert_eq!(inflate_model(&z[..z.len() / 2], &mut quota), None);
+        assert_eq!(quota.refused, 0);
     }
 }

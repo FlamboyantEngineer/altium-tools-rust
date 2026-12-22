@@ -12,7 +12,7 @@ pub struct Props {
 
 impl Props {
     /// Parses a record such as `|RECORD=1|X=10|`. Values marked with a `%UTF8%` key prefix
-    /// replace their Windows-1252 twin.
+    /// replace their Windows-1252 twin, unless they are not UTF-8.
     pub fn parse(bytes: &[u8]) -> Self {
         Self::parse_with(bytes, windows_1252)
     }
@@ -40,7 +40,14 @@ impl Props {
             }
         }
         for (k, v) in utf8 {
-            map.insert(k, String::from_utf8_lossy(v).into_owned());
+            // A tool may add the key and leave the value in Windows-1252: then the plain one is
+            // the good one.
+            if let Ok(text) = std::str::from_utf8(v) {
+                map.insert(k, text.to_owned());
+            } else {
+                map.entry(k)
+                    .or_insert_with(|| String::from_utf8_lossy(v).into_owned());
+            }
         }
         Self { map }
     }
@@ -216,6 +223,20 @@ pub fn to_windows_1252(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// `text` in upper case, by the rule of the container's names: only characters with a one-to-one
+/// upper-case form change. Two names of parameters or files with one result are one name.
+pub(crate) fn fold(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(one), None) if c <= '\u{ffff}' && one <= '\u{ffff}' => one,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
 /// Splits a stream of `u32` length-prefixed property records.
 pub fn records(data: &[u8]) -> Vec<Props> {
     raw_records(data)
@@ -306,6 +327,19 @@ mod tests {
         let mut q = Props::default();
         q.set("owner", "3");
         assert_eq!(q.int("OWNER"), Some(3));
+    }
+
+    #[test]
+    fn a_twin_that_is_not_utf8_leaves_the_plain_value() {
+        let p = Props::parse(b"|TEXT=caf\xe9|%UTF8%TEXT=caf\xe9|%UTF8%NAME=caf\xe9|");
+        assert_eq!(p.str("TEXT"), "caf\u{e9}");
+        assert_eq!(p.str("NAME"), "caf\u{fffd}");
+    }
+
+    #[test]
+    fn names_fold_one_to_one() {
+        assert_eq!(fold("Révision étage"), "RÉVISION ÉTAGE");
+        assert_eq!(fold("straße"), "STRAßE");
     }
 
     #[test]

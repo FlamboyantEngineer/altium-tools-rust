@@ -19,11 +19,12 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
 - **AT-SCH-2.1** The paper size comes from `SHEETSTYLE` 0 to 17 (A4, A3, A2, A1, A0, A, B, C, D, E,
   Letter, Legal, Tabloid, OrCAD A to E). An unknown style is A4. `USECUSTOMSHEET` uses `CUSTOMX` and
   `CUSTOMY`, by default 11.5 × 7.6 in. `WORKSPACEORIENTATION=1` swaps the sides.
-- **AT-SCH-2.2** The border shows unless `BORDERON` is off. The standard title block shows when
-  `TITLEBLOCKON` is set.
+- **AT-SCH-2.2** The border shows when `BORDERON` is set, the standard title block when
+  `TITLEBLOCKON` is. Altium leaves a false flag out.
 - **AT-SCH-2.3** Zones are one per 3500 mil, at least 4, or the custom counts, and at most 512 a side.
-- **AT-SCH-2.4** Parameters without an owner go to `title_block` under their own name. A shown one is
-  also a text.
+- **AT-SCH-2.4** Parameters without an owner, or owned by the sheet record, go to `title_block` under
+  their own name. A shown one with a location is also a text, and so is a shown one of a sheet symbol,
+  a port or a template. A location at zero may lack a key.
 - **AT-SCH-2.5** A font of N points has an em of N × 9 mil. The model holds the capital height: em ×
   the family's cap ratio.
 - **AT-SCH-2.6** Altium omits values of zero, so a missing colour is black.
@@ -52,6 +53,10 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
 - **AT-SCH-4.4** The parameter `HiddenNetName` of a hidden pin is its `hidden_net`.
 - **AT-SCH-4.5** Custom fonts give the name and number size and custom positions the name offset.
   Other custom pin text settings (colour, rotation, number offset) are not supported.
+- **AT-SCH-4.6** An overbar of a pin name (a backslash after each barred character) becomes `~{…}`;
+  a name with braces stays as written. Labels, ports and power ports keep Altium's spelling. A
+  hidden power pin whose name changes this way keeps the written name in `hidden_net`.
+- **AT-SCH-4.7** The inside and outside symbols of a hidden pin are not drawn.
 
 ## AT-SCH-5 Connections
 
@@ -68,8 +73,12 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
   or more wire ends and shown pins meet, or an end or a pin meets the middle of a wire; buses likewise, without pins. A plain
   crossing has none.
 - **AT-SCH-5.6** An active No-ERC mark that suppresses everything is a `no_connects` point. Any other
-  is a `Directive` label with the parameter `NoErc`.
-- **AT-SCH-5.7** Parameter sets are `Directive` labels with their parameters.
+  is a `Directive` label with the parameter `NoErc`. A missing `ISACTIVE` or `SUPPRESSALL` is false,
+  except in a record of an old version: without either key and without a list of what is suppressed,
+  both are true; `SUPPRESSALL` is also true when only `ISACTIVE` is there.
+- **AT-SCH-5.7** Parameter sets are `Directive` labels with their parameters. Of several parameters
+  with one name (in any case) the first keeps it and the others get a number: `Rule`, `Rule 2`,
+  `Rule 3`. The same holds for compile masks and blankets.
 
 ## AT-SCH-6 Sheet symbols
 
@@ -77,6 +86,7 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
   `SheetPin` labels on its edge.
 - **AT-SCH-6.2** Missing or repeated unique ids are replaced, so that each symbol has its own path.
 - **AT-SCH-6.3** Device sheets set `device_sheet`.
+- **AT-SCH-6.4** Drawings and texts that a sheet symbol owns are not shown and reported.
 
 ## AT-SCH-7 Drawings
 
@@ -89,10 +99,18 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
 - **AT-SCH-7.4** A text frame that wraps becomes a text box, one that does not a plain text and a
   rectangle. `~1` is a line break, `~2` a bar and `~~` a tilde.
 - **AT-SCH-7.5** Images are embedded PNG, JPEG, GIF or BMP files as stored. A linked image that is not
-  embedded is reported, and so is a name that fits several images.
+  embedded is reported, and so is a name that fits several images. The name is looked up in UTF-8 and
+  then as the system's code page spells it. Data of another format is kept as
+  `application/octet-stream` and reported.
 - **AT-SCH-7.6** IEEE symbols are drawn as strokes. And, Or, Xor, Inverter, Delay, the group brackets
-  and Input/Output have no shape: they are not supported and reported.
+  and Input/Output have no shape: they are not supported and reported, also as the inside or outside
+  symbol of a pin.
 - **AT-SCH-7.7** Compile masks and blankets become `areas`, hyperlinks become `hyperlinks`.
+- **AT-SCH-7.8** Outlines (wires, buses, harnesses, polylines, polygons, Béziers, areas) have
+  `LOCATIONCOUNT` vertices, at most 50 as Altium writes them, and `EXTRALOCATIONCOUNT` more, numbered
+  on as `EX51`, `EY51`.
+- **AT-SCH-7.9** Vertices of a Bézier after its last whole curve, or all when there are two or three, are
+  joined by straight lines. One with fewer than two is reported.
 
 ## Known gaps
 

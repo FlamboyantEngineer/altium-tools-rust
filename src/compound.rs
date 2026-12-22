@@ -5,8 +5,10 @@
 //! covers just that: the header, the sector allocation table (FAT), the mini stream and the
 //! directory. Version 3 (512-byte sectors) and version 4 (4096-byte sectors) files are read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
+
+use ecad_model::Diagnostic;
 
 use crate::compound_writer::{META_LEN, NameKey, Writer, name_key};
 
@@ -50,10 +52,68 @@ pub struct Compound<'a> {
     /// Each entry under its parent storage, by name: lookups are by name without
     /// case, and a library holds thousands of storages, so a scan per lookup is quadratic.
     index: HashMap<(usize, NameKey), usize>,
-    /// Streams whose sector chain runs into sectors already owned by another directory entry.
-    /// A valid file never shares sectors, and reading a shared chain once per entry would let a
-    /// small file expand without bound (many footprints pointing at one large stream).
-    shared: Vec<bool>,
+    /// What each entry's sector chain gives, found once when the file is opened.
+    states: Vec<State>,
+    /// Entries that no path reaches: another entry of their storage has the name, or it holds a
+    /// slash, which the format forbids.
+    hidden: Vec<usize>,
+    /// Storages whose list of entries is broken, so that some of theirs are missing.
+    broken: Vec<usize>,
+}
+
+/// What the sector chain of a stream gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Every byte the directory declares. Also what is not a stream.
+    Whole,
+    /// The end is missing with the end of the file.
+    Cut,
+    /// Not the declared bytes: the chain leaves its table, loops, ends early, or runs into
+    /// sectors that another entry owns. A valid file never shares sectors, and reading a
+    /// shared chain once per entry would let a small file expand without bound (many footprints
+    /// pointing at one large stream).
+    Unreadable,
+}
+
+/// The code of the warning about damaged streams.
+pub const DAMAGED: &str = "altium.container.damaged-stream";
+
+/// Names for a message: the first few, and how many there are.
+#[derive(Default)]
+pub struct Listed {
+    shown: Vec<String>,
+    count: usize,
+}
+
+impl Listed {
+    /// Names shown, and characters of each, so that a damaged file does not flood the message.
+    const SHOWN: usize = 8;
+    const LENGTH: usize = 80;
+
+    /// Counts a name and shows it when there is room and it is not shown yet.
+    pub fn add(&mut self, name: impl FnOnce() -> String) {
+        self.count += 1;
+        if self.shown.len() < Self::SHOWN {
+            let name: String = name().chars().take(Self::LENGTH).collect();
+            if !self.shown.contains(&name) {
+                self.shown.push(name);
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+impl std::fmt::Display for Listed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.shown.join(", "))?;
+        match self.count - self.shown.len() {
+            0 => Ok(()),
+            more => write!(f, " and {more} more"),
+        }
+    }
 }
 
 /// Owner marks for sectors that belong to the file's own structures, not to a directory entry.
@@ -99,7 +159,9 @@ impl<'a> Compound<'a> {
             entries: Vec::new(),
             children: HashMap::new(),
             index: HashMap::new(),
-            shared: Vec::new(),
+            states: Vec::new(),
+            hidden: Vec::new(),
+            broken: Vec::new(),
         };
         // The FAT's sectors are listed in the header (109 ids) and then in a chain of DIFAT
         // sectors, each ending with the id of the next.
@@ -172,28 +234,56 @@ impl<'a> Compound<'a> {
             .iter()
             .map(|b| u32::from_le_bytes(*b))
             .collect();
-        c.mini_stream = c.chain(mini_start, Some(mini_size))?;
+        c.mini_stream = c.mini_sectors(mini_start, mini_size)?;
         c.build_index();
-        c.mark_shared_chains(u32_at(data, 0x30), u32_at(data, 0x3C));
+        c.check_chains(u32_at(data, 0x30), u32_at(data, 0x3C));
         Ok(c)
     }
 
-    /// Walks the chain of every reachable stream once and marks the streams whose chain
+    /// The mini stream, which holds the small streams. A chain that comes back to one of its
+    /// sectors ends there: what follows would be other streams' bytes. The small streams that
+    /// need more are then unreadable, and the rest are not.
+    fn mini_sectors(&self, start: u32, size: u64) -> io::Result<Vec<u8>> {
+        let mut seen = vec![false; self.fat.len()];
+        let mut id = start;
+        let mut distinct = 0u64;
+        while id != END
+            && id <= MAX_SECTOR
+            && let Some(seen) = seen.get_mut(id as usize)
+            && !std::mem::replace(seen, true)
+        {
+            distinct += self.sector_size as u64;
+            id = self.fat[id as usize];
+        }
+        let looped = seen.get(id as usize) == Some(&true);
+        self.chain(start, Some(if looped { size.min(distinct) } else { size }))
+    }
+
+    /// Walks the chain of every reachable stream once and notes what it gives. A chain that
     /// reaches a sector already owned by another entry (or by the directory, the mini FAT or
-    /// the mini stream). The first owner in directory index order keeps the sector. This walks
-    /// table entries only, so its cost is linear in the number of sectors.
-    fn mark_shared_chains(&mut self, directory: u32, mini_fat: u32) {
+    /// the mini stream) is unreadable: the first owner in directory index order keeps the
+    /// sector. This walks table entries only, so its cost is linear in the number of sectors.
+    fn check_chains(&mut self, directory: u32, mini_fat: u32) {
         let mut owners = vec![NO_OWNER; self.data.len() / self.sector_size];
         let mut mini_owners = vec![NO_OWNER; self.mini_stream.len() / 64];
         let regular = |owners: &mut [u32], start, limit, owner| {
-            walk_owned(owners, &self.fat, start, limit, self.sector_size, owner)
+            let have = |id| self.sector(id).ok().map(<[u8]>::len);
+            walk_owned(
+                owners,
+                &self.fat,
+                start,
+                limit,
+                self.sector_size,
+                owner,
+                have,
+            )
         };
         regular(&mut owners, directory, u64::MAX, DIRECTORY_OWNER);
         regular(&mut owners, mini_fat, u64::MAX, MINI_FAT_OWNER);
         if let Some(root) = self.entries.first() {
             regular(&mut owners, root.start, root.size, 0);
         }
-        let mut shared = vec![false; self.entries.len()];
+        let mut states = vec![State::Whole; self.entries.len()];
         let mut reachable: Vec<usize> = self.index.values().copied().collect();
         reachable.sort_unstable();
         for i in reachable {
@@ -202,13 +292,21 @@ impl<'a> Compound<'a> {
                 continue;
             }
             let owner = i as u32;
-            shared[i] = if e.size < self.mini_cutoff {
-                !walk_owned(&mut mini_owners, &self.mini_fat, e.start, e.size, 64, owner)
+            states[i] = if e.size < self.mini_cutoff {
+                walk_owned(
+                    &mut mini_owners,
+                    &self.mini_fat,
+                    e.start,
+                    e.size,
+                    64,
+                    owner,
+                    |_| Some(64),
+                )
             } else {
-                !regular(&mut owners, e.start, e.size, owner)
+                regular(&mut owners, e.start, e.size, owner)
             };
         }
-        self.shared = shared;
+        self.states = states;
     }
 
     fn sector(&self, id: u32) -> io::Result<&'a [u8]> {
@@ -285,22 +383,29 @@ impl<'a> Compound<'a> {
 
     /// The children of storage `parent`, in directory order (the in-order walk of its
     /// red-black tree). An entry already in `seen` ends that branch: in a valid file each
-    /// entry has one parent, and in a broken one this keeps all walks together linear.
-    fn walk_children(&self, parent: usize, seen: &mut [bool]) -> Vec<usize> {
+    /// entry has one parent, and in a broken one this keeps all walks together linear. Also
+    /// tells whether every link led to a storage or stream of its own.
+    fn walk_children(&self, parent: usize, seen: &mut [bool]) -> (Vec<usize>, bool) {
         let mut out = Vec::new();
         let mut stack = Vec::new();
+        let mut whole = true;
         let mut id = self.entries.get(parent).map_or(NO_ENTRY, |e| e.child);
         loop {
-            while id != NO_ENTRY
-                && let Some(entry) = self.entries.get(id as usize)
-                && !seen[id as usize]
-            {
-                seen[id as usize] = true;
+            while id != NO_ENTRY {
+                let Some(entry) = self
+                    .entries
+                    .get(id as usize)
+                    .filter(|_| !std::mem::replace(&mut seen[id as usize], true))
+                else {
+                    whole = false;
+                    break;
+                };
+                whole &= matches!(entry.kind, STORAGE | STREAM);
                 stack.push(id as usize);
                 id = entry.left;
             }
             let Some(i) = stack.pop() else {
-                return out;
+                return (out, whole);
             };
             out.push(i);
             id = self.entries[i].right;
@@ -314,12 +419,17 @@ impl<'a> Compound<'a> {
         let mut index = HashMap::new();
         let mut storages = vec![0];
         while let Some(parent) = storages.pop() {
-            let children = self.walk_children(parent, &mut seen);
+            let (children, whole) = self.walk_children(parent, &mut seen);
+            if !whole {
+                self.broken.push(parent);
+            }
             for &i in &children {
                 // The first entry of a name in directory order wins.
-                index
-                    .entry((parent, name_key(&self.entries[i].name)))
-                    .or_insert(i);
+                let name = &self.entries[i].name;
+                let first = *index.entry((parent, name_key(name))).or_insert(i);
+                if first != i || name.contains('/') {
+                    self.hidden.push(i);
+                }
                 if self.entries[i].kind == STORAGE {
                     storages.push(i);
                 }
@@ -329,20 +439,27 @@ impl<'a> Compound<'a> {
         self.index = index;
     }
 
-    /// Names of the storages directly under the root, in directory order.
+    /// Names of the storages directly under the root, in directory order. Each can be read by
+    /// its name: a second storage of one name would answer with the streams of the first, once
+    /// per entry, so it is left out and [`Compound::damage`] tells.
     pub fn root_storages(&self) -> Vec<String> {
+        let hidden: HashSet<usize> = self.hidden.iter().copied().collect();
         let root = self.children.get(&0).map_or(&[][..], Vec::as_slice);
         root.iter()
             .copied()
-            .filter(|&i| self.entries[i].kind == STORAGE)
+            .filter(|i| self.entries[*i].kind == STORAGE && !hidden.contains(i))
             .map(|i| self.entries[i].name.clone())
             .collect()
     }
 
     /// A writer that holds everything in this file: every storage and stream, with the class
-    /// ids and times of the storages. `None` when a stream cannot be read or two entries of one
-    /// storage have the same name, since writing the rest would lose data.
+    /// ids and times of the storages. `None` when a stream cannot be read in full, a storage's
+    /// list of entries is broken or two entries of one storage have the same name, since writing the rest would lose data, and writing
+    /// what a damaged stream gives would make the damage look like good data.
     pub fn to_writer(&self) -> Option<Writer> {
+        if !self.broken.is_empty() {
+            return None;
+        }
         let mut out = Writer::new();
         out.set_root_meta(self.entries.first()?.meta);
         let mut storages = vec![(0, Writer::ROOT)];
@@ -352,6 +469,9 @@ impl<'a> Compound<'a> {
                 match e.kind {
                     STORAGE => storages.push((i, out.add(to, &e.name, e.meta, None)?)),
                     STREAM => {
+                        if self.states.get(i) != Some(&State::Whole) {
+                            return None;
+                        }
                         out.add(to, &e.name, e.meta, Some(self.read(i)?))?;
                     }
                     _ => {}
@@ -361,20 +481,87 @@ impl<'a> Compound<'a> {
         Some(out)
     }
 
-    /// Reads the stream at `path`, such as `/Board6/Data`. Names match without regard to
-    /// case, as in the format.
-    pub fn stream(&self, path: &str) -> Option<Vec<u8>> {
+    /// Whether the file has an entry at `path`, readable or not.
+    pub fn has(&self, path: &str) -> bool {
+        self.find(path).is_some()
+    }
+
+    fn find(&self, path: &str) -> Option<usize> {
         let mut at = 0;
         for name in path.split('/').filter(|n| !n.is_empty()) {
             at = *self.index.get(&(at, name_key(name)))?;
         }
-        self.read(at)
+        Some(at)
+    }
+
+    /// What is wrong with the streams and storages of the file, as one warning that names them.
+    /// [`Compound::stream`] answers `None` both for a stream that is absent, which is normal,
+    /// and for one that is damaged; this tells them apart.
+    pub fn damage(&self) -> Option<Diagnostic> {
+        let mut parents = vec![0; self.entries.len()];
+        for (&parent, children) in &self.children {
+            for &child in children {
+                parents[child] = parent;
+            }
+        }
+        // The walk that built the tree reaches each entry once, so parents have no cycle.
+        let path = |mut i: usize| {
+            let mut parts = vec![self.entries[i].name.as_str()];
+            while parents[i] != 0 && parts.len() < 8 {
+                i = parents[i];
+                parts.push(&self.entries[i].name);
+            }
+            parts.reverse();
+            parts.join("/")
+        };
+        let mut unreadable = Listed::default();
+        let mut cut = Listed::default();
+        for (i, state) in self.states.iter().enumerate() {
+            match state {
+                State::Whole => {}
+                State::Cut => cut.add(|| path(i)),
+                State::Unreadable => unreadable.add(|| path(i)),
+            }
+        }
+        let mut hidden = Listed::default();
+        for &i in &self.hidden {
+            hidden.add(|| path(i));
+        }
+        let mut broken = Listed::default();
+        for &i in &self.broken {
+            broken.add(|| path(i));
+        }
+        let parts: Vec<String> = [
+            (broken, "missing from the storage(s)"),
+            (unreadable, "damaged and not read"),
+            (cut, "cut short by the end of the file"),
+            (
+                hidden,
+                "not read because their name is used twice or is not valid",
+            ),
+        ]
+        .into_iter()
+        .filter(|(list, _)| !list.is_empty())
+        .map(|(list, what)| format!("{what}: {list}"))
+        .collect();
+        (!parts.is_empty()).then(|| {
+            Diagnostic::warning(
+                DAMAGED,
+                format!("Parts of the file are {}", parts.join("; ")),
+            )
+        })
+    }
+
+    /// Reads the stream at `path`, such as `/Board6/Data`. Names match without regard to
+    /// case, as in the format. `None` when it is absent or damaged, see [`Compound::damage`].
+    pub fn stream(&self, path: &str) -> Option<Vec<u8>> {
+        self.read(self.find(path)?)
     }
 
     /// Reads the stream of directory entry `at`.
     fn read(&self, at: usize) -> Option<Vec<u8>> {
         let e = &self.entries[at];
-        if e.kind != STREAM || self.shared.get(at).copied().unwrap_or(false) {
+        if e.kind != STREAM || self.states.get(at) == Some(&State::Unreadable) {
             return None;
         }
         if e.size < self.mini_cutoff {
@@ -386,8 +573,8 @@ impl<'a> Compound<'a> {
 }
 
 /// Stamps the sectors of the chain from `id`, up to `limit` bytes of `sector_len`-byte sectors,
-/// with `owner`. Returns false when a sector already belongs to another owner. A chain that
-/// loops back onto its own sectors or leaves the table stops here; reading it reports that.
+/// with `owner`, and returns what the chain gives. `have` is how many bytes of a sector the file
+/// holds: the last one may be cut short.
 fn walk_owned(
     owners: &mut [u32],
     table: &[u32],
@@ -395,26 +582,39 @@ fn walk_owned(
     limit: u64,
     sector_len: usize,
     owner: u32,
-) -> bool {
-    let mut bytes = 0u64;
-    while id != END && id <= MAX_SECTOR && bytes < limit {
-        let Some(slot) = owners.get_mut(id as usize) else {
-            return true;
-        };
-        if *slot == owner {
-            return true;
+    have: impl Fn(u32) -> Option<usize>,
+) -> State {
+    let mut needed = limit;
+    while needed > 0 {
+        // The end of the chain, a free sector or another marker before `limit` bytes.
+        if id > MAX_SECTOR {
+            return State::Unreadable;
         }
+        let (Some(slot), Some(have)) = (owners.get_mut(id as usize), have(id)) else {
+            return State::Unreadable;
+        };
+        // Its own sector again, or that of another.
         if *slot != NO_OWNER {
-            return false;
+            return State::Unreadable;
         }
         *slot = owner;
-        bytes = bytes.saturating_add(sector_len as u64);
+        if have < sector_len && (have as u64) < needed {
+            return if needed <= sector_len as u64 {
+                State::Cut
+            } else {
+                State::Unreadable
+            };
+        }
+        needed = needed.saturating_sub(sector_len as u64);
+        if needed == 0 {
+            break;
+        }
         let Some(&next) = table.get(id as usize) else {
-            return true;
+            return State::Unreadable;
         };
         id = next;
     }
-    true
+    State::Whole
 }
 
 #[cfg(test)]
@@ -483,7 +683,9 @@ mod tests {
             entries: Vec::new(),
             children: HashMap::new(),
             index: HashMap::new(),
-            shared: Vec::new(),
+            states: Vec::new(),
+            hidden: Vec::new(),
+            broken: Vec::new(),
         };
         assert!(c.chain(0, None).is_err());
         assert!(c.mini_chain(0, u64::MAX).is_err());
@@ -564,5 +766,148 @@ mod tests {
         assert!(same_name("Board6", "BOARD6"));
         assert!(same_name("Données", "DONNÉES"));
         assert!(!same_name("Data", "Date"));
+    }
+
+    /// The file offset of the table entry of the first sector of the stream `name` of `size`
+    /// bytes, for a version 3 file whose tables are listed in the header.
+    fn first_link(bytes: &[u8], name: &str, size: u32) -> usize {
+        let start = start_of(bytes, name, size) as usize;
+        let fat =
+            |id: usize| (u32_at(bytes, 0x4C + 4 * (id / 128)) as usize + 1) * 512 + 4 * (id % 128);
+        if size >= 4096 {
+            return fat(start);
+        }
+        let mut sector = u32_at(bytes, 0x3C) as usize;
+        for _ in 0..start / 128 {
+            sector = u32_at(bytes, fat(sector)) as usize;
+        }
+        (sector + 1) * 512 + 4 * (start % 128)
+    }
+
+    /// An empty file with 512-byte sectors, as Altium writes.
+    fn new_v3() -> cfb::CompoundFile<std::io::Cursor<Vec<u8>>> {
+        let file = std::io::Cursor::new(Vec::new());
+        cfb::CompoundFile::create_with_version(cfb::Version::V3, file).unwrap()
+    }
+
+    /// AC8-1, AC8-2: a chain that leaves the table, loops or ends early gives no bytes, is named
+    /// by `damage`, and stops the file from being written again.
+    #[test]
+    fn broken_chains_are_refused_and_named() {
+        use std::io::Write as _;
+        for size in [8000_u32, 300] {
+            let mut cf = new_v3();
+            cf.create_storage("/S").unwrap();
+            for (name, n) in [("/S/A", size), ("/B", size + 1)] {
+                cf.create_stream(name)
+                    .unwrap()
+                    .write_all(&vec![7; n as usize])
+                    .unwrap();
+            }
+            let good = cf.into_inner().into_inner();
+            let c = Compound::open(&good).unwrap();
+            assert_eq!(c.damage(), None);
+            assert!(c.to_writer().is_some());
+            let at = first_link(&good, "A", size);
+            let itself = start_of(&good, "A", size);
+            for link in [0x00FF_FFF0, itself, END, NO_ENTRY] {
+                let mut bytes = good.clone();
+                bytes[at..at + 4].copy_from_slice(&link.to_le_bytes());
+                let c = Compound::open(&bytes).unwrap();
+                assert!(c.stream("/S/A").is_none(), "{size} {link:x}");
+                assert_eq!(c.stream("/B").map(|b| b.len()), Some(size as usize + 1));
+                let damage = c.damage().unwrap();
+                assert_eq!(damage.code, DAMAGED);
+                assert!(damage.message.ends_with(": S/A"), "{}", damage.message);
+                assert!(c.to_writer().is_none(), "{size} {link:x}");
+            }
+        }
+    }
+
+    /// AT-CF-1.3: a stream that ends with a cut file reads, but is not written again as whole.
+    #[test]
+    fn a_cut_last_sector_reads_and_is_reported() {
+        use std::io::Write as _;
+        let mut cf = new_v3();
+        cf.create_stream("/A")
+            .unwrap()
+            .write_all(&[7; 5 * 1024])
+            .unwrap();
+        let mut bytes = cf.into_inner().into_inner();
+        let last = (start_of(&bytes, "A", 5 * 1024) as usize + 10) * 512;
+        assert_eq!(bytes.len(), last + 512, "the stream ends the file");
+        bytes.truncate(last + 100);
+        let c = Compound::open(&bytes).unwrap();
+        assert_eq!(c.stream("/A").map(|b| b.len()), Some(9 * 512 + 100));
+        assert!(c.damage().unwrap().message.contains("cut short"));
+        assert!(c.to_writer().is_none());
+    }
+
+    /// A mini stream whose chain comes back to its start does not repeat its first sectors.
+    #[test]
+    fn a_looping_mini_stream_ends_at_the_loop() {
+        use std::io::Write as _;
+        let mut cf = new_v3();
+        for (name, fill) in [("/A", b'A'), ("/B", b'B')] {
+            cf.create_stream(name)
+                .unwrap()
+                .write_all(&[fill; 512])
+                .unwrap();
+        }
+        let mut bytes = cf.into_inner().into_inner();
+        let root = (u32_at(&bytes, 0x30) as usize + 1) * 512;
+        let start = u32_at(&bytes, root + 116);
+        let at = (u32_at(&bytes, 0x4C) as usize + 1) * 512 + 4 * start as usize;
+        bytes[at..at + 4].copy_from_slice(&start.to_le_bytes());
+        let c = Compound::open(&bytes).unwrap();
+        assert_eq!(c.stream("/A"), Some(vec![b'A'; 512]));
+        assert!(c.stream("/B").is_none());
+        assert!(c.damage().unwrap().message.ends_with(": B"));
+    }
+
+    /// AT-CF-1.9: a directory link that leaves the directory, comes back or leads to an empty
+    /// entry hides what is behind it.
+    #[test]
+    fn a_broken_directory_link_is_reported_and_not_written_again() {
+        use std::io::Write as _;
+        let mut cf = new_v3();
+        cf.create_storage("/S").unwrap();
+        for name in ["/S/A", "/S/B", "/S/C"] {
+            cf.create_stream(name).unwrap().write_all(b"x").unwrap();
+        }
+        let good = cf.into_inner().into_inner();
+        let entry = |name: &str| {
+            let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let dir = (u32_at(&good, 0x30) as usize + 1) * 512;
+            (dir..good.len())
+                .step_by(DIR_ENTRY_LEN)
+                .find(|&at| good[at..].starts_with(&units) && good[at + units.len()] == 0)
+                .unwrap()
+        };
+        let storage = entry("S");
+        let own = u32_at(&good, storage + 76);
+        for (at, link) in [
+            (storage + 76, 0x00FF_FFF0),
+            (storage + 76, 0),
+            (entry("A") + 68, own),
+            (entry("C") + 72, 77),
+        ] {
+            let mut bytes = good.clone();
+            bytes[at..at + 4].copy_from_slice(&link.to_le_bytes());
+            let c = Compound::open(&bytes).unwrap();
+            let damage = c.damage().expect("a report");
+            assert!(
+                damage.message.contains("storage(s): S"),
+                "{}",
+                damage.message
+            );
+            assert!(c.to_writer().is_none(), "{at} {link:x}");
+        }
+        // An entry of no known kind.
+        let mut bytes = good.clone();
+        bytes[entry("B") + 66] = 0;
+        let c = Compound::open(&bytes).unwrap();
+        assert!(c.damage().is_some());
+        assert!(c.to_writer().is_none());
     }
 }

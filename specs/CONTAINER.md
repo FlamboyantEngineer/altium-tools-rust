@@ -10,11 +10,21 @@ Altium's binary documents are OLE compound files (MS-CFB) that hold streams of r
   after a one-to-one upper-case mapping. The first entry of a name in directory order wins.
 - **AT-CF-1.3** A stream under the header's cutoff (4096 bytes in practice) is read from the mini
   stream, a larger one from the regular sectors. The last sector of a file may be cut short.
-- **AT-CF-1.4** A stream whose sector chain leaves the allocation table or loops reads as missing.
-  A broken chain of the directory, the mini stream or the tables fails the whole file.
+- **AT-CF-1.4** A stream whose sector chain leaves the allocation table, loops, or ends before the
+  declared size gives no bytes, and is reported by name (`altium.container.damaged-stream`). So is
+  one that the end of the file cuts, which gives the bytes that are there.
+  A broken chain of the directory, the mini stream or the tables fails the whole file; a mini
+  stream whose chain loops ends where it loops.
 - **AT-CF-1.5** A stream that shares a sector with an earlier entry, or with the file's own tables,
-  reads as missing. So a small file cannot expand without bound.
+  gives no bytes and is reported in the same way. So a small file cannot expand without bound.
 - **AT-CF-1.6** A FAT that claims more sectors than the file has fails before memory is reserved.
+- **AT-CF-1.7** An entry with the name of an earlier one of its storage, or with a `/` in its name, is
+  not read and is reported with the same code. So one storage is not read once per entry.
+- **AT-CF-1.8** A library or board with a stream that is damaged or cut, with a broken list of
+  entries, or with two entries of one name in a storage, is not changed or added to: writing it
+  again would hide the damage.
+- **AT-CF-1.9** A directory link that leaves the directory, comes to an entry again or leads to one that
+  is no storage or stream ends its branch. The storage is reported with the same code.
 
 ## AT-CF-2 Writing compound files
 
@@ -29,7 +39,8 @@ Altium's binary documents are OLE compound files (MS-CFB) that hold streams of r
 - **AT-CF-3.1** A property record is `|KEY=VALUE|KEY=VALUE`. It ends at the first NUL. A field
   without `=` is ignored. The last value of a repeated key wins.
 - **AT-CF-3.2** Values are Windows-1252. A `%UTF8%KEY` twin holds UTF-8 and replaces the plain value,
-  in any order. In a text schematic with a UTF-8 byte order mark every value is UTF-8.
+  in any order. A twin that is not UTF-8 counts only when there is no plain value.
+  In a text schematic with a UTF-8 byte order mark every value is UTF-8.
 - **AT-CF-3.3** Text on boards and in footprints can have a `UNICODE__KEY` twin: UTF-16 code units,
   or single code points, in decimal with commas between. It wins over the plain value. A twin with
   an invalid number or a broken surrogate pair is ignored.

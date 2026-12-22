@@ -5,7 +5,7 @@
 use ecad_model::geometry::Color;
 use std::collections::HashMap;
 
-use super::{Props, appearance::color, legacy};
+use super::{Props, appearance::color, layer_rows, legacy};
 
 /// Altium Designer 23 display defaults, in RGB. Only the first four signal
 /// mid-layers have dedicated colours. The remaining signal slots cycle.
@@ -87,13 +87,16 @@ impl<'a> Palette<'a> {
             }
         }
         let mut cache = HashMap::new();
-        for (key, _) in props.iter() {
-            if key.starts_with("V9_CACHE_LAYER")
-                && let Some(prefix) = key.strip_suffix("LAYERID")
-                && let Some(id) = props.int(key)
-                && let Some(rgb) = explicit(props, prefix)
-            {
-                cache.insert(id, rgb);
+        // A layer id can occur twice: the last row counts, whatever the order of the map. Files
+        // without the cache keep the colours of mechanical layers in their version 8 stack.
+        for (family, suffix) in [("V9_CACHE_LAYER", "_"), ("LAYER_V8_", "")] {
+            if !cache.is_empty() {
+                break;
+            }
+            for (i, id) in layer_rows(props, family, &format!("{suffix}LAYERID")) {
+                if let Some(rgb) = explicit(props, &format!("{family}{i}{suffix}")) {
+                    cache.insert(id, rgb);
+                }
             }
         }
         Self { props, view, cache }

@@ -76,7 +76,8 @@ impl Sheet {
         let owned = self.parsed.iter().enumerate().filter(move |(_, p)| {
             // The header comes before the record that counts as the first.
             let owner = p.int("OWNERINDEX").unwrap_or(0);
-            p.int("RECORD") == Some(kind) && usize::try_from(owner + 1) == Ok(component)
+            p.int("RECORD") == Some(kind)
+                && usize::try_from(owner.saturating_add(1)) == Ok(component)
         });
         owned.map(|(i, _)| i)
     }
@@ -168,10 +169,7 @@ impl Sheet {
 
     fn add(&mut self, component: usize, change: &FieldChange) {
         let near = &self.parsed[component];
-        let mut record = Raw {
-            kind: 0,
-            body: Vec::new(),
-        };
+        let mut record = Raw::new(0, Vec::new());
         let owner = (component - 1).to_string();
         let ids = self.parsed.iter().map(|p| p.str("UNIQUEID"));
         let ids: BTreeSet<&str> = ids.collect();
@@ -264,10 +262,7 @@ pub fn change_fields(bytes: &[u8], changes: &[FieldChange]) -> Result<FieldsChan
             Props::default()
         };
         sheet.parsed.push(properties);
-        sheet.records.push(Raw {
-            kind,
-            body: body.to_vec(),
-        });
+        sheet.records.push(Raw::new(kind, body.to_vec()));
     }
     if read != data.len() || sheet.records.is_empty() {
         return Err(damaged("FileHeader"));
@@ -299,7 +294,7 @@ pub fn change_fields(bytes: &[u8], changes: &[FieldChange]) -> Result<FieldsChan
 
     let more = sheet.records.len() - before;
     if let Some(weight) = sheet.parsed[0].int("WEIGHT").filter(|_| more > 0) {
-        sheet.set(0, "Weight", &(weight + more as i64).to_string());
+        sheet.set(0, "Weight", &weight.saturating_add(more as i64).to_string());
     }
     let mut stream = Vec::with_capacity(data.len() + 256 * more);
     for record in &sheet.records {

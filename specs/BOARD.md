@@ -12,7 +12,9 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-1.4** The outline is the vertex list `VX<n>`, `VY<n>` up to the first missing `VX`.
   `KIND<n>=1` starts an arc with centre `CX`, `CY`, radius `R` and angles `SA`, `EA`. An arc whose
   ends lie within 1 µm or whose sweep is under 0.2° becomes straight lines.
-- **AT-PCB-1.5** `Nets6` gives nets by index. A net without a name is no net.
+- **AT-PCB-1.5** `Nets6` gives nets by index. A net without a name is no net. Names of nets,
+  classes, pairs, xSignals, rules and layers come from their `UNICODE__` twin when they have one
+  (AT-CF-3.3), so names that look alike in Windows-1252 stay apart.
 
 ## AT-PCB-2 Primitive records
 
@@ -47,14 +49,15 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
   of rows that are not copper. The oldest chain form has neither.
 - **AT-PCB-3.8** Named mechanical layers take their role from `MECHKIND` in `V9_CACHE_LAYER<n>_`:
   assembly becomes `Fabrication`, courtyard `Courtyard`, glue points `Adhesive`, board shape or
-  board outline `BoardOutline`. Any other is `Mechanical(n)`.
+  board outline `BoardOutline`. Any other is `Mechanical(n)`. Files without these keys name them in
+  the mechanical rows of `LAYER_V8_<n>`, else in the enabled ones of `LAYER57` to `LAYER72`.
 - **AT-PCB-3.9** Mechanical layers above 255 are not supported. The layers and what is on them are
   reported.
 - **AT-PCB-3.10** Drill guide and drill drawing map to `Drill`. Multi-Layer means every copper layer.
 - **AT-PCB-3.11** Layer colours come from the saved 2D view, then the layer's own colour keys, then
   Altium's defaults.
 - **AT-PCB-3.12** The surface finish and the 3D colours of copper, solder mask and silkscreen are read
-  when the file has them. Finishes that differ per layer give no board finish.
+  when the file has them. Finishes that differ per layer (other than in case) give no board finish.
 
 ## AT-PCB-4 Rigid-flex
 
@@ -63,13 +66,15 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-4.2** The first rigid substack, else the first, is the board's `stackup` and thickness.
 - **AT-PCB-4.3** With rigid and flexible regions present, their union can replace the outline: only
   when it is one shape and holds every pad, and the drawn outline is missing, has the same area
-  within 0.1 %, or has a bounding box over twice as large or as small.
+  within 0.1 %, or has a bounding box over twice as large or as small. Their holes become cut-outs,
+  unless a cut-out region already describes the same opening.
+- **AT-PCB-4.4** A board region whose layer stack is unknown or incomplete is skipped and reported.
 
 ## AT-PCB-5 Components
 
 - **AT-PCB-5.1** A `Components6` record gives position `X`, `Y`, `ROTATION`, side (`LAYER=BOTTOM`),
   footprint `PATTERN`, library `SOURCEFOOTPRINTLIBRARY`, `HEIGHT`, designator `SOURCEDESIGNATOR` and
-  value `SOURCECOMMENT`.
+  value `SOURCECOMMENT`. A height that is not positive is no height.
 - **AT-PCB-5.2** Literal text in the designator string on the board replaces the designator. So a
   multi-channel board shows the physical names. A comment string fills an empty value only.
 - **AT-PCB-5.3** `uid` is the last part of `SOURCEUNIQUEID`, else `UNIQUEID`.
@@ -80,6 +85,7 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 ## AT-PCB-6 Tracks, arcs and fills
 
 - **AT-PCB-6.1** A track or arc on copper becomes a `Track`. On another layer it becomes a `Graphic`.
+  One that names a polygon of its own copper layer is poured copper (AT-PCB-9.1), never routing.
 - **AT-PCB-6.2** An arc with equal start and end angles is a full circle. A full circle is a
   `Graphic` also on copper, with its net.
 - **AT-PCB-6.3** A fill becomes a filled polygon `Graphic`, turned about its centre.
@@ -104,7 +110,7 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 ## AT-PCB-8 Pads
 
 - **AT-PCB-8.1** A pad on Multi-Layer is `ThroughHole`, or `NonPlated` when not plated. Any other is
-  `Smd` on its layer.
+  `Smd` on its layer; a hole it names is left out and reported.
 - **AT-PCB-8.2** Shapes are circle or oval, rectangle, octagon and rounded rectangle. A corner radius
   of 100 % is an oval; below that the radius is the percentage of half the shorter side.
 - **AT-PCB-8.3** `position` is the centre of the copper. The hole keeps its offset in `drill`.
@@ -123,7 +129,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 ## AT-PCB-9 Regions, polygons and planes
 
 - **AT-PCB-9.1** A `Polygons6` record becomes a `Zone` with net, name and outline. Its poured regions
-  become the zone's `fill`. The priority is inverted, so that the polygon poured first has the
+  become the zone's `fill`, and so do the outlines of the tracks and arcs of a hatched pour (an arc
+  tighter than its pen is a `Graphic` with the net). The priority is inverted, so that the polygon poured first has the
   highest.
 - **AT-PCB-9.2** Region kind 0 on copper is its own zone with its shape as fill. On a plane or another
   layer it is a filled graphic. Kind 1 (polygon cut-out) is ignored, since the fill already leaves it
@@ -155,7 +162,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
   justification.
 - **AT-PCB-11.4** Text on Multi-Layer is repeated on every copper layer.
 - **AT-PCB-11.5** Barcodes become filled bars: Code 39 (capitals, digits and `-. $/+%`) or Code 128
-  set B. Text that the code cannot hold is skipped and reported.
+  set B. Special strings resolve first (AT-PCB-11.1), and AT-PCB-5.2 and AT-PCB-11.6 hold for
+  barcodes too. Text that the code cannot hold is skipped and reported.
 - **AT-PCB-11.6** Designator and comment strings follow the component's visibility: designators show
   unless `NAMEON` is off, comments hide unless `COMMENTON` is on.
 
@@ -166,9 +174,12 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-12.2** Embedded models become `ModelSource::Embedded`. One without readable data becomes
   a `ModelSource::Path` with its file name.
 - **AT-PCB-12.3** Offset and rotation are in the component's own frame. A body projected on the other
-  side hangs through the board by its thickness.
+  side hangs through the board by its thickness. An extruded one then has negative heights, from
+  the far face away from the board.
 - **AT-PCB-12.4** Extruded bodies and cylinders become `Extruded` with outline, standoff, height and
-  colour. A sphere becomes the cylinder around it (`altium.pcb.approximated-body`).
+  colour. A sphere becomes the cylinder around it, and a cylinder tilted by `MODEL.3D.ROTX` or
+  `ROTY` is drawn upright (both `altium.pcb.approximated-body`). An extruded body without its
+  points is skipped and reported.
 - **AT-PCB-12.5** Bodies without a component are not supported and reported.
 
 ## AT-PCB-13 Rules and signals
