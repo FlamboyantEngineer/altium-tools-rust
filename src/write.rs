@@ -24,9 +24,11 @@
 //! interpret (thermal-relief defaults, pad-stack tails) are copied from a pad saved by Altium
 //! (the `Simple.PcbLib` sample of the Apache-2.0 `altium` crate, see `tests/samples/NOTICE.md`).
 
+mod edit;
 mod schlib;
 mod update;
 
+pub use edit::{remove_footprint, remove_symbol, update_footprint, update_symbol};
 pub use schlib::{SymbolLibraryOptions, schlib};
 pub use update::{UpdateError, add_footprint, add_symbol, symbol_name};
 

@@ -16,6 +16,10 @@ pub enum UpdateError {
     NotLibrary(&'static str),
     /// The library already has an item of this name.
     Exists(String),
+    /// The library has no item of this name.
+    Missing(String),
+    /// The change cannot be made without writing the item anew; holds the reason.
+    Unsupported(String),
 }
 
 impl std::fmt::Display for UpdateError {
@@ -23,6 +27,8 @@ impl std::fmt::Display for UpdateError {
         match self {
             Self::NotLibrary(what) => write!(f, "the file is not a readable {what}"),
             Self::Exists(name) => write!(f, "the library already has an item named {name}"),
+            Self::Missing(name) => write!(f, "the library has no item named {name}"),
+            Self::Unsupported(why) => f.write_str(why),
         }
     }
 }
@@ -35,10 +41,11 @@ pub fn symbol_name(symbol: &SchSymbol) -> &str {
 }
 
 /// Every stream of a library being changed.
-struct Streams(Vec<(String, Vec<u8>)>);
+#[derive(Default)]
+pub(super) struct Streams(pub(super) Vec<(String, Vec<u8>)>);
 
 impl Streams {
-    fn read(bytes: &[u8], what: &'static str) -> Result<Self, UpdateError> {
+    pub(super) fn read(bytes: &[u8], what: &'static str) -> Result<Self, UpdateError> {
         let cf = Compound::open(bytes).map_err(|_| UpdateError::NotLibrary(what))?;
         cf.stream_paths()
             .into_iter()
@@ -50,14 +57,14 @@ impl Streams {
             .map(Self)
     }
 
-    fn get(&self, path: &str) -> Option<&[u8]> {
+    pub(super) fn get(&self, path: &str) -> Option<&[u8]> {
         self.0
             .iter()
             .find(|(p, _)| p.eq_ignore_ascii_case(path))
             .map(|(_, d)| d.as_slice())
     }
 
-    fn set(&mut self, path: &str, data: Vec<u8>) {
+    pub(super) fn set(&mut self, path: &str, data: Vec<u8>) {
         match self
             .0
             .iter_mut()
@@ -69,7 +76,7 @@ impl Streams {
     }
 
     /// Removes the streams under `prefix`, which ends in `/`.
-    fn remove(&mut self, prefix: &str) {
+    pub(super) fn remove(&mut self, prefix: &str) {
         self.0.retain(|(p, _)| {
             !p.get(..prefix.len())
                 .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
@@ -77,7 +84,7 @@ impl Streams {
     }
 
     /// Names of the storages at the root.
-    fn storages(&self) -> Vec<String> {
+    pub(super) fn storages(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for (p, _) in &self.0 {
             if let Some((head, _)) = p.split_once('/')
@@ -89,7 +96,7 @@ impl Streams {
         out
     }
 
-    fn finish(self) -> Vec<u8> {
+    pub(super) fn finish(self) -> Vec<u8> {
         let mut w = Writer::new();
         for (path, data) in self.0 {
             w.add_stream(&path, data);
@@ -99,7 +106,7 @@ impl Streams {
 }
 
 /// Splits a run of `u32`-prefixed blocks.
-fn blocks(mut data: &[u8]) -> Vec<&[u8]> {
+pub(super) fn blocks(mut data: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     while let Some((len, rest)) = data.split_first_chunk::<4>() {
         let Some((body, rest)) = rest.split_at_checked(u32::from_le_bytes(*len) as usize) else {
@@ -112,7 +119,7 @@ fn blocks(mut data: &[u8]) -> Vec<&[u8]> {
 }
 
 /// The text of a Pascal string.
-fn pascal_text(b: &[u8]) -> String {
+pub(super) fn pascal_text(b: &[u8]) -> String {
     let n = b.first().map_or(0, |&n| usize::from(n));
     crate::props::windows_1252(b.get(1..=n).unwrap_or_default())
 }
@@ -159,8 +166,8 @@ pub fn add_symbol(
     }
     let component = schlib::Component::new(symbol);
     let gained = component.records as i64 - old.as_ref().map_or(0, |(_, n)| *n as i64);
-    let header =
-        schlib::updated_header(&header, symbol, gained).ok_or(UpdateError::NotLibrary(WHAT))?;
+    let header = schlib::updated_header(&header, name, symbol, gained)
+        .ok_or(UpdateError::NotLibrary(WHAT))?;
     streams.set("FileHeader", header);
     let storage = if let Some((storage, _)) = old {
         streams.remove(&format!("{storage}/"));
@@ -344,7 +351,7 @@ fn replace_all(data: &mut [u8], from: &[u8], to: &[u8]) {
 
 /// Adds the new footprint's models to the library's store, without those only the replaced
 /// footprint used. Models are numbered, so the store is written again.
-fn models(streams: &mut Streams, new: &mut Streams, replaced: Option<&str>) {
+pub(super) fn models(streams: &mut Streams, new: &mut Streams, replaced: Option<&str>) {
     const LIST: &str = "Library/Models/Data";
     let store = |s: &Streams| -> Vec<(Vec<u8>, Vec<u8>)> {
         blocks(s.get(LIST).unwrap_or_default())
