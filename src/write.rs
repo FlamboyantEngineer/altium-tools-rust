@@ -1,4 +1,6 @@
-//! Writes footprints into an Altium `.PcbLib` footprint library.
+//! Writes Altium libraries: footprints into a `.PcbLib` ([`pcblib`]) and symbols into a
+//! `.SchLib` ([`schlib`]), and adds one to a library that exists ([`add_footprint`],
+//! [`add_symbol`]).
 //!
 //! Each [`Board`] given to [`pcblib`] is one footprint, laid out the way the KiCad and Altium
 //! readers produce footprints: one [`Component`](ecad_model::board::Component) at the origin
@@ -22,6 +24,12 @@
 //! interpret (thermal-relief defaults, pad-stack tails) are copied from a pad saved by Altium
 //! (the `Simple.PcbLib` sample of the Apache-2.0 `altium` crate, see `tests/samples/NOTICE.md`).
 
+mod schlib;
+mod update;
+
+pub use schlib::{SymbolLibraryOptions, schlib};
+pub use update::{UpdateError, add_footprint, add_symbol, symbol_name};
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -44,7 +52,7 @@ pub struct LibraryOptions {
 /// The written library and what could not be written.
 #[derive(Debug, Clone)]
 pub struct Written {
-    /// The `.PcbLib` file.
+    /// The library file.
     pub bytes: Vec<u8>,
     /// One warning per kind of item that was left out or approximated.
     pub diagnostics: Vec<Diagnostic>,
