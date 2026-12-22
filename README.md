@@ -143,7 +143,7 @@ In PowerShell use `python` in place of `python3`.
   nothing of yours in it. If a cleanup is blocked, let other builds finish and check the paths it
   prints.
 - Plain Cargo and an IDE bypass the script. Building this library as a dependency never cleans.
-- `python3 scripts/test_clean_build.py` tests the script itself.
+- The script is a launcher for the one in `pcb-viewer-rust`, which also has its tests.
 
 Files in `tests/samples` are read-only: tests work on them in memory, and `input_integrity`
 checks that they did not change.
