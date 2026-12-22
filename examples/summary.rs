@@ -31,7 +31,7 @@ fn main() {
         println!("bbox: {:.2} x {:.2} mm", mm(bb.width()), mm(bb.height()));
         if dump {
             let net = |n: Option<ecad_model::board::NetId>| {
-                n.map_or("-".to_string(), |n| b.nets[n].name.clone())
+                n.map_or("-".to_owned(), |n| b.nets[n].name.clone())
             };
             for p in &b.pads {
                 println!(

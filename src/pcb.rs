@@ -111,7 +111,10 @@ pub(crate) fn read_document(
 /// Where a board's items are in its file, each list beside the one of the same name in [`Board`].
 /// `None` for what cannot be changed alone: it is locked, or part of something else.
 #[derive(Debug, Default)]
-#[cfg_attr(not(feature = "edit"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "edit"),
+    allow(dead_code, reason = "read by the board editor only")
+)]
 pub(crate) struct Places {
     /// `UNIQUEID` of the components, else that of their symbol, else the designator.
     pub(crate) components: Vec<Option<String>>,
@@ -1170,7 +1173,6 @@ impl<'d> PcbReader<'d> {
     /// Rebuilds the copper order from the legacy `LAYER<n>NEXT` chain of documents that store no
     /// physical stack ids, starting at the top layer. Each copper layer is followed by the
     /// dielectric recorded on it (`DIELHEIGHT`), except the last.
-    #[allow(clippy::type_complexity)]
     fn legacy_chain(
         p: &Props,
         copper: &mut Vec<(u8, bool)>,

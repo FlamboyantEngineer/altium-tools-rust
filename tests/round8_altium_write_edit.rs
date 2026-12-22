@@ -519,7 +519,7 @@ fn parameters_that_differ_in_case_are_told_apart() {
     reports(&w, &[]);
     assert_eq!(symbol(&w.bytes, "A").properties, after.properties);
     // The reader's copy still reaches the parameter it came from.
-    let mut after = before.clone();
+    let mut after = before;
     after
         .properties
         .insert("datasheet".into(), "http://y".into());
@@ -536,7 +536,7 @@ fn parameters_that_differ_in_case_are_told_apart() {
     let library = with_stream(&library, "/A/Data", &data);
     let before = symbol(&library, "A");
     assert_eq!(before.properties["MPN"], "last");
-    let mut after = before.clone();
+    let mut after = before;
     after.properties.insert("MPN".into(), "new".into());
     let w = update_symbol(&library, "A", &after).unwrap();
     reports(&w, &[]);
@@ -626,7 +626,7 @@ fn one_of_two_footprints_goes_or_becomes_current() {
         (&before.footprint, &before.pins)
     );
     // A name that no model has renames the current one.
-    let mut after = before.clone();
+    let mut after = before;
     after.footprint = Some("FP3".into());
     let w = update_symbol(&library, "A", &after).unwrap();
     reports(&w, &[]);

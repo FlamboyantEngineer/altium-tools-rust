@@ -327,8 +327,8 @@ fn openings_that_altium_pads_lack_become_regions() {
     free.size = Size::new(2 * MM, 2 * MM);
     free.paste = [false, true];
     let w = library(&[
-        footprint("A", vec![pasted.clone()]),
-        footprint("B", vec![far.clone()]),
+        footprint("A", vec![pasted]),
+        footprint("B", vec![far]),
         footprint("C", vec![free]),
     ]);
     reports(&w, &[]);

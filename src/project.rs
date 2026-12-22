@@ -1733,7 +1733,7 @@ mod tests {
             file_name: file.to_owned(),
             sheet_symbols: places
                 .iter()
-                .map(|f| ecad_model::schematic::SheetSymbol {
+                .map(|f| SheetSymbol {
                     file_name: (*f).to_owned(),
                     ..Default::default()
                 })
@@ -1815,7 +1815,7 @@ mod tests {
         assert_eq!(v.description.as_deref(), Some("Pilot"));
         assert_eq!(
             v.parts["C2"].alternate,
-            Some(ecad_model::AlternatePart {
+            Some(AlternatePart {
                 lib_id: "X".to_owned(),
                 library: Some("Caps.SchLib".to_owned()),
                 footprint: Some("CAP0805".to_owned()),
