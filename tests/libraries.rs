@@ -8,7 +8,9 @@ use altium_tools::write::{
 };
 use ecad_model::board::{Board, Component, Model3d, ModelFormat, ModelSource, Pad};
 use ecad_model::geometry::{Fill, Point, Shape, Size, Stroke};
-use ecad_model::schematic::{Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, UnitBody};
+use ecad_model::schematic::{
+    Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, SimModel, SimNode, UnitBody,
+};
 
 fn sample(path: &str) -> Vec<u8> {
     std::fs::read(format!(
@@ -110,6 +112,43 @@ fn a_written_symbol_library_reads_back() {
     for s in [&long, &slash] {
         check(d.symbols.iter().find(|r| r.lib_id == s.lib_id).unwrap(), s);
     }
+}
+
+#[test]
+fn writes_a_simulation_model_beside_the_footprint() {
+    let node = |name: &str, pin: Option<&str>| SimNode {
+        name: name.into(),
+        pin: pin.map(Into::into),
+    };
+    let mut s = symbol("AMP1");
+    s.simulation = Some(SimModel {
+        name: "AMP".into(),
+        kind: "SUBCKT".into(),
+        nodes: vec![
+            node("in", Some("5")),
+            node("temp", None),
+            node("out", Some("2")),
+        ],
+        params: vec![("GAIN".into(), "10k".into())],
+        ..SimModel::default()
+    });
+    let bytes = schlib(std::slice::from_ref(&s), &SymbolLibraryOptions::default()).bytes;
+    // Neither the model nor its parameters are taken for the footprint or part parameters.
+    let read = read_schlib("a.SchLib", &bytes).unwrap();
+    check(&read.symbols[0], &s);
+    assert!(!read.symbols[0].properties.contains_key("GAIN"));
+
+    let mut file = cfb::CompoundFile::open(std::io::Cursor::new(&bytes)).unwrap();
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut file.open_stream("/AMP1/Data").unwrap(), &mut data).unwrap();
+    let has = |part: &[u8]| data.windows(part.len()).any(|w| w == part);
+    assert!(has(b"|ModelName=AMP|ModelType=SIM|IsCurrent=T"));
+    assert!(has(b"|DesIntf=5|DesImpCount=1|DesImp0=1"));
+    assert!(has(b"|DesIntf=2|DesImpCount=1|DesImp0=3"));
+    // Bars inside the netlist template are saved the way Altium does.
+    assert!(has(
+        b"|Text=@DESIGNATOR %1 %2 %3 @MODEL #\x8ePARAMS:\x8e ?GAIN\x8eGAIN=@GAIN\x8e|Name=Netlist"
+    ));
 }
 
 #[test]
