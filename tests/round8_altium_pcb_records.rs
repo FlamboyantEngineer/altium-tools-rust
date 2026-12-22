@@ -493,3 +493,138 @@ fn hatched_pours_are_poured_copper() {
     // So is one on another layer than its polygon.
     assert_eq!(hatched(&track(32, 0, 0, ends), &[]).tracks.len(), 1);
 }
+
+/// A region record of `BoardRegions` or `Regions6` on Multi-Layer; the first ring is the outline.
+fn region(props: &str, rings: &[&[(f64, f64)]]) -> Vec<u8> {
+    let mut b = head(74, 0xFFFF, 0xFFFF, 0xFFFF);
+    b.resize(18, 0);
+    b[14..16].copy_from_slice(&u16::try_from(rings.len() - 1).unwrap().to_le_bytes());
+    block(&mut b, format!("{props}\0").as_bytes());
+    for ring in rings {
+        b.extend(u32::try_from(ring.len()).unwrap().to_le_bytes());
+        for (x, y) in *ring {
+            b.extend((x * 1e4).to_le_bytes());
+            b.extend((y * 1e4).to_le_bytes());
+        }
+    }
+    let mut out = vec![11];
+    block(&mut out, &b);
+    out
+}
+
+fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> [(f64, f64); 4] {
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+}
+
+const LIMIT: &str = "altium.pcb.size-limit";
+
+#[test]
+fn many_texts_cannot_repeat_one_long_string() {
+    // AP8-5 b.
+    let read = |count: usize, length: usize| {
+        let mut wide = 1_u32.to_le_bytes().to_vec();
+        wide.extend(u32::try_from(2 * length).unwrap().to_le_bytes());
+        wide.extend("A\0".repeat(length).as_bytes());
+        let mut texts = Vec::new();
+        for _ in 0..count {
+            let mut b = head(33, 0xFFFF, 0xFFFF, 0xFFFF);
+            b.resize(119, 0);
+            b[115..119].copy_from_slice(&1_u32.to_le_bytes());
+            texts.push(5);
+            block(&mut texts, &b);
+            block(&mut texts, &[0]);
+        }
+        let design = doc(&[("WideStrings6", &wide), ("Texts6", &texts)], TWO);
+        let limited = reported(&design, LIMIT);
+        let texts = design.board.unwrap().texts;
+        let bytes: usize = texts.iter().map(|t| t.text.text.len()).sum();
+        (texts.len(), bytes, limited)
+    };
+    assert_eq!(read(3, 60_000), (3, 180_000, false));
+    assert_eq!(read(3, 70_000), (0, 0, true));
+    let (count, bytes, limited) = read(400, 60_000);
+    assert!(
+        limited && count == 279 && bytes <= 16 << 20,
+        "{count} {bytes}"
+    );
+}
+
+#[test]
+fn many_texts_cannot_print_one_long_name() {
+    let name = "R".repeat(500_000);
+    let parts = blocks(&[&format!("|SOURCEDESIGNATOR={name}|")]);
+    let texts = text(33, Some(41), "", None).repeat(500);
+    let design = doc(&[("Components6", &parts), ("Texts6", &texts)], TWO);
+    assert!(reported(&design, LIMIT), "{:?}", reports(&design));
+    let board = design.board.unwrap();
+    let bytes: usize = board.texts.iter().map(|t| t.text.text.len()).sum();
+    assert_eq!(board.texts.len(), 500);
+    assert!(bytes <= 64 * 500_000, "{bytes}");
+}
+
+#[test]
+fn barcodes_share_one_total_of_bars() {
+    let texts = text(33, None, &"A".repeat(250), Some(0)).repeat(400);
+    let design = doc(&[("Texts6", &texts)], TWO);
+    assert!(reported(&design, LIMIT), "{:?}", reports(&design));
+    let bars = design.board.unwrap().graphics.len();
+    assert!((200_000..=262_144).contains(&bars), "{bars}");
+}
+
+#[test]
+fn many_rules_cannot_list_every_net() {
+    // AP8-5 c.
+    let names: Vec<_> = (0..4000).map(|i| format!("|NAME={i}|")).collect();
+    let nets = blocks(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let read = |count: usize| {
+        let mut rules = Vec::new();
+        for _ in 0..count {
+            rules.extend([0, 0]);
+            block(
+                &mut rules,
+                b"|RULEKIND=Length|SCOPE1EXPRESSION=InNetClass('All Nets')|",
+            );
+        }
+        let design = doc(&[("Nets6", &nets), ("Rules6", &rules)], TWO);
+        let limited = reported(&design, LIMIT);
+        let rules = design.board.unwrap().length_rules;
+        assert_eq!(rules.len(), count, "no rule is lost");
+        let ids: usize = rules.iter().map(|r| r.nets.len()).sum();
+        (ids, limited)
+    };
+    assert_eq!(read(10), (40_000, false));
+    assert_eq!(read(1200), (4_000_000, true));
+}
+
+#[test]
+fn many_substacks_cannot_copy_every_layer() {
+    // AP8-5 a.
+    let mut props = String::from("|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER0_COPTHICK=1mil");
+    for i in 1..1000 {
+        write!(
+            props,
+            "|V9_STACK_LAYER{i}_LAYERID=262145|V9_STACK_LAYER{i}_DIELHEIGHT=1"
+        )
+        .unwrap();
+    }
+    for i in 0..1000 {
+        write!(
+            props,
+            "|V9_SUBSTACK{i}_ID=a{i}|V9_SUBSTACK{i}_LAYERS=1,262145"
+        )
+        .unwrap();
+    }
+    let mut regions = Vec::new();
+    for _ in 0..2000 {
+        regions.extend(region(
+            "|OBJECTKIND=BoardRegion|LAYERSTACKID=a0|",
+            &[&rect(0., 0., 9., 9.)],
+        ));
+    }
+    let design = doc(&[("BoardRegions", &regions)], &props);
+    assert!(reported(&design, LIMIT), "{:?}", reports(&design));
+    let board = design.board.unwrap();
+    assert_eq!(board.stackup.len(), 1000, "the first substack");
+    let rows: usize = board.stack_regions.iter().map(|r| r.layers.len()).sum();
+    assert!(rows < 400_000, "{rows}");
+}

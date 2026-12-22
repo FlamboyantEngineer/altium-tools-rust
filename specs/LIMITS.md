@@ -16,7 +16,7 @@
 
 | Id | Limit | Value | Constant |
 | --- | --- | --- | --- |
-| **AT-LIM-2.1** | One embedded 3D model, inflated | 256 MiB | `pcb::MAX_INFLATED` |
+| **AT-LIM-2.1** | One embedded 3D model, inflated | 256 MiB | `limits::MAX_INFLATED` |
 | **AT-LIM-2.2** | One image, inflated | 64 MiB | `sch::MAX_IMAGE` |
 | **AT-LIM-2.3** | All images of a document | 256 MiB | `sch::MAX_IMAGES` |
 | **AT-LIM-2.4** | Pin side streams of a symbol library | 64 MiB | `sch::MAX_PIN_SIDE_BYTES` |
@@ -28,6 +28,11 @@
 | **AT-LIM-2.10** | xSignals of a board | 100 000 | in `read_xsignals` |
 | **AT-LIM-2.11** | Resolved text | 65 536 bytes | `parameters::MAX_TEXT` |
 | **AT-LIM-2.12** | Sheet instances | 65 536 | in `ecad-model` |
+| **AT-LIM-2.13** | All 3D models of a board or footprint library, inflated | 1 GiB | `limits::MAX_MODELS` |
+| **AT-LIM-2.14** | One board text, and all of a file (counted per layer, with model names); the total again for resolved special strings | 65 536 bytes, 16 MiB | `limits::MAX_TEXT`, `limits::MAX_TEXTS` |
+| **AT-LIM-2.15** | Bars of all barcodes of a file | 262 144 | `limits::MAX_BARS` |
+| **AT-LIM-2.16** | Substacks of a board, and the layer rows copied into substacks and board regions | 256, 32 MiB | `limits::MAX_SUBSTACKS`, `limits::MAX_STACK_COPIES` |
+| **AT-LIM-2.17** | Nets, xSignals and class names listed by the rules, pairs and signals of a board | 4 000 000 | `limits::MAX_NAMED` |
 
 The constants are private. What passes a limit is left out or reported as the area's file says; the
 model limit of sheet instances shows each sheet once instead.
@@ -64,6 +69,7 @@ messages are for people.
 | `altium.lib.not-written` | warning | Items left out or approximated when writing |
 | `altium.lib.name-changed` | warning | A name was changed when writing |
 | `altium.lib.pin-rounded` | warning | Pins were moved to the grid or their texts changed |
+| `altium.pcb.size-limit` | warning | One of the limits AT-LIM-2.1 and AT-LIM-2.13 to 2.17 was reached: what is past it is left out, or left unresolved (texts, rules, class lists) |
 
 ## AT-LIM-4 Features and targets
 

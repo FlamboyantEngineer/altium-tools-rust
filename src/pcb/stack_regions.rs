@@ -5,6 +5,7 @@ use ecad_model::board::StackRegion;
 use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
 use i_overlay::float::single::SingleFloatOverlay;
 
+use super::limits::{MAX_SUBSTACKS, Quota};
 use super::{
     Board, Contour, Coord, Cursor, PcbReader, Point, Polygon, Props, StackEntry, StackMaterial,
     region_polygon,
@@ -30,7 +31,12 @@ struct Profile {
     finished: Coord,
 }
 
-fn profiles(props: &Props, rows: &[Row]) -> Vec<Profile> {
+/// What a copy of one stack row counts for in the limit, in bytes.
+fn weight(entry: &StackEntry, substance: &str) -> usize {
+    size_of::<StackEntry>() + entry.name.len() + substance.len()
+}
+
+fn profiles(props: &Props, rows: &[Row], quota: &mut Quota) -> Vec<Profile> {
     let mut ids = Vec::new();
     for prefix in ["V9_SUBSTACK", "SUBSTACK", "LAYERSUBSTACK_V8_"] {
         let end = if prefix.ends_with('_') { "ID" } else { "_ID" };
@@ -50,8 +56,14 @@ fn profiles(props: &Props, rows: &[Row]) -> Vec<Profile> {
         }
     }
     ids.sort_by_key(|row| row.0);
+    quota.refused += ids.len().saturating_sub(MAX_SUBSTACKS);
+    // Every substack looks at every row of the stack, whether it takes the row or not.
+    let bytes = rows.iter().map(|r| weight(&r.entry, &r.substance)).sum();
     let mut out = Vec::new();
-    for (_, prefix, id) in &ids {
+    for (_, prefix, id) in ids.iter().take(MAX_SUBSTACKS) {
+        if !quota.take(bytes) {
+            break;
+        }
         let contexts: Vec<_> = rows
             .iter()
             .map(|row| {
@@ -156,7 +168,7 @@ impl PcbReader<'_> {
                 row.entry.color = actual.color;
             }
         }
-        let stacks = profiles(props, &self.source_stack);
+        let stacks = profiles(props, &self.source_stack, &mut self.limits.stacks);
         let Some(primary) = stacks.iter().find(|s| !s.flex).or_else(|| stacks.first()) else {
             return;
         };
@@ -204,6 +216,15 @@ impl PcbReader<'_> {
             if polygon.outline.segments.len() < 3 || polygon.outline.signed_area().abs() < 1.0 {
                 continue;
             }
+            let rows = stack.layers.iter().zip(&stack.materials);
+            let bytes = rows.map(|(entry, substance)| weight(entry, substance));
+            if !self
+                .limits
+                .stacks
+                .take(bytes.sum::<usize>() + stack.name.len())
+            {
+                continue;
+            }
             let top = height(stack, primary);
             self.board.stack_regions.push(StackRegion {
                 name: super::unicode_value(&props, "NAME").unwrap_or_default(),
@@ -236,7 +257,10 @@ impl PcbReader<'_> {
                 });
             }
         }
-        recover_outline(&mut self.board);
+        // Regions that did not fit would leave the board without a part of its perimeter.
+        if self.limits.stacks.refused == 0 {
+            recover_outline(&mut self.board);
+        }
     }
 }
 

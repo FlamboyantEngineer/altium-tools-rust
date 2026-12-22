@@ -26,9 +26,11 @@ use crate::Error;
 use crate::binary::{Cursor, utf16_z};
 use crate::compound::Compound;
 use crate::props::{Props, records};
+use limits::{Limits, MAX_INFLATED, MAX_TEXT, Quota};
 
 mod appearance;
 mod barcode;
+mod limits;
 mod palette;
 pub(crate) mod signals;
 mod stack_regions;
@@ -223,19 +225,21 @@ pub(crate) fn read_with_places(
         let count = records(&data).iter().filter(|p| !p.is_empty()).count();
         r.skip_unsupported(what, if data.is_empty() { 0 } else { count.max(1) });
     }
-    r.report_dropped();
     // Differential pairs, xSignals and length rules, then the routed lengths.
     let mut classes = signals::Classes::default();
-    classes.read(&mut r.board, &interner, &read("Classes6"));
-    classes.read(&mut r.board, &interner, &read("SignalClasses"));
+    let named = &mut r.limits.named;
+    classes.read(&mut r.board, &interner, &read("Classes6"), named);
+    classes.read(&mut r.board, &interner, &read("SignalClasses"), named);
     signals::read_diff_pairs(
         &mut r.board,
         &interner,
         &read("DifferentialPairs6"),
         &classes,
+        named,
     );
-    signals::read_xsignals(&mut r.board, &board_props, &classes);
-    signals::resolve_length_rules(&mut length_rules, &r.board, &classes, &interner);
+    signals::read_xsignals(&mut r.board, &board_props, &classes, named);
+    signals::resolve_length_rules(&mut length_rules, &r.board, &classes, &interner, named);
+    r.report_dropped();
     r.board.length_rules = length_rules;
     r.board.update_lengths();
     let mut places = r.places;
@@ -308,6 +312,8 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         );
         // Lend the shared model table to this footprint's reader; bytes are inflated once.
         r.models = std::mem::take(&mut models);
+        // The limits are for the whole library.
+        r.limits = std::mem::take(&mut library.limits);
         let pattern = unicode_value(&params, "PATTERN")
             .filter(|value| !value.is_empty())
             .unwrap_or(name);
@@ -337,6 +343,7 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         r.finish_through_bodies();
         // Once for the whole library.
         library.square_holes += std::mem::take(&mut r.square_holes);
+        library.limits = std::mem::take(&mut r.limits);
         r.report_dropped();
         models = std::mem::take(&mut r.models);
         design.footprints.push(r.board);
@@ -345,9 +352,6 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     design.diagnostics.append(&mut library_diagnostics);
     Ok(design)
 }
-
-/// Largest inflated size accepted for one embedded file (256 MiB).
-const MAX_INFLATED: usize = 256 << 20;
 
 /// Inflates a zlib stream, as used for embedded 3D models and images. Streams that would inflate
 /// past 256 MiB are refused.
@@ -447,12 +451,30 @@ impl EmbeddedModel {
         }
     }
 
-    /// The model's file name and its inflated bytes, if they inflate.
-    fn get(&mut self) -> (String, Option<Arc<[u8]>>) {
+    /// The model's file name and its inflated bytes, if they inflate within the limits.
+    fn get(&mut self, quota: &mut Quota) -> (String, Option<Arc<[u8]>>) {
         if let Some(z) = self.compressed.take() {
-            self.data = inflate(&z).map(Arc::from);
+            self.data = inflate_model(&z, quota).map(Arc::from);
         }
         (self.props.str("NAME").to_owned(), self.data.clone())
+    }
+}
+
+/// Inflates one model within the limit of a model and what is `left` of the file's total. A
+/// stream that fails counts with what it inflated to, since that took the work.
+fn inflate_model(z: &[u8], quota: &mut Quota) -> Option<Vec<u8>> {
+    use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
+    let limit = MAX_INFLATED.min(quota.left);
+    match decompress_to_vec_zlib_with_limit(z, limit) {
+        Ok(data) => {
+            quota.left = quota.left.saturating_sub(data.len());
+            Some(data)
+        }
+        Err(e) => {
+            quota.left = quota.left.saturating_sub(e.output.len());
+            quota.refused += usize::from(e.status == TINFLStatus::HasMoreOutput);
+            None
+        }
     }
 }
 
@@ -797,6 +819,8 @@ struct PcbReader<'d> {
     dropped: std::collections::BTreeMap<&'static str, (usize, std::collections::BTreeSet<u32>)>,
     /// Input with geometry the reader does not model: description → count.
     unsupported: std::collections::BTreeMap<&'static str, usize>,
+    /// Totals that keep small files from asking for huge output.
+    limits: Limits,
     diagnostics: &'d mut Vec<Diagnostic>,
 }
 
@@ -880,6 +904,7 @@ impl<'d> PcbReader<'d> {
             barcodes: Vec::new(),
             dropped: std::collections::BTreeMap::new(),
             unsupported: std::collections::BTreeMap::new(),
+            limits: Limits::default(),
             through_bodies: Vec::new(),
             expansions: HashMap::new(),
             net_map: Vec::new(),
@@ -1472,6 +1497,7 @@ impl<'d> PcbReader<'d> {
 
     /// Emits one diagnostic per kind of skipped primitive.
     fn report_dropped(&mut self) {
+        self.limits.report(self.diagnostics);
         for (what, count) in std::mem::take(&mut self.unsupported) {
             self.diagnostics.push(Diagnostic::info(
                 "altium.pcb.unsupported-record",
@@ -2115,10 +2141,20 @@ impl<'d> PcbReader<'d> {
             return;
         };
         let layers = self.layers_of(&placement);
-        let mut content = self
+        let wide = self
             .wide_strings
             .get(&wide_index)
-            .filter(|w| !w.is_empty() && b.len() >= 119)
+            .filter(|w| !w.is_empty() && b.len() >= 119);
+        // Many texts can name one long string: weigh it before copying it.
+        let bytes = wide.map_or(s.len(), String::len);
+        if bytes > MAX_TEXT {
+            self.limits.texts.refused += 1;
+            return;
+        }
+        if !self.limits.texts.take(bytes * layers.len()) {
+            return;
+        }
+        let mut content = wide
             .cloned()
             .unwrap_or_else(|| Cursor::new(s).pascal_string());
         content = content.replace("\r\n", "\n");
@@ -2205,12 +2241,16 @@ impl<'d> PcbReader<'d> {
     /// Resolves the special strings of the texts, then those of the barcodes, and draws the
     /// barcodes.
     fn resolve_texts(&mut self, file: &str, params: Option<&crate::parameters::Parameters>) {
-        crate::parameters::board_texts(&mut self.board, file, params);
+        // Many texts can print one long name: weigh the results group by group.
+        let mut texts = std::mem::take(&mut self.board.texts).into_iter();
+        let mut resolved = Vec::with_capacity(texts.len());
+        while texts.len() > 0 {
+            let group = texts.by_ref().take(64).collect();
+            resolved.extend(self.resolve_group(group, file, params));
+        }
+        self.board.texts = resolved;
         for mut barcode in std::mem::take(&mut self.barcodes) {
-            // The board lends its component names, layers and parameters to these texts too.
-            std::mem::swap(&mut self.board.texts, &mut barcode.texts);
-            crate::parameters::board_texts(&mut self.board, file, params);
-            std::mem::swap(&mut self.board.texts, &mut barcode.texts);
+            barcode.texts = self.resolve_group(barcode.texts, file, params);
             let drawn = barcode.texts.iter().filter(|t| self.barcode(&barcode, t));
             if drawn.count() < barcode.texts.len() {
                 self.skip_unsupported("barcode(s) with text the symbology cannot encode", 1);
@@ -2361,9 +2401,30 @@ impl<'d> PcbReader<'d> {
         true
     }
 
+    /// Resolves the special strings of a few texts, while the limit allows. The board lends its
+    /// component names and layers to them.
+    fn resolve_group(
+        &mut self,
+        group: Vec<BoardText>,
+        file: &str,
+        params: Option<&crate::parameters::Parameters>,
+    ) -> Vec<BoardText> {
+        let quota = &mut self.limits.resolved;
+        if quota.left == 0 {
+            quota.refused += 1;
+            return group;
+        }
+        let kept = std::mem::replace(&mut self.board.texts, group);
+        crate::parameters::board_texts(&mut self.board, file, params);
+        let texts = std::mem::replace(&mut self.board.texts, kept);
+        let bytes = texts.iter().map(|t| t.text.text.len()).sum::<usize>();
+        quota.left = quota.left.saturating_sub(bytes);
+        texts
+    }
+
     /// Draws one text of a barcode as filled bars (AP5-2) that fill the record's rectangle,
     /// turned and mirrored with the text, less the margin on each side. `false` when the
-    /// symbology cannot encode the text.
+    /// symbology cannot encode the text. A text past the limit is left out.
     fn barcode(&mut self, barcode: &Barcode, item: &BoardText) -> bool {
         let Text {
             text,
@@ -2378,6 +2439,14 @@ impl<'d> PcbReader<'d> {
             inverted,
             ..
         } = barcode;
+        // Five bars a character at most, and those around the text. A refusal has its own report.
+        if !self
+            .limits
+            .bars
+            .take(text.len().saturating_add(4).saturating_mul(5))
+        {
+            return true;
+        }
         let modules = if barcode.code128 {
             barcode::code128(text)
         } else {
@@ -2683,13 +2752,17 @@ impl<'d> PcbReader<'d> {
             self.skip_unsupported("3D body(ies) without complete geometry", 1);
             return;
         }
-        let embedded = (model_type == 1)
-            .then(|| {
-                self.models
-                    .get_mut(props.str("MODELID"))
-                    .map(EmbeddedModel::get)
-            })
-            .flatten();
+        let embedded = if model_type == 1
+            && let Some(model) = self.models.get_mut(props.str("MODELID"))
+        {
+            // Many bodies can name one model with a long name.
+            if !self.limits.texts.take(model.props.str("NAME").len()) {
+                return;
+            }
+            Some(model.get(&mut self.limits.models))
+        } else {
+            None
+        };
         let comp = &self.board.components[component];
         let opacity = props.float("BODYOPACITY3D").unwrap_or(1.0);
         let color = props.color("BODYCOLOR3D");
@@ -3295,5 +3368,25 @@ mod contour_tests {
         assert_eq!(c.bbox().width(), 100 * MIL);
         let lone = build_contour(&[(p(10, 0), Some((p(0, 0), 10 * MIL, 0.0, 0.0)))]);
         assert_eq!(lone.bbox().width(), 20 * MIL);
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::{Quota, inflate_model};
+
+    #[test]
+    fn models_share_one_total() {
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&[7; 10_000], 9);
+        let mut quota = Quota::new(25_000);
+        let sizes: Vec<_> = (0..4)
+            .map(|_| inflate_model(&z, &mut quota).map(|data| data.len()))
+            .collect();
+        assert_eq!(sizes, [Some(10_000), Some(10_000), None, None]);
+        assert_eq!((quota.left, quota.refused), (0, 2));
+        // A damaged stream is no limit, but its work counts.
+        let mut quota = Quota::new(1_000_000);
+        assert_eq!(inflate_model(&z[..z.len() / 2], &mut quota), None);
+        assert_eq!(quota.refused, 0);
     }
 }
