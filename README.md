@@ -22,7 +22,10 @@ reads libraries, writes them again and compares.
 
 `write::schlib` writes `.SchLib` symbol libraries, with the footprint each symbol uses.
 `write::add_symbol` and `write::add_footprint` add one item to a library that exists, or
-replace the one of the same name, and copy everything else byte for byte.
+replace the one of the same name, and copy everything else byte for byte. Names are compared
+without case. What cannot be written (free texts, holes outside pads, model scale and others)
+is reported in the returned diagnostics. A footprint name outside Windows-1252 is listed with
+`_` for the characters Altium's lists cannot hold, and kept in full in the footprint's record.
 
 Open the project to include project parameters, physical designators from
 `.Annotation`, and signal harness connections across sheets. A hidden connector

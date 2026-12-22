@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::io;
 
+use crate::compound_writer::{META_LEN, NameKey, Writer, name_key};
+
 const SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 /// End of a sector chain, and "no entry" in the directory tree.
 const END: u32 = 0xFFFF_FFFE;
@@ -24,6 +26,8 @@ const ROOT: u8 = 5;
 struct Entry {
     name: String,
     kind: u8,
+    /// Class id, state bits and times, kept for files that are written again.
+    meta: [u8; META_LEN],
     left: u32,
     right: u32,
     child: u32,
@@ -41,11 +45,11 @@ pub struct Compound<'a> {
     mini_stream: Vec<u8>,
     mini_cutoff: u64,
     entries: Vec<Entry>,
-    /// The root's children in directory order.
-    root_children: Vec<usize>,
-    /// Each entry under its parent storage, by upper-cased name: lookups are by name without
+    /// Each storage's children in directory order.
+    children: HashMap<usize, Vec<usize>>,
+    /// Each entry under its parent storage, by name: lookups are by name without
     /// case, and a library holds thousands of storages, so a scan per lookup is quadratic.
-    index: HashMap<(usize, String), usize>,
+    index: HashMap<(usize, NameKey), usize>,
     /// Streams whose sector chain runs into sectors already owned by another directory entry.
     /// A valid file never shares sectors, and reading a shared chain once per entry would let a
     /// small file expand without bound (many footprints pointing at one large stream).
@@ -93,7 +97,7 @@ impl<'a> Compound<'a> {
             mini_stream: Vec::new(),
             mini_cutoff: u64::from(u32_at(data, 0x38)),
             entries: Vec::new(),
-            root_children: Vec::new(),
+            children: HashMap::new(),
             index: HashMap::new(),
             shared: Vec::new(),
         };
@@ -146,6 +150,7 @@ impl<'a> Compound<'a> {
                 Entry {
                     name: String::from_utf16_lossy(&units),
                     kind: e[66],
+                    meta: std::array::from_fn(|i| e[80 + i]),
                     left: u32_at(e, 68),
                     right: u32_at(e, 72),
                     child: u32_at(e, 76),
@@ -281,7 +286,7 @@ impl<'a> Compound<'a> {
     /// The children of storage `parent`, in directory order (the in-order walk of its
     /// red-black tree). An entry already in `seen` ends that branch: in a valid file each
     /// entry has one parent, and in a broken one this keeps all walks together linear.
-    fn children(&self, parent: usize, seen: &mut [bool]) -> Vec<usize> {
+    fn walk_children(&self, parent: usize, seen: &mut [bool]) -> Vec<usize> {
         let mut out = Vec::new();
         let mut stack = Vec::new();
         let mut id = self.entries.get(parent).map_or(NO_ENTRY, |e| e.child);
@@ -309,52 +314,51 @@ impl<'a> Compound<'a> {
         let mut index = HashMap::new();
         let mut storages = vec![0];
         while let Some(parent) = storages.pop() {
-            let children = self.children(parent, &mut seen);
+            let children = self.walk_children(parent, &mut seen);
             for &i in &children {
                 // The first entry of a name in directory order wins.
                 index
-                    .entry((parent, fold(&self.entries[i].name)))
+                    .entry((parent, name_key(&self.entries[i].name)))
                     .or_insert(i);
                 if self.entries[i].kind == STORAGE {
                     storages.push(i);
                 }
             }
-            if parent == 0 {
-                self.root_children = children;
-            }
+            self.children.insert(parent, children);
         }
         self.index = index;
     }
 
     /// Names of the storages directly under the root, in directory order.
     pub fn root_storages(&self) -> Vec<String> {
-        self.root_children
-            .iter()
+        let root = self.children.get(&0).map_or(&[][..], Vec::as_slice);
+        root.iter()
             .copied()
             .filter(|&i| self.entries[i].kind == STORAGE)
             .map(|i| self.entries[i].name.clone())
             .collect()
     }
 
-    /// Paths of every stream, such as `Board6/Data`, sorted.
-    pub fn stream_paths(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut storages = vec![(0, String::new())];
-        while let Some((at, path)) = storages.pop() {
-            for (&(parent, _), &i) in &self.index {
-                if parent != at {
-                    continue;
-                }
-                let path = format!("{path}{}", self.entries[i].name);
-                match self.entries[i].kind {
-                    STORAGE => storages.push((i, path + "/")),
-                    STREAM => out.push(path),
+    /// A writer that holds everything in this file: every storage and stream, with the class
+    /// ids and times of the storages. `None` when a stream cannot be read or two entries of one
+    /// storage have the same name, since writing the rest would lose data.
+    pub fn to_writer(&self) -> Option<Writer> {
+        let mut out = Writer::new();
+        out.set_root_meta(self.entries.first()?.meta);
+        let mut storages = vec![(0, Writer::ROOT)];
+        while let Some((from, to)) = storages.pop() {
+            for &i in self.children.get(&from)? {
+                let e = &self.entries[i];
+                match e.kind {
+                    STORAGE => storages.push((i, out.add(to, &e.name, e.meta, None)?)),
+                    STREAM => {
+                        out.add(to, &e.name, e.meta, Some(self.read(i)?))?;
+                    }
                     _ => {}
                 }
             }
         }
-        out.sort();
-        out
+        Some(out)
     }
 
     /// Reads the stream at `path`, such as `/Board6/Data`. Names match without regard to
@@ -362,8 +366,13 @@ impl<'a> Compound<'a> {
     pub fn stream(&self, path: &str) -> Option<Vec<u8>> {
         let mut at = 0;
         for name in path.split('/').filter(|n| !n.is_empty()) {
-            at = *self.index.get(&(at, fold(name)))?;
+            at = *self.index.get(&(at, name_key(name)))?;
         }
+        self.read(at)
+    }
+
+    /// Reads the stream of directory entry `at`.
+    fn read(&self, at: usize) -> Option<Vec<u8>> {
         let e = &self.entries[at];
         if e.kind != STREAM || self.shared.get(at).copied().unwrap_or(false) {
             return None;
@@ -408,24 +417,10 @@ fn walk_owned(
     true
 }
 
-/// The case-free form of an entry name: ASCII upper case, or Unicode upper case for other
-/// names.
-fn fold(name: &str) -> String {
-    if name.is_ascii() {
-        name.to_ascii_uppercase()
-    } else {
-        name.to_uppercase()
-    }
-}
-
-#[cfg(test)]
-fn same_name(a: &str, b: &str) -> bool {
-    fold(a) == fold(b)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compound_writer::same_name;
 
     #[test]
     fn refuses_other_bytes() {
@@ -486,7 +481,7 @@ mod tests {
             mini_stream: vec![0; 64 * 4],
             mini_cutoff: 4096,
             entries: Vec::new(),
-            root_children: Vec::new(),
+            children: HashMap::new(),
             index: HashMap::new(),
             shared: Vec::new(),
         };

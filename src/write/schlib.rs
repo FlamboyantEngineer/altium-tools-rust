@@ -11,8 +11,8 @@ use ecad_model::Diagnostic;
 use ecad_model::geometry::{Color, Coord, Fill, HAlign, Point, Shape, TextStyle, VAlign};
 use ecad_model::schematic::{Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, SimModel};
 
-use super::{Written, bezier_points, block, puti, storage_name};
-use crate::compound_writer::Writer;
+use super::{Written, bezier_points, block, puti};
+use crate::compound_writer::{StorageNames, Writer, same_name};
 
 /// Options for [`schlib`].
 #[derive(Debug, Clone, Default)]
@@ -159,9 +159,12 @@ fn unique_id(seed: &str) -> String {
 
 /// The name a symbol gets in a library: without a KiCad library prefix.
 pub(super) fn symbol_name(s: &SchSymbol) -> &str {
-    s.lib_id
+    let name = s
+        .lib_id
         .rsplit_once(':')
-        .map_or(s.lib_id.as_str(), |(_, n)| n)
+        .map_or(s.lib_id.as_str(), |(_, n)| n);
+    // A storage and the lists need a name.
+    if name.is_empty() { "Unnamed" } else { name }
 }
 
 fn description(s: &SchSymbol) -> &str {
@@ -593,12 +596,15 @@ fn pin(p: &Pin, unit: u32) -> (Vec<u8>, bool) {
     let outward = (p.direction + 180.0).rem_euclid(360.0);
     let quarter = (outward / 90.0).round() as u8 % 4;
     let mut exact = p.position.x % UNIT == 0 && p.position.y % UNIT == 0 && p.length % UNIT == 0;
-    let grid = |v: Coord| (v as f64 / UNIT as f64).round() as i16;
+    let grid = |v: Coord| (v as f64 / UNIT as f64).round() as i64;
     let length = grid(p.length).max(0);
     // Altium places a pin by its end at the body.
     let (dx, dy) = [(1, 0), (0, 1), (-1, 0), (0, -1)][usize::from(quarter)];
     let x = grid(p.position.x) - dx * length;
     let y = grid(p.position.y) - dy * length;
+    // The record holds 16-bit numbers; a pin past the sheet's reach stops at the edge.
+    let place = [length, x, y].map(|v| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16);
+    exact &= place.map(i64::from) == [length, x, y];
     let (inner_edge, outer_edge, outer) = match p.decoration {
         PinDecoration::Line => (0, 0, 0),
         PinDecoration::Inverted => (0, 1, 0),
@@ -631,7 +637,7 @@ fn pin(p: &Pin, unit: u32) -> (Vec<u8>, bool) {
     out.extend_from_slice(&[0, inner_edge, outer_edge, 0, outer]);
     // No description, then a byte Altium always sets.
     out.extend_from_slice(&[0, 1, electrical, flags]);
-    for v in [length, x, y] {
+    for v in place {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.extend_from_slice(&p.color.map_or(0, color).to_le_bytes());
@@ -652,13 +658,13 @@ fn pin(p: &Pin, unit: u32) -> (Vec<u8>, bool) {
 pub fn schlib(symbols: &[SchSymbol], options: &SymbolLibraryOptions) -> Written {
     let mut cf = Writer::new();
     let mut diagnostics = Vec::new();
-    let mut taken = Vec::new();
+    let mut taken = StorageNames::new(super::SCHLIB_ENTRIES);
     let mut keys = Vec::new();
     let mut list = Record::default().with("CompCount", symbols.len());
     let mut weight = 0;
     for (i, s) in symbols.iter().enumerate() {
         let name = symbol_name(s);
-        let storage = storage_name(name, &mut taken);
+        let storage = taken.give(name);
         let c = Component::new(s);
         weight += c.records;
         list = entry(list, i, s);
@@ -669,7 +675,7 @@ pub fn schlib(symbols: &[SchSymbol], options: &SymbolLibraryOptions) -> Written 
         }
     }
     let id = if options.unique_id.is_empty() {
-        unique_id(&taken.join("/"))
+        unique_id(&taken.given.join("/"))
     } else {
         options.unique_id.clone()
     };
@@ -747,9 +753,11 @@ pub(super) fn updated_header(old: &[u8], symbol: &SchSymbol, records: i64) -> Op
             .and_then(|(_, v)| std::str::from_utf8(v).ok()?.trim().parse::<i64>().ok())
     };
     let count = usize::try_from(number("CompCount").unwrap_or(0)).ok()?;
+    count.checked_add(1)?;
     let parsed = crate::props::Props::parse(text);
-    let place = (0..count)
-        .find(|i| parsed.str(&format!("LIBREF{i}")).eq_ignore_ascii_case(name))
+    // The count comes from the file; the record cannot list more than its keys.
+    let place = (0..count.min(parsed.len()))
+        .find(|i| same_name(parsed.str(&format!("LIBREF{i}")), name))
         .unwrap_or(count);
     // The keys rewritten below, in both spellings.
     let mut dropped = vec!["CompCount".to_owned(), "Weight".to_owned()];
@@ -760,7 +768,7 @@ pub(super) fn updated_header(old: &[u8], symbol: &SchSymbol, records: i64) -> Op
     let mut out = Record::default();
     for (key, value) in &props {
         if key.eq_ignore_ascii_case(b"Weight") {
-            let weight = number("Weight").unwrap_or(0) + records;
+            let weight = number("Weight").unwrap_or(0).saturating_add(records);
             out = out.with("Weight", weight.max(0));
         } else if key.eq_ignore_ascii_case(b"CompCount") {
             out = out.with("CompCount", count.max(place + 1));
@@ -789,7 +797,7 @@ pub(super) fn updated_header(old: &[u8], symbol: &SchSymbol, records: i64) -> Op
     if place < count {
         bytes.extend_from_slice(rest);
     } else {
-        super::put32(&mut bytes, listed + 1);
+        super::put32(&mut bytes, listed.checked_add(1)?);
         bytes.extend_from_slice(&rest[4..]);
         block(&mut bytes, &super::pascal(name));
     }

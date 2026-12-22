@@ -475,7 +475,7 @@ fn component_uid(p: &Props) -> Option<String> {
 
 /// A text value, preferring its `UNICODE__<KEY>` twin (comma-separated code points) over the
 /// Windows-1252 copy.
-fn unicode_value(p: &Props, key: &str) -> Option<String> {
+pub(crate) fn unicode_value(p: &Props, key: &str) -> Option<String> {
     p.get(&format!("UNICODE__{key}"))
         .and_then(unicode_codes)
         .or_else(|| p.get(key).map(str::to_owned))
