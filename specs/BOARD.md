@@ -111,7 +111,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-8.4** Pad stacks (top, middle, bottom, and full stacks) become `layer_overrides` for each
   copper layer that differs from the top.
 - **AT-PCB-8.5** Round and slotted holes are read. A slot counts when it is longer than its width.
-  Square holes are not supported and read as round.
+  Square holes are read as round ones of the same width, since the model has no other, and reported
+  once per file (`altium.pcb.approximated-hole`).
 - **AT-PCB-8.6** Mask and paste expansions of mode 1 (rule) or 2 (manual) are the pad's margins. Else
   the document default applies, and for the mask of a complete record 4 mil.
 - **AT-PCB-8.7** Tenting flags, or a margin that closes the opening, clear `mask`. Through pads have

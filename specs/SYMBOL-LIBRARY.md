@@ -15,8 +15,9 @@ Entry points: `read_schlib`, `read_any`. Writing is in [WRITING.md](WRITING.md).
   component.
 - **AT-SYM-2.2** The symbol shows part 1 at the origin. Parts 2 to 256 are in `other_units`, with pins
   and graphics only. Their texts and images are not kept.
-- **AT-SYM-2.3** Only the display mode the component record selects is read. Alternate modes are not
-  supported and not reported.
+- **AT-SYM-2.3** Only the display mode the component record selects is read. The model has no
+  place for alternate modes; how many symbols have some is reported once
+  (`altium.sch.display-mode`).
 - **AT-SYM-2.4** Expressions resolve against the symbol's own fields.
 
 ## AT-SYM-3 Pins
