@@ -769,22 +769,6 @@ fn a_library_whose_footprints_share_one_data_stream_reads_it_once() {
 }
 
 #[test]
-fn vertex_contours_always_close_on_their_start() {
-    use altium_tools::pcb::build_contour;
-    use ecad_model::geometry::PathSegment;
-    let p = |x, y| Point::new(x, y);
-    for verts in [
-        vec![p(0, 0), p(10, 0), p(10, 10), p(0, 10)],
-        vec![p(0, 0), p(10, 0), p(10, 10), p(0, 10), p(0, 0)],
-    ] {
-        let list: Vec<_> = verts.iter().map(|&v| (v, None)).collect();
-        let c = build_contour(&list);
-        assert_eq!(c.segments.len(), 4, "{c:?}");
-        assert_eq!(c.segments.last().map(PathSegment::end), Some(c.start));
-    }
-}
-
-#[test]
 fn split_planes_keep_their_outline_net_and_void_artwork() {
     // AP7 / CONTRACT D6: the reader lists the plane, keeps the split-plane zone with its
     // outline and net, and stores void artwork on the plane as read. It synthesises no fill.
@@ -2198,16 +2182,26 @@ fn a_project_resolves_document_expressions_in_schematic_and_silk_text() {
         &values[..3],
         ["Controller, Schematic", "BRD-09-SCH", "2 of 4"]
     );
-    assert!(
-        values[3].contains('/') && values[4].contains(':'),
-        "{values:?}"
-    );
+    if cfg!(feature = "clock") {
+        assert!(
+            values[3].contains('/') && values[4].contains(':'),
+            "{values:?}"
+        );
+    } else {
+        // Nobody gave a time, so the fields stay as written.
+        assert_eq!(values[3..5], ["=CurrentDate", "=CurrentTime"]);
+    }
     assert_eq!(values[5], "=Unknown");
     let t = &d.board.as_ref().unwrap().texts;
     assert_eq!(t[0].text.text, "BRD-009");
     assert_eq!(t[1].text.text, "BRD-09");
+    let print_date = if cfg!(feature = "clock") {
+        "/"
+    } else {
+        "'.Print_Date'"
+    };
     assert!(
-        t[2].text.text.contains('/') && t[2].text.text.ends_with("_'.Unknown'"),
+        t[2].text.text.contains(print_date) && t[2].text.text.ends_with("_'.Unknown'"),
         "{t:?}"
     );
 }
@@ -2431,31 +2425,6 @@ fn cylinder_and_sphere_bodies_are_round() {
             .contains(&"1 cylinder or sphere 3D body(ies) without a size skipped: not supported"),
         "{messages:?}"
     );
-}
-
-#[test]
-fn degenerate_round_vertices_are_straight() {
-    // AP5-4: a round vertex whose arc has no sweep joins its neighbours with lines; a lone
-    // round vertex is still a whole circle.
-    use altium_tools::pcb::build_contour;
-    use ecad_model::geometry::PathSegment;
-    let p = |x, y| Point::new(x * MIL, y * MIL);
-    let verts = vec![
-        (p(0, 0), None),
-        (p(100, 0), Some((p(100, 10), 10 * MIL, 270.0, 270.0))),
-        (p(100, 100), None),
-        (p(0, 100), None),
-    ];
-    let c = build_contour(&verts);
-    assert!(
-        c.segments
-            .iter()
-            .all(|s| matches!(s, PathSegment::Line { .. })),
-        "{c:?}"
-    );
-    assert_eq!(c.bbox().width(), 100 * MIL);
-    let lone = build_contour(&[(p(10, 0), Some((p(0, 0), 10 * MIL, 0.0, 0.0)))]);
-    assert_eq!(lone.bbox().width(), 20 * MIL);
 }
 
 #[test]

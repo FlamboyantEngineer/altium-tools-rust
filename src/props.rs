@@ -180,13 +180,14 @@ fn upper_latin1(b: &[u8]) -> String {
     b.iter().map(|&c| c.to_ascii_uppercase() as char).collect()
 }
 
+/// What Windows-1252 holds at 0x80 to 0x9F; the other bytes are Latin-1.
+const HIGH: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
 /// Decodes Windows-1252, Altium's default text encoding.
 pub fn windows_1252(b: &[u8]) -> String {
-    const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
-        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
-        'ž', 'Ÿ',
-    ];
     b.iter()
         .map(|&c| {
             if (0x80..0xA0).contains(&c) {
@@ -195,6 +196,23 @@ pub fn windows_1252(b: &[u8]) -> String {
                 c as char
             }
         })
+        .collect()
+}
+
+/// The Windows-1252 byte of `c`. Greek mu, which parts lists use for micro, takes the micro
+/// sign's.
+pub fn windows_1252_byte(c: char) -> Option<u8> {
+    match c {
+        '\0'..='\u{7f}' | '\u{a0}'..='\u{ff}' => Some(c as u8),
+        '\u{3bc}' => Some(0xB5),
+        _ => HIGH.iter().position(|&h| h == c).map(|i| 0x80 + i as u8),
+    }
+}
+
+/// `text` in Windows-1252, with `?` for what it does not hold.
+pub fn to_windows_1252(text: &str) -> Vec<u8> {
+    text.chars()
+        .map(|c| windows_1252_byte(c).unwrap_or(b'?'))
         .collect()
 }
 
@@ -288,6 +306,13 @@ mod tests {
         let mut q = Props::default();
         q.set("owner", "3");
         assert_eq!(q.int("OWNER"), Some(3));
+    }
+
+    #[test]
+    fn windows_1252_encodes_everything_it_decodes() {
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(to_windows_1252(&windows_1252(&all)), all);
+        assert_eq!(to_windows_1252("Ω\u{3bc}"), [b'?', 0xB5]);
     }
 
     #[test]

@@ -22,7 +22,13 @@ reads libraries, writes them again and compares.
 
 `write::schlib` writes `.SchLib` symbol libraries, with the footprint each symbol uses.
 `write::add_symbol` and `write::add_footprint` add one item to a library that exists, or
-replace the one of the same name, and copy everything else byte for byte.
+replace the one of the same name, and copy everything else byte for byte. Names are compared
+without case. What cannot be written (a footprint's free texts and holes outside pads, a
+symbol's images and text boxes, model scale and others) is reported in the returned
+diagnostics. A symbol named like an earlier one in the same call gets a `~1` suffix. Symbol
+names lose a KiCad library prefix (`Device:R`); names read from an Altium file are kept whole,
+since a colon can be part of them. A footprint name outside Windows-1252 is listed with
+`_` for the characters Altium's lists cannot hold, and kept in full in the footprint's record.
 
 Open the project to include project parameters, physical designators from
 `.Annotation`, and signal harness connections across sheets. A hidden connector
@@ -43,6 +49,13 @@ PCB special strings such as `'.PartNumber'-'.Revision'` before drawing. Sheet
 parameters take precedence over project defaults. Unknown parameters stay visible.
 The reader captures the local date and time once per project. For repeatable exports,
 pass a fixed `DocumentTime` to `read_any_at` or `read_project_with_time`.
+
+The local clock is behind the default feature `clock`. A caller that supplies the time, or only
+writes libraries, can depend on this crate with `default-features = false` and build without
+`jiff`: the readers that take no `DocumentTime` then leave date and time fields as written. In
+a browser (`wasm32-unknown-unknown`) an application that keeps `clock` must enable jiff's `js`
+feature itself; without it `DocumentTime::now` panics there. A library cannot make that choice,
+since not every wasm host is a browser.
 
 Test samples in `tests/samples` come from the Apache-2.0 `altium` crate; see `NOTICE.md`.
 
