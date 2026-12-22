@@ -32,6 +32,7 @@ mod rules;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ecad_edit::{BoardIds, Change, ItemId, Snapshot};
+use ecad_model::board::Board;
 use ecad_model::geometry::{Point, Shape, normalize_degrees};
 use ecad_model::layer::{Layer, LayerSpan};
 
@@ -41,10 +42,10 @@ pub use file::{BoardFile, change_fields_in_file};
 use crate::Error;
 use crate::compound::Compound;
 use crate::pcb::Places;
-use crate::props::{Props, raw_records, records as properties};
+use crate::props::{Props, records as properties};
 use crate::write::{arc_record, iu, mil, track_record};
 use motion::Motion;
-use records::{Kind, set_property, split, without};
+use records::{Kind, set_property, split, split_properties, without};
 
 /// Why a board was not changed.
 #[derive(Debug)]
@@ -109,7 +110,12 @@ pub fn read_board(file_name: &str, bytes: &[u8]) -> Result<Snapshot, Error> {
 }
 
 fn read(file_name: &str, bytes: &[u8]) -> Result<(Snapshot, Places), Error> {
-    let params = crate::parameters::Parameters::new(&BTreeMap::new(), &crate::DocumentTime::now());
+    // Two readings of a board that prints the time have to be the same: the field stays as it is written.
+    let time = crate::DocumentTime {
+        date: String::new(),
+        time: String::new(),
+    };
+    let params = crate::parameters::Parameters::new(&BTreeMap::new(), &time);
     let (design, mut places) = crate::pcb::read_with_places(file_name, bytes, &params, None)?;
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
     let data = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
@@ -138,8 +144,72 @@ fn read(file_name: &str, bytes: &[u8]) -> Result<(Snapshot, Places), Error> {
         stable: false,
     };
     let board = design.board.unwrap_or_default();
-    let (rules, _) = rules::read(&data("Rules6"));
+    let (rules, _) = rules::read(&data("Rules6"), &classes(&board));
     Ok((Snapshot::new(board, ids, rules), places))
+}
+
+/// The net classes that rules can be for.
+fn classes(board: &Board) -> BTreeSet<&str> {
+    board
+        .nets
+        .iter()
+        .filter_map(|n| n.class.as_deref())
+        .collect()
+}
+
+/// Looks whether all copper of a board can be read. New copper would short what is missing.
+fn unbroken(bytes: &[u8]) -> Result<(), EditError> {
+    let cf = Compound::open(bytes).map_err(|e| EditError::Read(Error::NotCompound(e)))?;
+    let data = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
+    for name in ["Nets6", "Components6"] {
+        split_properties(&data(name)).ok_or_else(|| damaged(name))?;
+    }
+    for name in [
+        "Arcs6",
+        "Pads6",
+        "Vias6",
+        "Tracks6",
+        "Fills6",
+        "Regions6",
+        "ShapeBasedRegions6",
+    ] {
+        split(&data(name)).ok_or_else(|| damaged(name))?;
+    }
+    Ok(())
+}
+
+/// Altium's coordinates end at about 5.4 m.
+fn in_range(places: impl IntoIterator<Item = Point>) -> Result<(), EditError> {
+    let limit = (f64::from(i32::MAX) * 2.54) as i64;
+    let far = |p: Point| p.x.abs() > limit || p.y.abs() > limit;
+    if places.into_iter().any(far) {
+        return Err(unsupported("a place is more than 5.4 m from the origin"));
+    }
+    Ok(())
+}
+
+/// The places on a planned board that have to be written: those of the moved parts and of copper.
+fn places_in(planned: &Board, moved: &BTreeSet<usize>, origin: Point) -> Vec<Point> {
+    let own = |part: Option<usize>| part.is_some_and(|part| moved.contains(&part));
+    let mut out: Vec<Point> = moved
+        .iter()
+        .map(|&part| planned.components[part].position)
+        .collect();
+    let corners = |b: ecad_model::geometry::BBox| [b.min, b.max];
+    // Tracks of nobody are here for the new ones among them.
+    let tracks = planned.tracks.iter();
+    let tracks = tracks.filter(|t| t.component.is_none() || own(t.component));
+    out.extend(tracks.flat_map(|t| corners(t.shape.bbox())));
+    out.extend(planned.vias.iter().map(|v| v.position));
+    let pads = planned.pads.iter().filter(|p| own(p.component));
+    out.extend(pads.map(|p| p.position));
+    let graphics = planned.graphics.iter().filter(|g| own(g.component));
+    out.extend(graphics.flat_map(|g| corners(g.shape.bbox())));
+    let texts = planned.texts.iter().filter(|t| own(t.component));
+    out.extend(texts.map(|t| t.text.position));
+    let zones = planned.zones.iter().filter(|z| own(z.component));
+    out.extend(zones.flat_map(|z| corners(z.outline.bbox())));
+    out.into_iter().map(|p| p + origin).collect()
 }
 
 /// The streams with the primitives that a part can own, and whether their areas have arcs.
@@ -168,9 +238,9 @@ pub fn change_board(
     changes: &[Change],
 ) -> Result<Changed, EditError> {
     let (snapshot, places) = read(file_name, bytes).map_err(EditError::Read)?;
-    if let Err(e) = snapshot.with(changes) {
-        return Err(unsupported(e.to_string()));
-    }
+    unbroken(bytes)?;
+    let planned = snapshot.with(changes);
+    let planned = planned.map_err(|e| unsupported(e.to_string()))?.board;
     let cf = Compound::open(bytes).map_err(|e| EditError::Read(Error::NotCompound(e)))?;
     let mut edit = Edit {
         cf: &cf,
@@ -193,6 +263,10 @@ pub fn change_board(
             let index = index.ok_or_else(|| unsupported(format!("there is no part {id}")))?;
             moves.insert(index, (*position + places.origin, *rotation));
         }
+    }
+    if !changes.is_empty() {
+        let moved = moves.keys().copied().collect();
+        in_range(places_in(&planned, &moved, places.origin))?;
     }
     if !moves.is_empty() {
         edit.move_parts(&moves)?;
@@ -286,7 +360,7 @@ pub fn change_board(
             notes.push("Polygon pours are as before: repour them in Altium Designer.".to_owned());
         }
     }
-    let (_, unread) = rules::read(&edit.get("Rules6"));
+    let (_, unread) = rules::read(&edit.get("Rules6"), &classes(&snapshot.board));
     if !unread.is_empty() && !changes.is_empty() {
         notes.push(format!(
             "These design rules were not looked at: {}. Run Altium's rule check.",
@@ -336,6 +410,9 @@ fn copper(
                 (start_angle + sweep, start_angle)
             };
             let angles = [from, to].map(normalize_degrees);
+            if angles[0].to_bits() == angles[1].to_bits() {
+                return Err(unsupported("Altium would take this arc for a full circle"));
+            }
             let record = arc_record(layer, id, None, center + origin, radius, angles, width);
             (Kind::Arc, record)
         }
@@ -409,13 +486,16 @@ impl Edit<'_> {
     fn move_parts(&mut self, moves: &BTreeMap<usize, (Point, f64)>) -> Result<(), EditError> {
         let mut motions = HashMap::new();
         let mut out = Vec::new();
-        for (index, (kind, record)) in raw_records(&self.get("Components6")).enumerate() {
+        let data = self.get("Components6");
+        let records = split_properties(&data).ok_or_else(|| damaged("Components6"))?;
+        for (index, (kind, record)) in records.into_iter().enumerate() {
             let mut record = record.to_vec();
             if let Some((to, rotation)) = moves.get(&index) {
                 let p = Props::parse(&record);
                 let old = p.float("ROTATION").unwrap_or(0.0);
                 let from = Point::new(p.length("X").unwrap_or(0), p.length("Y").unwrap_or(0));
-                motions.insert(index, Motion::new(from, *to, rotation - old));
+                let bottom = p.str("LAYER").trim().eq_ignore_ascii_case("BOTTOM");
+                motions.insert(index, Motion::new(from, *to, rotation - old, bottom));
                 record = set_property(&record, "X", &mil(to.x));
                 record = set_property(&record, "Y", &mil(to.y));
                 let angle = records::exponent(normalize_degrees(*rotation));

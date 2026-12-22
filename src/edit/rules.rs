@@ -1,5 +1,7 @@
 //! The sizes and distances of `Rules6` that new copper has to keep.
 
+use std::collections::BTreeSet;
+
 use ecad_edit::{NetRule, Rules};
 use ecad_model::geometry::Coord;
 
@@ -22,7 +24,14 @@ fn scope(p: &Props) -> Option<Scope> {
         }
         let (function, name) = argument(text)?;
         let class = function.trim().eq_ignore_ascii_case("InNetClass");
-        class.then(|| Scope::Class(name.into_owned()))
+        class.then(|| {
+            // Altium has this class on every board.
+            if name.trim().eq_ignore_ascii_case("All Nets") {
+                Scope::All
+            } else {
+                Scope::Class(name.into_owned())
+            }
+        })
     };
     match (one("SCOPE1EXPRESSION")?, one("SCOPE2EXPRESSION")?) {
         (one, Scope::All) | (Scope::All, one) => Some(one),
@@ -31,9 +40,9 @@ fn scope(p: &Props) -> Option<Scope> {
     }
 }
 
-/// Reads the rules for all nets or for a class, and lists the names of those about other things. The rule with the
-/// lowest priority number counts.
-pub(super) fn read(data: &[u8]) -> (Rules, Vec<String>) {
+/// Reads the rules for all nets or for one of `classes`, those that nets of the board have, and lists the names of the
+/// others. The rule with the lowest priority number counts.
+pub(super) fn read(data: &[u8], classes: &BTreeSet<&str>) -> (Rules, Vec<String>) {
     let mut found: Vec<(i64, String, Scope, Props)> = Vec::new();
     let mut unread = Vec::new();
     let mut c = Cursor::new(data);
@@ -52,7 +61,15 @@ pub(super) fn read(data: &[u8]) -> (Rules, Vec<String>) {
             continue;
         }
         let matrix = kind == "clearance" && !p.str("OBJECTCLEARANCES").trim().is_empty();
-        let scope = scope(&p);
+        let scope = scope(&p).and_then(|scope| match scope {
+            Scope::All => Some(scope),
+            // Distances of holes and to the edge are the same for all nets here.
+            Scope::Class(_) if kind.ends_with("holeclearance") || kind.starts_with("board") => None,
+            Scope::Class(name) => {
+                let mut same = classes.iter().filter(|c| c.eq_ignore_ascii_case(&name));
+                same.next().map(|class| Scope::Class((*class).to_owned()))
+            }
+        });
         if matrix || scope.is_none() {
             unread.push(p.str("NAME").trim().to_owned());
         }
@@ -128,10 +145,31 @@ mod tests {
             )),
         ]
         .concat();
-        let (rules, unread) = read(&data);
+        // Altium does not tell upper case from lower case here.
+        let (rules, unread) = read(&data, &BTreeSet::from(["POWER"]));
         assert_eq!(rules.default.clearance, 203_200);
-        assert_eq!(rules.classes["Power"].clearance, 508_000);
-        assert_eq!(rules.classes["Power"].track_width, 152_400);
+        assert_eq!(rules.classes["POWER"].clearance, 508_000);
+        assert_eq!(rules.classes["POWER"].track_width, 152_400);
         assert_eq!(unread, ["Pours"]);
+        // No net has the class: nothing would use the rule.
+        let (rules, unread) = read(&data, &BTreeSet::new());
+        assert!(rules.classes.is_empty());
+        assert_eq!(unread, ["", "Pours"]);
+
+        let class = |name: &str| format!("|SCOPE1EXPRESSION=InNetClass('{name}')|NAME={name}");
+        let data = [
+            rule(&format!(
+                "|RULEKIND=Clearance{}|GAP=40mil",
+                class("All Nets")
+            )),
+            rule(&format!(
+                "|RULEKIND=BoardOutlineClearance{}|GAP=9mil",
+                class("Power")
+            )),
+        ]
+        .concat();
+        let (rules, unread) = read(&data, &BTreeSet::from(["Power"]));
+        assert_eq!(rules.default.clearance, 1_016_000);
+        assert_eq!(unread, ["Power"]);
     }
 }
