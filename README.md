@@ -158,6 +158,9 @@ Licensed under either of
 at your option. The test samples and the dependencies have their own licenses, listed in
 [THIRD-PARTY.md](THIRD-PARTY.md).
 
+This is an independent implementation. The record layouts were learned from sample files and from
+KiCad\'s Altium importer; the code is this project\'s own.
+
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
 in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
 without any additional terms or conditions.
