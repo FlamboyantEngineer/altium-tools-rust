@@ -99,4 +99,5 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           rustup toolchain install 1.95.0 --profile minimal
-          cargo +1.95.0 check --locked --manifest-path altium-tools-rust/Cargo.toml --target-dir "$RUNNER_TEMP/msrv"
+          cd altium-tools-rust
+          RUSTUP_TOOLCHAIN=1.95.0 python3 scripts/clean-build.py check --locked

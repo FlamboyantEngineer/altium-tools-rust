@@ -1,6 +1,8 @@
 //! Schematic record semantics on synthetic documents: ownership, defaults, bounds and
 //! diagnostics.
 
+mod fixture;
+
 use std::io::{Cursor, Write};
 
 use ecad_model::Design;
@@ -1195,12 +1197,7 @@ fn a_mirrored_part_turned_a_quarter_mirrors_about_the_sheet_x_axis() {
 
 #[test]
 fn project_documents_match_files_in_any_case_and_templates_read_as_sheets() {
-    let dir = std::env::temp_dir().join(format!(
-        "altium-tools-case-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = fixture::Fixture::new();
     std::fs::create_dir_all(dir.join("Sub")).unwrap();
     let sheet_bytes = schdoc(&[PAPER, "|RECORD=25|TEXT=N|LOCATION.X=1|LOCATION.Y=1"], &[]);
     std::fs::write(dir.join("Sub").join("power.SchDoc"), &sheet_bytes).unwrap();
@@ -1211,7 +1208,6 @@ fn project_documents_match_files_in_any_case_and_templates_read_as_sheets() {
     )
     .unwrap();
     let d = altium_tools::read_project(&dir.join("Case.PrjPcb")).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         d.diagnostics.iter().all(|g| !g.code.contains("document")),
         "{:?}",

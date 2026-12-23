@@ -122,12 +122,43 @@ what the reader gives, and only what differs is written, so its other settings s
 ## Documentation
 
 - [specs/](specs/README.md): what is read and written, area by area, with limits and diagnostics.
-- API documentation: `cargo doc --no-deps --open`. Every public item is documented.
+- API documentation: `python3 scripts/clean-build.py doc --locked --no-deps --open`. Every public item is documented.
 
 ## Build and test
 
+### Local development
+
+Run `python ../pcb-dev.py --help` from this checkout. With v2 installed beside
+the repositories, use the following commands (`python3` on Linux and WSL).
+
+```sh
+python ../pcb-dev.py preview
+python ../pcb-dev.py altium check ::: test --features edit
+```
+
+The launcher checks disk space and locks the shared `../.pcb-cache` through the
+last stage. It reuses compatible Cargo outputs across invocations and supplies
+`--locked`. Dev builds are incremental and tests are nonincremental. Both use
+`debug = 0`. Set `CARGO_PROFILE_DEV_DEBUG=1` or `CARGO_PROFILE_TEST_DEBUG=1`
+when debugging. Release settings are unchanged. Only PCB Copilot maintains the
+shared cache. If the launcher is absent, explicitly choose the cold workflow
+below. Resolve safety errors before retrying.
+
+The runner checks SHA-256 digests of the original Altium samples before and after
+tests. Use `test --test input_integrity` for in-memory comparison failures and
+`test --features edit` for changes to test copies. Keep old `sample-readonly`
+and `verify-devmerge-diff` source snapshots, logs and arguments in `target/evidence`.
+Do not create another scratch Cargo project for those comparisons.
+
+The viewer runner creates a marked `.pcb-test-*` directory for synthetic file
+tests. Tests hold a shared file lock. The runner removes known outputs on
+success or failure and checks interrupted runs again on the next test.
+Busy, redirected, unmarked or unexpected files stay in place.
+
+### Cold verification and CI
+
 Rust 1.95 or newer and Python 3.11 or newer are needed, with `pcb-viewer-rust` next to this
-folder. Compile through the script, which starts each run with a clean `target`:
+folder. The cold runner starts each invocation with a clean private `target`.
 
 ```sh
 python3 scripts/clean-build.py build --locked

@@ -1597,6 +1597,10 @@ pub(crate) fn file_part(path: &str) -> &str {
 }
 
 #[cfg(test)]
+#[path = "../tests/fixture/mod.rs"]
+mod fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1651,7 +1655,7 @@ mod tests {
     /// AP6-2: `read_project` reads a document named by an absolute path on disk.
     #[test]
     fn read_project_reads_an_absolute_document_path() {
-        let root = std::env::temp_dir().join(format!("altium-abs-{}", std::process::id()));
+        let root = fixture::Fixture::new();
         let (proj, shared) = (root.join("proj"), root.join("shared"));
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::create_dir_all(&shared).unwrap();
@@ -1664,7 +1668,6 @@ mod tests {
         )
         .unwrap();
         let design = read_project(&prj);
-        let _ = std::fs::remove_dir_all(&root);
         let design = design.unwrap();
         assert!(
             !design
@@ -1904,7 +1907,7 @@ mod tests {
 
     #[test]
     fn files_are_found_without_case_in_any_matching_folder() {
-        let root = std::env::temp_dir().join(format!("altium-case-{}", std::process::id()));
+        let root = fixture::Fixture::new();
         for dir in ["Sheets", "sheets", "SHEETS"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
@@ -1917,7 +1920,6 @@ mod tests {
             find("Sheets/B.SchDoc"),
             find("sheets"),
         ];
-        std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(
             found,
             [Some(b"x".to_vec()), Some(b"x".to_vec()), None, None]

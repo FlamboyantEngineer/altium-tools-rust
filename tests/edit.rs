@@ -1,6 +1,8 @@
 //! Changing boards in place (AT-ED).
 #![cfg(feature = "edit")]
 
+mod fixture;
+
 use std::collections::BTreeSet;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
@@ -303,8 +305,7 @@ fn what_a_file_cannot_hold_is_an_error() {
 /// AT-ED-5
 #[test]
 fn a_file_is_changed_as_a_whole() {
-    let dir = std::env::temp_dir().join(format!("altium-edit-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = fixture::Fixture::new();
     let path = dir.join("board.PcbDoc");
     std::fs::write(&path, sample()).unwrap();
     let mut file = BoardFile::new(&path);
@@ -362,7 +363,6 @@ fn a_file_is_changed_as_a_whole() {
     assert_eq!(now.board.vias.len(), start.board.vias.len() + 1);
     // Nothing else is left behind.
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// AT-ED-5.2. An editor can allow reads but prevent replacing its open file.
@@ -372,8 +372,7 @@ fn a_locked_board_keeps_the_previous_backup() {
     use std::fs;
     use std::os::windows::fs::OpenOptionsExt as _;
 
-    let dir = std::env::temp_dir().join(format!("altium-locked-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let dir = fixture::Fixture::new();
     let path = dir.join("board.PcbDoc");
     let bytes = sample();
     fs::write(&path, &bytes).unwrap();
@@ -399,7 +398,6 @@ fn a_locked_board_keeps_the_previous_backup() {
     file.apply("", &start, &changes).unwrap();
     assert_eq!(fs::read(file.backup()).unwrap(), bytes);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// AT-ED-5.2. Never overwrite or clean up another editor's staging file.
@@ -407,8 +405,7 @@ fn a_locked_board_keeps_the_previous_backup() {
 fn another_save_is_left_alone() {
     use std::fs;
 
-    let dir = std::env::temp_dir().join(format!("altium-staging-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let dir = fixture::Fixture::new();
     let path = dir.join("board.PcbDoc");
     let bytes = sample();
     fs::write(&path, &bytes).unwrap();
@@ -423,7 +420,6 @@ fn another_save_is_left_alone() {
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(fs::read(staged).unwrap(), b"other save");
     assert!(!file.backup().exists());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 fn stream(bytes: &[u8], name: &str) -> Vec<u8> {
@@ -543,7 +539,7 @@ fn a_printed_time_is_no_change() {
 #[cfg(unix)]
 #[test]
 fn a_link_stays_one_and_other_files_stay() {
-    let dir = std::env::temp_dir().join(format!("altium-edit-link-{}", std::process::id()));
+    let dir = fixture::Fixture::new();
     std::fs::create_dir_all(dir.join("real")).unwrap();
     let (real, link) = (dir.join("real/board.PcbDoc"), dir.join("board.PcbDoc"));
     std::fs::write(&real, sample()).unwrap();
@@ -558,7 +554,7 @@ fn a_link_stays_one_and_other_files_stay() {
     let mine = std::fs::read_to_string(dir.join("real/board.PcbDoc.new"));
     assert_eq!(mine.unwrap(), "mine");
     assert_eq!(std::fs::read_dir(dir.join("real")).unwrap().count(), 3);
-    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_file(link).unwrap();
 }
 
 /// Every board in the folder `ALTIUM_BOARDS`.
