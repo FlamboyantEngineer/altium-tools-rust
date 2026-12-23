@@ -1,7 +1,7 @@
 # Projects (`.PrjPcb`)
 
 Entry points: `read_project` (from disk), `read_project_with` and `read_project_with_time` (any file
-source), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alone).
+source), `open_project` (also tells the files), `project::project_documents` (only tells the files), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alone).
 
 ## AT-PRJ-1 Project file
 
@@ -29,7 +29,8 @@ source), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alon
   a folder that does not lead to the file gives way to the next one.
 - **AT-PRJ-2.4** A document that does not load is reported (`altium.project.missing-document`), one
   that does not parse too (`altium.project.document`). The rest of the project is still read.
-- **AT-PRJ-2.5** The first board is `Design::board`. Later ones are reported and not read.
+- **AT-PRJ-2.5** The first board that can be read is `Design::board`. Later ones are reported and not
+  loaded, whether they are there or not.
 - **AT-PRJ-2.6** The first sheet that no sheet symbol places becomes the first sheet of the schematic.
 - **AT-PRJ-2.7** A sheet symbol finds its child by revision folder, by path relative to its sheet, by
   path from the project, then by a base name that is unique in the project. Each path matches as
@@ -92,3 +93,16 @@ source), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alon
 ## Known gaps
 
 - Project groups, output jobs, constraints and the list of libraries are not read.
+
+## AT-PRJ-6 Files of a project
+
+- **AT-PRJ-6.1** `open_project` gives the design with `ProjectDocuments`: the file that became the board,
+  the other boards, sheets, annotation and harness files, libraries, the documents that did not
+  load, and those that did not parse. The paths are those the loader was asked for.
+- **AT-PRJ-6.2** `project_documents` gives the same lists without reading a document. The caller says
+  which files are there and what it calls them; two spellings with one such name are one file. Which
+  documents are damaged only reading tells, so its board is the first one that is there.
+- **AT-PRJ-6.3** With `ProjectOptions::skip_board` no board is loaded. The board in the lists is then the
+  first one listed, and variants are not compared with the parts.
+- **AT-PRJ-6.4** The loader of `open_project` returns anything that holds bytes, so files in shared memory
+  are not copied.

@@ -12,7 +12,7 @@ requirement and its tests in the same pull request.
 | [FOOTPRINT-LIBRARY.md](FOOTPRINT-LIBRARY.md) | Footprint libraries (`.PcbLib`), reading | `tests/pcb.rs`, `tests/board_records.rs` |
 | [SCHEMATIC.md](SCHEMATIC.md) | Schematic sheets (`.SchDoc`, `.SchDot`) | `tests/sch.rs`, `tests/sch_records.rs`, `tests/sch_artwork.rs` |
 | [SYMBOL-LIBRARY.md](SYMBOL-LIBRARY.md) | Symbol libraries (`.SchLib`), reading | `tests/sch.rs`, `tests/saved_schematic.rs`, `tests/sch_records.rs` |
-| [PROJECT.md](PROJECT.md) | Projects (`.PrjPcb`): documents, variants, channels, net naming | unit tests in `src/project.rs`, `tests/saved_schematic.rs` |
+| [PROJECT.md](PROJECT.md) | Projects (`.PrjPcb`): documents, variants, channels, net naming | unit tests in `src/project.rs`, `tests/project_documents.rs`, `tests/saved_schematic.rs` |
 | [TEXT.md](TEXT.md) | Expressions and special strings | unit tests in `src/parameters.rs`, `tests/sch_records.rs` |
 | [WRITING.md](WRITING.md) | Writing libraries, and adding, changing and removing items | `tests/write_pcblib.rs`, `tests/libraries.rs`, `tests/library_updates.rs`, `tests/library_edit.rs`, `tests/library_losses.rs` |
 | [EDIT.md](EDIT.md) | Changing boards and fields of schematic parts in place (feature `edit`) | `tests/edit.rs`, `tests/edit_fields.rs`, unit tests in `src/edit/` |

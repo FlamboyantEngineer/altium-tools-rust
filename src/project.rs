@@ -1,22 +1,28 @@
 //! Altium projects (`.PrjPcb`): an INI file listing documents and assembly variants.
 //!
 //! [`read_project`] reads a project from disk with all its documents; [`read_project_with`] and
-//! [`read_project_with_time`] take the documents from any source. [`parse_prjpcb`] and
-//! [`parse_prjpcb_bytes`] read the project file alone, into a [`ProjectFile`].
+//! [`read_project_with_time`] take the documents from any source, and so does [`open_project`],
+//! which also tells the files the design came from. [`project_documents`] tells which files a
+//! project is made of without reading them. [`parse_prjpcb`] and [`parse_prjpcb_bytes`] read the
+//! project file alone, into a [`ProjectFile`].
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use ecad_model::geometry::{Point, Text, TextStyle};
 use ecad_model::schematic::{LabelKind, LabelShape, NetLabel, Schematic, Sheet, SheetSymbol};
 use ecad_model::{AlternatePart, Design, Diagnostic, SourceFormat, Variant};
 
-use crate::Error;
 use crate::compound::Listed;
 use crate::props::fold;
+use crate::{Error, FileKind};
 
+mod documents;
 mod harness;
+
+pub use documents::{OpenedProject, ProjectDocuments, project_documents};
 
 /// A parsed `.PrjPcb`: its documents, variants and the design options the readers use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -505,33 +511,30 @@ fn placed_sheets(sheets: &[Sheet]) -> Vec<bool> {
 
 /// Whether the project reader opens a document of this name.
 fn is_read(document: &str) -> bool {
-    let lower = document.to_ascii_lowercase();
-    // Sheet templates (`.SchDot`) are schematic documents of the same format.
-    [".schdoc", ".schdot", ".pcbdoc", ".annotation", ".harness"]
-        .iter()
-        .any(|extension| lower.ends_with(extension))
+    FileKind::of(document).is_some_and(FileKind::is_read_in_project)
 }
 
 /// The most documents whose names differ in case only.
 const MAX_SPELLINGS: usize = 4;
 
 /// Documents already loaded, by path.
-type Loaded = HashMap<String, Result<Vec<u8>, String>>;
+type Loaded<B> = HashMap<String, Result<B, String>>;
 
 /// The documents of `spellings` without the second spellings of one file. Two that differ in case
 /// only are one file when the second does not load or holds the same bytes, as it does on
 /// Windows. Only such documents are loaded here, and at most [`MAX_SPELLINGS`] of one name: a
 /// small project file must not have one document read any number of times.
-fn distinct_documents(
+fn distinct_documents<B: Deref<Target: AsRef<[u8]>>>(
     spellings: Vec<String>,
-    load: &mut impl FnMut(&str) -> Result<Vec<u8>, String>,
-) -> (Vec<String>, Loaded) {
+    load: &mut impl FnMut(&str) -> Result<B, String>,
+    wanted: impl Fn(&str) -> bool,
+) -> (Vec<String>, Loaded<B>) {
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
     for document in &spellings {
         let path = document_path(document);
         groups.entry(fold(&path)).or_default().push(path);
     }
-    let mut loaded = Loaded::new();
+    let mut loaded = Loaded::<B>::new();
     let mut documents = Vec::new();
     for document in spellings {
         let path = document_path(&document);
@@ -541,10 +544,14 @@ fn distinct_documents(
                 continue;
             };
             let first = at == 0;
-            if is_read(&document) {
+            if wanted(&document) {
                 let data = load(&path);
                 let mut known = loaded.values();
-                if !first && (data.is_err() || known.any(|other| *other == data)) {
+                let same = |other: &Result<B, String>| match (other, &data) {
+                    (Ok(a), Ok(b)) => (**a).as_ref() == (**b).as_ref(),
+                    _ => false,
+                };
+                if !first && (data.is_err() || known.any(same)) {
                     continue;
                 }
                 loaded.insert(path, data);
@@ -771,8 +778,74 @@ pub fn read_project_with_time(
     name: &str,
     bytes: &[u8],
     at: &crate::DocumentTime,
-    mut load: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    load: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Design {
+    let options = ProjectOptions {
+        time: at.clone(),
+        skip_board: false,
+    };
+    open_project(name, bytes, &options, load).design
+}
+
+/// Options for [`open_project`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectOptions {
+    /// The time that documents print.
+    pub time: crate::DocumentTime,
+    /// Reads the sheets alone, for a list of what a project holds: no board is loaded, and
+    /// [`ProjectDocuments::board`] is the first one listed. Parts of repeated sheets can have
+    /// other names then, where only the board tells the order of the channels.
+    pub skip_board: bool,
+}
+
+impl Default for ProjectOptions {
+    /// The time is now, and the board is read.
+    ///
+    /// # Panics
+    ///
+    /// With the feature `clock` in a browser, as [`DocumentTime::now`](crate::DocumentTime::now).
+    fn default() -> Self {
+        Self {
+            time: crate::DocumentTime::now(),
+            skip_board: false,
+        }
+    }
+}
+
+/// Reads an Altium project as [`read_project_with`] does, and tells which file each part of the
+/// design came from.
+///
+/// `load` can return anything that holds bytes, such as a `Vec<u8>` or an `Arc<Vec<u8>>`, so a
+/// caller that keeps its files does not copy them. It is not asked for documents that are not
+/// read: libraries, and the boards after the first one that could be read.
+///
+/// # Examples
+///
+/// ```
+/// use altium_tools::project::{ProjectOptions, open_project};
+/// use std::sync::Arc;
+///
+/// let project = b"[Document1]\nDocumentPath=Main.PcbDoc\n[Document2]\nDocumentPath=Jig.PcbDoc\n";
+/// let board = Arc::new(std::fs::read("tests/samples/simple.PcbDoc")?);
+/// let opened = open_project("demo.PrjPcb", project, &ProjectOptions::default(), |path| {
+///     assert_eq!(path, "Main.PcbDoc");
+///     Ok(Arc::clone(&board))
+/// });
+/// assert_eq!(opened.design.board.unwrap().components.len(), 3);
+/// assert_eq!(opened.documents.board.as_deref(), Some("Main.PcbDoc"));
+/// assert_eq!(opened.documents.other_boards, ["Jig.PcbDoc"]);
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn open_project<B: Deref<Target: AsRef<[u8]>>>(
+    name: &str,
+    bytes: &[u8],
+    options: &ProjectOptions,
+    mut load: impl FnMut(&str) -> Result<B, String>,
+) -> OpenedProject {
+    let ProjectOptions {
+        time: at,
+        skip_board,
+    } = options;
     let Parsed {
         file: project,
         spellings,
@@ -793,26 +866,42 @@ pub fn read_project_with_time(
             "The file has no section of a project; it may be another kind of file",
         ));
     }
-    let (documents, mut loaded) = distinct_documents(spellings, &mut load);
+    let wanted = |document: &str| {
+        is_read(document) && !(*skip_board && FileKind::of(document) == Some(FileKind::Board))
+    };
+    let (documents, mut loaded) = distinct_documents(spellings, &mut load, wanted);
+    let mut files = ProjectDocuments::default();
     let targets = SheetTargets::new(&documents);
     // Whether a sheet or board is missing here, so that parts can be too.
-    let mut incomplete = false;
+    let mut incomplete = *skip_board;
     let mut sheets = Vec::new();
     let mut facts: Vec<crate::sch::SheetFacts> = Vec::new();
     let mut physical_names = Vec::new();
     let mut harnesses = harness::Definitions::default();
     let mut missing_harness = false;
-    for doc in documents.iter().filter(|doc| is_read(doc)) {
-        let lower = doc.to_ascii_lowercase();
-        let is_sch = lower.ends_with(".schdoc") || lower.ends_with(".schdot");
-        let is_annotation = lower.ends_with(".annotation");
-        let is_harness = lower.ends_with(".harness");
+    for doc in &documents {
+        let Some(kind) = FileKind::of(doc) else {
+            continue;
+        };
         let rel = document_path(doc);
+        if !kind.is_read_in_project() || kind == FileKind::Board && *skip_board {
+            files.add(kind, rel);
+            continue;
+        }
+        if kind == FileKind::Board && files.board.is_some() {
+            design.diagnostics.push(Diagnostic::info(
+                "altium.project.extra-board",
+                format!("{doc} is a second PCB document; only the first is read"),
+            ));
+            files.add(kind, rel);
+            continue;
+        }
         let data = match loaded.remove(&rel).unwrap_or_else(|| load(&rel)) {
             Ok(d) => d,
             Err(e) => {
-                missing_harness |= is_harness;
-                incomplete |= !is_harness && !is_annotation;
+                missing_harness |= kind == FileKind::Harness;
+                incomplete |= !matches!(kind, FileKind::Harness | FileKind::Annotation);
+                files.missing.push(rel);
                 design.diagnostics.push(Diagnostic::warning(
                     "altium.project.missing-document",
                     format!("{doc}: {e}"),
@@ -820,30 +909,28 @@ pub fn read_project_with_time(
                 continue;
             }
         };
-        if is_harness {
-            harnesses.read(&data);
-            continue;
-        }
-        if is_annotation {
-            physical_names.extend(annotations(&data));
-            continue;
-        }
-        let result = if is_sch {
-            crate::sch::read_project_schdoc(doc, &data, &targets).map(|(d, facts)| (d, Some(facts)))
-        } else if design.board.is_some() {
-            // Keep missing-document diagnostics above, but never parse and
-            // inflate the models of a board that will be discarded.
-            design.diagnostics.push(Diagnostic::info(
-                "altium.project.extra-board",
-                format!("{doc} is a second PCB document; only the first is read"),
-            ));
-            continue;
-        } else {
-            let paths = indexed.then_some(&mut source_paths);
-            crate::pcb::read_document(doc, &data, &params, paths).map(|d| (d, None))
+        let data = (*data).as_ref();
+        let result = match kind {
+            FileKind::Harness => {
+                harnesses.read(data);
+                files.add(kind, rel);
+                continue;
+            }
+            FileKind::Annotation => {
+                physical_names.extend(annotations(data));
+                files.add(kind, rel);
+                continue;
+            }
+            FileKind::Board => {
+                let paths = indexed.then_some(&mut source_paths);
+                crate::pcb::read_document(doc, data, &params, paths).map(|d| (d, None))
+            }
+            _ => crate::sch::read_project_schdoc(doc, data, &targets)
+                .map(|(d, facts)| (d, Some(facts))),
         };
         match result {
             Ok((mut d, mut known)) => {
+                files.add(kind, rel);
                 design.diagnostics.append(&mut d.diagnostics);
                 if let Some(s) = d.schematic {
                     for sheet in s.sheets {
@@ -856,6 +943,7 @@ pub fn read_project_with_time(
             }
             Err(e) => {
                 incomplete = true;
+                files.unreadable.push(rel);
                 design.diagnostics.push(Diagnostic::error(
                     "altium.project.document",
                     format!("{doc}: {e}"),
@@ -986,7 +1074,10 @@ pub fn read_project_with_time(
         design.diagnostics.extend(unknown_variant_parts(&design));
     }
     design.diagnostics.extend(params.limit());
-    design
+    OpenedProject {
+        design,
+        documents: files,
+    }
 }
 
 /// Tells which parts of the variants no part of the design is: a variant changes only the parts
@@ -1598,7 +1689,7 @@ pub(crate) fn file_part(path: &str) -> &str {
 
 #[cfg(test)]
 #[path = "../tests/fixture/mod.rs"]
-mod fixture;
+pub(crate) mod fixture;
 
 #[cfg(test)]
 mod tests {
