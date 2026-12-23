@@ -59,7 +59,9 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   there), angles that are not numbers (0 is written), and bars and line breaks in the description
   (spaces are written). Paste openings that Altium's pads lack, those of pads with a hole and on
   the far side, become regions.
-- **AT-WR-2.11** Designator and comment texts are left out and not reported, since Altium adds them.
+- **AT-WR-2.11** Designator and comment texts are left out and not reported, since Altium adds them. So
+  is a plain text that only shows the designator: one that equals it, `${REFERENCE}`, `%R` or
+  `.Designator`.
 - **AT-WR-2.12** A new library has a two-layer stack: copper 1.4 mil, FR-4 12.6 mil, solder mask
   0.4 mil. Mechanical 13 to 16 have their assembly or courtyard role when a footprint uses it. A
   drawing on the mechanical layer that holds such a role joins it, reported.

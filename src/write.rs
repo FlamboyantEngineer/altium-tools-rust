@@ -19,8 +19,8 @@
 //! - Embedded STEP models as 3D bodies on mechanical 13 whose outline is the assembly outline
 //!   (or the box around the pads' positions).
 //!
-//! The designator and comment texts are not written (and not reported): Altium adds them from
-//! the component. Every other item kind that is left out is reported once per footprint in the
+//! The designator and comment texts, and other texts that only repeat the designator, are not
+//! written (and not reported): Altium adds them from the component. Every other item kind that is left out is reported once per footprint in the
 //! returned diagnostics.
 //!
 //! Altium lists footprints in Windows-1252. A name outside it is listed with `_` for the
@@ -1416,6 +1416,15 @@ fn place(name: &str, names: &mut StorageNames, listed: impl Fn(&str) -> bool) ->
     (storage.clone(), storage)
 }
 
+/// Whether a text only shows the `designator` of its part, as itself or as the variable that
+/// KiCad (`${REFERENCE}`, before version 6 `%R`) or Altium (`.Designator`) has for it.
+fn is_designator(text: &str, designator: &str) -> bool {
+    let text = text.trim();
+    let variables = ["${REFERENCE}", "%R", ".Designator"];
+    !text.is_empty() && text == designator.trim()
+        || variables.iter().any(|v| v.eq_ignore_ascii_case(text))
+}
+
 impl Parts {
     /// Writes the footprint `name`. `first_model` counts the library's models before it.
     fn new(
@@ -1483,7 +1492,11 @@ impl Parts {
         let nets = nets.chain(board.tracks.iter().map(|t| t.net));
         let nets = nets.chain(board.zones.iter().map(|z| z.net));
         let nets = nets.chain(board.graphics.iter().map(|g| g.net));
-        let texts = board.texts.iter().filter(|t| t.role == TextRole::Plain);
+        let designator = component.map_or("", |c| c.designator.as_str());
+        let texts = board
+            .texts
+            .iter()
+            .filter(|t| t.role == TextRole::Plain && !is_designator(&t.text.text, designator));
         for (what, n) in [
             ("via(s)", board.vias.len()),
             ("text(s)", texts.count()),
