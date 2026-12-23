@@ -105,7 +105,8 @@ pub(crate) fn read_document(
     params: &crate::parameters::Parameters,
     source_paths: Option<&mut Vec<String>>,
 ) -> Result<Design, Error> {
-    read_with_places(file_name, bytes, params, source_paths).map(|(design, _)| design)
+    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    read_with_places(file_name, &cf, params, source_paths).map(|(design, _)| design)
 }
 
 /// Where a board's items are in its file, each list beside the one of the same name in [`Board`].
@@ -133,11 +134,10 @@ pub(crate) struct Places {
 /// [`read_document`], and where everything is in the file.
 pub(crate) fn read_with_places(
     file_name: &str,
-    bytes: &[u8],
+    cf: &Compound<'_>,
     params: &crate::parameters::Parameters,
     mut source_paths: Option<&mut Vec<String>>,
 ) -> Result<(Design, Places), Error> {
-    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
     let board_props = cf
         .stream("/Board6/Data")
         .ok_or(Error::MissingStream("Board6"))?;
