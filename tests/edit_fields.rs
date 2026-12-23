@@ -1,6 +1,8 @@
 //! Changing fields of schematic parts in place (AT-ED-6).
 #![cfg(feature = "edit")]
 
+mod fixture;
+
 use altium_tools::edit::{
     EditError, FieldChange, FieldConflict, change_fields, change_fields_in_file,
 };
@@ -191,8 +193,7 @@ fn what_cannot_be_changed_is_explained() {
 /// AT-ED-6.6
 #[test]
 fn the_file_before_is_kept() {
-    let folder = std::env::temp_dir().join(format!("altium-fields-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = fixture::Fixture::new();
     let path = folder.join("a.SchDoc");
     std::fs::write(&path, sample()).unwrap();
     let nothing = [change("U?", "Value", Some("other"), "x")];
@@ -206,7 +207,6 @@ fn the_file_before_is_kept() {
         sample()
     );
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
-    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 /// Changes and adds a field of every part of the sheets in the folder `ALTIUM_SHEETS`.

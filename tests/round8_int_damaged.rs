@@ -1,5 +1,8 @@
 //! Libraries and boards in a damaged container: no change of any kind writes them again.
 
+#[cfg(feature = "edit")]
+mod fixture;
+
 use altium_tools::write::{self, UpdateError};
 use altium_tools::{read_pcblib, read_schlib};
 
@@ -152,8 +155,7 @@ fn a_damaged_board_file_is_left_alone() {
     use altium_tools::edit::BoardFile;
     use ecad_edit::Target as _;
     let good = sample("simple.PcbDoc");
-    let folder = std::env::temp_dir().join(format!("altium-damaged-{}", std::process::id()));
-    std::fs::create_dir(&folder).unwrap();
+    let folder = fixture::Fixture::new();
     let path = folder.join("board.PcbDoc");
     let mut file = BoardFile::new(&path);
     let mut read = 0;
@@ -187,5 +189,4 @@ fn a_damaged_board_file_is_left_alone() {
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "{how}");
     }
     assert!(read > 0, "no damage got as far as the change");
-    std::fs::remove_dir_all(&folder).unwrap();
 }

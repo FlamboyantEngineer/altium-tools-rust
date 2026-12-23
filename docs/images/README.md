@@ -18,8 +18,13 @@ and Playwright with Chromium installed (`npm install -g playwright`, then
 `npx playwright install chromium`):
 
 ```sh
-cargo run --manifest-path docs/images/render/Cargo.toml --target-dir /tmp/altium-pictures/target -- /tmp/altium-pictures/svg
-node docs/images/render.mjs /tmp/altium-pictures/svg
+python3 - <<'PY'
+import subprocess, sys, tempfile
+with tempfile.TemporaryDirectory(prefix="altium-svg-") as svg:
+    subprocess.run([sys.executable, "../../../scripts/clean-build.py", "run", "--locked", "--", svg],
+                   cwd="docs/images/render", check=True)
+    subprocess.run(["node", "docs/images/render.mjs", svg], check=True)
+PY
 ```
 
 Look at every picture before committing it. The origin and license of the samples are in
