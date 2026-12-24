@@ -67,8 +67,8 @@ pub mod write;
 pub use file_kind::FileKind;
 pub use pcb::{read_pcbdoc, read_pcblib};
 pub use project::{
-    open_project, parse_prjpcb, project_documents, read_project, read_project_with,
-    read_project_with_time,
+    open_project, open_project_files, parse_prjpcb, project_documents, read_project,
+    read_project_with, read_project_with_time,
 };
 pub use sch::{read_schdoc, read_schlib};
 

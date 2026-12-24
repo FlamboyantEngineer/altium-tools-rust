@@ -27,7 +27,8 @@ pub struct ProjectDocuments {
     /// Libraries of symbols and footprints. They are no part of the design: open them on their
     /// own.
     pub libraries: Vec<String>,
-    /// Documents of the design that are not there, by their paths from the project's folder.
+    /// Documents of the design that are not there or cannot be loaded. [`project_documents`] has only
+    /// their paths from the project's folder.
     pub missing: Vec<String>,
     /// Boards and sheets that are there and are damaged or of another format. Only
     /// [`open_project`](super::open_project) can tell.

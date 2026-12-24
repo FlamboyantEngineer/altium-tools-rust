@@ -1,12 +1,15 @@
 //! Which files a project is made of, and which of them its design came from.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::sync::Arc;
 
 use altium_tools::project::{
-    OpenedProject, ProjectDocuments, ProjectOptions, open_project, project_documents,
+    OpenedProject, ProjectDocuments, ProjectOptions, open_project, open_project_files,
+    project_documents,
 };
 use altium_tools::{DocumentTime, FileKind, read_any, read_project_with_time};
+use ecad_model::files::{SourceFiles, Tracked};
 
 fn sample(name: &str) -> Vec<u8> {
     std::fs::read(format!("tests/samples/{name}")).unwrap()
@@ -79,6 +82,8 @@ fn a_board_that_does_not_read_gives_way_to_the_next() {
     assert_eq!(opened.documents.missing, ["Gone.PcbDoc"]);
     assert_eq!(opened.documents.unreadable, ["Bad.PcbDoc"]);
     assert_eq!(opened.documents.other_boards, [""; 0]);
+    let source = &opened.design.source;
+    assert_eq!(source.board_file.as_deref(), Some("Good.PcbDoc"));
 }
 
 /// AT-PRJ-6.1
@@ -177,6 +182,52 @@ fn a_loader_lends_its_files() {
             .ok_or_else(|| "none".to_owned())
     });
     assert_eq!(lent.design, copied);
+}
+
+/// AT-PRJ-6.5
+#[test]
+fn a_source_holds_the_files_by_their_whole_paths() {
+    let project = manifest(&["Main.PcbDoc", "..\\Shared\\Top.SchDoc", "Gone.SchDoc"]);
+    let bytes = |name: &str| Arc::new(sample(name));
+    for root in ["work/", "/work/", "C:/work/"] {
+        let path = |rel: &str| format!("{root}{rel}");
+        let files = BTreeMap::from([
+            (path("amp/Main.PcbDoc"), bytes("simple.PcbDoc")),
+            (path("Shared/Top.SchDoc"), bytes("simple.SchDoc")),
+        ]);
+        let mut files = Tracked::new(files);
+        let name = path("amp/p.PrjPcb");
+        let opened = open_project_files(&name, &project, &options(), &mut files);
+        let documents = &opened.documents;
+        assert_eq!(documents.board, Some(path("amp/Main.PcbDoc")));
+        assert_eq!(opened.design.source.board_file, documents.board);
+        assert_eq!(opened.design.source.file_name, "p.PrjPcb");
+        assert_eq!(documents.sheets, [path("Shared/Top.SchDoc")]);
+        assert_eq!(documents.missing, [path("amp/Gone.SchDoc")]);
+        let loaded = files.loaded(opened.design);
+        assert_eq!(
+            BTreeSet::from_iter(&loaded.read),
+            documents
+                .used()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>()
+                .iter()
+                .collect()
+        );
+        assert_eq!(loaded.missing, documents.missing);
+    }
+    // What a file that cannot be read says is told.
+    let mut locked = |_: &str| -> io::Result<Option<Vec<u8>>> { Err(io::Error::other("in use")) };
+    let locked: &mut dyn SourceFiles = &mut locked;
+    let opened = open_project_files("p.PrjPcb", &manifest(&["A.PcbDoc"]), &options(), locked);
+    let notes: Vec<&str> = opened
+        .design
+        .diagnostics
+        .iter()
+        .map(|d| &*d.message)
+        .collect();
+    assert_eq!(notes, ["A.PcbDoc: in use"]);
+    assert_eq!(opened.design.source.board_file, None);
 }
 
 /// AT-LIM-1.1

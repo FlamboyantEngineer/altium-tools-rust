@@ -5,12 +5,15 @@
 //! which also tells the files the design came from. [`project_documents`] tells which files a
 //! project is made of without reading them. [`parse_prjpcb`] and [`parse_prjpcb_bytes`] read the
 //! project file alone, into a [`ProjectFile`].
+//! [`open_project_files`] is [`open_project`] for the [`SourceFiles`] that all readers share.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
+use ecad_model::files::SourceFiles;
 use ecad_model::geometry::{Point, Text, TextStyle};
 use ecad_model::schematic::{LabelKind, LabelShape, NetLabel, Schematic, Sheet, SheetSymbol};
 use ecad_model::{AlternatePart, Design, Diagnostic, SourceFormat, Variant};
@@ -518,23 +521,76 @@ fn is_read(document: &str) -> bool {
 const MAX_SPELLINGS: usize = 4;
 
 /// Documents already loaded, by path.
-type Loaded<B> = HashMap<String, Result<B, String>>;
+type Loaded = HashMap<String, Result<Vec<u8>, String>>;
+
+/// The files of a project, by their paths from its folder.
+struct Files<'a> {
+    source: &'a mut dyn SourceFiles,
+    /// The folder of the project in `source`: empty, or with a `/` at the end.
+    folder: String,
+}
+
+impl Files<'_> {
+    /// What the source calls the document at `rel`.
+    fn path(&self, rel: &str) -> String {
+        if is_absolute_document(rel) {
+            return rel.to_owned();
+        }
+        let (mut folder, mut rest) = (self.folder.as_str(), rel);
+        while let Some(up) = rest.strip_prefix("../") {
+            let inner = folder.strip_suffix('/').unwrap_or_default();
+            let start = inner.rfind('/').map_or(0, |i| i + 1);
+            if matches!(&inner[start..], "" | "." | "..") || inner.ends_with(':') {
+                break;
+            }
+            (folder, rest) = (&folder[..start], up);
+        }
+        format!("{folder}{rest}")
+    }
+
+    fn load(&mut self, rel: &str) -> Result<Cow<'_, [u8]>, String> {
+        let path = self.path(rel);
+        match self.source.read(&path) {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => Err("not found".to_owned()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// A loader of files as a source. It holds the last file, to lend it.
+struct Loader<L, B> {
+    load: L,
+    last: Option<B>,
+}
+
+impl<L, B> SourceFiles for Loader<L, B>
+where
+    L: FnMut(&str) -> Result<B, String>,
+    B: Deref<Target: AsRef<[u8]>>,
+{
+    fn read(&mut self, path: &str) -> io::Result<Option<Cow<'_, [u8]>>> {
+        let bytes = (self.load)(path).map_err(io::Error::other)?;
+        let bytes: &B = self.last.insert(bytes);
+        Ok(Some(Cow::Borrowed((**bytes).as_ref())))
+    }
+}
 
 /// The documents of `spellings` without the second spellings of one file. Two that differ in case
 /// only are one file when the second does not load or holds the same bytes, as it does on
 /// Windows. Only such documents are loaded here, and at most [`MAX_SPELLINGS`] of one name: a
 /// small project file must not have one document read any number of times.
-fn distinct_documents<B: Deref<Target: AsRef<[u8]>>>(
+fn distinct_documents(
     spellings: Vec<String>,
-    load: &mut impl FnMut(&str) -> Result<B, String>,
+    files: &mut Files<'_>,
     wanted: impl Fn(&str) -> bool,
-) -> (Vec<String>, Loaded<B>) {
+) -> (Vec<String>, Loaded) {
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
     for document in &spellings {
         let path = document_path(document);
         groups.entry(fold(&path)).or_default().push(path);
     }
-    let mut loaded = Loaded::<B>::new();
+    let mut loaded = Loaded::new();
     let mut documents = Vec::new();
     for document in spellings {
         let path = document_path(&document);
@@ -545,12 +601,9 @@ fn distinct_documents<B: Deref<Target: AsRef<[u8]>>>(
             };
             let first = at == 0;
             if wanted(&document) {
-                let data = load(&path);
+                let data = files.load(&path).map(Cow::into_owned);
                 let mut known = loaded.values();
-                let same = |other: &Result<B, String>| match (other, &data) {
-                    (Ok(a), Ok(b)) => (**a).as_ref() == (**b).as_ref(),
-                    _ => false,
-                };
+                let same = |other: &Result<Vec<u8>, String>| other.is_ok() && *other == data;
                 if !first && (data.is_err() || known.any(same)) {
                     continue;
                 }
@@ -840,7 +893,53 @@ pub fn open_project<B: Deref<Target: AsRef<[u8]>>>(
     name: &str,
     bytes: &[u8],
     options: &ProjectOptions,
-    mut load: impl FnMut(&str) -> Result<B, String>,
+    load: impl FnMut(&str) -> Result<B, String>,
+) -> OpenedProject {
+    let mut source = Loader { load, last: None };
+    let files = Files {
+        source: &mut source,
+        folder: String::new(),
+    };
+    open_with(name, bytes, options, files)
+}
+
+/// [`open_project`] with the files of a [`SourceFiles`], which holds them by their paths and not by
+/// those from the project's folder: the documents of `designs/amp.PrjPcb` are asked for, and named in
+/// [`OpenedProject::documents`], as `designs/Main.PcbDoc`. The bytes of the project file are given
+/// apart, so that the caller tells when it is not there.
+///
+/// Put the source into an [`ecad_model::files::Tracked`] to learn every file that was asked for.
+///
+/// # Examples
+///
+/// ```
+/// use altium_tools::project::{ProjectOptions, open_project_files};
+/// use std::collections::BTreeMap;
+///
+/// let project = b"[Document1]\nDocumentPath=Main.PcbDoc\n".to_vec();
+/// let board = std::fs::read("tests/samples/simple.PcbDoc")?;
+/// let mut files = BTreeMap::from([("designs/Main.PcbDoc".to_owned(), board)]);
+/// let options = ProjectOptions::default();
+/// let opened = open_project_files("designs/amp.PrjPcb", &project, &options, &mut files);
+/// assert_eq!(opened.design.source.board_file.as_deref(), Some("designs/Main.PcbDoc"));
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn open_project_files(
+    path: &str,
+    bytes: &[u8],
+    options: &ProjectOptions,
+    source: &mut dyn SourceFiles,
+) -> OpenedProject {
+    let name = file_part(path);
+    let folder = path[..path.len() - name.len()].replace('\\', "/");
+    open_with(name, bytes, options, Files { source, folder })
+}
+
+fn open_with(
+    name: &str,
+    bytes: &[u8],
+    options: &ProjectOptions,
+    mut source: Files<'_>,
 ) -> OpenedProject {
     let ProjectOptions {
         time: at,
@@ -869,7 +968,7 @@ pub fn open_project<B: Deref<Target: AsRef<[u8]>>>(
     let wanted = |document: &str| {
         is_read(document) && !(*skip_board && FileKind::of(document) == Some(FileKind::Board))
     };
-    let (documents, mut loaded) = distinct_documents(spellings, &mut load, wanted);
+    let (documents, mut loaded) = distinct_documents(spellings, &mut source, wanted);
     let mut files = ProjectDocuments::default();
     let targets = SheetTargets::new(&documents);
     // Whether a sheet or board is missing here, so that parts can be too.
@@ -884,8 +983,9 @@ pub fn open_project<B: Deref<Target: AsRef<[u8]>>>(
             continue;
         };
         let rel = document_path(doc);
+        let path = source.path(&rel);
         if !kind.is_read_in_project() || kind == FileKind::Board && *skip_board {
-            files.add(kind, rel);
+            files.add(kind, path);
             continue;
         }
         if kind == FileKind::Board && files.board.is_some() {
@@ -893,15 +993,19 @@ pub fn open_project<B: Deref<Target: AsRef<[u8]>>>(
                 "altium.project.extra-board",
                 format!("{doc} is a second PCB document; only the first is read"),
             ));
-            files.add(kind, rel);
+            files.add(kind, path);
             continue;
         }
-        let data = match loaded.remove(&rel).unwrap_or_else(|| load(&rel)) {
+        let data = match loaded.remove(&rel) {
+            Some(known) => known.map(Cow::Owned),
+            None => source.load(&rel),
+        };
+        let data = match data {
             Ok(d) => d,
             Err(e) => {
                 missing_harness |= kind == FileKind::Harness;
                 incomplete |= !matches!(kind, FileKind::Harness | FileKind::Annotation);
-                files.missing.push(rel);
+                files.missing.push(path);
                 design.diagnostics.push(Diagnostic::warning(
                     "altium.project.missing-document",
                     format!("{doc}: {e}"),
@@ -909,16 +1013,16 @@ pub fn open_project<B: Deref<Target: AsRef<[u8]>>>(
                 continue;
             }
         };
-        let data = (*data).as_ref();
+        let data = &*data;
         let result = match kind {
             FileKind::Harness => {
                 harnesses.read(data);
-                files.add(kind, rel);
+                files.add(kind, path);
                 continue;
             }
             FileKind::Annotation => {
                 physical_names.extend(annotations(data));
-                files.add(kind, rel);
+                files.add(kind, path);
                 continue;
             }
             FileKind::Board => {
@@ -930,7 +1034,10 @@ pub fn open_project<B: Deref<Target: AsRef<[u8]>>>(
         };
         match result {
             Ok((mut d, mut known)) => {
-                files.add(kind, rel);
+                if kind == FileKind::Board {
+                    design.source.board_file = Some(path.clone());
+                }
+                files.add(kind, path);
                 design.diagnostics.append(&mut d.diagnostics);
                 if let Some(s) = d.schematic {
                     for sheet in s.sheets {
@@ -943,7 +1050,7 @@ pub fn open_project<B: Deref<Target: AsRef<[u8]>>>(
             }
             Err(e) => {
                 incomplete = true;
-                files.unreadable.push(rel);
+                files.unreadable.push(path);
                 design.diagnostics.push(Diagnostic::error(
                     "altium.project.document",
                     format!("{doc}: {e}"),

@@ -154,7 +154,7 @@ fn project_model_is_unchanged() {
             std::fs::read(format!("tests/samples/{sample}")).map_err(|e| e.to_string())
         });
     let got = fnv(&format!("{design:?}"));
-    assert_eq!(got, 0xe50a_6a33_951b_3f37, "model changed: {got:#018x}");
+    assert_eq!(got, 0xca8c_e045_1ca6_e06a, "model changed: {got:#018x}");
 }
 
 #[test]
