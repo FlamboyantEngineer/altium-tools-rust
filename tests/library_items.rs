@@ -1,8 +1,9 @@
 //! One item of a library at a time: what comes back is what the reader of the whole library gives.
 
 use altium_tools::library::{
-    LibraryError, footprint_names, put_footprint, put_symbol, read_footprint, read_symbol,
-    remove_footprint, remove_symbol, symbol_names, update_footprint, update_symbol,
+    LibraryError, footprint_bytes, footprint_names, put_footprint, put_symbol, read_footprint,
+    read_symbol, remove_footprint, remove_symbol, symbol_bytes, symbol_names, update_footprint,
+    update_symbol,
 };
 use altium_tools::write::{LibraryOptions, add_footprint, add_symbol};
 use altium_tools::{read_pcblib, read_schlib};
@@ -152,4 +153,45 @@ fn errors_say_what_is_wrong() {
         put_symbol(Some(&symbols), &chip, false).unwrap_err(),
         LibraryError::Exists("Multipart 1".into())
     );
+}
+
+/// AT-WR-6.4
+#[test]
+fn the_bytes_of_an_item_change_with_it_alone() {
+    let library = sample("simple.SchLib");
+    let names = symbol_names(&library).unwrap();
+    let mut symbol = read_symbol(&library, &names[0]).unwrap();
+    symbol.value = "changed".into();
+    let changed = update_symbol(&library, &names[0], &symbol).unwrap().bytes;
+    for name in &names {
+        let (old, new) = (symbol_bytes(&library, name), symbol_bytes(&changed, name));
+        assert_ne!(old.as_ref().unwrap().as_slice(), []);
+        assert_eq!(old == new, *name != names[0], "{name}");
+    }
+
+    let library = sample("Simple.PcbLib");
+    let names = footprint_names(&library).unwrap();
+    let mut board = read_footprint(&library, &names[0]).unwrap();
+    board.components[0].height = Some(1_270_000);
+    let changed = update_footprint(&library, &names[0], &board).unwrap().bytes;
+    for name in &names {
+        let (old, new) = (
+            footprint_bytes(&library, name),
+            footprint_bytes(&changed, name),
+        );
+        assert_ne!(old.as_ref().unwrap().as_slice(), []);
+        assert_eq!(old == new, *name != names[0], "{name}");
+    }
+
+    let upper = names[0].to_uppercase();
+    assert_eq!(
+        footprint_bytes(&library, &upper),
+        footprint_bytes(&library, &names[0])
+    );
+    let missing = Err(LibraryError::Missing("none".into()));
+    assert_eq!(footprint_bytes(&library, "none"), missing);
+    assert!(matches!(
+        symbol_bytes(&library, "none"),
+        Err(LibraryError::NotLibrary(_))
+    ));
 }
