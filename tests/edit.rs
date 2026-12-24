@@ -487,7 +487,7 @@ fn changes_that_the_file_cannot_take_are_named() {
     let via = format!("via of {} at (10, 5.5) mm: ", board.nets[0].name);
     let part = format!("{}: ", board.components[1].designator);
 
-    let refused = file.unsupported(&changes).unwrap();
+    let refused = file.unsupported(&start, &changes);
     let [(0, first), (2, second)] = &refused[..] else {
         panic!("{refused:?}");
     };
@@ -500,8 +500,28 @@ fn changes_that_the_file_cannot_take_are_named() {
         panic!("{error:?}");
     };
     assert_eq!(error.to_string(), format!("{first}; {second}"));
-    assert_eq!(file.unsupported(&changes[1..2]).unwrap(), []);
-    file.apply("", &start, &changes[1..2]).unwrap();
+    assert_eq!(file.unsupported(&start, &changes[1..2]), []);
+
+    // A whole round leaves them out by itself, and its preview says so first.
+    let (first, second) = (first.clone(), second.clone());
+    let options = Options::default();
+    let none = |_: &Snapshot, _: &[ecad_edit::Conflict]| Vec::new();
+    let preview = ecad_edit::preview(&mut file, &start, changes.to_vec(), &options, none).unwrap();
+    let report = run(&mut file, &start, changes.to_vec(), &options, none).unwrap();
+    assert_eq!(preview.applied, changes[1..2]);
+    assert_eq!(report.applied, preview.applied);
+    assert_eq!(report.conflicts, preview.conflicts);
+    let mut reasons: Vec<String> = report
+        .conflicts
+        .iter()
+        .map(|c| c.reason.to_string())
+        .collect();
+    reasons.sort();
+    let mut expected = [first, second];
+    expected.sort();
+    assert_eq!(reasons, expected);
+    assert_eq!(report.changed_after, [""; 0]);
+    assert_eq!(report.board, Some(BoardFile::new(&path).read().unwrap()));
 }
 
 /// AT-ED-5.2. Never overwrite or clean up another editor's staging file.

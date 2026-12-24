@@ -21,9 +21,9 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   all layers, and a part that owns polygons, dimensions or coordinates.
 - **AT-ED-1.6** A place more than 5.4 m from the file's origin is an error, since Altium's coordinates end there. So is an arc
   that ends where it starts, which Altium takes for a full circle.
-- **AT-ED-1.7** `BoardFile::unsupported` tells beforehand which changes the file cannot take, with the designator of
-  the part or the net and place of the copper, and the reason. An error for such changes names the first five of them in
-  the same words.
+- **AT-ED-1.7** `BoardFile` tells beforehand which changes the file cannot take (`Target::unsupported`), with the
+  designator of the part or the net and place of the copper, and the reason. `ecad_edit::run` leaves them out and makes the
+  rest. An error for such changes names the first five of them in the same words.
 
 ## AT-ED-2 Tracks and vias
 
@@ -65,6 +65,7 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **AT-ED-5.5** Texts that print the time or the date are read as written, such as `.Print_Time`, so that the clock is no change.
 - **AT-ED-5.6** `BoardFile` keeps the board it read or wrote last and does not read it again while the file has the same
   bytes: a burst on a board that was just read reads the written file once more, to check it, and nothing else.
+  `Target::written` gives the board that it wrote.
 - **AT-ED-5.7** The backup is the file as the user left it: `<name>.bak`, or `<name>.2.bak` and so on when that name
   is taken. No backup is ever replaced. Edits in a row, also by other `BoardFile`s and functions of the same
   program, have the one from before the first; a version that has a backup with the same bytes gets no second one.

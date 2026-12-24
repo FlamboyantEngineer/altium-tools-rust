@@ -32,6 +32,8 @@ struct Known {
     bytes: Vec<u8>,
     snapshot: Snapshot,
     places: Places,
+    /// Whether a [`BoardFile`] wrote them.
+    written: bool,
 }
 
 impl std::fmt::Debug for Known {
@@ -62,25 +64,6 @@ impl BoardFile {
         backup(&self.path)
     }
 
-    /// Which of `changes` the file cannot take, by their places in the list, and why, with the name or place of the
-    /// item. [`apply`](Target::apply) makes all or none, so leave these out first. The ids are those of the last
-    /// [`read`](Target::read).
-    ///
-    /// # Errors
-    /// When the file cannot be read, or a change is about something that is not on the board.
-    pub fn unsupported(&mut self, changes: &[Change]) -> Result<Vec<(usize, String)>, EditError> {
-        let known = match &self.known {
-            Some(known) => Arc::clone(known),
-            None => self.current()?,
-        };
-        super::refused(
-            &open(&known.bytes)?,
-            &known.snapshot,
-            &known.places,
-            changes,
-        )
-    }
-
     /// The board that is in the file now.
     fn current(&mut self) -> Result<Arc<Known>, EditError> {
         let bytes = fs::read(&self.path).map_err(EditError::Io)?;
@@ -107,6 +90,7 @@ impl BoardFile {
             bytes,
             snapshot,
             places,
+            written: false,
         })
     }
 }
@@ -248,7 +232,8 @@ impl Target for BoardFile {
         }
         let cf = open(&now.bytes)?;
         let (changed, planned) = change(&cf, &now.snapshot, &now.places, changes)?;
-        let written = self.parse(changed.bytes)?;
+        let mut written = self.parse(changed.bytes)?;
+        written.written = true;
         if !as_planned(&written.snapshot, &planned, &changed.added) {
             let why = "the changed file does not read back as planned; the board is as before";
             return Err(EditError::Unsupported(why.to_owned()).into());
@@ -262,6 +247,23 @@ impl Target for BoardFile {
             added: changed.added,
             notes: changed.notes,
         })
+    }
+
+    /// The changes that a `.PcbDoc` cannot hold, with the designator of the part or the net and place of the copper.
+    /// None when the board cannot be read or is no longer `board`: [`apply`](Target::apply) tells that.
+    fn unsupported(&mut self, board: &Snapshot, changes: &[Change]) -> Vec<(usize, String)> {
+        let known = self.known.clone().or_else(|| self.current().ok());
+        let Some(known) = known.filter(|k| same_board(&k.snapshot, board)) else {
+            return Vec::new();
+        };
+        let refused = open(&known.bytes)
+            .and_then(|cf| super::refused(&cf, &known.snapshot, &known.places, changes));
+        refused.unwrap_or_default()
+    }
+
+    fn written(&mut self) -> Option<Snapshot> {
+        let known = self.known.as_ref().filter(|k| k.written);
+        known.map(|k| k.snapshot.clone())
     }
 }
 
@@ -291,6 +293,7 @@ mod tests {
         let start = file.read().unwrap();
         let first = file.current().unwrap();
         assert!(Arc::ptr_eq(&first, &file.current().unwrap()));
+        assert_eq!(file.written(), None);
 
         file.apply("", &start, &[via(5.0)]).unwrap();
         let written = file.known.clone().unwrap();
@@ -298,8 +301,10 @@ mod tests {
         let now = file.read().unwrap();
         assert!(Arc::ptr_eq(&written, &file.current().unwrap()));
         assert_eq!(now.board.vias.len(), start.board.vias.len() + 1);
+        assert_eq!(file.written(), Some(now));
 
         fs::copy("tests/samples/simple.PcbDoc", &path).unwrap();
         assert_eq!(file.read().unwrap(), start);
+        assert_eq!(file.written(), None);
     }
 }
