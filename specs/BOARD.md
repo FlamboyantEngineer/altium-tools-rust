@@ -106,6 +106,11 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-7.4** A via with a manual expansion says itself whether it is measured from the hole.
   Otherwise the enabled `SolderMaskExpansion` rule for `All` or `IsVia` with the lowest priority
   number decides.
+- **AT-PCB-7.5** `ViaStructures` gives a via a record of `ViaStructureManager`, whose `STRUCTURETYPE` 1 to 12 is
+  an IPC-4761 type, Ia to VII. It becomes the via's `protection`; the mask stays that of 7.3. For the one-sided
+  types IIa, IIIa, IVa and VIa, the `SIDE<n>` of the covering or plugging feature names the side. In a
+  footprint library, the two are streams of the footprint that begin with a record count, and the index of
+  a via counts the footprint's records of every type.
 
 ## AT-PCB-8 Pads
 

@@ -540,7 +540,7 @@ impl Edit<'_> {
             if !data.windows(15).any(|w| w == b"PRIMITIVEINDEX=") {
                 continue;
             }
-            let (data, more) = records::renumber(&data, kind, gone).ok_or_else(|| {
+            let (data, more) = records::renumber(&storage, &data, kind, gone).ok_or_else(|| {
                 unsupported(format!("{storage} holds more about an item to delete"))
             })?;
             self.set(&storage, data, more);

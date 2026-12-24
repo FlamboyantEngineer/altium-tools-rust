@@ -3,7 +3,7 @@
 use std::io::{Cursor, Write as _};
 
 use ecad_model::Design;
-use ecad_model::board::{Board, KeepOut};
+use ecad_model::board::{Board, KeepOut, ViaProtection};
 use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::{Layer, Side};
 
@@ -863,6 +863,86 @@ fn via_mask_openings_follow_manual_expansions_from_the_hole_edge() {
             [None, None],
         ]
     );
+}
+
+/// `ViaStructureManager` and `ViaStructures` with the given (type, side of its features) and
+/// (record, structure) entries.
+fn via_structures(kinds: &[(u8, u8)], links: &[(u8, u8)]) -> [Vec<u8>; 2] {
+    let mut manager = Vec::new();
+    for (kind, side) in kinds {
+        let text = format!(
+            "|STRUCTURETYPE={kind}|FEATURESCOUNT=2|TYPE0=2|SIDE0={side}|TYPE1=1|SIDE1={side}|"
+        );
+        block(&mut manager, text.as_bytes());
+    }
+    let mut list = Vec::new();
+    for (record, structure) in links {
+        let text = format!("|PRIMITIVEINDEX={record}|VIASTRUCTUREINDEX={structure}|");
+        block(&mut list, text.as_bytes());
+    }
+    [manager, list]
+}
+
+/// AT-PCB-7.5
+#[test]
+fn vias_have_the_protection_of_their_ipc_4761_type() {
+    let vias = via(0, 2, false, false, None).repeat(6);
+    // VII, IIIa from below, V, none, and a type that does not exist.
+    let kinds = [(12, 2), (5, 1), (9, 2), (0, 2), (13, 2)];
+    let links = [(0, 0), (2, 1), (3, 2), (4, 3), (5, 4), (9, 0)];
+    let [manager, links] = via_structures(&kinds, &links);
+    let board = read_board(&[
+        ("Vias6", &vias),
+        ("ViaStructureManager", &manager),
+        ("ViaStructures", &links),
+    ]);
+    let open = ViaProtection::default();
+    let read: Vec<_> = board.vias.iter().map(|v| v.protection).collect();
+    assert_eq!(
+        read,
+        [
+            ViaProtection {
+                filled: true,
+                capped: true,
+                ..open
+            },
+            open,
+            ViaProtection {
+                plugged: [false, true],
+                ..open
+            },
+            ViaProtection {
+                filled: true,
+                ..open
+            },
+            open,
+            open,
+        ]
+    );
+}
+
+/// AT-PCB-7.5
+#[test]
+fn via_types_in_a_library_count_the_records_of_every_kind() {
+    let mut data = Vec::new();
+    block(&mut data, b"FP");
+    data.extend(via(0, 2, false, false, None));
+    data.extend(track(1, (0, 50), (100, 50)));
+    data.extend(via(0, 2, false, false, None));
+    let counted = via_structures(&[(9, 2)], &[(2, 0)])
+        .map(|records| [&1_u32.to_le_bytes(), records.as_slice()].concat());
+    let bytes = compound(&[
+        ("FP", &data),
+        ("FP/ViaStructureManager", &counted[0]),
+        ("FP/ViaStructures", &counted[1]),
+    ]);
+    let design = altium_tools::read_pcblib("lib.PcbLib", &bytes).unwrap();
+    let filled: Vec<_> = design.footprints[0]
+        .vias
+        .iter()
+        .map(|v| v.protection.filled)
+        .collect();
+    assert_eq!(filled, [false, true]);
 }
 
 #[test]

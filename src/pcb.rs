@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ecad_model::board::{
-    Board, BoardText, Component, ComponentId, Drill, Graphic, KeepOut, Model3d, ModelFormat,
-    ModelSource, NetId, NetInterner, Pad, PadCopper, PadKind, PadShape, TextRole, Track, Via,
-    ViaMask, Zone,
+    Board, BoardText, Component, ComponentId, Drill, Graphic, Ipc4761, KeepOut, Model3d,
+    ModelFormat, ModelSource, NetId, NetInterner, Pad, PadCopper, PadKind, PadShape, TextRole,
+    Track, Via, ViaMask, ViaProtection, Zone,
 };
 use ecad_model::geometry::{
     Contour, Coord, FontFamily, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke,
@@ -162,6 +162,7 @@ pub(crate) fn read_with_places(
     let read = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
     r.wide_strings = wide_string_table(&read("WideStrings6"));
     r.expansions = expansions(&read("ExtendedPrimitiveInformation"));
+    r.via_structures = via_structures(&read("ViaStructureManager"), &read("ViaStructures"));
     let (via_mask_from_hole, mut length_rules) = signals::read_rules(&read("Rules6"));
     r.via_mask_from_hole = via_mask_from_hole;
     for (i, p) in pcb_records(&read("Models")).into_iter().enumerate() {
@@ -331,6 +332,13 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
             &cf.stream(&format!("/{name}/ExtendedPrimitiveInformation/Data"))
                 .unwrap_or_default(),
         );
+        // Here these are streams of their own, which begin with the number of records.
+        let counted = |stream: &str| {
+            let data = cf.stream(&format!("/{name}/{stream}")).unwrap_or_default();
+            data.get(4..).unwrap_or_default().to_vec()
+        };
+        r.via_structures =
+            via_structures(&counted("ViaStructureManager"), &counted("ViaStructures"));
         // Lend the shared model table to this footprint's reader; bytes are inflated once.
         r.models = std::mem::take(&mut models);
         // The limits are for the whole library.
@@ -547,6 +555,49 @@ fn expansions(data: &[u8]) -> HashMap<(u8, usize), Expansion> {
         }
     }
     out
+}
+
+/// The kinds of work that a record of `ViaStructureManager` can list.
+const VIA_FEATURES: usize = 5;
+
+/// Reads what closes the vias: `ViaStructures` names a via by the index of its record and a
+/// record of `ViaStructureManager`, whose `STRUCTURETYPE` is the place of its type in the list of
+/// IPC-4761, from 1. The features of that record (`TYPE<n>` 0 tenting, 1 covering, 2 plugging,
+/// 3 filling, 4 capping) have a side (`SIDE<n>` 0 top, 1 bottom, 2 both) that decides which side
+/// a one-sided type means; those the type does not have say nothing.
+fn via_structures(manager: &[u8], links: &[u8]) -> HashMap<usize, (Ipc4761, Side)> {
+    let kinds: Vec<_> = records(manager)
+        .iter()
+        .map(|p| {
+            let kind = p.int("STRUCTURETYPE")?.checked_sub(1)?;
+            let kind = *Ipc4761::ALL.get(usize::try_from(kind).ok()?)?;
+            let feature = match kind {
+                Ipc4761::IIIa => 2,
+                Ipc4761::IIa | Ipc4761::IVa | Ipc4761::VIa => 1,
+                // Only the one-sided types above close something on the side they name.
+                Ipc4761::Ia
+                | Ipc4761::Ib
+                | Ipc4761::IIb
+                | Ipc4761::IIIb
+                | Ipc4761::IVb
+                | Ipc4761::V
+                | Ipc4761::VIb
+                | Ipc4761::VII => return Some((kind, Side::Top)),
+            };
+            let row = (0..VIA_FEATURES).find(|n| p.int(&format!("TYPE{n}")) == Some(feature));
+            let side = row.and_then(|n| p.int(&format!("SIDE{n}")));
+            let bottom = side == Some(1);
+            Some((kind, if bottom { Side::Bottom } else { Side::Top }))
+        })
+        .collect();
+    let index = |p: &Props, key: &str| usize::try_from(p.int(key)?).ok();
+    records(links)
+        .iter()
+        .filter_map(|p| {
+            let kind = *kinds.get(index(p, "VIASTRUCTUREINDEX")?)?;
+            Some((index(p, "PRIMITIVEINDEX")?, kind?))
+        })
+        .collect()
 }
 
 /// The layers a keep-out restricts: its own, or [`Layer::KeepOut`] (every copper layer) for
@@ -821,8 +872,13 @@ struct PcbReader<'d> {
     /// Manual or rule mask and paste expansions of tracks, arcs, fills and regions from
     /// `ExtendedPrimitiveInformation`, by (record type, index of the record in its stream).
     expansions: HashMap<(u8, usize), Expansion>,
-    /// Index of the record being read in its stream.
+    /// IPC-4761 types of the vias, by the index of their record in its stream, which in a
+    /// footprint's `Data` counts the records of every type.
+    via_structures: HashMap<usize, (Ipc4761, Side)>,
+    /// Index of the record being read among those of its type in its stream.
     primitive_index: usize,
+    /// Index of the record being read among all of its stream.
+    record_index: usize,
     /// Mask or paste openings that a negative expansion shrinks to nothing.
     collapsed_openings: usize,
     /// Keep-out primitives that restrict nothing.
@@ -928,8 +984,10 @@ impl<'d> PcbReader<'d> {
             limits: Limits::default(),
             through_bodies: Vec::new(),
             expansions: HashMap::new(),
+            via_structures: HashMap::new(),
             net_map: Vec::new(),
             primitive_index: 0,
+            record_index: 0,
             collapsed_openings: 0,
             empty_keepouts: 0,
             sphere_bodies: 0,
@@ -1628,7 +1686,11 @@ impl<'d> PcbReader<'d> {
         // `ExtendedPrimitiveInformation` numbers each record type on its own: a PcbDoc stream
         // holds one type, but a footprint's `Data` mixes them, and "Track 0" is its first track.
         let mut seen = [0usize; 256];
-        while !c.at_end() {
+        for record in 0.. {
+            if c.at_end() {
+                break;
+            }
+            self.record_index = record;
             let t = c.u8();
             self.primitive_index = seen[usize::from(t)];
             seen[usize::from(t)] += 1;
@@ -1875,6 +1937,11 @@ impl<'d> PcbReader<'d> {
             net,
             mask: [ViaMask::Covered; 2],
             layer_diameters: via_layer_diameters(b, diameter, span, &self.copper_faces),
+            protection: self
+                .via_structures
+                .get(&self.record_index)
+                .map(|&(kind, side)| ViaProtection::from_ipc4761(kind, side))
+                .unwrap_or_default(),
         };
         let lands = [Layer::TOP_COPPER, Layer::BOTTOM_COPPER].map(|l| via.diameter_on(l));
         via.mask = via_mask(b, flags1, drill, lands, self.via_mask_from_hole);
