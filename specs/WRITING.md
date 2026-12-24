@@ -181,6 +181,9 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   is none.
 - **AT-WR-6.3** Those two, `update_symbol` and `update_footprint` (AT-WR-5) return `Changed`: the new bytes, the
   diagnostics, and the item as the new library reads.
+- **AT-WR-6.4** `symbol_bytes` and `footprint_bytes` give what the library keeps for one item, byte for byte: they
+  change with the item, also where no reader sees it, and not with the others. The files of 3D models,
+  which footprints share, are not among them.
 
 ## Known gaps
 
