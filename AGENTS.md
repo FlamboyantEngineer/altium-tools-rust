@@ -24,3 +24,11 @@
 The runner hashes original samples around tests. Use `tests/fixture` for file edits. Preserve historical `sample-readonly` and `verify-devmerge-diff` evidence.
 Keep the fixture lease open until the comparison finishes. An unexpected
 owner, link or backup name is a reason to inspect the job before retrying.
+
+## Local storage
+
+Local launcher v2.2 runs incremental dev and test builds without debugging symbols.
+Use `python ../pcb-dev.py altium --full-debug test` for breakpoints.
+Inspect `python ../pcb-dev.py storage` or `python ../pcb-dev.py doctor` for cache
+pressure. Keep the managed lease through all consumers. Use the normal launcher
+for linked checkouts. Reserve private cold builds for explicit verification or CI.
