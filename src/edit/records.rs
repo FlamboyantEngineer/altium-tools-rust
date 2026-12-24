@@ -132,7 +132,14 @@ pub(super) fn without(data: &[u8], records: &[Record], gone: &BTreeSet<usize>) -
 
 /// Leaves out of a stream of property records what is about removed primitives and counts the others down. Gives the
 /// data and how many records it has more. `None` when it is damaged, or a removed one is followed by records of its own.
-pub(super) fn renumber(data: &[u8], kind: Kind, gone: &BTreeSet<usize>) -> Option<(Vec<u8>, i64)> {
+/// `ViaStructures` is about vias only and names no type.
+pub(super) fn renumber(
+    storage: &str,
+    data: &[u8],
+    kind: Kind,
+    gone: &BTreeSet<usize>,
+) -> Option<(Vec<u8>, i64)> {
+    let vias_only = kind == Kind::Via && storage.eq_ignore_ascii_case("ViaStructures");
     let mut out = Vec::with_capacity(data.len());
     let mut more = 0;
     for (flags, record) in split_properties(data)? {
@@ -142,7 +149,8 @@ pub(super) fn renumber(data: &[u8], kind: Kind, gone: &BTreeSet<usize>) -> Optio
             .int("PRIMITIVEINDEX")
             .and_then(|i| usize::try_from(i).ok());
         let mut record = record.to_vec();
-        if let Some(index) = index.filter(|_| about.eq_ignore_ascii_case(kind.id())) {
+        let meant = about.eq_ignore_ascii_case(kind.id()) || vias_only && about.is_empty();
+        if let Some(index) = index.filter(|_| meant) {
             if gone.contains(&index) {
                 if p.int("COUNT").is_some_and(|n| n > 0) {
                     return None;
@@ -237,12 +245,30 @@ mod tests {
             record(3, "Track", ""),
         ]
         .concat();
-        let (out, more) = renumber(&data, Kind::Track, &BTreeSet::from([1])).unwrap();
+        let (out, more) = renumber(
+            "UniqueIDPrimitiveInformation",
+            &data,
+            Kind::Track,
+            &BTreeSet::from([1]),
+        )
+        .unwrap();
         let text = String::from_utf8_lossy(&out).into_owned();
         assert_eq!(more, -1);
         assert!(text.contains("|PRIMITIVEINDEX=1|PRIMITIVEOBJECTID=Pad|A=1"));
         assert!(text.contains("|PRIMITIVEINDEX=2|PRIMITIVEOBJECTID=Track|A=3"));
         let data = record(1, "Track", "|COUNT=2");
-        assert!(renumber(&data, Kind::Track, &BTreeSet::from([1])).is_none());
+        assert!(renumber("Other", &data, Kind::Track, &BTreeSet::from([1])).is_none());
+        let link = |via: usize, kind: usize| {
+            let text = format!("|PRIMITIVEINDEX={via}|VIASTRUCTUREINDEX={kind}\0");
+            let mut out = (text.len() as u32).to_le_bytes().to_vec();
+            out.extend(text.bytes());
+            out
+        };
+        let data = [link(0, 0), link(1, 1), link(2, 0)].concat();
+        let gone = BTreeSet::from([1]);
+        let vias = renumber("ViaStructures", &data, Kind::Via, &gone).unwrap();
+        assert_eq!(vias, ([link(0, 0), link(1, 0)].concat(), -1));
+        let tracks = renumber("ViaStructures", &data, Kind::Track, &gone).unwrap();
+        assert_eq!(tracks, (data, 0));
     }
 }

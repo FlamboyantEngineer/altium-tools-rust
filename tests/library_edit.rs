@@ -239,6 +239,47 @@ fn pads_change_in_place() {
     assert_eq!(footprints(&new).len(), footprints(FOOTPRINTS).len());
 }
 
+/// AT-PCB-7.5: `ViaStructures` of a footprint names records by their place among all of them.
+#[test]
+fn via_types_stay_with_their_via_when_a_pad_goes() {
+    use std::io::{Cursor, Read as _, Write as _};
+    let name = "SQFP50P800X800X300_HS-33T300X300";
+    let links = |records: &[u32]| {
+        let mut out = (records.len() as u32).to_le_bytes().to_vec();
+        for record in records {
+            let text = format!("|PRIMITIVEINDEX={record}|VIASTRUCTUREINDEX=0\0");
+            out.extend((text.len() as u32).to_le_bytes());
+            out.extend(text.bytes());
+        }
+        out
+    };
+    let open = |bytes: &[u8]| cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).unwrap();
+    let path = |bytes: &[u8]| {
+        let file = open(bytes);
+        let mut storages = file.read_root_storage();
+        let storage = storages.find(|e| e.name().starts_with("SQFP")).unwrap();
+        format!("/{}/ViaStructures", storage.name())
+    };
+    let mut library = open(FOOTPRINTS);
+    let mut stream = library.create_stream(path(FOOTPRINTS)).unwrap();
+    stream.write_all(&links(&[0, 34, 40])).unwrap();
+    drop(stream);
+    let library = library.into_inner().into_inner();
+
+    let mut changed = footprint(&library, name);
+    let place = changed.pads.len() - 1;
+    changed.pads.remove(place);
+    let new = write::update_footprint(&library, name, &changed)
+        .unwrap()
+        .bytes;
+    let mut read = Vec::new();
+    let mut written = open(&new);
+    let mut stream = written.open_stream(path(&new)).unwrap();
+    stream.read_to_end(&mut read).unwrap();
+    // Record 34 was that pad.
+    assert_eq!(read, links(&[0, 39]));
+}
+
 #[test]
 fn the_model_is_replaced_and_leaves_with_its_footprint() {
     let name = "CAPC1608X09L";

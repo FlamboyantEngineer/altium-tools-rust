@@ -29,7 +29,7 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **AT-ED-2.2** New vias are covered by solder mask and have the same land on all layers. A blind or buried via is an error
   unless the board has one between the same layers.
 - **AT-ED-2.3** Removing a record removes what other streams say about it by `PRIMITIVEINDEX` and counts the later ones down.
-  When it has parameters of its own, that is an error.
+  When it has parameters of its own, that is an error. `ViaStructures`, which names no type, is about vias.
 - **AT-ED-2.4** New copper goes on signal layers only.
 - **AT-ED-2.5** A new record is as long as the longest of its kind in the file, since each version of Altium added fields at the
   end. In a file without one it is as a recent Altium Designer writes it.

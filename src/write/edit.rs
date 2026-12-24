@@ -2050,6 +2050,13 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
     if !untouched {
         let count = records.len() as u32;
         streams.set_stream(&format!("{storage}/Header"), count.to_le_bytes().to_vec());
+        let path = format!("{storage}/ViaStructures");
+        if let Some(links) = streams.stream(&path).and_then(|s| s.get(4..)) {
+            let (links, count) = renumber_ids(links, &order);
+            let mut new = count.to_le_bytes().to_vec();
+            new.extend(links);
+            streams.set_stream(&path, new);
+        }
         for list in [
             "UniqueIDPrimitiveInformation",
             "ExtendedPrimitiveInformation",
