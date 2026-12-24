@@ -430,6 +430,29 @@ fn append_additional(records: &mut Vec<Props>, mut more: Vec<Props>) {
 /// ```
 pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    read_symbols(file_name, &cf, None)
+}
+
+/// The symbols of a library with their storages, by the names that [`read_schlib`] gives them.
+pub(crate) fn symbol_names(cf: &Compound<'_>) -> Vec<(String, String)> {
+    let named = |storage: String| {
+        let data = cf.stream(&format!("/{storage}/Data"))?;
+        let (_, first) = crate::props::raw_records(&data).next()?;
+        let first = Props::parse(first);
+        let name = first.str("LIBREFERENCE");
+        let name = if name.is_empty() { &storage } else { name };
+        let name = name.to_owned();
+        (first.int("RECORD") == Some(rec::COMPONENT)).then_some((storage, name))
+    };
+    cf.root_storages().into_iter().filter_map(named).collect()
+}
+
+/// [`read_schlib`], or only the symbol in the storage `only`.
+pub(crate) fn read_symbols(
+    file_name: &str,
+    cf: &Compound<'_>,
+    only: Option<&str>,
+) -> Result<Design, Error> {
     // Another kind of file. A missing or damaged header does not stop reading the symbols.
     let symbols = || {
         let mut storages = cf.root_storages().into_iter();
@@ -457,7 +480,8 @@ pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         .map(|s| storage(&s))
         .unwrap_or_default();
     report_unreadable_images(&mut design, failed);
-    let storages = cf.root_storages();
+    let mut storages = cf.root_storages();
+    storages.retain(|name| only.is_none_or(|only| only == name));
     // One allowance for the texts of all symbols.
     let params = crate::parameters::Parameters::default();
     let mut with_modes = 0;

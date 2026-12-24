@@ -21,6 +21,9 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   all layers, and a part that owns polygons, dimensions or coordinates.
 - **AT-ED-1.6** A place more than 5.4 m from the file's origin is an error, since Altium's coordinates end there. So is an arc
   that ends where it starts, which Altium takes for a full circle.
+- **AT-ED-1.7** `BoardFile::unsupported` tells beforehand which changes the file cannot take, with the designator of
+  the part or the net and place of the copper, and the reason. An error for such changes names the first five of them in
+  the same words.
 
 ## AT-ED-2 Tracks and vias
 
@@ -54,13 +57,22 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   that was only saved again is no change.
 - **AT-ED-5.2** The new file is read back before it takes the place of the old one in one step. Parts, pads and new
   copper have to be where they were planned, and new copper has the planned sizes, layers and nets. The old file stays
-  beside it as `<name>.bak`. Editing through a symbolic link changes the target and preserves the link. No unrelated file is overwritten. An existing `<name>.editing`
-  blocks the edit, and the error names it: another edit is at work, or one was interrupted and the folder can hold the
-  earlier backup. If a lock prevents replacement, the board and any existing backup stay unchanged.
+  beside it (AT-ED-5.7). Editing through a symbolic link changes the target and preserves the link. No unrelated file is overwritten. An existing `<name>.editing`
+  blocks the edit, and the error names it: another edit is at work, or one was interrupted. If a lock prevents replacement, the board and any existing backup stay unchanged.
   A failed first edit leaves no backup.
 - **AT-ED-5.3** Pours are not filled again. A note says so when the board has any.
 - **AT-ED-5.4** Changes in Altium Designer that are not saved are not seen, and Altium has to load the file again.
 - **AT-ED-5.5** Texts that print the time or the date are read as written, such as `.Print_Time`, so that the clock is no change.
+- **AT-ED-5.6** `BoardFile` keeps the board it read or wrote last and does not read it again while the file has the same
+  bytes: a burst on a board that was just read reads the written file once more, to check it, and nothing else.
+- **AT-ED-5.7** The backup is the file as the user left it: `<name>.bak`, or `<name>.2.bak` and so on when that name
+  is taken. No backup is ever replaced. Edits in a row, also by other `BoardFile`s and functions of the same
+  program, have the one from before the first; a version that has a backup with the same bytes gets no second one.
+  `BoardFile::backup` and `FieldsChanged::backup` say which it is. After a restart the program takes its earlier work for
+  the user's, so there is one more backup.
+- **AT-ED-5.8** The new file is on the disk before it gets its name, and the backup is the old file itself under a second
+  name, or a copy that is on the disk where the file system has no second names. A power cut leaves the old or the new
+  board, and the backup.
 
 ## AT-ED-6 Fields of schematic parts
 
@@ -75,6 +87,6 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **6.4** A comment such as `=Value` changes the parameter it refers to, unless `was` is that reference.
 - **6.5** Designators, locked parameters, parts that share their designator without being units of one, texts with line
   breaks or `|`, and sheets saved as text are not changed.
-- **6.6** The file before is kept with `.bak` after its name, with the same protection as AT-ED-5.2.
+- **6.6** The file before is kept as in AT-ED-5.7, with the same protection as AT-ED-5.2.
   When it was saved between reading and writing, the changes are made
   again on the new one.

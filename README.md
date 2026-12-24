@@ -114,7 +114,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `write::update_symbol` and `write::update_footprint` change an item in place: pass a changed copy of
 what the reader gives, and only what differs is written, so its other settings stay.
-`write::remove_symbol` and `write::remove_footprint` take an item out.
+`write::remove_symbol` and `write::remove_footprint` take an item out. `library` has these for one item
+at a time: it lists the names, reads one item, and returns a changed item as the new library reads.
 
 [examples/summary.rs](examples/summary.rs) prints what a file holds, and
 [examples/pcblib_roundtrip.rs](examples/pcblib_roundtrip.rs) compares a library with its copy.

@@ -169,6 +169,31 @@ pub(super) fn renumber(
     Some((out, more))
 }
 
+/// The copper that a stream of property records has parameters for: such a record says how many
+/// follow it, and they do not say whose they are.
+pub(super) fn with_parameters(data: &[u8]) -> Vec<(Kind, usize)> {
+    if !names_primitives(data) {
+        return Vec::new();
+    }
+    let owner = |(_, record): (u32, &[u8])| {
+        let p = Props::parse(record);
+        let about = p.str("PRIMITIVEOBJECTID").trim();
+        let kind = Kind::ALL
+            .into_iter()
+            .find(|k| about.eq_ignore_ascii_case(k.id()))?;
+        let index = usize::try_from(p.int("PRIMITIVEINDEX")?).ok()?;
+        p.int("COUNT")
+            .is_some_and(|n| n > 0)
+            .then_some((kind, index))
+    };
+    raw_records(data).filter_map(owner).collect()
+}
+
+/// Whether the records of a stream name primitives by their type and number.
+pub(super) fn names_primitives(data: &[u8]) -> bool {
+    data.windows(15).any(|w| w == b"PRIMITIVEINDEX=")
+}
+
 /// Sets one property of a record `|KEY=value|KEY=value` with or without a NUL at the end. All others stay as
 /// they are.
 pub(super) fn set_property(record: &[u8], key: &str, value: &str) -> Vec<u8> {
@@ -258,6 +283,7 @@ mod tests {
         assert!(text.contains("|PRIMITIVEINDEX=2|PRIMITIVEOBJECTID=Track|A=3"));
         let data = record(1, "Track", "|COUNT=2");
         assert!(renumber("Other", &data, Kind::Track, &BTreeSet::from([1])).is_none());
+        assert_eq!(with_parameters(&data), [(Kind::Track, 1)]);
         let link = |via: usize, kind: usize| {
             let text = format!("|PRIMITIVEINDEX={via}|VIASTRUCTUREINDEX={kind}\0");
             let mut out = (text.len() as u32).to_le_bytes().to_vec();

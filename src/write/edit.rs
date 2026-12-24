@@ -24,10 +24,11 @@ use super::{
     mil, pascal, place, put32, schlib, unicode_twins,
 };
 use crate::compound_writer::{StorageNames, Writer, same_name};
+use crate::library::{self, Changed};
 use crate::props::{Props, raw_records, to_windows_1252, windows_1252};
 
-pub(super) const SYMBOLS: &str = "Altium symbol library (.SchLib)";
-pub(super) const FOOTPRINTS: &str = "Altium footprint library (.PcbLib)";
+pub(crate) const SYMBOLS: &str = "Altium symbol library (.SchLib)";
+pub(crate) const FOOTPRINTS: &str = "Altium footprint library (.PcbLib)";
 
 fn unsupported<T>(why: impl Into<String>) -> Result<T, UpdateError> {
     Err(UpdateError::Unsupported(why.into()))
@@ -1190,11 +1191,18 @@ pub fn update_symbol(
     name: &str,
     after: &SchSymbol,
 ) -> Result<Written, UpdateError> {
+    changed_symbol(library, name, after).map(Written::from)
+}
+
+/// [`update_symbol`], with the symbol as the new library reads.
+pub(crate) fn changed_symbol(
+    library: &[u8],
+    name: &str,
+    after: &SchSymbol,
+) -> Result<Changed<SchSymbol>, UpdateError> {
     let bad = || UpdateError::NotLibrary(SYMBOLS);
-    let design = crate::read_schlib("", library).map_err(|_| bad())?;
     let missing = || UpdateError::Missing(name.to_owned());
-    let before = design.symbols.iter().find(|s| s.lib_id == name);
-    let before = before.ok_or_else(missing)?;
+    let before = &library::symbol(library, |own| own == name)?.ok_or_else(missing)?;
     let mut streams = open_symbols(library)?;
     let mut storage = symbol_storage(&streams, name).ok_or_else(missing)?;
     // The name in the file is Altium's own, whatever it looks like.
@@ -1323,10 +1331,8 @@ pub fn update_symbol(
         ..after.clone()
     };
     if new_name != name {
-        if design
-            .symbols
-            .iter()
-            .any(|s| s.lib_id != name && same_name(&s.lib_id, &new_name))
+        if symbol_items(&streams)
+            .any(|(at, own)| at != storage && own != name && same_name(&own, &new_name))
         {
             return Err(UpdateError::Exists(new_name));
         }
@@ -1340,21 +1346,21 @@ pub fn update_symbol(
     streams.set_stream("FileHeader", header);
 
     // What the symbol reads as now has to be what was asked for.
-    let alone = streams.part(&["FileHeader", &storage]).finish();
-    let got = crate::read_schlib("", &alone).map_err(|_| bad())?;
-    let got = got.symbols.first().ok_or_else(bad)?;
+    let alone = streams.part(&["FileHeader", "Storage", &storage]);
+    let got = library::symbol(&alone.finish(), |_| true)?.ok_or_else(bad)?;
     if got.lib_id != new_name {
         return unsupported("the symbol cannot be renamed in place");
     }
-    symbol.compare(before, after, got);
+    symbol.compare(before, after, &got);
 
     let mut diagnostics: Vec<_> = not_changed(&new_name, &symbol.lost).collect();
     diagnostics.extend(schlib::pin_note(&new_name, symbol.rounded, symbol.far));
     if after.lib_id != name {
         diagnostics.extend(schlib::name_note(given, &new_name));
     }
-    Ok(Written {
+    Ok(Changed {
         bytes: streams.finish(),
+        item: got,
         diagnostics,
     })
 }
@@ -1867,11 +1873,18 @@ fn body_model(body: &Primitive) -> String {
 /// When there is no such footprint, the new name is taken, or something else changed, such as
 /// its drawings or the size of a pad with a shape of its own.
 pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Written, UpdateError> {
+    changed_footprint(library, name, after).map(Written::from)
+}
+
+/// [`update_footprint`], with the footprint as the new library reads.
+pub(crate) fn changed_footprint(
+    library: &[u8],
+    name: &str,
+    after: &Board,
+) -> Result<Changed<Board>, UpdateError> {
     let bad = || UpdateError::NotLibrary(FOOTPRINTS);
     let missing = || UpdateError::Missing(name.to_owned());
-    let design = crate::read_pcblib("", library).map_err(|_| bad())?;
-    let called = |b: &&Board| b.components.first().is_some_and(|c| c.footprint == name);
-    let before = design.footprints.iter().find(called).ok_or_else(missing)?;
+    let before = &library::footprint(library, |own| own == name)?.ok_or_else(missing)?;
     let (Some(old), Some(new)) = (before.components.first(), after.components.first()) else {
         return Err(missing());
     };
@@ -2138,9 +2151,8 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
     }
 
     // What the footprint reads as now has to be what was asked for.
-    let alone = streams.part(&["Library", &storage]).finish();
-    let got = crate::read_pcblib("", &alone).map_err(|_| bad())?;
-    let got = got.footprints.first().ok_or_else(bad)?;
+    let alone = streams.part(&["Library", &storage]);
+    let got = library::footprint(&alone.finish(), |_| true)?.ok_or_else(bad)?;
     let part = got.components.first().ok_or_else(bad)?;
     if part.footprint != *new_name {
         return unsupported("the footprint cannot be renamed in place");
@@ -2182,8 +2194,9 @@ pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Wri
             format!("{new_name}: {}", name_notes.join("; ")),
         ));
     }
-    Ok(Written {
+    Ok(Changed {
         bytes: streams.finish(),
+        item: got,
         diagnostics,
     })
 }

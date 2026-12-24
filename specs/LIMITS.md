@@ -4,7 +4,7 @@
 
 - **AT-LIM-1.1** `read_any` and `read_any_at` choose the reader by file extension, in any case:
   `.PcbDoc`, `.PcbLib`, `.SchDoc`, `.SchDot`, `.SchLib`. Any other is `Error::Unsupported`.
-  Projects need `read_project`.
+  Projects need `read_project`. `FileKind` has the extensions of all kinds of files.
 - **AT-LIM-1.2** `Error::NotCompound` means that the container cannot be opened,
   `Error::MissingStream` that a required stream is missing, `Error::Io` that `read_project` could not
   read the project file. The required streams are `Board6/Data` of a board and `FileHeader`

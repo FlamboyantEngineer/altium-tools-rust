@@ -59,7 +59,9 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   there), angles that are not numbers (0 is written), and bars and line breaks in the description
   (spaces are written). Paste openings that Altium's pads lack, those of pads with a hole and on
   the far side, become regions.
-- **AT-WR-2.11** Designator and comment texts are left out and not reported, since Altium adds them.
+- **AT-WR-2.11** Designator and comment texts are left out and not reported, since Altium adds them. So
+  is a plain text that only shows the designator: one that equals it, `${REFERENCE}`, `%R` or
+  `.Designator`.
 - **AT-WR-2.12** A new library has a two-layer stack: copper 1.4 mil, FR-4 12.6 mil, solder mask
   0.4 mil. Mechanical 13 to 16 have their assembly or courtyard role when a footprint uses it. A
   drawing on the mechanical layer that holds such a role joins it, reported.
@@ -164,6 +166,19 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   differ without a report are `UpdateError::Unsupported`; other differences are reported.
 - **AT-WR-5.12** A record of properties ends at its first NUL (AT-CF-3.1). A record that is written again
   loses what the file has behind it, which no reader sees.
+
+## AT-WR-6 Single items
+
+`altium_tools::library` has the functions for one item of a library, for symbols with the shapes of
+`kicad_tools::library`. `LibraryError` is `UpdateError`.
+
+- **AT-WR-6.1** `symbol_names` and `footprint_names` list the names, `read_symbol` and `read_footprint` read
+  one item, as `read_schlib` and `read_pcblib` give it without a file name. The other items are not
+  read. The exact name counts first, then one that differs in case.
+- **AT-WR-6.2** `put_symbol` and `put_footprint` add an item as in AT-WR-4, or make a new library when there
+  is none.
+- **AT-WR-6.3** Those two, `update_symbol` and `update_footprint` (AT-WR-5) return `Changed`: the new bytes, the
+  diagnostics, and the item as the new library reads.
 
 ## Known gaps
 

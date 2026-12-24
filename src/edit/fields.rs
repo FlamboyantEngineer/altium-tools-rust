@@ -55,6 +55,9 @@ pub struct FieldsChanged {
     pub already: Vec<usize>,
     /// The changes that were left out, and why.
     pub conflicts: Vec<(usize, FieldConflict)>,
+    /// Where [`change_fields_in_file`](super::change_fields_in_file) kept the file as the user left it. `None` when
+    /// nothing was written.
+    pub backup: Option<std::path::PathBuf>,
 }
 
 /// Where a field's text is.
@@ -275,6 +278,7 @@ pub fn change_fields(bytes: &[u8], changes: &[FieldChange]) -> Result<FieldsChan
         added: Vec::new(),
         already: Vec::new(),
         conflicts: Vec::new(),
+        backup: None,
     };
     for (i, change) in changes.iter().enumerate() {
         match one(&mut sheet, change) {
