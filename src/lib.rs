@@ -27,6 +27,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! [`library`] lists, reads, adds, changes and removes single items of a library.
+//!
 //! Readers fail only when a file cannot be opened at all ([`Error`]). Everything else that cannot
 //! be read is skipped and listed in [`Design::diagnostics`]. The `specs` folder of the repository
 //! lists what is read and written, the defaults, the limits and the diagnostic codes.
@@ -54,6 +56,7 @@ mod compound_writer;
 #[cfg(feature = "edit")]
 pub mod edit;
 mod file_kind;
+pub mod library;
 mod parameters;
 pub mod pcb;
 pub mod project;

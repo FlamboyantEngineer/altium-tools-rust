@@ -1,6 +1,7 @@
 //! Writes Altium libraries: footprints into a `.PcbLib` ([`pcblib`]) and symbols into a
 //! `.SchLib` ([`schlib`]), and adds one to a library that exists ([`add_footprint`],
-//! [`add_symbol`]).
+//! [`add_symbol`]). [`crate::library`] does the same to one item at a time and gives it back as
+//! the new library reads.
 //!
 //! Each [`Board`] given to [`pcblib`] is one footprint, laid out the way the KiCad and Altium
 //! readers produce footprints: one [`Component`](ecad_model::board::Component) at the origin
@@ -37,6 +38,7 @@ mod update;
 
 #[cfg(feature = "edit")]
 pub(crate) use edit::Raw;
+pub(crate) use edit::{FOOTPRINTS, SYMBOLS, changed_footprint, changed_symbol};
 pub use edit::{remove_footprint, remove_symbol, update_footprint, update_symbol};
 pub use schlib::{SymbolLibraryOptions, schlib};
 pub use update::{UpdateError, add_footprint, add_symbol, symbol_name};
@@ -79,6 +81,15 @@ pub struct Written {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+impl<T> From<crate::library::Changed<T>> for Written {
+    fn from(changed: crate::library::Changed<T>) -> Self {
+        Self {
+            bytes: changed.bytes,
+            diagnostics: changed.diagnostics,
+        }
+    }
+}
+
 /// The farthest a coordinate of a footprint reaches, about 5.45 m: Altium's are signed 32-bit
 /// numbers of 1/10 000 mil.
 const REACH: Coord = i32::MAX as Coord * 254 / 100;
@@ -107,7 +118,7 @@ pub(crate) fn mil(nm: Coord) -> String {
 }
 
 /// A property value without the record separators.
-fn clean(value: &str) -> String {
+pub(crate) fn clean(value: &str) -> String {
     value.replace(['|', '\0', '\r', '\n'], " ")
 }
 
@@ -1362,7 +1373,7 @@ fn given_name(board: &Board) -> Option<&str> {
 }
 
 /// The name of the footprint `board` holds, which is number `index` of its library.
-fn footprint_name(board: &Board, index: usize) -> String {
+pub(crate) fn footprint_name(board: &Board, index: usize) -> String {
     given_name(board).map_or_else(|| format!("Footprint {}", index + 1), clean)
 }
 

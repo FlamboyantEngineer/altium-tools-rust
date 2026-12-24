@@ -167,6 +167,19 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-5.12** A record of properties ends at its first NUL (AT-CF-3.1). A record that is written again
   loses what the file has behind it, which no reader sees.
 
+## AT-WR-6 Single items
+
+`altium_tools::library` has the functions for one item of a library, for symbols with the shapes of
+`kicad_tools::library`. `LibraryError` is `UpdateError`.
+
+- **AT-WR-6.1** `symbol_names` and `footprint_names` list the names, `read_symbol` and `read_footprint` read
+  one item, as `read_schlib` and `read_pcblib` give it without a file name. The other items are not
+  read. The exact name counts first, then one that differs in case.
+- **AT-WR-6.2** `put_symbol` and `put_footprint` add an item as in AT-WR-4, or make a new library when there
+  is none.
+- **AT-WR-6.3** Those two, `update_symbol` and `update_footprint` (AT-WR-5) return `Changed`: the new bytes, the
+  diagnostics, and the item as the new library reads.
+
 ## Known gaps
 
 - `update_footprint` refuses a footprint with a text that holds the special string for the file's

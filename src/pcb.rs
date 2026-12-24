@@ -278,6 +278,35 @@ pub(crate) fn read_with_places(
 /// ```
 pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    read_footprints(file_name, &cf, None)
+}
+
+/// The footprints of a library with their storages, by the names that [`read_pcblib`] gives them.
+pub(crate) fn footprint_names(cf: &Compound<'_>) -> Vec<(String, String)> {
+    let named = |storage: String| {
+        // Compound directory names are case insensitive, including the
+        // reserved metadata storages. Neither is a footprint.
+        let reserved = ["Library", "FileVersionInfo"];
+        if reserved.iter().any(|r| storage.eq_ignore_ascii_case(r))
+            || !cf.has(&format!("/{storage}/Data"))
+        {
+            return None;
+        }
+        let params = cf.stream(&format!("/{storage}/Parameters"));
+        let params = params.and_then(|d| records(&d).into_iter().next());
+        let name = unicode_value(&params.unwrap_or_default(), "PATTERN");
+        let name = name.filter(|name| !name.is_empty());
+        Some((storage.clone(), name.unwrap_or(storage)))
+    };
+    cf.root_storages().into_iter().filter_map(named).collect()
+}
+
+/// [`read_pcblib`], or only the footprint in the storage `only`.
+pub(crate) fn read_footprints(
+    file_name: &str,
+    cf: &Compound<'_>,
+    only: Option<&str>,
+) -> Result<Design, Error> {
     // Another kind of file. Footprints without the library's own data are still read.
     let footprints = || {
         let mut storages = cf.root_storages().into_iter();
@@ -309,10 +338,8 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     let mut library_diagnostics = Vec::new();
     let mut library = PcbReader::new(&library_props, &mut library_diagnostics);
     library.origin = Point::ZERO;
-    for name in cf.root_storages() {
-        // Compound directory names are case insensitive, including the
-        // reserved metadata storages. Neither is a footprint.
-        if name.eq_ignore_ascii_case("Library") || name.eq_ignore_ascii_case("FileVersionInfo") {
+    for (name, pattern) in footprint_names(cf) {
+        if only.is_some_and(|only| only != name) {
             continue;
         }
         let Some(data) = cf.stream(&format!("/{name}/Data")) else {
@@ -335,9 +362,6 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
         r.models = std::mem::take(&mut models);
         // The limits are for the whole library.
         r.limits = std::mem::take(&mut library.limits);
-        let pattern = unicode_value(&params, "PATTERN")
-            .filter(|value| !value.is_empty())
-            .unwrap_or(name);
         r.board.components.push(Component {
             footprint: pattern,
             height: params.length("HEIGHT").filter(|&h| h > 0),
