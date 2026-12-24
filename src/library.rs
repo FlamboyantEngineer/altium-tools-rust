@@ -8,6 +8,7 @@
 //! | --- | --- | --- |
 //! | List the names | [`symbol_names`] | [`footprint_names`] |
 //! | Read one | [`read_symbol`] | [`read_footprint`] |
+//! | Tell whether one is still the same | [`symbol_bytes`] | [`footprint_bytes`] |
 //! | Add one, or write one anew | [`put_symbol`] | [`put_footprint`] |
 //! | Change or rename one in place | [`update_symbol`] | [`update_footprint`] |
 //! | Remove one | [`remove_symbol`] | [`remove_footprint`] |
@@ -159,6 +160,46 @@ pub fn read_footprint(library: &[u8], name: &str) -> Result<Board, LibraryError>
         None => footprint_in(&cf, NONE)?.and(None),
     };
     footprint.ok_or_else(|| LibraryError::Missing(name.to_owned()))
+}
+
+/// What the library keeps in `storage`: the path, the length and the contents of each stream.
+fn stored(cf: &Compound<'_>, storage: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (path, contents) in cf.streams_of(storage) {
+        out.extend_from_slice(path.as_bytes());
+        // One that cannot be read is not the same as an empty one.
+        let length = contents.as_ref().map_or(u64::MAX, |c| c.len() as u64);
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend(contents.unwrap_or_default());
+    }
+    out
+}
+
+/// The symbol `name` as the `.SchLib` library `library` keeps it. The bytes differ when anything in
+/// the symbol changed, also what this crate does not read, and stay when another symbol did: to tell
+/// later whether the symbol is still the same. The name is found as by [`read_symbol`].
+///
+/// # Errors
+/// As [`read_symbol`].
+pub fn symbol_bytes(library: &[u8], name: &str) -> Result<Vec<u8>, LibraryError> {
+    let cf = open(library, SYMBOLS)?;
+    symbol_in(&cf, NONE)?;
+    let storage = storage_of(&sch::symbol_names(&cf), name);
+    let storage = storage.ok_or_else(|| LibraryError::Missing(name.to_owned()))?;
+    Ok(stored(&cf, &storage))
+}
+
+/// The footprint `name` as the `.PcbLib` library `library` keeps it, like [`symbol_bytes`]. The files
+/// of its 3D models are not among them: the library keeps those for all footprints together.
+///
+/// # Errors
+/// As [`read_footprint`].
+pub fn footprint_bytes(library: &[u8], name: &str) -> Result<Vec<u8>, LibraryError> {
+    let cf = open(library, FOOTPRINTS)?;
+    footprint_in(&cf, NONE)?;
+    let storage = storage_of(&pcb::footprint_names(&cf), name);
+    let storage = storage.ok_or_else(|| LibraryError::Missing(name.to_owned()))?;
+    Ok(stored(&cf, &storage))
 }
 
 /// Adds `symbol` to the `.SchLib` library `library`, or to a new library when there is none. A

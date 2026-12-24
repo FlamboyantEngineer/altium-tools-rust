@@ -558,6 +558,29 @@ impl<'a> Compound<'a> {
         self.read(self.find(path)?)
     }
 
+    /// Every stream below the storage `name` with its path from there, in directory order. One that
+    /// is damaged has no contents.
+    pub fn streams_of(&self, name: &str) -> Vec<(String, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        let mut open: Vec<(usize, String)> = self
+            .find(name)
+            .map(|i| (i, String::new()))
+            .into_iter()
+            .collect();
+        while let Some((at, path)) = open.pop() {
+            for &i in self.children.get(&at).into_iter().flatten() {
+                let entry = &self.entries[i];
+                let path = format!("{path}/{}", entry.name);
+                match entry.kind {
+                    STORAGE => open.push((i, path)),
+                    STREAM => out.push((path, self.read(i))),
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
     /// Reads the stream of directory entry `at`.
     fn read(&self, at: usize) -> Option<Vec<u8>> {
         let e = &self.entries[at];
