@@ -1,29 +1,56 @@
 //! A board file on disk.
 
-use std::fs::{self, File};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ecad_edit::{Access, Applied, ApplyError, Change, Snapshot, Target};
 use ecad_model::geometry::{Point, Shape};
 
-use super::{
-    EditError, FieldChange, FieldsChanged, change_board, change_fields, read_board, unbroken,
-};
+use super::backup::{backup, replace};
+use super::{EditError, FieldChange, FieldsChanged, change, change_fields, open, read, unbroken};
+use crate::pcb::Places;
 
 /// A `.PcbDoc` file as a [`Target`] for bursts of changes.
 ///
 /// What is open in Altium Designer but not saved is not in the file: save first, and let Altium load the file again
-/// afterwards. The file before the last burst is kept beside it, with `.bak` after its name.
+/// afterwards.
+///
+/// The file as the user left it is kept beside it, with `.bak` after its name, or `.2.bak` and so on when there is
+/// another backup. Several bursts in a row have one backup, from before the first of them.
+///
+/// It remembers the board it read or wrote last, and reads the file's bytes again but not the board in them when they
+/// are the same.
 #[derive(Debug, Clone)]
 pub struct BoardFile {
     path: PathBuf,
+    known: Option<Arc<Known>>,
+}
+
+/// A board that was read from these bytes.
+struct Known {
+    bytes: Vec<u8>,
+    snapshot: Snapshot,
+    places: Places,
+    /// Whether a [`BoardFile`] wrote them.
+    written: bool,
+}
+
+impl std::fmt::Debug for Known {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("Known");
+        out.field("length", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl BoardFile {
     /// The board in the file at `path`.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            known: None,
+        }
     }
 
     /// Where the file is.
@@ -31,9 +58,21 @@ impl BoardFile {
         &self.path
     }
 
-    /// Where the file as it was before the last burst is.
+    /// Where the file is kept as it was before the bursts, or will be with the next one. This looks at the files on
+    /// disk.
     pub fn backup(&self) -> PathBuf {
-        beside(&real(&self.path), "bak")
+        backup(&self.path)
+    }
+
+    /// The board that is in the file now.
+    fn current(&mut self) -> Result<Arc<Known>, EditError> {
+        let bytes = fs::read(&self.path).map_err(EditError::Io)?;
+        if let Some(known) = self.known.as_ref().filter(|k| k.bytes == bytes) {
+            return Ok(Arc::clone(known));
+        }
+        let known = Arc::new(self.parse(bytes)?);
+        self.known = Some(Arc::clone(&known));
+        Ok(known)
     }
 
     fn name(&self) -> String {
@@ -41,19 +80,25 @@ impl BoardFile {
         name.to_string_lossy().into_owned()
     }
 
-    fn snapshot(&self, bytes: &[u8]) -> Result<Snapshot, EditError> {
-        let read = read_board(&self.name(), bytes).map_err(EditError::Read)?;
+    fn parse(&self, bytes: Vec<u8>) -> Result<Known, EditError> {
+        let cf = open(&bytes)?;
+        let (snapshot, places) = read(&self.name(), &cf).map_err(EditError::Read)?;
         // A plan for a board that lacks some of its copper would short it.
-        unbroken(bytes)?;
-        Ok(read)
+        unbroken(&cf)?;
+        drop(cf);
+        Ok(Known {
+            bytes,
+            snapshot,
+            places,
+            written: false,
+        })
     }
 }
 
-/// The file that a link stands for, so that the link stays one.
-fn real(path: &Path) -> PathBuf {
-    let link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-    let real = link.then(|| fs::canonicalize(path).ok()).flatten();
-    real.unwrap_or_else(|| path.to_owned())
+/// Whether two readings are of the same design. Ids are places in the file, so these have to be the same too.
+fn same_board(a: &Snapshot, b: &Snapshot) -> bool {
+    // Equal boards need no comparison of their contents, which looks at every item.
+    a.ids == b.ids && (a == b || a.content() == b.content())
 }
 
 /// Whether two shapes of copper are the same, but for Altium's steps of 2.54 nm.
@@ -135,93 +180,8 @@ fn as_planned(written: &Snapshot, planned: &Snapshot, added: &[String]) -> bool 
     })
 }
 
-fn beside(path: &Path, end: &str) -> PathBuf {
-    let mut name = path.to_owned().into_os_string();
-    name.push(".");
-    name.push(end);
-    name.into()
-}
-
-/// Puts `new` in the place of `old` and keeps that as the backup. `false` when the file is no longer `old`.
-fn replace(path: &Path, old: &[u8], new: &[u8]) -> Result<bool, EditError> {
-    let path = &real(path);
-    let permissions = fs::metadata(path).map_err(EditError::Io)?.permissions();
-    if permissions.readonly() {
-        let why = format!("{} is read-only", path.display());
-        return Err(EditError::Unsupported(why));
-    }
-    // Own the staging directory exclusively so two edits cannot share scratch files.
-    let stage = beside(path, "editing");
-    fs::create_dir(&stage).map_err(|e| {
-        if e.kind() != std::io::ErrorKind::AlreadyExists {
-            return EditError::Io(e);
-        }
-        EditError::Unsupported(format!(
-            "{} exists: another edit is at work, or one was interrupted. In that case take out the backup if it \
-             holds one, and delete it",
-            stage.display()
-        ))
-    })?;
-    let written = stage.join("document");
-    let original = stage.join("original");
-    let previous = stage.join("previous");
-    let backup = beside(path, "bak");
-    let swap = || {
-        File::create_new(&written)?.write_all(new)?;
-        fs::set_permissions(&written, permissions)?;
-        File::create_new(&original)?.write_all(old)?;
-        // Someone may have saved while this was at work.
-        if fs::read(path)? != old {
-            return Ok(false);
-        }
-        // Windows can allow a read but refuse replacement while an editor has the
-        // file open. Keep the previous backup until the document rename succeeds.
-        let metadata = match fs::symlink_metadata(&backup) {
-            Ok(meta) => Some(meta),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        let saved = metadata.is_some();
-        if let Some(meta) = metadata {
-            if !meta.is_file() || meta.permissions().readonly() {
-                return Err(std::io::Error::other(format!(
-                    "cannot replace {}",
-                    backup.display()
-                )));
-            }
-            fs::rename(&backup, &previous)?;
-        }
-        if let Err(error) = fs::rename(&original, &backup) {
-            if saved {
-                fs::rename(&previous, &backup)?;
-            }
-            return Err(error);
-        }
-        if let Err(error) = fs::rename(&written, path) {
-            if saved {
-                fs::rename(&previous, &backup)?;
-            } else {
-                fs::remove_file(&backup)?;
-            }
-            return Err(error);
-        }
-        if saved {
-            let _ = fs::remove_file(&previous);
-        }
-        Ok(true)
-    };
-    let done = swap();
-    if !matches!(done, Ok(true)) {
-        let _ = fs::remove_file(&written);
-        let _ = fs::remove_file(&original);
-    }
-    // A backup which could not be restored must stay in the staging directory.
-    let _ = fs::remove_dir(&stage);
-    done.map_err(EditError::Io)
-}
-
-/// [`change_fields`] on a `.SchDoc` file. The file as it was is kept beside it, with `.bak` after its name; nothing is
-/// written when no field changes. Someone who saves at the same moment loses nothing: the changes are then made in the new
+/// [`change_fields`] on a `.SchDoc` file. The file as the user left it is kept beside it, as for a
+/// [`BoardFile`]; nothing is written when no field changes. Someone who saves at the same moment loses nothing: the changes are then made in the new
 /// file.
 ///
 /// # Errors
@@ -232,10 +192,14 @@ pub fn change_fields_in_file(
 ) -> Result<FieldsChanged, EditError> {
     for _ in 0..TRIES {
         let bytes = fs::read(path).map_err(EditError::Io)?;
-        let result = change_fields(&bytes, changes)?;
-        if result.changed.is_empty() || replace(path, &bytes, &result.bytes)? {
-            return Ok(result);
+        let mut result = change_fields(&bytes, changes)?;
+        if !result.changed.is_empty() {
+            result.backup = replace(path, &bytes, &result.bytes)?;
+            if result.backup.is_none() {
+                continue;
+            }
         }
+        return Ok(result);
     }
     let why = format!("{} is being saved again and again", path.display());
     Err(EditError::Unsupported(why))
@@ -253,7 +217,7 @@ impl Target for BoardFile {
     }
 
     fn read(&mut self) -> Result<Snapshot, EditError> {
-        self.snapshot(&fs::read(&self.path).map_err(EditError::Io)?)
+        Ok(self.current()?.snapshot.clone())
     }
 
     fn apply(
@@ -262,28 +226,85 @@ impl Target for BoardFile {
         expected: &Snapshot,
         changes: &[Change],
     ) -> Result<Applied, ApplyError<EditError>> {
-        let bytes = fs::read(&self.path).map_err(EditError::Io)?;
-        let now = self.snapshot(&bytes)?;
-        // Ids are places in the file, so these have to be the same too.
-        if now.content() != expected.content() || now.ids != expected.ids {
+        let now = self.current()?;
+        if !same_board(&now.snapshot, expected) {
             return Err(ApplyError::Changed);
         }
-        let changed = change_board(&self.name(), &bytes, changes)?;
-        let written = self.snapshot(&changed.bytes)?;
-        let planned = now
-            .with(changes)
-            .map_err(|e| EditError::Unsupported(e.to_string()))?;
-        if !as_planned(&written, &planned, &changed.added) {
+        let cf = open(&now.bytes)?;
+        let (changed, planned) = change(&cf, &now.snapshot, &now.places, changes)?;
+        let mut written = self.parse(changed.bytes)?;
+        written.written = true;
+        if !as_planned(&written.snapshot, &planned, &changed.added) {
             let why = "the changed file does not read back as planned; the board is as before";
             return Err(EditError::Unsupported(why.to_owned()).into());
         }
 
-        if !replace(&self.path, &bytes, &changed.bytes)? {
+        if replace(&self.path, &now.bytes, &written.bytes)?.is_none() {
             return Err(ApplyError::Changed);
         }
+        self.known = Some(Arc::new(written));
         Ok(Applied {
             added: changed.added,
             notes: changed.notes,
         })
+    }
+
+    /// The changes that a `.PcbDoc` cannot hold, with the designator of the part or the net and place of the copper.
+    /// None when the board cannot be read or is no longer `board`: [`apply`](Target::apply) tells that.
+    fn unsupported(&mut self, board: &Snapshot, changes: &[Change]) -> Vec<(usize, String)> {
+        let known = self.known.clone().or_else(|| self.current().ok());
+        let Some(known) = known.filter(|k| same_board(&k.snapshot, board)) else {
+            return Vec::new();
+        };
+        let refused = open(&known.bytes)
+            .and_then(|cf| super::refused(&cf, &known.snapshot, &known.places, changes));
+        refused.unwrap_or_default()
+    }
+
+    fn written(&mut self) -> Option<Snapshot> {
+        let known = self.known.as_ref().filter(|k| k.written);
+        known.map(|k| k.snapshot.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::fixture;
+    use ecad_model::layer::LayerSpan;
+
+    fn via(x: f64) -> Change {
+        Change::AddVia {
+            position: Point::from_mm(x, 5.0),
+            diameter: 600_000,
+            drill: 300_000,
+            span: LayerSpan::THROUGH,
+            net: None,
+        }
+    }
+
+    /// AT-ED-5.6: what is in memory already is not read again, and is given up when the file has other bytes.
+    #[test]
+    fn a_burst_reads_the_board_before_and_after_and_no_more() {
+        let dir = fixture::Fixture::new();
+        let path = dir.join("board.PcbDoc");
+        fs::copy("tests/samples/simple.PcbDoc", &path).unwrap();
+        let mut file = BoardFile::new(&path);
+        let start = file.read().unwrap();
+        let first = file.current().unwrap();
+        assert!(Arc::ptr_eq(&first, &file.current().unwrap()));
+        assert_eq!(file.written(), None);
+
+        file.apply("", &start, &[via(5.0)]).unwrap();
+        let written = file.known.clone().unwrap();
+        assert_eq!(written.bytes, fs::read(&path).unwrap());
+        let now = file.read().unwrap();
+        assert!(Arc::ptr_eq(&written, &file.current().unwrap()));
+        assert_eq!(now.board.vias.len(), start.board.vias.len() + 1);
+        assert_eq!(file.written(), Some(now));
+
+        fs::copy("tests/samples/simple.PcbDoc", &path).unwrap();
+        assert_eq!(file.read().unwrap(), start);
+        assert_eq!(file.written(), None);
     }
 }

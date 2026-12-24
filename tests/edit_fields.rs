@@ -197,14 +197,20 @@ fn the_file_before_is_kept() {
     let path = folder.join("a.SchDoc");
     std::fs::write(&path, sample()).unwrap();
     let nothing = [change("U?", "Value", Some("other"), "x")];
-    change_fields_in_file(&path, &nothing).unwrap();
+    let nothing = change_fields_in_file(&path, &nothing).unwrap();
+    assert_eq!(nothing.backup, None);
     assert!(!folder.join("a.SchDoc.bak").exists());
 
     let result = change_fields_in_file(&path, &[change("U?", "Note", None, "x")]).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), result.bytes);
+    // The second change is made in the work of the first, and the backup is still the user's file.
+    let again = change_fields_in_file(&path, &[change("U?", "Note", None, "y")]).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), again.bytes);
+    let backup = folder.join("a.SchDoc.bak");
+    assert_eq!(std::fs::read(&backup).unwrap(), sample());
     assert_eq!(
-        std::fs::read(folder.join("a.SchDoc.bak")).unwrap(),
-        sample()
+        [result.backup, again.backup],
+        [Some(backup.clone()), Some(backup)]
     );
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
 }

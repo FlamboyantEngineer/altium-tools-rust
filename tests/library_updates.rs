@@ -517,6 +517,16 @@ fn parameters_are_written_once_under_their_own_names() {
     let comments = names(&read).iter().filter(|n| *n == "Comment").count();
     assert_eq!(comments, 1);
 
+    // AT-WR-2.1: an empty description gives way to the next one, but not Altium's own.
+    let mut described = symbol("B");
+    described.properties = [("description", ""), ("ki_description", "LDO")]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
+    assert_eq!(read_one(described.clone()).0.description(), "LDO");
+    let own = ("COMPONENTDESCRIPTION".to_owned(), "Regulator".to_owned());
+    described.properties.extend([own]);
+    assert_eq!(read_one(described).0.description(), "Regulator");
+
     // KiCad: the value is the comment, so a field of that name has no place.
     let mut s = symbol("B");
     s.value = "10k".into();
@@ -768,4 +778,48 @@ fn thousands_of_items_take_linear_time() {
     let elapsed = started.elapsed();
     assert_eq!(footprint_names(&added.bytes).len(), 4_001);
     assert!(elapsed.as_secs() < 10, "footprints: {elapsed:?}");
+}
+
+/// AT-WR-2.11. Footprints that a program made have the designator once more on the assembly layer.
+#[test]
+fn a_text_that_shows_the_designator_is_no_loss() {
+    let library = std::fs::read("tests/samples/Simple.PcbLib").unwrap();
+    let texts = |texts: &[&str]| {
+        let mut b = read_pcblib("", &library).unwrap().footprints.remove(0);
+        b.components[0].footprint = "NEW".into();
+        b.components[0].designator = "REF**".into();
+        b.texts = texts
+            .iter()
+            .map(|text| BoardText {
+                layer: Layer::Fabrication(Side::Top),
+                text: Text {
+                    text: (*text).to_owned(),
+                    position: Point::ZERO,
+                    rotation: 0.0,
+                    style: TextStyle::default(),
+                    visible: true,
+                },
+                role: TextRole::Plain,
+                component: Some(0),
+                knockout: false,
+                frame: None,
+            })
+            .collect();
+        let new = pcblib(std::slice::from_ref(&b), &LibraryOptions::default());
+        let added = add_footprint(&library, &b, false).unwrap();
+        let messages = |w: &Written| -> Vec<String> {
+            let all = w.diagnostics.iter().map(|d| d.message.clone());
+            all.filter(|m| m.contains("text(s)")).collect()
+        };
+        assert_eq!(messages(&new), messages(&added));
+        messages(&new)
+    };
+    assert_eq!(
+        texts(&["REF**", "${REFERENCE}", "%R", ".Designator"]),
+        [""; 0]
+    );
+    assert_eq!(
+        texts(&["${REFERENCE}", "Pin 1 here", "REF"]),
+        ["NEW: 2 text(s) not written"]
+    );
 }

@@ -558,6 +558,18 @@ fn no_two_footprints_have_one_name_in_the_lists() {
     check(&update_footprint(&other, "B", &b).unwrap(), "renamed");
 }
 
+/// AT-WR-2.1
+#[test]
+fn an_empty_description_gives_way_to_the_next_one() {
+    let mut b = footprint("A", vec![pad("1")]);
+    let properties = &mut b.components[0].properties;
+    properties.insert("Description".into(), "~".into());
+    properties.insert("ki_description".into(), "0603 resistor".into());
+    let w = library(&[b]);
+    let part = &read(&w.bytes, "A").components[0];
+    assert_eq!(part.properties["Description"], "0603 resistor");
+}
+
 /// AT-WR-2.1, AT-WR-2.10
 #[test]
 fn characters_that_end_a_field_are_reported() {

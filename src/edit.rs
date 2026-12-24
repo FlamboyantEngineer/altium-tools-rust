@@ -23,9 +23,11 @@
 //! [`Access::unsaved_changes`](ecad_edit::Access::unsaved_changes) and
 //! [`undo`](ecad_edit::Access::undo) where the interface has them.
 
+mod backup;
 mod fields;
 mod file;
 mod motion;
+mod plan;
 mod records;
 mod rules;
 
@@ -34,7 +36,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use ecad_edit::{BoardIds, Change, ItemId, Snapshot};
 use ecad_model::board::Board;
 use ecad_model::geometry::{Point, Shape, normalize_degrees};
-use ecad_model::layer::{Layer, LayerSpan};
 
 pub use fields::{FieldChange, FieldConflict, FieldsChanged, change_fields};
 pub use file::{BoardFile, change_fields_in_file};
@@ -106,18 +107,18 @@ pub struct Changed {
 /// # Errors
 /// As [`read_pcbdoc`](crate::read_pcbdoc).
 pub fn read_board(file_name: &str, bytes: &[u8]) -> Result<Snapshot, Error> {
-    read(file_name, bytes).map(|(snapshot, _)| snapshot)
+    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    read(file_name, &cf).map(|(snapshot, _)| snapshot)
 }
 
-fn read(file_name: &str, bytes: &[u8]) -> Result<(Snapshot, Places), Error> {
+fn read(file_name: &str, cf: &Compound<'_>) -> Result<(Snapshot, Places), Error> {
     // Two readings of a board that prints the time have to be the same: the field stays as it is written.
     let time = crate::DocumentTime {
         date: String::new(),
         time: String::new(),
     };
     let params = crate::parameters::Parameters::new(&BTreeMap::new(), &time);
-    let (design, mut places) = crate::pcb::read_with_places(file_name, bytes, &params, None)?;
-    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    let (design, mut places) = crate::pcb::read_with_places(file_name, cf, &params, None)?;
     let data = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
     // These hold absolute places too and are not moved with their part.
     for name in ["Polygons6", "Dimensions6", "Coordinates6"] {
@@ -158,8 +159,7 @@ fn classes(board: &Board) -> BTreeSet<&str> {
 }
 
 /// Looks whether all copper of a board can be read. New copper would short what is missing.
-fn unbroken(bytes: &[u8]) -> Result<(), EditError> {
-    let cf = Compound::open(bytes).map_err(|e| EditError::Read(Error::NotCompound(e)))?;
+fn unbroken(cf: &Compound<'_>) -> Result<(), EditError> {
     let data = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
     for name in ["Nets6", "Components6"] {
         split_properties(&data(name)).ok_or_else(|| damaged(name))?;
@@ -188,19 +188,13 @@ fn in_range(places: impl IntoIterator<Item = Point>) -> Result<(), EditError> {
     Ok(())
 }
 
-/// The places on a planned board that have to be written: those of the moved parts and of copper.
-fn places_in(planned: &Board, moved: &BTreeSet<usize>, origin: Point) -> Vec<Point> {
-    let own = |part: Option<usize>| part.is_some_and(|part| moved.contains(&part));
-    let mut out: Vec<Point> = moved
-        .iter()
-        .map(|&part| planned.components[part].position)
-        .collect();
+/// The places on a planned board that have to be written for a moved part.
+fn part_places(planned: &Board, part: usize) -> Vec<Point> {
+    let own = |of: Option<usize>| of == Some(part);
     let corners = |b: ecad_model::geometry::BBox| [b.min, b.max];
-    // Tracks of nobody are here for the new ones among them.
-    let tracks = planned.tracks.iter();
-    let tracks = tracks.filter(|t| t.component.is_none() || own(t.component));
+    let mut out: Vec<Point> = vec![planned.components[part].position];
+    let tracks = planned.tracks.iter().filter(|t| own(t.component));
     out.extend(tracks.flat_map(|t| corners(t.shape.bbox())));
-    out.extend(planned.vias.iter().map(|v| v.position));
     let pads = planned.pads.iter().filter(|p| own(p.component));
     out.extend(pads.map(|p| p.position));
     let graphics = planned.graphics.iter().filter(|g| own(g.component));
@@ -209,7 +203,7 @@ fn places_in(planned: &Board, moved: &BTreeSet<usize>, origin: Point) -> Vec<Poi
     out.extend(texts.map(|t| t.text.position));
     let zones = planned.zones.iter().filter(|z| own(z.component));
     out.extend(zones.flat_map(|z| corners(z.outline.bbox())));
-    out.into_iter().map(|p| p + origin).collect()
+    out
 }
 
 /// The streams with the primitives that a part can own, and whether their areas have arcs.
@@ -231,19 +225,54 @@ const PRIMITIVES: [(&str, bool); 10] = [
 /// Nothing checks here whether new copper fits: use [`ecad_edit::merge()`] or [`ecad_edit::run`].
 ///
 /// # Errors
-/// When the file is damaged or a change cannot be made. All changes are made, or none.
+/// When the file is damaged or a change cannot be made; the error names the parts and places of those
+/// that cannot. All changes are made, or none.
 pub fn change_board(
     file_name: &str,
     bytes: &[u8],
     changes: &[Change],
 ) -> Result<Changed, EditError> {
-    let (snapshot, places) = read(file_name, bytes).map_err(EditError::Read)?;
-    unbroken(bytes)?;
+    let cf = open(bytes)?;
+    let (snapshot, places) = read(file_name, &cf).map_err(EditError::Read)?;
+    unbroken(&cf)?;
+    change(&cf, &snapshot, &places, changes).map(|(changed, _)| changed)
+}
+
+fn open(bytes: &[u8]) -> Result<Compound<'_>, EditError> {
+    Compound::open(bytes).map_err(|e| EditError::Read(Error::NotCompound(e)))
+}
+
+/// Tells which of `changes` the board in `cf` cannot take, and why, by their places in the list.
+fn refused(
+    cf: &Compound<'_>,
+    snapshot: &Snapshot,
+    places: &Places,
+    changes: &[Change],
+) -> Result<plan::Refused, EditError> {
+    let planned = planned(snapshot, changes)?;
+    let planner = plan::Planner::new(cf, snapshot, places, changes);
+    let records = planner.records(changes, &planned.board);
+    Ok(records.err().unwrap_or_default())
+}
+
+fn planned(snapshot: &Snapshot, changes: &[Change]) -> Result<Snapshot, EditError> {
     let planned = snapshot.with(changes);
-    let planned = planned.map_err(|e| unsupported(e.to_string()))?.board;
-    let cf = Compound::open(bytes).map_err(|e| EditError::Read(Error::NotCompound(e)))?;
+    planned.map_err(|e| unsupported(e.to_string()))
+}
+
+/// [`change_board`] for a board that is read already. Gives the planned board too.
+fn change(
+    cf: &Compound<'_>,
+    snapshot: &Snapshot,
+    places: &Places,
+    changes: &[Change],
+) -> Result<(Changed, Snapshot), EditError> {
+    let planned = planned(snapshot, changes)?;
+    let planner = plan::Planner::new(cf, snapshot, places, changes);
+    let records = planner.records(changes, &planned.board);
+    let records = records.map_err(|refused| plan::refusal(&refused))?;
     let mut edit = Edit {
-        cf: &cf,
+        cf,
         streams: BTreeMap::new(),
     };
 
@@ -256,17 +285,8 @@ pub fn change_board(
             rotation,
         } = change
         {
-            let index = places
-                .components
-                .iter()
-                .position(|c| c.as_ref() == Some(id));
-            let index = index.ok_or_else(|| unsupported(format!("there is no part {id}")))?;
-            moves.insert(index, (*position + places.origin, *rotation));
+            moves.insert(planner.part(id)?, (*position + places.origin, *rotation));
         }
-    }
-    if !changes.is_empty() {
-        let moved = moves.keys().copied().collect();
-        in_range(places_in(&planned, &moved, places.origin))?;
     }
     if !moves.is_empty() {
         edit.move_parts(&moves)?;
@@ -275,11 +295,7 @@ pub fn change_board(
     let mut gone: BTreeMap<Kind, BTreeSet<usize>> = BTreeMap::new();
     for change in changes {
         if let Change::RemoveTrack { id } | Change::RemoveVia { id } = change {
-            let place = id
-                .split_once(':')
-                .and_then(|(kind, index)| Some((Kind::of_id(kind)?, index.parse::<usize>().ok()?)));
-            let (kind, index) =
-                place.ok_or_else(|| unsupported(format!("{id} is not a place in the file")))?;
+            let (kind, index) = plan::place_of(id)?;
             gone.entry(kind).or_default().insert(index);
         }
     }
@@ -287,56 +303,10 @@ pub fn change_board(
         edit.remove(*kind, gone)?;
     }
 
-    let nets: HashMap<String, u16> = {
-        let names = properties(&edit.get("Nets6")).into_iter().enumerate().rev();
-        let names = names.map(|(i, p)| (p.str("NAME").to_owned(), u16::try_from(i)));
-        names.filter_map(|(n, i)| Some((n, i.ok()?))).collect()
-    };
-    let byte_of = |layer: Layer| {
-        let found = places.copper.iter().find(|(_, l)| **l == layer);
-        let byte = found
-            .map(|(byte, _)| *byte)
-            .filter(|b| (1..=32).contains(b));
-        byte.ok_or_else(|| unsupported(format!("{} is no signal layer", layer.key())))
-    };
-    let net_of = |net: &Option<String>| match net {
-        None => Ok(0xFFFF),
-        Some(name) => nets
-            .get(name)
-            .copied()
-            .ok_or_else(|| unsupported(format!("the board has no net {name}"))),
-    };
-    let spans: Vec<LayerSpan> = snapshot.board.vias.iter().map(|v| v.span).collect();
     let mut added = Vec::new();
     let mut new: BTreeMap<Kind, Vec<Vec<u8>>> = BTreeMap::new();
     let mut counts: BTreeMap<Kind, usize> = BTreeMap::new();
-    for change in changes {
-        let (kind, record) = match change {
-            Change::AddTrack {
-                layer,
-                width,
-                shape,
-                net,
-            } => copper(byte_of(*layer)?, *width, shape, net_of(net)?, places.origin)?,
-            Change::AddVia {
-                position,
-                diameter,
-                drill,
-                span,
-                net,
-            } => {
-                if *span != LayerSpan::THROUGH && !spans.contains(span) {
-                    return Err(unsupported(
-                        "the board has no via between these layers, so Altium may not know the pair",
-                    ));
-                }
-                let layers = [byte_of(span.from)?, byte_of(span.to)?];
-                let place = *position + places.origin;
-                let record = via(place, *diameter, *drill, layers, net_of(net)?);
-                (Kind::Via, record)
-            }
-            _ => continue,
-        };
+    for (kind, record) in records {
         let count = match counts.entry(kind) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
@@ -376,11 +346,12 @@ pub fn change_board(
         ));
     }
     let bytes = edit.finish()?;
-    Ok(Changed {
+    let changed = Changed {
         bytes,
         added,
         notes,
-    })
+    };
+    Ok((changed, planned))
 }
 
 fn damaged(what: &str) -> EditError {
@@ -537,7 +508,7 @@ impl Edit<'_> {
         // These name a record by its type and number.
         for storage in self.cf.root_storages() {
             let data = self.get(&storage);
-            if !data.windows(15).any(|w| w == b"PRIMITIVEINDEX=") {
+            if !records::names_primitives(&data) {
                 continue;
             }
             let (data, more) = records::renumber(&storage, &data, kind, gone).ok_or_else(|| {

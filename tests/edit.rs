@@ -395,9 +395,133 @@ fn a_locked_board_keeps_the_previous_backup() {
     assert!(fs::read(file.backup()).unwrap() == b"previous backup");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
 
+    // That backup is someone's: the board of now gets another one.
     file.apply("", &start, &changes).unwrap();
     assert_eq!(fs::read(file.backup()).unwrap(), bytes);
+    assert!(fs::read(dir.join("board.PcbDoc.bak")).unwrap() == b"previous backup");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+}
+
+/// AT-ED-5.7
+#[test]
+fn edits_in_a_row_keep_the_board_from_before_the_first() {
+    use std::fs;
+
+    let dir = fixture::Fixture::new();
+    let path = dir.join("board.PcbDoc");
+    fs::write(&path, sample()).unwrap();
+    let via = |x: f64| Change::AddVia {
+        position: Point::from_mm(x, 5.0),
+        diameter: 600_000,
+        drill: 300_000,
+        span: LayerSpan::THROUGH,
+        net: None,
+    };
+    // Each edit comes from a target of its own, as from the calls of an agent.
+    let edit = |x: f64| {
+        let mut file = BoardFile::new(&path);
+        let before = file.backup();
+        let start = file.read().unwrap();
+        file.apply("", &start, &[via(x)]).unwrap();
+        assert_eq!(file.backup(), before);
+        before
+    };
+    let first = dir.join("board.PcbDoc.bak");
+    for x in [5.0, 7.0, 9.0] {
+        assert_eq!(edit(x), first);
+        assert_eq!(fs::read(&first).unwrap(), sample());
+    }
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+    // The user goes on from there, and that version is kept as well.
+    let by_user = change_board("board.PcbDoc", &fs::read(&path).unwrap(), &[via(11.0)]);
+    let by_user = by_user.unwrap().bytes;
+    fs::write(&path, &by_user).unwrap();
+    let second = dir.join("board.PcbDoc.2.bak");
+    for x in [13.0, 15.0] {
+        assert_eq!(edit(x), second);
+        assert_eq!(fs::read(&second).unwrap(), by_user);
+    }
+    assert_eq!(fs::read(&first).unwrap(), sample());
+
+    // Back to the first version: it has its backup already.
+    fs::copy(&first, &path).unwrap();
+    assert_eq!(edit(5.0), first);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+}
+
+/// AT-ED-1.7
+#[test]
+fn changes_that_the_file_cannot_take_are_named() {
+    let dir = fixture::Fixture::new();
+    let path = dir.join("board.PcbDoc");
+    // The dielectric of the sample becomes a third copper layer.
+    let layers = stream(&sample(), "Board6");
+    let at = b"V9_STACK_LAYER4_LAYERID=17039361";
+    let at = layers.windows(at.len()).position(|w| w == at).unwrap() + at.len();
+    let mut three = layers;
+    three[at - 8..at].copy_from_slice(b"16777218");
+    std::fs::write(&path, with_stream(&sample(), "Board6", &three)).unwrap();
+
+    let mut file = BoardFile::new(&path);
+    let start = file.read().unwrap();
+    let board = &start.board;
+    let blind = Change::AddVia {
+        position: Point::from_mm(10.0, 5.5),
+        diameter: 600_000,
+        drill: 300_000,
+        span: LayerSpan {
+            from: Layer::TOP_COPPER,
+            to: Layer::Copper(1),
+        },
+        net: Some(board.nets[0].name.clone()),
+    };
+    let move_part = |index: usize, position: Point| Change::MoveComponent {
+        id: start.ids.components[index].clone().unwrap(),
+        position,
+        rotation: board.components[index].rotation,
+    };
+    let near = move_part(0, board.components[0].position + Point::from_mm(1.0, 0.0));
+    let far = move_part(1, Point::from_mm(7000.0, 0.0));
+    let changes = [blind, near, far];
+    let via = format!("via of {} at (10, 5.5) mm: ", board.nets[0].name);
+    let part = format!("{}: ", board.components[1].designator);
+
+    let refused = file.unsupported(&start, &changes);
+    let [(0, first), (2, second)] = &refused[..] else {
+        panic!("{refused:?}");
+    };
+    assert!(first.starts_with(&via) && first.contains("no via between these layers"));
+    assert!(second.starts_with(&part) && second.contains("5.4 m"));
+
+    // All of them together say the same, and the rest can be made.
+    let error = file.apply("", &start, &changes).unwrap_err();
+    let ecad_edit::ApplyError::Failed(error) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(error.to_string(), format!("{first}; {second}"));
+    assert_eq!(file.unsupported(&start, &changes[1..2]), []);
+
+    // A whole round leaves them out by itself, and its preview says so first.
+    let (first, second) = (first.clone(), second.clone());
+    let options = Options::default();
+    let none = |_: &Snapshot, _: &[ecad_edit::Conflict]| Vec::new();
+    let preview = ecad_edit::preview(&mut file, &start, changes.to_vec(), &options, none).unwrap();
+    let report = run(&mut file, &start, changes.to_vec(), &options, none).unwrap();
+    assert_eq!(preview.applied, changes[1..2]);
+    assert_eq!(report.applied, preview.applied);
+    assert_eq!(report.conflicts, preview.conflicts);
+    let mut reasons: Vec<String> = report
+        .conflicts
+        .iter()
+        .map(|c| c.reason.to_string())
+        .collect();
+    reasons.sort();
+    let mut expected = [first, second];
+    expected.sort();
+    assert_eq!(reasons, expected);
+    assert_eq!(report.changed_after, [""; 0]);
+    assert_eq!(report.board, Some(BoardFile::new(&path).read().unwrap()));
 }
 
 /// AT-ED-5.2. Never overwrite or clean up another editor's staging file.

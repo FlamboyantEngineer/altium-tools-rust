@@ -9,7 +9,7 @@
 //! | `.SchLib` symbols | [`read_schlib`] | `symbols` | [`write::schlib`], [`write::add_symbol`] |
 //! | `.PrjPcb` project | [`read_project`], [`read_project_with`] | `schematic`, `board`, `variants` | |
 //!
-//! [`read_any`] chooses the reader of a single file by its extension. A project is more than its
+//! [`read_any`] chooses the reader of a single file by its extension; [`FileKind`] holds them. A project is more than its
 //! files: it resolves sheet hierarchy, channels, net naming and project parameters, so open the
 //! project when there is one.
 //!
@@ -26,6 +26,8 @@
 //! }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! [`library`] lists, reads, adds, changes and removes single items of a library.
 //!
 //! Readers fail only when a file cannot be opened at all ([`Error`]). Everything else that cannot
 //! be read is skipped and listed in [`Design::diagnostics`]. The `specs` folder of the repository
@@ -53,6 +55,8 @@ mod compound;
 mod compound_writer;
 #[cfg(feature = "edit")]
 pub mod edit;
+mod file_kind;
+pub mod library;
 mod parameters;
 pub mod pcb;
 pub mod project;
@@ -60,8 +64,12 @@ mod props;
 pub mod sch;
 pub mod write;
 
+pub use file_kind::FileKind;
 pub use pcb::{read_pcbdoc, read_pcblib};
-pub use project::{parse_prjpcb, read_project, read_project_with, read_project_with_time};
+pub use project::{
+    open_project, open_project_files, parse_prjpcb, project_documents, read_project,
+    read_project_with, read_project_with_time,
+};
 pub use sch::{read_schdoc, read_schlib};
 
 use std::fmt;
@@ -154,20 +162,19 @@ impl DocumentTime {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_any_at(file_name: &str, bytes: &[u8], at: &DocumentTime) -> Result<Design, Error> {
-    let lower = file_name.to_ascii_lowercase();
-    if lower.ends_with(".pcbdoc") {
-        let params = parameters::Parameters::new(&std::collections::BTreeMap::new(), at);
-        let mut design = pcb::read_document(file_name, bytes, &params, None)?;
-        design.diagnostics.extend(params.limit());
-        Ok(design)
-    } else if lower.ends_with(".pcblib") {
-        read_pcblib(file_name, bytes)
-    } else if lower.ends_with(".schdoc") || lower.ends_with(".schdot") {
-        sch::read_document(file_name, bytes, at)
-    } else if lower.ends_with(".schlib") {
-        read_schlib(file_name, bytes)
-    } else {
-        Err(Error::Unsupported)
+    match FileKind::of(file_name) {
+        Some(FileKind::Board) => {
+            let params = parameters::Parameters::new(&std::collections::BTreeMap::new(), at);
+            let mut design = pcb::read_document(file_name, bytes, &params, None)?;
+            design.diagnostics.extend(params.limit());
+            Ok(design)
+        }
+        Some(FileKind::FootprintLibrary) => read_pcblib(file_name, bytes),
+        Some(FileKind::Sheet | FileKind::SheetTemplate) => sch::read_document(file_name, bytes, at),
+        Some(FileKind::SymbolLibrary) => read_schlib(file_name, bytes),
+        Some(FileKind::Project | FileKind::Annotation | FileKind::Harness) | None => {
+            Err(Error::Unsupported)
+        }
     }
 }
 

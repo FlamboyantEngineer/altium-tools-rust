@@ -132,25 +132,21 @@ pub(super) fn without(data: &[u8], records: &[Record], gone: &BTreeSet<usize>) -
 
 /// Leaves out of a stream of property records what is about removed primitives and counts the others down. Gives the
 /// data and how many records it has more. `None` when it is damaged, or a removed one is followed by records of its own.
-/// `ViaStructures` is about vias only and names no type.
 pub(super) fn renumber(
     storage: &str,
     data: &[u8],
     kind: Kind,
     gone: &BTreeSet<usize>,
 ) -> Option<(Vec<u8>, i64)> {
-    let vias_only = kind == Kind::Via && storage.eq_ignore_ascii_case("ViaStructures");
     let mut out = Vec::with_capacity(data.len());
     let mut more = 0;
     for (flags, record) in split_properties(data)? {
         let p = Props::parse(record);
-        let about = p.str("PRIMITIVEOBJECTID").trim();
         let index = p
             .int("PRIMITIVEINDEX")
             .and_then(|i| usize::try_from(i).ok());
         let mut record = record.to_vec();
-        let meant = about.eq_ignore_ascii_case(kind.id()) || vias_only && about.is_empty();
-        if let Some(index) = index.filter(|_| meant) {
+        if let Some(index) = index.filter(|_| about(storage, &p) == Some(kind)) {
             if gone.contains(&index) {
                 if p.int("COUNT").is_some_and(|n| n > 0) {
                     return None;
@@ -167,6 +163,38 @@ pub(super) fn renumber(
         out.extend_from_slice(&record);
     }
     Some((out, more))
+}
+
+/// What kind of copper a record of `storage` is about. `ViaStructures` is about vias only and names no type.
+fn about(storage: &str, record: &Props) -> Option<Kind> {
+    let name = record.str("PRIMITIVEOBJECTID").trim();
+    if name.is_empty() && storage.eq_ignore_ascii_case("ViaStructures") {
+        return Some(Kind::Via);
+    }
+    let mut kinds = Kind::ALL.into_iter();
+    kinds.find(|kind| name.eq_ignore_ascii_case(kind.id()))
+}
+
+/// The copper that a stream of property records has parameters for: such a record says how many
+/// follow it, and they do not say whose they are.
+pub(super) fn with_parameters(storage: &str, data: &[u8]) -> Vec<(Kind, usize)> {
+    if !names_primitives(data) {
+        return Vec::new();
+    }
+    let owner = |(_, record): (u32, &[u8])| {
+        let p = Props::parse(record);
+        let kind = about(storage, &p)?;
+        let index = usize::try_from(p.int("PRIMITIVEINDEX")?).ok()?;
+        p.int("COUNT")
+            .is_some_and(|n| n > 0)
+            .then_some((kind, index))
+    };
+    raw_records(data).filter_map(owner).collect()
+}
+
+/// Whether the records of a stream name primitives by their type and number.
+pub(super) fn names_primitives(data: &[u8]) -> bool {
+    data.windows(15).any(|w| w == b"PRIMITIVEINDEX=")
 }
 
 /// Sets one property of a record `|KEY=value|KEY=value` with or without a NUL at the end. All others stay as
@@ -258,6 +286,7 @@ mod tests {
         assert!(text.contains("|PRIMITIVEINDEX=2|PRIMITIVEOBJECTID=Track|A=3"));
         let data = record(1, "Track", "|COUNT=2");
         assert!(renumber("Other", &data, Kind::Track, &BTreeSet::from([1])).is_none());
+        assert_eq!(with_parameters("Other", &data), [(Kind::Track, 1)]);
         let link = |via: usize, kind: usize| {
             let text = format!("|PRIMITIVEINDEX={via}|VIASTRUCTUREINDEX={kind}\0");
             let mut out = (text.len() as u32).to_le_bytes().to_vec();
@@ -270,5 +299,10 @@ mod tests {
         assert_eq!(vias, ([link(0, 0), link(1, 0)].concat(), -1));
         let tracks = renumber("ViaStructures", &data, Kind::Track, &gone).unwrap();
         assert_eq!(tracks, (data, 0));
+        let more = b"|PRIMITIVEINDEX=2|COUNT=1\0";
+        let data = [&(more.len() as u32).to_le_bytes()[..], more].concat();
+        let owners = |storage: &str| with_parameters(storage, &data);
+        assert_eq!(owners("ViaStructures"), [(Kind::Via, 2)]);
+        assert_eq!(owners("Other"), []);
     }
 }

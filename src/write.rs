@@ -1,6 +1,7 @@
 //! Writes Altium libraries: footprints into a `.PcbLib` ([`pcblib`]) and symbols into a
 //! `.SchLib` ([`schlib`]), and adds one to a library that exists ([`add_footprint`],
-//! [`add_symbol`]).
+//! [`add_symbol`]). [`crate::library`] does the same to one item at a time and gives it back as
+//! the new library reads.
 //!
 //! Each [`Board`] given to [`pcblib`] is one footprint, laid out the way the KiCad and Altium
 //! readers produce footprints: one [`Component`](ecad_model::board::Component) at the origin
@@ -19,8 +20,8 @@
 //! - Embedded STEP models as 3D bodies on mechanical 13 whose outline is the assembly outline
 //!   (or the box around the pads' positions).
 //!
-//! The designator and comment texts are not written (and not reported): Altium adds them from
-//! the component. Every other item kind that is left out is reported once per footprint in the
+//! The designator and comment texts, and other texts that only repeat the designator, are not
+//! written (and not reported): Altium adds them from the component. Every other item kind that is left out is reported once per footprint in the
 //! returned diagnostics.
 //!
 //! Altium lists footprints in Windows-1252. A name outside it is listed with `_` for the
@@ -37,6 +38,7 @@ mod update;
 
 #[cfg(feature = "edit")]
 pub(crate) use edit::Raw;
+pub(crate) use edit::{FOOTPRINTS, SYMBOLS, changed_footprint, changed_symbol};
 pub use edit::{remove_footprint, remove_symbol, update_footprint, update_symbol};
 pub use schlib::{SymbolLibraryOptions, schlib};
 pub use update::{UpdateError, add_footprint, add_symbol, symbol_name};
@@ -79,6 +81,15 @@ pub struct Written {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+impl<T> From<crate::library::Changed<T>> for Written {
+    fn from(changed: crate::library::Changed<T>) -> Self {
+        Self {
+            bytes: changed.bytes,
+            diagnostics: changed.diagnostics,
+        }
+    }
+}
+
 /// The farthest a coordinate of a footprint reaches, about 5.45 m: Altium's are signed 32-bit
 /// numbers of 1/10 000 mil.
 const REACH: Coord = i32::MAX as Coord * 254 / 100;
@@ -107,7 +118,7 @@ pub(crate) fn mil(nm: Coord) -> String {
 }
 
 /// A property value without the record separators.
-fn clean(value: &str) -> String {
+pub(crate) fn clean(value: &str) -> String {
     value.replace(['|', '\0', '\r', '\n'], " ")
 }
 
@@ -1362,7 +1373,7 @@ fn given_name(board: &Board) -> Option<&str> {
 }
 
 /// The name of the footprint `board` holds, which is number `index` of its library.
-fn footprint_name(board: &Board, index: usize) -> String {
+pub(crate) fn footprint_name(board: &Board, index: usize) -> String {
     given_name(board).map_or_else(|| format!("Footprint {}", index + 1), clean)
 }
 
@@ -1414,6 +1425,15 @@ fn place(name: &str, names: &mut StorageNames, listed: impl Fn(&str) -> bool) ->
         storage = names.give(&plain);
     }
     (storage.clone(), storage)
+}
+
+/// Whether a text only shows the `designator` of its part, as itself or as the variable that
+/// KiCad (`${REFERENCE}`, before version 6 `%R`) or Altium (`.Designator`) has for it.
+fn is_designator(text: &str, designator: &str) -> bool {
+    let text = text.trim();
+    let variables = ["${REFERENCE}", "%R", ".Designator"];
+    !text.is_empty() && text == designator.trim()
+        || variables.iter().any(|v| v.eq_ignore_ascii_case(text))
 }
 
 impl Parts {
@@ -1483,7 +1503,11 @@ impl Parts {
         let nets = nets.chain(board.tracks.iter().map(|t| t.net));
         let nets = nets.chain(board.zones.iter().map(|z| z.net));
         let nets = nets.chain(board.graphics.iter().map(|g| g.net));
-        let texts = board.texts.iter().filter(|t| t.role == TextRole::Plain);
+        let designator = component.map_or("", |c| c.designator.as_str());
+        let texts = board
+            .texts
+            .iter()
+            .filter(|t| t.role == TextRole::Plain && !is_designator(&t.text.text, designator));
         for (what, n) in [
             ("via(s)", board.vias.len()),
             ("text(s)", texts.count()),
@@ -1560,13 +1584,7 @@ impl Parts {
             let packed = miniz_oxide::deflate::compress_to_vec_zlib(data, 6);
             models.push((record, packed));
         }
-        let described = component
-            .and_then(|c| {
-                c.properties
-                    .get("Description")
-                    .or_else(|| c.properties.get("description"))
-            })
-            .map_or("", String::as_str);
+        let described = component.map_or("", |c| c.description());
         let description = clean(described);
         if description != described {
             fp.skip("character(s) that end a field, in the description, (spaces are)");
