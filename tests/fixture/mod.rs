@@ -26,9 +26,18 @@ impl Fixture {
                     .unwrap()
                     .join(root.file_name().unwrap())
             );
-            assert!(root.join(".owner").is_file());
+            let name = root.file_name().unwrap().to_str().unwrap();
+            let token = name.strip_prefix(".pcb-test-").unwrap();
+            assert!(token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()));
+            for child in [".owner", ".lease"] {
+                let entry = root.join(child);
+                assert!(entry.symlink_metadata().unwrap().is_file());
+            }
             let file = File::open(root.join(".lease")).unwrap();
             file.try_lock_shared().unwrap();
+            let owner = fs::read_to_string(root.join(".owner")).unwrap();
+            assert_eq!(owner.lines().next(), Some("pcb-test-v1"));
+            assert_eq!(owner.lines().nth(3), root.to_str());
             file
         });
         let id = NEXT.fetch_add(1, Ordering::Relaxed);

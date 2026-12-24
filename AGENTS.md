@@ -22,3 +22,5 @@
 - Keep Altium documents, libraries, examples, expected hashes and `tests/samples` read-only. Run sample comparisons in memory. Discard generated comparison data even when parsing or comparison fails.
 
 The runner hashes original samples around tests. Use `tests/fixture` for file edits. Preserve historical `sample-readonly` and `verify-devmerge-diff` evidence.
+Keep the fixture lease open until the comparison finishes. An unexpected
+owner, link or backup name is a reason to inspect the job before retrying.
