@@ -21,7 +21,9 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 
 - **AT-WR-2.1** Each `Board` is one footprint. The first component names it: `footprint`, else
   `designator`, else `Footprint <n>`. It also gives height, description and models. A name used
-  before in the same call gets a `~1` suffix (`altium.lib.name-changed`).
+  before in the same call gets a `~1` suffix (`altium.lib.name-changed`). The description is
+  the one `ecad_model::fields::description` finds, for symbols after Altium's own
+  `COMPONENTDESCRIPTION`: an empty one or KiCad's `~` gives way to `ki_description`.
 - **AT-WR-2.2** A name outside Windows-1252 or over 255 characters is listed under its storage name,
   with `_` for characters that do not fit, and kept whole in the footprint's record
   (`altium.lib.name-changed`). Listed names are unique without regard to case: names that fit keep

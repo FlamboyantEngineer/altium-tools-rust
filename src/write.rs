@@ -1584,13 +1584,7 @@ impl Parts {
             let packed = miniz_oxide::deflate::compress_to_vec_zlib(data, 6);
             models.push((record, packed));
         }
-        let described = component
-            .and_then(|c| {
-                c.properties
-                    .get("Description")
-                    .or_else(|| c.properties.get("description"))
-            })
-            .map_or("", String::as_str);
+        let described = component.map_or("", |c| c.description());
         let description = clean(described);
         if description != described {
             fp.skip("character(s) that end a field, in the description, (spaces are)");

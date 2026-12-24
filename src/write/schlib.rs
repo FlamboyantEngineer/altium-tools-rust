@@ -299,10 +299,8 @@ pub(super) fn pin_note(name: &str, rounded: usize, far: usize) -> Option<Diagnos
 const COMPONENT_DESCRIPTION: &str = "COMPONENTDESCRIPTION";
 
 fn description(s: &SchSymbol) -> &str {
-    [COMPONENT_DESCRIPTION, "Description", "description"]
-        .iter()
-        .find_map(|k| s.properties.get(*k))
-        .map_or("", String::as_str)
+    let own = s.properties.get(COMPONENT_DESCRIPTION);
+    own.map_or_else(|| s.description(), String::as_str)
 }
 
 /// One symbol as its `Data` stream.
