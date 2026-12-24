@@ -1,5 +1,7 @@
 //! Verify that a failed comparison cannot damage the Altium sample.
 
+mod fixture;
+
 use std::fs;
 use std::hash::{DefaultHasher, Hasher};
 
@@ -33,4 +35,19 @@ fn sample_survives_a_failed_comparison() {
     assert_eq!(checksum(&after), before);
     assert_eq!(after, original);
     assert!(compare(&after, &reference).unwrap());
+}
+
+#[test]
+fn read_only_comparison_uses_independent_copies() {
+    let original = fs::read("tests/samples/simple.PcbDoc").unwrap();
+    let first = fixture::Fixture::new();
+    let second = fixture::Fixture::new();
+    let sample = first.join("board.PcbDoc");
+    let candidate = second.join("board.PcbDoc");
+    fs::write(&sample, &original).unwrap();
+    fs::write(&candidate, &original[..8]).unwrap();
+    assert!(read_pcbdoc("board.PcbDoc", &fs::read(candidate).unwrap()).is_err());
+    drop(second);
+    assert_eq!(fs::read(sample).unwrap(), original);
+    assert_eq!(fs::read("tests/samples/simple.PcbDoc").unwrap(), original);
 }

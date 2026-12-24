@@ -151,6 +151,11 @@ tests. Use `test --test input_integrity` for in-memory comparison failures and
 and `verify-devmerge-diff` source snapshots, logs and arguments in `target/evidence`.
 Do not create another scratch Cargo project for those comparisons.
 
+Use `python ../pcb-dev.py altium test --features edit --test input_integrity --test edit`
+to verify an unreadable comparison copy and repeated edits with multiple backups.
+The original sample stays read-only. Each writable copy has its own job directory,
+and tests validate the owner and hold the run's shared lease.
+
 The viewer runner creates a marked `.pcb-test-*` directory for synthetic file
 tests. Tests hold a shared file lock. The runner removes known outputs on
 success or failure and checks interrupted runs again on the next test.

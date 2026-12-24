@@ -387,16 +387,22 @@ fn a_locked_board_keeps_the_previous_backup() {
     let error = file.apply("", &start, &changes).unwrap_err();
     assert!(matches!(error, ecad_edit::ApplyError::Failed(_)));
     assert!(!file.backup().exists());
-    fs::write(file.backup(), b"previous backup").unwrap();
+    let previous = file.backup();
+    fs::write(&previous, b"previous backup").unwrap();
+    // The next available name is distinct from the backup we must preserve.
+    let pending = file.backup();
+    assert_eq!(pending, dir.join("board.PcbDoc.2.bak"));
     let error = file.apply("", &start, &changes).unwrap_err();
     drop(lock);
     assert!(matches!(error, ecad_edit::ApplyError::Failed(_)));
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert!(fs::read(file.backup()).unwrap() == b"previous backup");
+    assert_eq!(fs::read(&previous).unwrap(), b"previous backup");
+    assert!(!pending.exists());
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
 
     // That backup is someone's: the board of now gets another one.
     file.apply("", &start, &changes).unwrap();
+    assert_eq!(file.backup(), pending);
     assert_eq!(fs::read(file.backup()).unwrap(), bytes);
     assert!(fs::read(dir.join("board.PcbDoc.bak")).unwrap() == b"previous backup");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
