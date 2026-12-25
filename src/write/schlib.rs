@@ -424,7 +424,7 @@ impl Component {
         for (unit, graphics, pins) in units {
             let mut drawings: Vec<Record> = graphics.iter().filter_map(graphic).collect();
             for g in graphics {
-                self.lost(g);
+                lost(g, |what, n| self.skip(what, n));
             }
             if unit == s.unit.max(1) {
                 // Texts of the body are fields without a name.
@@ -508,49 +508,6 @@ impl Component {
             conflicting_maps(s, &map),
         );
         self.implementations(s, bare(s, footprint), name, None);
-    }
-
-    /// Counts what the record of `g` cannot hold.
-    fn lost(&mut self, g: &SchGraphic) {
-        if let Shape::Polygon(p) = &g.shape {
-            self.skip("polygon hole(s)", p.holes.len());
-        }
-        if let Shape::Arc {
-            start_angle, sweep, ..
-        } = g.shape
-        {
-            let lost = !start_angle.is_finite() || !sweep.is_finite();
-            self.skip(
-                "arc(s) with an angle that is not a number",
-                usize::from(lost),
-            );
-        }
-        let filled = !matches!(g.fill, Fill::None);
-        let open = match &g.shape {
-            Shape::Line { .. } | Shape::Arc { .. } | Shape::Bezier { .. } => true,
-            Shape::Polyline { points } => !closed(points),
-            _ => false,
-        };
-        self.skip("fill(s) of open shapes", usize::from(filled && open));
-        let straight = match &g.shape {
-            Shape::Line { .. } | Shape::Bezier { .. } => true,
-            Shape::Polyline { points } => !(filled && closed(points)),
-            Shape::Rect { corner_radius, .. } => *corner_radius <= 0,
-            _ => false,
-        };
-        let dashed = g.stroke.dash != Dash::Solid && !g.stroke.is_none();
-        self.skip(
-            "dash style(s) of curves and polygons",
-            usize::from(dashed && !straight),
-        );
-        self.skip("line ending(s)", usize::from(g.stroke.has_endings()));
-        if let Fill::Color(c) = g.fill {
-            let kept = matches!(c.a, 0 | HALF | 255);
-            self.skip(
-                "fill opacity value(s) other than none, half and full (the nearest is)",
-                usize::from(!kept),
-            );
-        }
     }
 
     fn fields(&mut self, s: &SchSymbol, name: &str, fonts: &mut Fonts) {
@@ -1028,9 +985,52 @@ fn closed(points: &[Point]) -> bool {
     points.len() > 3 && points.first() == points.last()
 }
 
+/// Counts what the record of `g` cannot hold.
+pub(super) fn lost(g: &SchGraphic, mut skip: impl FnMut(&'static str, usize)) {
+    if let Shape::Polygon(p) = &g.shape {
+        skip("polygon hole(s)", p.holes.len());
+    }
+    if let Shape::Arc {
+        start_angle, sweep, ..
+    } = g.shape
+    {
+        let lost = !start_angle.is_finite() || !sweep.is_finite();
+        skip(
+            "arc(s) with an angle that is not a number",
+            usize::from(lost),
+        );
+    }
+    let filled = !matches!(g.fill, Fill::None);
+    let open = match &g.shape {
+        Shape::Line { .. } | Shape::Arc { .. } | Shape::Bezier { .. } => true,
+        Shape::Polyline { points } => !closed(points),
+        _ => false,
+    };
+    skip("fill(s) of open shapes", usize::from(filled && open));
+    let straight = match &g.shape {
+        Shape::Line { .. } | Shape::Bezier { .. } => true,
+        Shape::Polyline { points } => !(filled && closed(points)),
+        Shape::Rect { corner_radius, .. } => *corner_radius <= 0,
+        _ => false,
+    };
+    let dashed = g.stroke.dash != Dash::Solid && !g.stroke.is_none();
+    skip(
+        "dash style(s) of curves and polygons",
+        usize::from(dashed && !straight),
+    );
+    skip("line ending(s)", usize::from(g.stroke.has_endings()));
+    if let Fill::Color(c) = g.fill {
+        let kept = matches!(c.a, 0 | HALF | 255);
+        skip(
+            "fill opacity value(s) other than none, half and full (the nearest is)",
+            usize::from(!kept),
+        );
+    }
+}
+
 /// The record of one body graphic, without its place in the symbol. `None` for one that shows
 /// nothing: without outline and fill, or with an angle that is not a number.
-fn graphic(g: &SchGraphic) -> Option<Record> {
+pub(super) fn graphic(g: &SchGraphic) -> Option<Record> {
     let mut line = g.stroke.color.map_or(BODY_LINE, color);
     if g.stroke.is_none() {
         // Altium draws every outline. One in the colour of the fill does not show.

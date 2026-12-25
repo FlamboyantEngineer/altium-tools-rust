@@ -2920,7 +2920,7 @@ fn sniff_mime(data: &[u8]) -> &'static str {
 }
 
 /// Converts a drawing record to a graphic, in the record's own coordinates.
-fn graphic(kind: i64, p: &Props) -> Option<SchGraphic> {
+pub(crate) fn graphic(kind: i64, p: &Props) -> Option<SchGraphic> {
     let at = pt(p, "LOCATION");
     let shape = match kind {
         rec::LINE => Shape::Line {

@@ -9,14 +9,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use ecad_model::Diagnostic;
-use ecad_model::board::{Board, Component as Part, Pad, PadShape};
+use ecad_model::board::{Board, Component as Part, Graphic, Pad, PadShape};
 use ecad_model::geometry::{Coord, Point, Shape, normalize_degrees};
 use ecad_model::schematic::{Field, Pin, SchGraphic, SchSymbol};
 
 use super::schlib::{Component, Record};
 use super::update::{
-    UpdateError, blocks, find_footprint, models, open_footprints, open_symbols, pascal_text,
-    symbol_items,
+    UpdateError, blocks, find_footprint, give_roles, models, open_footprints, open_symbols,
+    pascal_text, symbol_items,
 };
 use super::{
     PACKAGE_DELAY, PACKAGE_LENGTH, PCBLIB_ENTRIES, Parts, Roles, SCHLIB_ENTRIES,
@@ -26,6 +26,7 @@ use super::{
 use crate::compound_writer::{StorageNames, Writer, same_name};
 use crate::library::{self, Changed};
 use crate::props::{Props, raw_records, to_windows_1252, windows_1252};
+use crate::sch::{self, rec};
 
 pub(crate) const SYMBOLS: &str = "Altium symbol library (.SchLib)";
 pub(crate) const FOOTPRINTS: &str = "Altium footprint library (.PcbLib)";
@@ -90,6 +91,72 @@ fn align<T: PartialEq>(
     });
     out.extend(left.into_iter().map(|i| (Some(i), None)));
     out.extend(free.into_iter().map(|j| (None, Some(j))));
+    out
+}
+
+/// The most pairs of drawings that are compared to find those that stay.
+const MAX_PAIRS: usize = 1 << 22;
+
+/// For each item of `after`, the place in `before` of the item that it is or was made from, in
+/// growing order. Those that stay are as many as can be; one between them was made from the next
+/// one there that `same_kind` allows.
+fn paired<T: PartialEq>(
+    before: &[T],
+    after: &[T],
+    same_kind: impl Fn(&T, &T) -> bool,
+) -> Vec<Option<usize>> {
+    let head = before.iter().zip(after).take_while(|(b, a)| b == a).count();
+    let (old, new) = (&before[head..], &after[head..]);
+    let ends = old.iter().rev().zip(new.iter().rev());
+    let tail = ends.take_while(|(b, a)| b == a).count();
+    let (old, new) = (&old[..old.len() - tail], &new[..new.len() - tail]);
+
+    // The longest common part of the rest, by the length of what is common behind each pair.
+    let width = new.len() + 1;
+    let few = old.len().saturating_mul(new.len()) <= MAX_PAIRS;
+    let mut common = vec![0u32; if few { width * (old.len() + 1) } else { 0 }];
+    if few {
+        for i in (0..old.len()).rev() {
+            for j in (0..new.len()).rev() {
+                let at = i * width + j;
+                common[at] = if old[i] == new[j] {
+                    common[at + width + 1] + 1
+                } else {
+                    common[at + width].max(common[at + 1])
+                };
+            }
+        }
+    }
+    let mut stay = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while few && i < old.len() && j < new.len() {
+        let at = i * width + j;
+        if old[i] == new[j] {
+            stay.push((i, j));
+            (i, j) = (i + 1, j + 1);
+        } else if common[at + width] >= common[at + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    stay.push((old.len(), new.len()));
+
+    let mut out: Vec<Option<usize>> = (0..head).map(Some).collect();
+    let (mut i, mut j) = (0, 0);
+    for (next_i, next_j) in stay {
+        while j < next_j {
+            let made = (i..next_i).find(|&i| same_kind(&old[i], &new[j]));
+            i = made.map_or(i, |made| made + 1);
+            out.push(made.map(|i| head + i));
+            j += 1;
+        }
+        if next_j < new.len() {
+            out.push(Some(head + next_i));
+        }
+        (i, j) = (next_i + 1, next_j + 1);
+    }
+    out.extend((before.len() - tail..before.len()).map(Some));
     out
 }
 
@@ -337,6 +404,9 @@ const DIFFERENT: [&str; 7] = [
     "footprint change(s) that read back differently",
     "change(s) of the BOM and board flags that read back differently",
 ];
+
+/// How far a length can be off that is written in hundred thousandths of 10 mil.
+const FINEST: Coord = 2;
 
 /// A record of a symbol. Others point to it by its number in the file, which changes when
 /// records come and go, so here they go by `id`.
@@ -707,7 +777,35 @@ impl Symbol {
         Ok(())
     }
 
-    /// Changes the rectangles of one unit, the only one when `alone`.
+    /// The records of the drawings `old` of one unit, as they were read, and whether all parts
+    /// share them. Drawings that come from other records, such as the marks of a pin, have none.
+    fn drawn(&self, unit: u32, old: &[SchGraphic]) -> Vec<Option<(usize, bool)>> {
+        let mode = |p: &Props, key: &str| p.int(key).unwrap_or(0);
+        let shown = mode(&self.props(0), "DISPLAYMODE");
+        let mut places = vec![None; old.len()];
+        let mut next = 0;
+        for r in self.records.iter().skip(1) {
+            let Some(kind) = r.raw.record.filter(|k| rec::DRAWINGS.contains(k)) else {
+                continue;
+            };
+            let p = r.raw.props();
+            let part = p.int("OWNERPARTID").unwrap_or(-1);
+            let hidden = mode(&p, "OWNERPARTDISPLAYMODE") != shown;
+            if r.raw.owner.unwrap_or(0) != 0 || hidden || part > 0 && part != i64::from(unit) {
+                continue;
+            }
+            // The reader gives them in the order of their records.
+            let read = sch::graphic(kind, &p);
+            let mut left = places.iter_mut().zip(old).enumerate().skip(next);
+            if let Some((k, (place, _))) = left.find(|(_, (_, g))| Some(*g) == read.as_ref()) {
+                *place = Some((r.id, part <= 0));
+                next = k + 1;
+            }
+        }
+        places
+    }
+
+    /// Changes the drawings of one unit, the only one when `alone`.
     fn change_body(
         &mut self,
         unit: u32,
@@ -715,88 +813,140 @@ impl Symbol {
         old: &[SchGraphic],
         new: &[SchGraphic],
     ) -> Result<(), UpdateError> {
-        if old.len() != new.len() {
-            return unsupported("drawings cannot be added or removed in place");
-        }
         if old == new {
             return Ok(());
         }
-        // The records first, as they were read: a rectangle can go where another one was.
-        let mode = |p: &Props, key: &str| p.int(key).unwrap_or(0);
-        let shown = mode(&self.props(0), "DISPLAYMODE");
-        let mut places: Vec<Option<(usize, bool)>> = vec![None; old.len()];
-        let mut next = 0;
-        for i in self.own(14) {
-            let p = self.props(i);
-            let part = p.int("OWNERPARTID").unwrap_or(-1);
-            let hidden = mode(&p, "OWNERPARTDISPLAYMODE") != shown;
-            if hidden || part > 0 && part != i64::from(unit) {
-                continue;
+        let places = self.drawn(unit, old);
+        let found = |i: usize| match places.get(i).copied().flatten() {
+            None => unsupported(
+                "a drawing that belongs to a pin, a text or a sign of Altium's cannot change",
+            ),
+            Some((_, true)) if !alone => {
+                unsupported("a drawing that all parts share cannot change")
             }
-            let (a, b) = (record_point(&p, "LOCATION"), record_point(&p, "CORNER"));
-            let same = |g: &SchGraphic| {
-                matches!(g.shape, Shape::Rect { min, max, corner_radius: 0 }
-                    if min == Point::new(a.x.min(b.x), a.y.min(b.y))
-                        && max == Point::new(a.x.max(b.x), a.y.max(b.y)))
-            };
-            // The reader gives them in the order of their records.
-            if let Some(k) = (next..old.len()).find(|&k| same(&old[k])) {
-                places[k] = Some((i, part <= 0));
-                next = k + 1;
-            }
+            Some((id, _)) => Ok(id),
+        };
+        let from = paired(old, new, |b, a| {
+            std::mem::discriminant(&b.shape) == std::mem::discriminant(&a.shape)
+        });
+        let kept: HashSet<usize> = from.iter().flatten().copied().collect();
+        let mut gone = Vec::new();
+        for i in (0..old.len()).filter(|i| !kept.contains(i)) {
+            gone.push(found(i)?);
         }
-        for ((b, a), place) in old.iter().zip(new).zip(places) {
-            if a == b {
+        // What is drawn later covers what is there: each goes behind the one before it.
+        let first = places.iter().flatten().next().map(|(id, _)| *id);
+        let mut last = None;
+        for (a, i) in new.iter().zip(from) {
+            let b = i.and_then(|i| old.get(i));
+            if b == Some(a) {
+                last = i.and_then(|i| places[i]).map(|(id, _)| id).or(last);
                 continue;
             }
-            let (Shape::Rect { .. }, Shape::Rect { min, max, .. }) = (&b.shape, &a.shape) else {
-                return unsupported("only rectangles can change in place");
-            };
-            let Some((at, shared)) = place else {
-                return unsupported("the body was not found in the file");
-            };
-            if shared && !alone {
-                return unsupported("a drawing that all parts share cannot change");
-            }
-            let mut same = a.clone();
-            if let (
-                Shape::Rect { min: m, max: n, .. },
-                Shape::Rect {
-                    min: low,
-                    max: high,
-                    ..
-                },
-            ) = (&mut same.shape, &b.shape)
+            let before = i.map(found).transpose()?;
+            if let Some((b, at)) = b.zip(before.and_then(|id| self.at(id)))
+                && self.resize(at, b, a)
             {
-                (*m, *n) = (*low, *high);
+                last = before;
+                continue;
             }
-            if same != *b {
-                return unsupported("only the size of a rectangle can change in place");
-            }
-            // Its two corners keep their sides.
-            let p = self.props(at);
-            let (p, q) = (record_point(&p, "LOCATION"), record_point(&p, "CORNER"));
-            let (left, low) = (p.x <= q.x, p.y <= q.y);
-            let corner = |left: bool, low: bool| {
-                Point::new(
-                    if left { min.x } else { max.x },
-                    if low { min.y } else { max.y },
-                )
+            let Some(record) = schlib::graphic(a) else {
+                self.lose("drawing(s) without an outline or a fill", 1);
+                gone.extend(before);
+                continue;
             };
-            for (key, p) in [
-                ("Location", corner(left, low)),
-                ("Corner", corner(!left, !low)),
-            ] {
-                let written = Record::default().point(key, p);
-                let written = Props::parse(&written.0);
-                for axis in ["X", "Y", "X_Frac", "Y_Frac"] {
-                    let key = format!("{key}.{axis}");
-                    let value = written.get(&key.to_ascii_uppercase());
-                    self.records[at].raw.set(&key, value);
-                }
-            }
+            schlib::lost(a, |what, n| self.lose(what, n));
+            let record = self.placed(record, unit, before.and_then(|id| self.at(id)));
+            let behind = before.or(last).and_then(|id| self.at(id)).map(|at| at + 1);
+            let at = behind.or_else(|| self.at(first?)).unwrap_or(1);
+            last = Some(self.insert_text(at, record, None));
+            gone.extend(before);
+        }
+        let gone: Vec<usize> = gone.into_iter().filter_map(|id| self.at(id)).collect();
+        if !gone.is_empty() {
+            self.remove(&gone);
         }
         Ok(())
+    }
+
+    /// Gives the record of a drawing its place in the symbol: that of the record `at`, which it
+    /// replaces, or a new one.
+    fn placed(&self, record: Record, unit: u32, at: Option<usize>) -> Record {
+        let old = at.map(|at| self.props(at)).unwrap_or_default();
+        let mode = match at {
+            Some(_) => old.int("OWNERPARTDISPLAYMODE"),
+            None => self.props(0).int("DISPLAYMODE"),
+        };
+        let index = old.int("INDEXINSHEET").unwrap_or_else(|| {
+            let all = self.records.iter();
+            let used = all.filter_map(|r| r.raw.props().int("INDEXINSHEET"));
+            used.max().unwrap_or(-1).saturating_add(1)
+        });
+        let made = || {
+            let name = self.props(0).str("LIBREFERENCE").to_owned();
+            super::unique_id(&format!("{name}/{index}/{}", self.next_id))
+        };
+        let id = old.get("UNIQUEID").map_or_else(made, str::to_owned);
+        let part = old.int("OWNERPARTID").unwrap_or_else(|| unit.into());
+        let record = record
+            .with("IsNotAccesible", "T")
+            .with("IndexInSheet", index)
+            .with("OwnerPartId", part)
+            .with("UniqueID", id);
+        match mode {
+            Some(mode) if mode != 0 => record.with("OwnerPartDisplayMode", mode),
+            _ => record,
+        }
+    }
+
+    /// Changes the size of the plain rectangle that is record `at` when that is all that differs.
+    /// Everything else in the record stays.
+    fn resize(&mut self, at: usize, before: &SchGraphic, after: &SchGraphic) -> bool {
+        let Shape::Rect {
+            min,
+            max,
+            corner_radius: 0,
+        } = after.shape
+        else {
+            return false;
+        };
+        let moved = SchGraphic {
+            shape: before.shape.clone(),
+            ..after.clone()
+        };
+        let plain = matches!(
+            before.shape,
+            Shape::Rect {
+                corner_radius: 0,
+                ..
+            }
+        );
+        if !plain || moved != *before {
+            return false;
+        }
+        // Its two corners keep their sides.
+        let p = self.props(at);
+        let (p, q) = (record_point(&p, "LOCATION"), record_point(&p, "CORNER"));
+        let (left, low) = (p.x <= q.x, p.y <= q.y);
+        let corner = |left: bool, low: bool| {
+            Point::new(
+                if left { min.x } else { max.x },
+                if low { min.y } else { max.y },
+            )
+        };
+        for (key, p) in [
+            ("Location", corner(left, low)),
+            ("Corner", corner(!left, !low)),
+        ] {
+            let written = Record::default().point(key, p);
+            let written = Props::parse(&written.0);
+            for axis in ["X", "Y", "X_Frac", "Y_Frac"] {
+                let key = format!("{key}.{axis}");
+                let value = written.get(&key.to_ascii_uppercase());
+                self.records[at].raw.set(&key, value);
+            }
+        }
+        true
     }
 
     /// Changes the texts: designator, comment, description and parameters.
@@ -1102,14 +1252,25 @@ impl Symbol {
             different.push((pins, n + usize::from(want.len() != got.len())));
         }
         // Other drawings can be the symbols of a pin, which go where the pin goes.
-        let rects = |s: &SchSymbol| -> Vec<Shape> {
+        let rects = |s: &SchSymbol| -> Vec<[Coord; 4]> {
             let others = s.other_units.iter().flat_map(|u| &u.graphics);
             let all = s.graphics.iter().chain(others).map(|g| &g.shape);
-            let plain = all
-                .filter(|s| matches!(s, Shape::Rect { corner_radius, .. } if *corner_radius == 0));
-            plain.cloned().collect()
+            let sides = all.filter_map(|s| match s {
+                Shape::Rect {
+                    min,
+                    max,
+                    corner_radius: 0,
+                } => Some([min.x, min.y, max.x, max.y]),
+                _ => None,
+            });
+            sides.collect()
         };
-        different.push((body, usize::from(rects(after) != rects(got))));
+        let (want, is) = (rects(after), rects(got));
+        let near = |(a, b): (&[Coord; 4], &[Coord; 4])| {
+            a.iter().zip(b).all(|(a, b)| (a - b).abs() <= FINEST)
+        };
+        let same = want.len() == is.len() && want.iter().zip(&is).all(near);
+        different.push((body, usize::from(!same)));
         if !texts {
             let changed = |b: &str, a: &str, g: &str| a != g && (a != b || !follows);
             let n = changed(&before.designator, &after.designator, &got.designator);
@@ -1184,8 +1345,8 @@ fn symbol_storage(streams: &Writer, name: &str) -> Option<String> {
 /// the place of a field, are reported.
 ///
 /// # Errors
-/// When there is no such symbol, the new name is taken, or the change is to a drawing other
-/// than pins and rectangles, or to pins that several parts or views of the symbol share.
+/// When there is no such symbol, the new name is taken, or the change is to a text or an image, or
+/// to pins and drawings that several parts or views of the symbol share.
 pub fn update_symbol(
     library: &[u8],
     name: &str,
@@ -1731,6 +1892,107 @@ fn renumber_ids(data: &[u8], order: &[Option<usize>]) -> (Vec<u8>, u32) {
     (joined(&kept), kept.len() as u32)
 }
 
+/// [`renumber_ids`] for a list that counts the primitives of each kind on their own; `kinds` are those
+/// of the old primitives. `None` when it lists one of a kind this crate does not know.
+fn renumber_by_kind(data: &[u8], kinds: &[u8], order: &[Option<usize>]) -> Option<(Vec<u8>, u32)> {
+    let mut seen: HashMap<u8, usize> = HashMap::new();
+    let mut places: HashMap<(u8, usize), usize> = HashMap::new();
+    let staying = order.iter().flatten().copied().collect::<HashSet<_>>();
+    let mut left: HashMap<u8, usize> = HashMap::new();
+    for (i, &kind) in kinds.iter().enumerate() {
+        let old = seen.entry(kind).or_default();
+        if staying.contains(&i) {
+            let new = left.entry(kind).or_default();
+            places.insert((kind, *old), *new);
+            *new += 1;
+        }
+        *old += 1;
+    }
+    let mut kept = Vec::new();
+    for (raw, body) in raw_records(data) {
+        let mut r = Raw::new(raw, body.to_vec());
+        let p = r.props();
+        let kind = match p
+            .str("PRIMITIVEOBJECTID")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "arc" => kind::ARC,
+            "pad" => kind::PAD,
+            "via" => kind::VIA,
+            "track" => kind::TRACK,
+            "text" => kind::TEXT,
+            "fill" => kind::FILL,
+            "region" => kind::REGION,
+            "componentbody" => kind::BODY,
+            _ => return None,
+        };
+        let old = usize::try_from(p.int("PRIMITIVEINDEX")?).ok()?;
+        if let Some(new) = places.get(&(kind, old)) {
+            if *new != old {
+                r.set("PRIMITIVEINDEX", Some(&new.to_string()));
+            }
+            kept.push(r);
+        }
+    }
+    Some((joined(&kept), kept.len() as u32))
+}
+
+/// Whether `board` has what `start` has besides pads, graphics and models, and adds to it at the end
+/// only.
+fn starts_with(board: &Board, start: &Board) -> bool {
+    board.texts.starts_with(&start.texts)
+        && board.tracks.starts_with(&start.tracks)
+        && board.zones.starts_with(&start.zones)
+        && board.vias.starts_with(&start.vias)
+        && board.holes.starts_with(&start.holes)
+        && board.outlines.starts_with(&start.outlines)
+        && board.cutouts.starts_with(&start.cutouts)
+}
+
+/// The places of the drawings that go, and those that are new. One that changed is both.
+fn drawings_changed<'a>(
+    before: &[Graphic],
+    after: &'a [Graphic],
+) -> (Vec<usize>, Vec<&'a Graphic>) {
+    let from = paired(before, after, |_, _| false);
+    let kept: HashSet<usize> = from.iter().flatten().copied().collect();
+    let gone = (0..before.len()).filter(|i| !kept.contains(i)).collect();
+    let fresh = after.iter().zip(from).filter(|(_, i)| i.is_none());
+    (gone, fresh.map(|(g, _)| g).collect())
+}
+
+/// The records of the drawings `gone`, where `of_graphics` has the record of every drawing.
+fn drawing_records(
+    records: &[Primitive],
+    of_graphics: &[usize],
+    gone: &[usize],
+) -> Result<Vec<usize>, UpdateError> {
+    let mut out: Vec<usize> = Vec::new();
+    for &i in gone {
+        let record = of_graphics.get(i).copied();
+        let own = record.and_then(|at| records.get(at));
+        let drawn = own
+            .is_some_and(|r| [kind::ARC, kind::TRACK, kind::FILL, kind::REGION].contains(&r.kind));
+        let Some(at) = record.filter(|_| drawn) else {
+            return unsupported("a drawing that belongs to a pad or a text cannot change in place");
+        };
+        out.push(at);
+    }
+    out.sort_unstable();
+    out.dedup();
+    let all: HashSet<usize> = gone.iter().copied().collect();
+    let shared = |(i, at): (usize, &usize)| !all.contains(&i) && out.binary_search(at).is_ok();
+    if of_graphics.iter().enumerate().any(shared) {
+        return unsupported(
+            "a drawing that is on several layers, or has openings in the mask or paste, can only \
+             change on all of them",
+        );
+    }
+    Ok(out)
+}
+
 /// The names in `Library/Data` and where their list starts.
 fn footprint_names(streams: &Writer) -> Option<(usize, Vec<String>, usize)> {
     let data = streams.stream("Library/Data")?;
@@ -1865,13 +2127,14 @@ fn body_model(body: &Primitive) -> String {
 }
 
 /// Changes the footprint `name` of the `.PcbLib` library `library` into `after`, a changed copy
-/// of what [`crate::read_pcblib`] reads: its name, description, height, pads and embedded 3D
-/// models. Only what differs is written; everything else in the library is copied. Changes that a
-/// footprint does not hold, such as a designator, are reported.
+/// of what [`crate::read_pcblib`] reads: its name, description, height, pads, graphics and embedded
+/// 3D models. Only what differs is written; everything else in the library is copied. New graphics
+/// come after the others, as [`crate::write::pcblib`] writes them: a polyline is one track for
+/// each side. Changes that a footprint does not hold, such as a designator, are reported.
 ///
 /// # Errors
 /// When there is no such footprint, the new name is taken, or something else changed, such as
-/// its drawings or the size of a pad with a shape of its own.
+/// its texts or the size of a pad with a shape of its own.
 pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Written, UpdateError> {
     changed_footprint(library, name, after).map(Written::from)
 }
@@ -1888,20 +2151,17 @@ pub(crate) fn changed_footprint(
     let (Some(old), Some(new)) = (before.components.first(), after.components.first()) else {
         return Err(missing());
     };
-    let drawn = |b: &Board| {
-        (
-            (b.graphics.clone(), b.texts.clone(), b.tracks.clone()),
-            (b.zones.clone(), b.vias.clone(), b.holes.clone()),
-            (b.outlines.clone(), b.cutouts.clone()),
-        )
-    };
-    if drawn(before) != drawn(after) {
-        return unsupported("the drawings of an Altium footprint cannot change in place");
+    if !starts_with(after, before) || !starts_with(before, after) {
+        return unsupported(
+            "the texts, tracks, zones, vias, holes and outlines of an Altium footprint cannot \
+             change in place",
+        );
     }
     let mut streams = open_footprints(library)?;
     let (mut storage, mut listed) = find_footprint(&streams, name).ok_or_else(missing)?;
     let data = streams.stream(&format!("{storage}/Data")).ok_or_else(bad)?;
     let (mut own_name, mut records) = primitives(data).map_err(|_| bad())?;
+    let kinds: Vec<u8> = records.iter().map(|r| r.kind).collect();
     let mut order: Vec<Option<usize>> = (0..records.len()).map(Some).collect();
     // For every record, the pad it should be, and whether something is reported about that.
     let mut asked: Vec<Option<(usize, bool)>> = vec![None; records.len()];
@@ -1960,6 +2220,35 @@ pub(crate) fn changed_footprint(
     }
 
     let pads_removed = !removed.is_empty();
+    let drawings = if before.graphics == after.graphics {
+        None
+    } else {
+        let (gone, fresh) = drawings_changed(&before.graphics, &after.graphics);
+        let of_graphics = library::graphic_records(library, &storage)?;
+        let gone = drawing_records(&records, &of_graphics, &gone)?;
+        removed.extend(&gone);
+        // Its layers can need a role that no layer of the library has yet.
+        let mut lists = streams.stream("Library/Data").ok_or_else(bad)?.to_vec();
+        let roles = give_roles(&mut lists, after, &streams, Some(&storage));
+        streams.set_stream("Library/Data", lists);
+        let only = Board {
+            graphics: fresh.iter().map(|&g| g.clone()).collect(),
+            components: vec![Part {
+                footprint: name.to_owned(),
+                ..Part::default()
+            }],
+            ..Board::default()
+        };
+        let own = (storage.clone(), listed.clone());
+        let made = Parts::new(&only, name, own, 0, roles);
+        diagnostics.extend(made.diagnostics);
+        let (_, made) = primitives(&made.data).map_err(|_| bad())?;
+        let added = made.len();
+        order.extend(made.iter().map(|_| None));
+        asked.extend(made.iter().map(|_| None));
+        records.extend(made);
+        Some((fresh.len(), added, !gone.is_empty()))
+    };
 
     if old.models != new.models {
         // The reader makes one model of each body, in order.
@@ -2078,15 +2367,25 @@ pub(crate) fn changed_footprint(
             if let Some(old) = streams.stream(&path) {
                 // The second list counts each kind on its own.
                 let by_kind = list.starts_with("Extended");
-                if by_kind && !old.is_empty() {
-                    if !pads_removed {
-                        continue;
-                    }
+                if by_kind && !old.is_empty() && pads_removed {
                     return unsupported(
                         "pads of a footprint with extended pad settings cannot be removed",
                     );
                 }
-                let (new, count) = renumber_ids(old, &order);
+                let drawings_removed = drawings.is_some_and(|(_, _, removed)| removed);
+                if by_kind && !old.is_empty() && !drawings_removed {
+                    continue;
+                }
+                let renumbered = if by_kind {
+                    renumber_by_kind(old, &kinds, &order)
+                } else {
+                    Some(renumber_ids(old, &order))
+                };
+                let Some((new, count)) = renumbered else {
+                    return unsupported(
+                        "drawings of a footprint with settings for unknown objects cannot be removed",
+                    );
+                };
                 streams.set_stream(&path, new);
                 let header = format!("{storage}/{list}/Header");
                 streams.set_stream(&header, count.to_le_bytes().to_vec());
@@ -2156,6 +2455,25 @@ pub(crate) fn changed_footprint(
     let part = got.components.first().ok_or_else(bad)?;
     if part.footprint != *new_name {
         return unsupported("the footprint cannot be renamed in place");
+    }
+    if let Some((fresh, added, _)) = drawings {
+        let from = paired(&before.graphics, &after.graphics, |_, _| false);
+        let kept = from
+            .iter()
+            .flatten()
+            .filter_map(|&i| before.graphics.get(i));
+        let mut there = got.graphics.iter();
+        if !starts_with(&got, before)
+            || !kept.eq(there.by_ref().take(from.iter().flatten().count()))
+        {
+            return unsupported("the footprint's other drawings would read back differently");
+        }
+        let read = there.count()
+            + (got.tracks.len() - before.tracks.len())
+            + (got.zones.len() - before.zones.len());
+        if fresh > 0 && added > 0 && read == 0 {
+            lost.insert("drawing(s) that do not read back", fresh);
+        }
     }
     let places = records.iter().zip(&asked);
     let places: Vec<_> = places.filter(|(r, _)| r.kind == kind::PAD).collect();
