@@ -20,6 +20,7 @@ use ecad_model::geometry::{
 use ecad_model::layer::{
     DEFAULT_BOARD_THICKNESS, Layer, LayerInfo, LayerSpan, Side, StackEntry, StackMaterial,
 };
+use ecad_model::stackup::{DielectricKind, ViaKind, ViaSpan};
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
 use crate::Error;
@@ -33,6 +34,7 @@ mod barcode;
 mod limits;
 mod palette;
 pub(crate) mod signals;
+pub(crate) mod stack_document;
 mod stack_regions;
 
 /// Converts Altium internal units (1/10 000 mil) to nanometres.
@@ -127,8 +129,20 @@ pub(crate) struct Places {
     pub(crate) via_parts: Vec<Option<ComponentId>>,
     /// The layer bytes of the copper layers.
     pub(crate) copper: HashMap<u8, Layer>,
+    /// The rows of the layers in [`Board::stackup`]. A coating that only the 3D view has a color for has none.
+    pub(crate) stack: Vec<Option<StackPlace>>,
     /// What the file adds to all coordinates.
     pub(crate) origin: Point,
+}
+
+/// A row of the layer stack in the properties of the board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StackPlace {
+    /// The number in the keys of the row. In the oldest files it is the byte of the copper layer, or for a dielectric that of
+    /// the copper above it.
+    pub(crate) index: usize,
+    /// Altium's id of the layer; negative in the oldest files.
+    pub(crate) id: i64,
 }
 
 /// [`read_document`], and where everything is in the file.
@@ -251,6 +265,7 @@ pub(crate) fn read_with_places(
     r.board.update_lengths();
     let mut places = r.places;
     places.copper = r.legacy_copper;
+    places.stack = stack_regions::places(&r.board.stackup, &r.source_stack);
     places.origin = r.origin;
     design.board = Some(r.board);
     Ok((design, places))
@@ -954,6 +969,12 @@ impl<'d> PcbReader<'d> {
             .map(|layer| (layer, r.mid_layer_index(layer)))
             .collect();
         appearance::apply(&mut r.board, p);
+        if let (None, [Some(top), Some(bottom)]) = (&r.board.finish, &r.board.finish_layers)
+            && top.name == bottom.name
+            && !top.name.is_empty()
+        {
+            r.board.finish = Some(top.name.clone());
+        }
         r
     }
 
@@ -1129,6 +1150,9 @@ impl<'d> PcbReader<'d> {
             self.legacy_copper
                 .insert(legacy::BOTTOM, Layer::BOTTOM_COPPER);
         }
+        let document = p.get(stack_document::KEY);
+        let document = document.and_then(stack_document::Document::unpack);
+        let mut copper_ids = Vec::new();
         let mut total = 0;
         for ((material, legacy, name, t), (index, id, substance)) in stack.into_iter().zip(indices)
         {
@@ -1138,26 +1162,35 @@ impl<'d> PcbReader<'d> {
                 total += t;
             }
             let layer = legacy.and_then(|l| self.layer(l));
-            let context = format!("{family}{index}{separator}");
+            let context = if id < 0 {
+                format!("LAYER{index}")
+            } else {
+                format!("{family}{index}{separator}")
+            };
             // Keep the display list in physical order. Use the source ID for
             // the colour even when a plane and a signal layer trade places.
             if let (Some(layer), Some(native)) = (layer, legacy) {
                 self.board.layers.push(LayerInfo {
                     layer,
                     name: name.clone(),
-                    color: palette.layer(native, Some((&context, id))),
+                    color: palette.layer(native, (id >= 0).then_some((&*context, id))),
                 });
             }
             // Permittivity and loss tangent of dielectrics and coatings (`DIELCONST`,
-            // `DIELLOSSTANGENT`); legacy chains carry none.
+            // `DIELLOSSTANGENT`).
             let dielectric = |key: &str| {
-                if index == usize::MAX || material == StackMaterial::Copper {
+                if material == StackMaterial::Copper {
                     return None;
                 }
                 p.float(&format!("{context}{key}"))
                     .filter(|v| v.is_finite() && *v > 0.0)
             };
-            let entry = StackEntry {
+            let kind = match p.int(&format!("{context}DIELTYPE")) {
+                Some(1) => Some(DielectricKind::Core),
+                Some(2) => Some(DielectricKind::Prepreg),
+                _ => None,
+            };
+            let mut entry = StackEntry {
                 layer,
                 material,
                 thickness: t,
@@ -1165,9 +1198,21 @@ impl<'d> PcbReader<'d> {
                 color: legacy.and_then(|id| coating_colors.get(&id).copied()),
                 dielectric_constant: dielectric("DIELCONST"),
                 loss_tangent: dielectric("DIELLOSSTANGENT"),
+                kind: kind.filter(|_| material == StackMaterial::Dielectric),
+                substance: substance.clone(),
+                ..StackEntry::default()
             };
+            let guid = p.str(&format!("{context}ID"));
+            let described = document.as_ref().and_then(|d| d.layer(guid));
+            if let Some(described) = described {
+                stack_document::describe(&mut entry, described);
+            }
+            if let Some(layer) = layer.filter(|_| material == StackMaterial::Copper) {
+                copper_ids.push((stack_document::plain_id(guid), layer));
+            }
             self.source_stack.push(stack_regions::Row {
                 context,
+                index,
                 id,
                 substance,
                 entry: entry.clone(),
@@ -1176,6 +1221,9 @@ impl<'d> PcbReader<'d> {
         }
         if total > 0 {
             self.board.thickness = total;
+        }
+        if let Some(document) = &document {
+            self.read_stack_document(document, &copper_ids);
         }
         // Mechanical layer roles (assembly, courtyard, …) from the layer cache.
         // Older files name them in the rows of the version 8 stack, the oldest under the native
@@ -1252,6 +1300,40 @@ impl<'d> PcbReader<'d> {
         }
     }
 
+    /// Reads the finish, the plating and the via types of the Layer Stack Manager. `copper` has the ids of the copper layers.
+    fn read_stack_document(
+        &mut self,
+        document: &stack_document::Document,
+        copper: &[(String, Layer)],
+    ) {
+        self.board.finish_layers = document.finishes();
+        self.board.plating.hole_wall = document.hole_wall();
+        for span in &document.via_spans {
+            let end = |name: &str| {
+                let id = stack_document::plain_id(span.get(name)?);
+                copper.iter().find(|(c, _)| *c == id).map(|(_, l)| *l)
+            };
+            let (Some(from), Some(to)) = (end("StartLayerId"), end("StopLayerId")) else {
+                continue;
+            };
+            let kind = span.get("Type").unwrap_or("").to_ascii_lowercase();
+            let ends = LayerSpan { from, to };
+            self.board.via_spans.push(ViaSpan {
+                name: ["CustomName", "AutoName"]
+                    .iter()
+                    .find_map(|n| span.get(n))
+                    .unwrap_or("")
+                    .to_owned(),
+                span: ends,
+                kind: if kind.contains("micro") || kind.starts_with("uvia") {
+                    ViaKind::Micro
+                } else {
+                    ViaKind::of_span(ends)
+                },
+            });
+        }
+    }
+
     /// Rebuilds the copper order from the legacy `LAYER<n>NEXT` chain of documents that store no
     /// physical stack ids, starting at the top layer. Each copper layer is followed by the
     /// dielectric recorded on it (`DIELHEIGHT`), except the last.
@@ -1288,12 +1370,12 @@ impl<'d> PcbReader<'d> {
             let t = p.length(k.key("COPTHICK")).unwrap_or(0);
             copper.push((b, plane));
             stack.push((StackMaterial::Copper, Some(b), name, t));
-            indices.push((usize::MAX, -1, String::new()));
+            indices.push((usize::from(b), -1, String::new()));
             if i + 1 < chain.len() {
                 let h = p.length(k.key("DIELHEIGHT")).unwrap_or(0);
                 let material = p.str(k.key("DIELMATERIAL")).to_owned();
                 stack.push((StackMaterial::Dielectric, None, String::new(), h));
-                indices.push((usize::MAX, -1, material));
+                indices.push((usize::from(b), -1, material));
             }
         }
     }
