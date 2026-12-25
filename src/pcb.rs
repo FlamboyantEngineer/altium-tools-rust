@@ -324,6 +324,17 @@ pub(crate) fn read_footprints(
     cf: &Compound<'_>,
     only: Option<&str>,
 ) -> Result<Design, Error> {
+    footprints_and_records(file_name, cf, only).map(|(design, _)| design)
+}
+
+/// [`read_footprints`], with the index of the record in its `Data` that each of the graphics of
+/// the last footprint was read from.
+pub(crate) fn footprints_and_records(
+    file_name: &str,
+    cf: &Compound<'_>,
+    only: Option<&str>,
+) -> Result<(Design, Vec<usize>), Error> {
+    let mut graphic_records = Vec::new();
     // Another kind of file. Footprints without the library's own data are still read.
     let footprints = || {
         let mut storages = cf.root_storages().into_iter();
@@ -415,11 +426,12 @@ pub(crate) fn read_footprints(
         library.limits = std::mem::take(&mut r.limits);
         r.report_dropped();
         models = std::mem::take(&mut r.models);
+        graphic_records = std::mem::take(&mut r.graphic_records);
         design.footprints.push(r.board);
     }
     library.report_dropped();
     design.diagnostics.append(&mut library_diagnostics);
-    Ok(design)
+    Ok((design, graphic_records))
 }
 
 /// Inflates a zlib stream, as used for embedded 3D models and images. Streams that would inflate
@@ -923,6 +935,9 @@ struct PcbReader<'d> {
     primitive_index: usize,
     /// Index of the record being read among all of its stream.
     record_index: usize,
+    /// The record that each of the board's graphics was read from, by that index. Those that are
+    /// made after all records are read have none.
+    graphic_records: Vec<usize>,
     /// Mask or paste openings that a negative expansion shrinks to nothing.
     collapsed_openings: usize,
     /// Keep-out primitives that restrict nothing.
@@ -1040,6 +1055,7 @@ impl<'d> PcbReader<'d> {
             jumper_pads: BTreeMap::new(),
             primitive_index: 0,
             record_index: 0,
+            graphic_records: Vec::new(),
             collapsed_openings: 0,
             empty_keepouts: 0,
             sphere_bodies: 0,
@@ -1861,6 +1877,8 @@ impl<'d> PcbReader<'d> {
                 kind::BODY => self.body(b, fixed_component, shape_based),
                 _ => unreachable!(),
             }
+            let read = self.board.graphics.len().max(self.graphic_records.len());
+            self.graphic_records.resize(read, record);
         }
     }
 

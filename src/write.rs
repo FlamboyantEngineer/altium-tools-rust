@@ -380,7 +380,10 @@ const TENT_BOTTOM: u8 = 0x40;
 mod kind {
     pub const ARC: u8 = 1;
     pub const PAD: u8 = 2;
+    pub const VIA: u8 = 3;
     pub const TRACK: u8 = 4;
+    pub const TEXT: u8 = 5;
+    pub const FILL: u8 = 6;
     pub const REGION: u8 = 11;
     pub const BODY: u8 = 12;
 }

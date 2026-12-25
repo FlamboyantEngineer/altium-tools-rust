@@ -84,6 +84,15 @@ fn footprint_in(cf: &Compound<'_>, storage: &str) -> Result<Option<Board>, Libra
     Ok(read.footprints.into_iter().next())
 }
 
+/// The record that each of the graphics of the footprint in `storage` comes from, by its place in the
+/// footprint's data.
+pub(crate) fn graphic_records(library: &[u8], storage: &str) -> Result<Vec<usize>, LibraryError> {
+    let cf = open(library, FOOTPRINTS)?;
+    let read = pcb::footprints_and_records("", &cf, Some(storage));
+    let read = read.map_err(|_| LibraryError::NotLibrary(FOOTPRINTS))?;
+    Ok(read.1)
+}
+
 /// The first symbol whose name `is` the one wanted.
 pub(crate) fn symbol(
     library: &[u8],

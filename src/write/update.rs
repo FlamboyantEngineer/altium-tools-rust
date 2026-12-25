@@ -337,7 +337,12 @@ pub fn add_footprint(
 /// at the start of its `Library/Data`. A role that `footprint` needs and no layer has goes to the
 /// layer that has it in a new library, unless a footprint other than the one in storage `own`
 /// draws there.
-fn give_roles(data: &mut Vec<u8>, footprint: &Board, library: &Writer, own: Option<&str>) -> Roles {
+pub(super) fn give_roles(
+    data: &mut Vec<u8>,
+    footprint: &Board,
+    library: &Writer,
+    own: Option<&str>,
+) -> Roles {
     let mut roles = Roles::default();
     let Some(setup) = blocks(data).first().map(|b| b.to_vec()) else {
         return roles;

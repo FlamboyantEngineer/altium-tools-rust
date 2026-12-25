@@ -137,15 +137,15 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   with records and streams this library does not read. A new name renames the item; a name that
   another item has is `UpdateError::Exists`.
 - **AT-WR-5.2** Symbols take changes of the designator, value, properties, description, footprint, pad
-  map, simulation model, the flags for BOM and board, the size of plain rectangles, and pins:
+  map, simulation model, the flags for BOM and board, drawings (AT-WR-5.13), and pins:
   place, length, name, number, type, decoration, colour, visibility and hidden net. Pins can be
   added and removed. `simulation` of `None` leaves the model in the file, since models are not read.
 - **AT-WR-5.3** Footprints take changes of the name, description (under either key), height, 3D models,
-  and pads of a native shape, which can be added and removed. A 3D model that did not change keeps
+  graphics (AT-WR-5.14), and pads of a native shape, which can be added and removed. A 3D model that did not change keeps
   its record, whatever its format.
-- **AT-WR-5.4** `UpdateError::Unsupported`, and nothing written: other changes to drawings, texts, images,
-  tracks, zones, vias and holes; parts added or removed; pins that several parts or display modes
-  share; pads with a shape of their own or one per layer; items the file does not match.
+- **AT-WR-5.4** `UpdateError::Unsupported`, and nothing written: changes to texts, images, tracks,
+  zones, vias and holes; parts added or removed; pins and drawings that several parts or display
+  modes share; pads with a shape of their own or one per layer; items the file does not match.
 - **AT-WR-5.5** Reported (`altium.lib.not-written`), with the rest written: the place and look of a field, a
   field's text without its property, a pin's text sizes, name offset and decoration width, "do not
   populate", the placement, other component attributes of a footprint, and what a pad cannot hold.
@@ -168,6 +168,17 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   differ without a report are `UpdateError::Unsupported`; other differences are reported.
 - **AT-WR-5.12** A record of properties ends at its first NUL (AT-CF-3.1). A record that is written again
   loses what the file has behind it, which no reader sees.
+
+- **AT-WR-5.13** The drawings of a symbol can be added, changed and removed, each on its part. A new one gets
+  the record of AT-WR-2 at its place in the order, since what is drawn later covers what is there.
+  A changed one keeps its unique id and index; one that only has another size stays as it is but for
+  its corners. The marks of a pin, signs and the frames of texts are not drawings of their own and
+  cannot change. One that would show nothing is left out and reported.
+- **AT-WR-5.14** The graphics of a footprint can be added and removed, and a changed one is written anew.
+  New ones come after all others, with the records and layers of AT-WR-3; a layer kind that the
+  library does not have yet is set up as for a new footprint. A graphic that the reader gives on
+  several layers from one record can only go from all of them. The lists that name primitives by
+  their number follow.
 
 ## AT-WR-6 Single items
 
