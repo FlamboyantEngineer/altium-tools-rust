@@ -5,11 +5,11 @@
 //! `Tracks6`, `Arcs6`, `Vias6`, `Texts6`, `Fills6`, `ShapeBasedRegions6`, `ComponentBodies6`) hold
 //! binary records. Lengths are stored in units of 1/10 000 mil.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use ecad_model::board::{
-    Board, BoardText, Component, ComponentId, Drill, Graphic, Ipc4761, KeepOut, Model3d,
+    Board, BoardText, Component, ComponentId, Drill, Graphic, Ipc4761, Jumper, KeepOut, Model3d,
     ModelFormat, ModelSource, NetId, NetInterner, Pad, PadCopper, PadKind, PadShape, TextRole,
     Track, Via, ViaMask, ViaProtection, Zone,
 };
@@ -92,10 +92,7 @@ mod legacy {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    let params = crate::parameters::Parameters::new(
-        &std::collections::BTreeMap::new(),
-        &crate::DocumentTime::now(),
-    );
+    let params = crate::parameters::Parameters::new(&BTreeMap::new(), &crate::DocumentTime::now());
     let mut design = read_document(file_name, bytes, &params, None)?;
     design.diagnostics.extend(params.limit());
     Ok(design)
@@ -189,6 +186,9 @@ pub(crate) fn read_with_places(
     for p in pcb_records(&read("Nets6")) {
         let id = interner.intern(&mut r.board, p.str("NAME"));
         r.net_map.push(id);
+        if let Some(id) = id {
+            r.net_display(id, &p);
+        }
     }
     for (_, record) in crate::props::raw_records(&read("Components6")) {
         let p = Props::parse(record);
@@ -234,6 +234,7 @@ pub(crate) fn read_with_places(
     // A rigid-flex document may acquire its first usable perimeter from
     // BoardRegions. Unsplit planes inherit that final routed outline.
     r.plane_nets(&board_props, &interner);
+    r.jumpers();
     r.finish_through_bodies();
     r.dimensions(&read("Dimensions6"));
     // Streams with geometry that is not read yet: report what is lost.
@@ -908,6 +909,10 @@ struct PcbReader<'d> {
     barcodes: Vec<Barcode>,
     /// Model net of each `Nets6` record (`None` for a net without a name).
     net_map: Vec<Option<NetId>>,
+    /// Nets whose jumper wires Altium does not show.
+    hidden_jumpers: HashSet<NetId>,
+    /// The pads of the jumpers, by part and jumper number.
+    jumper_pads: BTreeMap<(ComponentId, i16), Vec<usize>>,
     /// Manual or rule mask and paste expansions of tracks, arcs, fills and regions from
     /// `ExtendedPrimitiveInformation`, by (record type, index of the record in its stream).
     expansions: HashMap<(u8, usize), Expansion>,
@@ -932,9 +937,9 @@ struct PcbReader<'d> {
     /// board thickness: (component, model index).
     through_bodies: Vec<(ComponentId, usize)>,
     /// Primitives skipped because their layer has no model layer: kind → (count, layer ids).
-    dropped: std::collections::BTreeMap<&'static str, (usize, std::collections::BTreeSet<u32>)>,
+    dropped: BTreeMap<&'static str, (usize, std::collections::BTreeSet<u32>)>,
     /// Input with geometry the reader does not model: description → count.
-    unsupported: std::collections::BTreeMap<&'static str, usize>,
+    unsupported: BTreeMap<&'static str, usize>,
     /// Totals that keep small files from asking for huge output.
     limits: Limits,
     diagnostics: &'d mut Vec<Diagnostic>,
@@ -1024,13 +1029,15 @@ impl<'d> PcbReader<'d> {
             component_visibility: Vec::new(),
             polygons: Vec::new(),
             barcodes: Vec::new(),
-            dropped: std::collections::BTreeMap::new(),
-            unsupported: std::collections::BTreeMap::new(),
+            dropped: BTreeMap::new(),
+            unsupported: BTreeMap::new(),
             limits: Limits::default(),
             through_bodies: Vec::new(),
             expansions: HashMap::new(),
             via_structures: HashMap::new(),
             net_map: Vec::new(),
+            hidden_jumpers: HashSet::new(),
+            jumper_pads: BTreeMap::new(),
             primitive_index: 0,
             record_index: 0,
             collapsed_openings: 0,
@@ -1498,7 +1505,7 @@ impl<'d> PcbReader<'d> {
         } else {
             Side::Top
         };
-        let mut properties = std::collections::BTreeMap::new();
+        let mut properties = BTreeMap::new();
         for key in [
             "SOURCELIBREFERENCE",
             "SOURCECOMPONENTLIBRARY",
@@ -2056,6 +2063,31 @@ impl<'d> PcbReader<'d> {
         self.board.vias.push(via);
     }
 
+    /// The colour of a net's connection lines, and whether they and its jumpers are shown.
+    fn net_display(&mut self, net: NetId, p: &Props) {
+        let shown = |key: &str| p.get(key).is_none() || p.bool(key);
+        if let Some(color) = p.color("COLOR") {
+            self.board.net_display.colors.insert(net, color);
+        }
+        if !shown("VISIBLE") {
+            self.board.net_display.hidden.insert(net);
+        }
+        if !shown("JUMPERSVISIBLE") {
+            self.hidden_jumpers.insert(net);
+        }
+    }
+
+    /// The jumpers of the board: pads of one part with the same number.
+    fn jumpers(&mut self) {
+        for pads in std::mem::take(&mut self.jumper_pads).into_values() {
+            if pads.len() > 1 {
+                let net = pads.first().and_then(|&i| self.board.pads.get(i)?.net);
+                let drawn = net.is_some_and(|net| !self.hidden_jumpers.contains(&net));
+                self.board.jumpers.push(Jumper { pads, drawn });
+            }
+        }
+    }
+
     fn pad(&mut self, blocks: &[&[u8]], fixed: Option<ComponentId>) {
         let number = Cursor::new(blocks[0]).pascal_string();
         let mut c = Cursor::new(blocks[4]);
@@ -2279,6 +2311,13 @@ impl<'d> PcbReader<'d> {
             die: pin_package(blocks[4]),
         };
         if through || copper.from.is_copper() {
+            // Older, shorter records have no jumper number.
+            let byte = |at: usize| blocks[4].get(at).copied().unwrap_or(0);
+            let jumper = i16::from_le_bytes([byte(110), byte(111)]);
+            if let Some(component) = component.filter(|_| jumper != 0) {
+                let pads = self.jumper_pads.entry((component, jumper)).or_default();
+                pads.push(self.board.pads.len());
+            }
             self.board.pads.push(pad);
             return;
         }

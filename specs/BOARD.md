@@ -135,6 +135,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
   no paste.
 - **AT-PCB-8.8** Pin package length and delay become `die`.
 - **AT-PCB-8.9** A pad on a layer that is not copper becomes filled graphics there.
+- **AT-PCB-8.10** Pads of one component with the same jumper number, other than 0, are a `Jumper`. Altium Designer draws its
+  wire as a curved line, and not when the net has `JUMPERSVISIBLE` off.
 
 ## AT-PCB-9 Regions, polygons and planes
 
@@ -204,8 +206,12 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
   `InxSignalClass`. Other scopes keep their text and resolve to nothing.
 - **AT-PCB-13.5** Routed lengths are computed after reading.
 - **AT-PCB-13.6** Other design rules (clearance, width and so on) are not supported and not reported.
+- **AT-PCB-13.7** `COLOR` of a net is the colour of its connection lines and `VISIBLE` whether they are shown:
+  `Board::net_display`. The file holds no such lines unless a From-To was made; `ecad_model::ratsnest` works them out.
 
 ## Known gaps
 
+- From-Tos and net topologies are not read. Missing connections follow the shortest way.
+- That `VISIBLE` of a net means its connection lines was concluded from the name. No sample has it off.
 - Coordinate markers, embedded board arrays and embedded objects are reported, not read.
 - Hole tolerances, thermal reliefs, testpoints, rooms and unions are not read and not reported.
