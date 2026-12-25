@@ -16,6 +16,8 @@
 //! # Ok::<(), altium_tools::edit::EditError>(())
 //! ```
 //!
+//! [`change_stackup`] gives a board another layer stack, and [`BoardFile::change_stackup`] does it on disk.
+//!
 //! [`change_fields`] sets values and other fields of many parts of a `.SchDoc` file in the same way.
 //!
 //! A tool that talks to a running Altium Designer implements the same trait. Planning, merging
@@ -30,6 +32,7 @@ mod motion;
 mod plan;
 mod records;
 mod rules;
+mod stack;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -39,6 +42,7 @@ use ecad_model::geometry::{Point, Shape, normalize_degrees};
 
 pub use fields::{FieldChange, FieldConflict, FieldsChanged, change_fields};
 pub use file::{BoardFile, change_fields_in_file};
+pub use stack::{StackupChanged, change_stackup};
 
 use crate::Error;
 use crate::compound::Compound;

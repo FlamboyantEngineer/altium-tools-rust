@@ -6,9 +6,13 @@ use std::sync::Arc;
 
 use ecad_edit::{Access, Applied, ApplyError, Change, Snapshot, Target};
 use ecad_model::geometry::{Point, Shape};
+use ecad_model::stackup::Stackup;
 
 use super::backup::{backup, replace};
-use super::{EditError, FieldChange, FieldsChanged, change, change_fields, open, read, unbroken};
+use super::{
+    EditError, FieldChange, FieldsChanged, change, change_fields, change_stackup, open, read,
+    unbroken,
+};
 use crate::pcb::Places;
 
 /// A `.PcbDoc` file as a [`Target`] for bursts of changes.
@@ -73,6 +77,34 @@ impl BoardFile {
         let known = Arc::new(self.parse(bytes)?);
         self.known = Some(Arc::clone(&known));
         Ok(known)
+    }
+
+    /// Gives the board another layer stack, as [`change_stackup`]. `expected` is the stack that `new` was made from.
+    /// Gives what to do or to know in Altium Designer.
+    ///
+    /// # Errors
+    /// As [`change_stackup`], or when the file cannot be read or written, or its stack is no longer `expected`.
+    pub fn change_stackup(
+        &mut self,
+        expected: &Stackup,
+        new: &Stackup,
+    ) -> Result<Vec<String>, EditError> {
+        let changed = |path: &Path| {
+            let why = "changed meanwhile: read it again";
+            EditError::Unsupported(format!("{} {why}", path.display()))
+        };
+        let now = self.current()?;
+        if now.snapshot.board.stack() != *expected {
+            return Err(changed(&self.path));
+        }
+        let result = change_stackup(&self.name(), &now.bytes, new)?;
+        let mut written = self.parse(result.bytes)?;
+        written.written = true;
+        if replace(&self.path, &now.bytes, &written.bytes)?.is_none() {
+            return Err(changed(&self.path));
+        }
+        self.known = Some(Arc::new(written));
+        Ok(result.notes)
     }
 
     fn name(&self) -> String {

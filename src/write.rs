@@ -160,7 +160,7 @@ pub(crate) fn unique_id(seed: &str) -> String {
 }
 
 /// A deterministic GUID-shaped id from text (Altium only needs ids to be unique in the file).
-fn guid(seed: &str) -> String {
+pub(crate) fn guid(seed: &str) -> String {
     let mut h = hash(seed);
     let mut next = || {
         h = h.wrapping_add(0x9E37_79B9_7F4A_7C15);

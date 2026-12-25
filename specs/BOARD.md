@@ -46,7 +46,7 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-3.6** `Board::thickness` is the sum of copper, dielectric, adhesive, stiffener and solder
   mask rows, or 1.6 mm when the file gives none.
 - **AT-PCB-3.7** `DIELCONST` and `DIELLOSSTANGENT` above 0 become the permittivity and loss tangent
-  of rows that are not copper. The oldest chain form has neither.
+  of rows that are not copper. The oldest chain form has no loss tangent.
 - **AT-PCB-3.8** Named mechanical layers take their role from `MECHKIND` in `V9_CACHE_LAYER<n>_`:
   assembly becomes `Fabrication`, courtyard `Courtyard`, glue points `Adhesive`, board shape or
   board outline `BoardOutline`. Any other is `Mechanical(n)`. Files without these keys name them in
@@ -58,6 +58,11 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
   Altium's defaults.
 - **AT-PCB-3.12** The surface finish and the 3D colours of copper, solder mask and silkscreen are read
   when the file has them. Finishes that differ per layer (other than in case) give no board finish.
+- **AT-PCB-3.13** `DIELTYPE` 1 is a core and 2 a prepreg; without it the type of the layer in the document of the Layer
+  Stack Manager (`V9_STACKCUSTOMDATA`) says which. `DIELMATERIAL`, else the document's material, is the substance.
+- **AT-PCB-3.14** That document also gives a layer's construction, resin content, frequency, glass transition, maker,
+  description and process, further figures by their names, the finish of each side, the plating of holes and the via
+  spans. A damaged document is left out and the rows still give the stack.
 
 ## AT-PCB-4 Rigid-flex
 

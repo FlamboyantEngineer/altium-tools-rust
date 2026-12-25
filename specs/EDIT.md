@@ -91,3 +91,28 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **6.6** The file before is kept as in AT-ED-5.7, with the same protection as AT-ED-5.2.
   When it was saved between reading and writing, the changes are made
   again on the new one.
+
+## AT-ED-7 Layer stack
+
+`change_stackup` gives a `.PcbDoc` board another layer stack; `BoardFile::change_stackup` does it on disk. The stack is
+`Board::stack` of the same file with changes, and each layer says which one it was.
+
+- **AT-ED-7.1** Names, thicknesses, core or prepreg, materials, permittivity and loss tangent change in every form of the
+  stack that the file has: `V9_STACK_LAYER`, `V9_CACHE_LAYER`, `LAYER_V8_`, the chain `LAYER<n>` with the insulation
+  between two copper layers as one figure, and the document of the Layer Stack Manager. Values that are the same stay as they are
+  written, and so does the rest of the file. The same stack gives the same bytes.
+- **AT-ED-7.2** Lengths keep the unit of the file, mil or mm. Text that is not in Windows-1252 also gets its `%UTF8%` twin.
+- **AT-ED-7.3** The document also takes the construction, resin content, frequency, glass transition, maker, description
+  and process of a layer, the finish of each side and the plating of holes. A material that was a reference to a library
+  becomes plain text. The weight of copper follows its thickness. What the document has besides stays.
+- **AT-ED-7.4** Copper layers, cores and prepregs can be added. New copper is a signal layer with a free id, so that what is on
+  the board stays on its layer. The chain and the numbers in the names of via spans follow. A stack that
+  is not the same from both sides is no longer marked as symmetric.
+- **AT-ED-7.5** Refused, with the reason: copper with items on it or that a drill pair, via span or impedance profile
+  uses is removed; other kinds of layers are added or coatings removed; layers change places; layers of a board with several
+  substacks or from before the version 8 rows are added or removed; and what `Stackup::check_change` refuses. Nothing is changed then.
+- **AT-ED-7.6** Notes say what is not written since the file has no place for it, that impedance profiles keep their old
+  widths, that polygons have to be repoured, and that rules which name a renamed layer keep the old name.
+- **AT-ED-7.7** The result is read back and compared before it is given. On disk, AT-ED-5.7 and AT-ED-5.8 hold, and a file
+  whose stack is no longer the expected one is refused.
+- **AT-ED-7.8** KiCad 11's Altium importer opened the changed files with the planned layers. Altium Designer has not been tried.

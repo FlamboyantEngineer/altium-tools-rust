@@ -14,6 +14,8 @@ use super::{
 pub(super) struct Row {
     /// Key prefix of the row's per-substack `CONTEXT` flags.
     pub context: String,
+    /// The number in the keys of the row.
+    pub index: usize,
     pub id: i64,
     pub substance: String,
     pub entry: StackEntry,
@@ -131,6 +133,26 @@ fn profiles(props: &Props, rows: &[Row], quota: &mut Quota) -> Vec<Profile> {
                 finished: thickness.saturating_add(masks),
             });
         }
+    }
+    out
+}
+
+/// The rows that the layers of a stack-up are from. A substack has some of the rows, in their order.
+pub(super) fn places(stackup: &[StackEntry], rows: &[Row]) -> Vec<Option<super::StackPlace>> {
+    let mut next = 0;
+    let mut out = Vec::with_capacity(stackup.len());
+    for entry in stackup {
+        let same = |row: &Row| {
+            let e = &row.entry;
+            (e.layer, e.material, e.thickness, &e.name)
+                == (entry.layer, entry.material, entry.thickness, &entry.name)
+        };
+        let found = rows.iter().skip(next).position(same).map(|i| i + next);
+        next = found.map_or(next, |i| i + 1);
+        out.push(found.map(|i| super::StackPlace {
+            index: rows[i].index,
+            id: rows[i].id,
+        }));
     }
     out
 }
