@@ -75,6 +75,13 @@ longer than a compound storage name, reads it by that name, removes it and compa
 remaining parsed contents. This checks the library indexes and other components. It does
 not establish that fresh exports reproduce every source record.
 
+The optional tests used temporary copies and exercised 3,440 field changes on 1,720 parts
+across the 94 sheets. Board checks covered 976 editable placements out of 1,629 components,
+copper rerouting on ten boards with eligible tracks and stackup changes on all 16 boards.
+The multi-stack board retained the restriction on adding layers. The three blank PCB
+templates use `FREESECT` on empty streams. The comparison helper retains these entries
+without following a sector pointer when there are no bytes to read.
+
 | Area | Evidence and change |
 | --- | --- |
 | Embedded STEP | All 245 sampled PcbLib body references agreed with their model-table offsets, including 129 nonzero offsets. The writer now stores signed [DZ in the table](https://github.com/akiselev/altium-cli/blob/18062d6ce5404fbf022fbd4e9b97f5d5550584c0/crates/altium-format/src/pcblib/library.rs#L276-L312). Board placements can differ from their shared model. |
