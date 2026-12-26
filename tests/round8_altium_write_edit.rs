@@ -753,6 +753,73 @@ fn a_library_with_a_cut_item_is_refused() {
     assert_eq!(done(update_footprint(&cut, "Four pads", &other)), refused);
 }
 
+fn pin_side_entry(ordinal: u8, data: &[u8]) -> Vec<u8> {
+    let key = ordinal.to_string();
+    let mut entry = vec![0xD0, key.len() as u8];
+    entry.extend(key.as_bytes());
+    entry.extend(block(&miniz(data)));
+    let mut out = (entry.len() as u32 | 1 << 24).to_le_bytes().to_vec();
+    out.extend(entry);
+    out
+}
+
+fn wide_pin_text(ordinal: u8, text: &str) -> Vec<u8> {
+    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut wide = record("|HEADER=PinWideText|Weight=1");
+    wide.extend(pin_side_entry(ordinal, &block(&utf16)));
+    wide
+}
+
+#[test]
+fn a_wide_pin_number_counts_until_the_pin_is_renumbered() {
+    let library = new_symbols(&[new_symbol("A")]);
+    for keys in [
+        "|Desig=\u{3a9}2",
+        "|Designator=\u{3a9}2",
+        "|Desig=\u{3a9}2|Designator=old",
+    ] {
+        let text = format!("|Name=\u{3b1}{keys}|Record=41|OwnerIndex=99|Electrical=7");
+        let wide = wide_pin_text(1, &text);
+        let input = with_stream(&library, "/A/PinWideText", &wide);
+        let mut after = symbol(&input, "A");
+        let mut expected = symbol(&library, "A");
+        expected.pins[1].name = "\u{3b1}".into();
+        expected.pins[1].number = "\u{3a9}2".into();
+        assert_eq!(after.pins, expected.pins);
+        after.pins[1].number = "42".into();
+        let edited = update_symbol(&input, "A", &after).unwrap();
+        reports(&edited, &[]);
+        assert_eq!(symbol(&edited.bytes, "A").pins, after.pins);
+    }
+}
+
+#[test]
+fn removing_a_pin_renumbers_opaque_pin_streams_without_rewriting_the_payload() {
+    let library = new_symbols(&[new_symbol("A")]);
+    for name in [
+        "PinDesc",
+        "PinMiscData",
+        "PinPackageLength",
+        "PinPropagationDelay",
+        "PinFunctionData",
+        "PinVerticalMarginData",
+    ] {
+        let path = format!("/A/{name}");
+        let header = |count: usize| record(&format!("|HEADER={name}|Weight={count}"));
+        let mut side = header(2);
+        side.extend(pin_side_entry(0, b"removed"));
+        side.extend(pin_side_entry(1, b"kept"));
+        let input = with_stream(&library, &path, &side);
+        let mut after = symbol(&input, "A");
+        after.pins.remove(0);
+        let edited = update_symbol(&input, "A", &after).unwrap();
+        reports(&edited, &[]);
+        let mut expected = header(1);
+        expected.extend(pin_side_entry(0, b"kept"));
+        assert_eq!(stream(&edited.bytes, &path), expected, "{name}");
+    }
+}
+
 /// Libraries of older versions keep their pins as text, with long names beside the records.
 #[test]
 fn an_update_keeps_the_long_names_of_text_pins() {
@@ -764,16 +831,7 @@ fn an_update_keeps_the_long_names_of_text_pins() {
         record("|RECORD=2|OwnerPartId=1|PinLength=10|Location.Y=10|Name=cut|Designator=2"),
     ]
     .concat();
-    let utf16: Vec<u8> = format!("|Name={long}")
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    let packed = miniz(&block(&utf16));
-    let mut entry = vec![0xD0, 1, b'1'];
-    entry.extend(block(&packed));
-    let mut wide = record("|HEADER=PinWideText|Weight=1");
-    wide.extend((entry.len() as u32 | 1 << 24).to_le_bytes());
-    wide.extend(entry);
+    let wide = wide_pin_text(1, &format!("|Name={long}"));
     let library = with_stream(&library, "/A/Data", &data);
     let library = with_stream(&library, "/A/PinWideText", &wide);
     let mut after = symbol(&library, "A");
@@ -809,13 +867,10 @@ fn a_renumbered_and_moved_pin_keeps_its_looks() {
     let library = new_symbols(&[new_symbol("A")]);
     let mut texts = record("|HEADER=PinTextData|Weight=2");
     let header = texts.len();
-    for (ordinal, margin) in [(b'0', 0_i32), (b'1', 200_000)] {
+    for (ordinal, margin) in [(0, 0_i32), (1, 200_000)] {
         // A name margin and no fonts.
         let own = [&[1][..], &margin.to_le_bytes(), &[0]].concat();
-        let mut entry = vec![0xD0, 1, ordinal];
-        entry.extend(block(&miniz(&own)));
-        texts.extend((entry.len() as u32 | 1 << 24).to_le_bytes());
-        texts.extend(entry);
+        texts.extend(pin_side_entry(ordinal, &own));
     }
     for texts in [&texts[..], &texts[header..]] {
         let library = with_stream(&library, "/A/PinTextData", texts);

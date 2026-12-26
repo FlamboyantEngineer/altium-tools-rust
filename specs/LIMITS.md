@@ -61,6 +61,8 @@ messages are for people.
 | `altium.pcb.approximated-body` | info | Sphere bodies became cylinders, or tilted cylinders were drawn upright |
 | `altium.pcb.approximated-hole` | info | Square pad holes became round |
 | `altium.pcb.collapsed-opening` | warning | Mask or paste openings shrank to nothing |
+| `altium.pcb.pad-layer-conflict` | warning | Inconsistent legacy and V7 pad layers in a footprint |
+| `altium.pcb.step-checksum` | warning | An embedded STEP checksum differs from the model bytes |
 | `altium.pcb.unmapped-layer` | warning | Items on a layer that is not in the stack were skipped |
 | `altium.pcb.unknown-record` | warning | Reading a stream stopped at an unknown record type |
 | `altium.pcb.truncated-record` | warning | Reading a stream stopped at a cut record |

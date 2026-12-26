@@ -42,6 +42,12 @@ pub fn units(v: i64) -> Coord {
     crate::props::snap_nm(v as f64 * 2.54)
 }
 
+/// Minimum geometry in the main block, before optional tails. A via's layer pair
+/// follows its drill and is required when writing, even when both bytes are zero.
+pub(crate) const TRACK_GEOMETRY: usize = 33;
+pub(crate) const ARC_GEOMETRY: usize = 45;
+pub(crate) const VIA_GEOMETRY: usize = 29;
+
 /// Primitive record types in binary streams.
 mod kind {
     pub const ARC: u8 = 1;
@@ -72,6 +78,35 @@ mod legacy {
     pub const MECH16: u8 = 72;
     pub const DRILL_DRAWING: u8 = 73;
     pub const MULTI_LAYER: u8 = 74;
+}
+
+/// Legacy and V7 layer ids used by pads, drawings and the layer stack.
+pub(crate) const TOP: (u8, u32) = (legacy::TOP, 0x0100_0001);
+pub(crate) const BOTTOM: (u8, u32) = (legacy::BOTTOM, 0x0100_FFFF);
+pub(crate) const MULTI: (u8, u32) = (legacy::MULTI_LAYER, 0x0103_000F);
+
+/// Altium uses this id in preference to the layer byte at the start of the pad.
+pub(crate) const PAD_LAYER_ID: std::ops::Range<usize> = 114..118;
+
+/// Old libraries may have a valid drill but a conflicting top-layer id from a pad
+/// template. Keep the legacy geometry recoverable and warn about what Altium sees.
+fn conflicting_pad_layer(block: &[u8], byte: u8) -> bool {
+    let Some(id) = block.get(PAD_LAYER_ID) else {
+        return false;
+    };
+    let layers = [TOP, BOTTOM, MULTI];
+    layers.iter().any(|(b, _)| *b == byte)
+        && layers
+            .iter()
+            .any(|(b, v7)| *b != byte && id == v7.to_le_bytes())
+}
+
+/// Altium leaves the body empty if this sum of the uncompressed STEP bytes differs.
+/// The first two bytes both have weight one, then the weight is the zero-based index.
+pub(crate) fn model_checksum(data: &[u8]) -> u32 {
+    data.iter().enumerate().fold(0u32, |sum, (index, &byte)| {
+        sum.wrapping_add((index.max(1) as u32).wrapping_mul(u32::from(byte)))
+    })
 }
 
 /// Reads a `.PcbDoc` file.
@@ -298,8 +333,40 @@ pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
     read_footprints(file_name, &cf, None)
 }
 
+/// Older PcbLib indexes store the display name as NUL-terminated text. Storage
+/// names and newer display names are Pascal strings in the same sized blocks.
+pub(crate) fn section_name(bytes: &[u8]) -> String {
+    if let Some((&0, name)) = bytes.split_last()
+        && bytes.first().map(|&b| usize::from(b)) != Some(name.len())
+    {
+        return crate::props::windows_1252(name);
+    }
+    Cursor::new(bytes).pascal_string()
+}
+
+/// The first display name for each storage. An incomplete pair cannot name a footprint.
+pub(crate) fn section_names(data: &[u8]) -> HashMap<crate::compound_writer::NameKey, String> {
+    let mut names = HashMap::new();
+    let mut c = Cursor::new(data);
+    for _ in 0..c.u32() {
+        let name = c.block();
+        let storage = c.block();
+        if c.pos() > data.len() {
+            break;
+        }
+        let name = section_name(name);
+        let storage = Cursor::new(storage).pascal_string();
+        if !name.is_empty() && !storage.is_empty() {
+            let key = crate::compound_writer::name_key(&storage);
+            names.entry(key).or_insert(name);
+        }
+    }
+    names
+}
+
 /// The footprints of a library with their storages, by the names that [`read_pcblib`] gives them.
 pub(crate) fn footprint_names(cf: &Compound<'_>) -> Vec<(String, String)> {
+    let keys = section_names(&cf.stream("/SectionKeys").unwrap_or_default());
     let named = |storage: String| {
         // Compound directory names are case insensitive, including the
         // reserved metadata storages. Neither is a footprint.
@@ -312,7 +379,10 @@ pub(crate) fn footprint_names(cf: &Compound<'_>) -> Vec<(String, String)> {
         let params = cf.stream(&format!("/{storage}/Parameters"));
         let params = params.and_then(|d| records(&d).into_iter().next());
         let name = unicode_value(&params.unwrap_or_default(), "PATTERN");
-        let name = name.filter(|name| !name.is_empty());
+        let name = name.filter(|name| !name.is_empty()).or_else(|| {
+            keys.get(&crate::compound_writer::name_key(&storage))
+                .cloned()
+        });
         Some((storage.clone(), name.unwrap_or(storage)))
     };
     cf.root_storages().into_iter().filter_map(named).collect()
@@ -521,6 +591,8 @@ struct EmbeddedModel {
     /// The zlib stream until it is first inflated.
     compressed: Option<Vec<u8>>,
     data: Option<Arc<[u8]>>,
+    /// Computed at most once, even when many bodies use the same large STEP.
+    checksum: Option<u32>,
 }
 
 impl EmbeddedModel {
@@ -529,7 +601,23 @@ impl EmbeddedModel {
             props,
             compressed,
             data: None,
+            checksum: None,
         }
+    }
+
+    /// A missing or zero checksum can mean the producer did not supply one.
+    fn checksum_mismatch(&mut self, body: &Props) -> bool {
+        let Some(data) = self.data.as_deref() else {
+            return false;
+        };
+        if !data.starts_with(b"ISO-10303-21;") {
+            return false;
+        }
+        let actual = *self.checksum.get_or_insert_with(|| model_checksum(data));
+        [self.props.int("CHECKSUM"), body.int("MODEL.CHECKSUM")]
+            .into_iter()
+            .flatten()
+            .any(|v| v != 0 && v != i64::from(actual) && v != i64::from(actual as i32))
     }
 
     /// The model's file name and its inflated bytes, if they inflate within the limits.
@@ -777,7 +865,7 @@ pub(crate) fn unicode_value(p: &Props, key: &str) -> Option<String> {
 /// Splits a stream into property records whose `UNICODE__<KEY>` twins have replaced the
 /// Windows-1252 value of `<KEY>`. There every letter outside the code page is a `?`, so names
 /// that differ only in such letters would look the same.
-fn pcb_records(data: &[u8]) -> Vec<Props> {
+pub(crate) fn pcb_records(data: &[u8]) -> Vec<Props> {
     let mut out = records(data);
     out.iter_mut().for_each(prefer_unicode);
     out
@@ -948,6 +1036,9 @@ struct PcbReader<'d> {
     tilted_cylinders: usize,
     /// Pads with a square hole, which is read as a round one.
     square_holes: usize,
+    /// Recoverable footprint content that Altium may display differently.
+    pad_layer_conflicts: usize,
+    step_conflicts: usize,
     /// Models projected on the side opposite their component, whose height still lacks the
     /// board thickness: (component, model index).
     through_bodies: Vec<(ComponentId, usize)>,
@@ -1061,6 +1152,8 @@ impl<'d> PcbReader<'d> {
             sphere_bodies: 0,
             tilted_cylinders: 0,
             square_holes: 0,
+            pad_layer_conflicts: 0,
+            step_conflicts: 0,
             diagnostics,
         }
     }
@@ -1764,6 +1857,27 @@ impl<'d> PcbReader<'d> {
                 ),
             ));
         }
+        if let Some(part) = self.board.components.first() {
+            let name = &part.footprint;
+            if self.pad_layer_conflicts > 0 {
+                self.diagnostics.push(Diagnostic::warning(
+                    "altium.pcb.pad-layer-conflict",
+                    format!(
+                        "{} pad(s) in {name} have conflicting layer IDs. Altium may show them on the wrong side or hide their holes.",
+                        self.pad_layer_conflicts
+                    ),
+                ));
+            }
+            if self.step_conflicts > 0 {
+                self.diagnostics.push(Diagnostic::warning(
+                    "altium.pcb.step-checksum",
+                    format!(
+                        "{} embedded STEP model(s) in {name} have incorrect checksums. Altium may show only their outlines.",
+                        self.step_conflicts
+                    ),
+                ));
+            }
+        }
         if self.collapsed_openings > 0 {
             self.diagnostics.push(Diagnostic::warning(
                 "altium.pcb.collapsed-opening",
@@ -1794,6 +1908,9 @@ impl<'d> PcbReader<'d> {
     }
 
     fn net(&self, n: u16) -> Option<NetId> {
+        if n == u16::MAX {
+            return None;
+        }
         self.net_map.get(usize::from(n)).copied().flatten()
     }
 
@@ -1855,8 +1972,10 @@ impl<'d> PcbReader<'d> {
             // Require the geometry itself before defaulting optional fields:
             // a missing endpoint must never turn into copper to the origin.
             let incomplete = match t {
-                kind::TRACK if b.len() < 33 => Some("track(s) without complete geometry"),
-                kind::ARC if b.len() < 45 => Some("arc(s) without complete geometry"),
+                kind::TRACK if b.len() < TRACK_GEOMETRY => {
+                    Some("track(s) without complete geometry")
+                }
+                kind::ARC if b.len() < ARC_GEOMETRY => Some("arc(s) without complete geometry"),
                 kind::FILL if b.len() < 29 => Some("fill(s) without complete geometry"),
                 kind::PAD if blocks[4].len() < 49 => Some("pad(s) without complete geometry"),
                 kind::TEXT if b.len() < 25 => Some("text(s) without complete geometry"),
@@ -2034,7 +2153,7 @@ impl<'d> PcbReader<'d> {
     }
 
     fn via(&mut self, b: &[u8]) {
-        if b.len() < 29 {
+        if b.len() < VIA_GEOMETRY {
             self.skip_unsupported("via(s) without complete geometry", 1);
             return;
         }
@@ -2200,6 +2319,9 @@ impl<'d> PcbReader<'d> {
             }
         };
 
+        if fixed.is_some() && conflicting_pad_layer(blocks[4], layer_b) {
+            self.pad_layer_conflicts += 1;
+        }
         let through = layer_b == legacy::MULTI_LAYER;
         let kind = if through {
             if plated {
@@ -3029,7 +3151,11 @@ impl<'d> PcbReader<'d> {
             if !self.limits.texts.take(model.props.str("NAME").len()) {
                 return;
             }
-            Some(model.get(&mut self.limits.models))
+            let embedded = model.get(&mut self.limits.models);
+            if fixed.is_some() && model.checksum_mismatch(&props) {
+                self.step_conflicts += 1;
+            }
+            Some(embedded)
         } else {
             None
         };

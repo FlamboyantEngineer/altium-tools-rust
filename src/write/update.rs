@@ -13,7 +13,7 @@ use crate::binary::Cursor;
 use crate::compound::Compound;
 use crate::compound_writer::{StorageNames, Writer, name_key, same_name};
 use crate::props::{Props, raw_records};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Why nothing was added.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,7 +333,7 @@ pub fn add_footprint(
     };
 
     let mut parts = Parts::new(footprint, &name, (storage, listed), 0, roles);
-    models(&mut streams, &mut parts);
+    models(&mut streams, &mut parts)?;
     contents_list(&mut streams, &parts);
     streams.clear_storage(&parts.storage);
     parts.store(&mut streams);
@@ -439,18 +439,7 @@ struct InLibrary {
 
 /// The footprints of a library.
 fn footprints(library: &Writer) -> Vec<InLibrary> {
-    let keys: Vec<String> = library
-        .stream("SectionKeys")
-        .and_then(|d| d.get(4..))
-        .map(|d| blocks(d).into_iter().map(pascal_text).collect())
-        .unwrap_or_default();
-    let keys: HashMap<_, _> = keys
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .rev()
-        .map(|[name, key]| (name_key(key), name))
-        .collect();
+    let keys = crate::pcb::section_names(library.stream("SectionKeys").unwrap_or_default());
     let mut out = Vec::new();
     for storage in root_names(library) {
         // The footprint's own record has the full name, as the lists may not.
@@ -463,13 +452,13 @@ fn footprints(library: &Writer) -> Vec<InLibrary> {
         let record = record.and_then(|d| blocks(d).first().copied());
         let record = record.map(Props::parse).unwrap_or_default();
         let name = crate::pcb::unicode_value(&record, "PATTERN").filter(|n| !n.is_empty());
-        let name = name.unwrap_or_else(|| storage.clone());
-        let listed = match record.get("PATTERN").filter(|n| !n.is_empty()) {
-            Some(listed) => listed.to_owned(),
-            None => keys
-                .get(&name_key(&storage))
-                .map_or_else(|| storage.clone(), |n| (*n).clone()),
-        };
+        let listed = record
+            .get("PATTERN")
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .or_else(|| keys.get(&name_key(&storage)).cloned())
+            .unwrap_or_else(|| storage.clone());
+        let name = name.unwrap_or_else(|| listed.clone());
         out.push(InLibrary {
             storage,
             listed,
@@ -538,11 +527,14 @@ fn replace_all(data: &mut [u8], from: &[u8], to: &[u8]) {
 
 /// Adds the new footprint's models to the library's store, without those only the footprint it
 /// replaces used. Models are numbered, so the store is written again.
-pub(super) fn models(library: &mut Writer, parts: &mut Parts) {
+pub(super) fn models(library: &mut Writer, parts: &mut Parts) -> Result<(), UpdateError> {
     const STORE: &str = "Library/Models";
+    const HEADER: &str = "Library/Models/Header";
     let list = format!("{STORE}/Data");
-    let mut kept: Vec<(Vec<u8>, Vec<u8>)> = blocks(library.stream(&list).unwrap_or_default())
-        .into_iter()
+    let table = library.stream(&list).unwrap_or_default();
+    let rows = blocks(table);
+    let mut kept: Vec<(Vec<u8>, Vec<u8>)> = rows
+        .iter()
         .enumerate()
         .filter_map(|(i, record)| {
             let data = library.stream(&format!("{STORE}/{i}"))?;
@@ -565,7 +557,19 @@ pub(super) fn models(library: &mut Writer, parts: &mut Parts) {
         });
     }
     if parts.models.is_empty() && kept.len() == before {
-        return;
+        return Ok(());
+    }
+    // A rebuild would lose a truncated record or renumber a model across a missing payload.
+    let size = rows.iter().map(|row| row.len() + 4).sum::<usize>();
+    let count = (before as u32).to_le_bytes();
+    if size != table.len()
+        || before != rows.len()
+        || library.stream(STORE).is_some()
+        || library.is_storage(HEADER)
+        || library.is_storage(&list)
+        || library.stream(HEADER).is_some_and(|header| header != count)
+    {
+        return Err(UpdateError::NotLibrary(FOOTPRINTS));
     }
     // The new footprint's ids come from its name; a copy of an earlier footprint of that name
     // may still use them for its own model, and then the new one needs another id.
@@ -588,13 +592,24 @@ pub(super) fn models(library: &mut Writer, parts: &mut Parts) {
             kept.push(model);
         }
     }
-    library.clear_storage(STORE);
+    // Only the numbered payloads belong to this table. Preserve other streams, and
+    // never overwrite a numbered stream that the old index did not account for.
+    let path = |i| format!("{STORE}/{i}");
+    if (before..kept.len())
+        .any(|i| library.stream(&path(i)).is_some() || library.is_storage(&path(i)))
+    {
+        return Err(UpdateError::NotLibrary(FOOTPRINTS));
+    }
+    for i in kept.len()..before {
+        library.remove(&path(i));
+    }
     let count = (kept.len() as u32).to_le_bytes().to_vec();
-    library.set_stream(&format!("{STORE}/Header"), count);
+    library.set_stream(HEADER, count);
     let mut records = Vec::new();
     for (i, (record, data)) in kept.into_iter().enumerate() {
         block(&mut records, &record);
-        library.set_stream(&format!("{STORE}/{i}"), data);
+        library.set_stream(&path(i), data);
     }
     library.set_stream(&list, records);
+    Ok(())
 }

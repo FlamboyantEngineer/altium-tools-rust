@@ -577,6 +577,68 @@ fn some_via() -> Change {
     }
 }
 
+fn net_record(fields: &str) -> Vec<u8> {
+    let mut data = ((fields.len() + 1) as u32).to_le_bytes().to_vec();
+    data.extend_from_slice(fields.as_bytes());
+    data.push(0);
+    data
+}
+
+fn via_on(name: &str) -> Change {
+    let mut via = some_via();
+    if let Change::AddVia { net, .. } = &mut via {
+        *net = Some(name.to_owned());
+    }
+    via
+}
+
+/// AT-ED-2.6. The two Unicode names both reduce to the name of a third, distinct net.
+#[test]
+fn new_copper_uses_the_net_index_of_the_unicode_name() {
+    let nets = [
+        net_record("|UNICODE=EXISTS|NAME=?|UNICODE__NAME=945|"),
+        net_record("|UNICODE=EXISTS|NAME=?|UNICODE__NAME=946|"),
+        net_record("|NAME=?|"),
+        net_record("|NAME=?|"),
+    ]
+    .concat();
+    let input = with_stream(&sample(), "Nets6", &nets);
+    let changes = [
+        via_on("\u{03b2}"),
+        Change::AddTrack {
+            layer: Layer::TOP_COPPER,
+            width: 200_000,
+            shape: Shape::Line {
+                start: Point::ZERO,
+                end: Point::from_mm(1.0, 0.0),
+            },
+            net: Some("?".into()),
+        },
+    ];
+    let out = change_board("nets.PcbDoc", &input, &changes).unwrap();
+    let index = |stream_name| {
+        let records = blocks(&stream(&out.bytes, stream_name));
+        let last = records.last().unwrap();
+        u16::from_le_bytes([last[3], last[4]])
+    };
+    assert_eq!(index("Vias6"), 1);
+    assert_eq!(index("Tracks6"), 2);
+    assert_eq!(stream(&out.bytes, "Nets6"), nets);
+}
+
+/// AT-ED-2.6. A 65536th record must never connect unassigned copper.
+#[test]
+fn the_no_net_index_stays_reserved() {
+    let mut nets = vec![0; 4 * usize::from(u16::MAX)];
+    nets.extend(net_record("|NAME=OutOfRange|"));
+    let input = with_stream(&sample(), "Nets6", &nets);
+    let change = change_board("nets.PcbDoc", &input, &[via_on("OutOfRange")]);
+    assert!(matches!(change, Err(EditError::Unsupported(_))));
+    let out = change_board("nets.PcbDoc", &input, &[some_via()]).unwrap();
+    let read = read_board("nets.PcbDoc", &out.bytes).unwrap();
+    assert_eq!(read.board.vias.last().unwrap().net, None);
+}
+
 /// AT-ED-1.3
 #[test]
 fn a_damaged_board_is_not_changed() {
@@ -731,6 +793,42 @@ fn blocks(data: &[u8]) -> Vec<Vec<u8>> {
         rest = &rest[5 + length..];
     }
     out
+}
+
+/// AT-ED-1.3. Every length fits the stream. A reader can skip bad geometry,
+/// but the editor cannot treat the space it occupies as empty.
+#[test]
+fn copper_edits_require_the_right_record_and_complete_geometry() {
+    let bytes = sample();
+    let stack = read_board("t", &bytes).unwrap().board.stack();
+    for (name, kind, minimum, other) in [
+        ("Tracks6", 4, 33, "Arcs6"),
+        ("Arcs6", 1, 45, "Vias6"),
+        ("Vias6", 3, 31, "Tracks6"),
+    ] {
+        let original = stream(&bytes, name);
+        let shortened = |length: usize| {
+            let mut data = Vec::new();
+            for block in blocks(&original) {
+                data.push(kind);
+                data.extend_from_slice(&(length as u32).to_le_bytes());
+                data.extend_from_slice(&block[..length]);
+            }
+            with_stream(&bytes, name, &data)
+        };
+        change_board("t", &shortened(minimum), &[some_via()]).unwrap();
+        let wrong_kind = with_stream(&bytes, name, &stream(&bytes, other));
+        for bad in [shortened(minimum - 1), wrong_kind] {
+            assert!(matches!(
+                change_board("t", &bad, &[some_via()]),
+                Err(EditError::Damaged(what)) if what == name
+            ));
+            assert!(matches!(
+                altium_tools::edit::change_stackup("t", &bad, &stack),
+                Err(EditError::Damaged(what)) if what == name
+            ));
+        }
+    }
 }
 
 /// AT-ED-2.5

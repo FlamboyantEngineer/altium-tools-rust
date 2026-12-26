@@ -15,6 +15,8 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **AT-ED-1.3** All changes are made or none. A board with a damaged stream of parts, nets or copper is not read for a
   change, since new copper would short what is missing. With any other damage in its container (AT-CF-1.9) the change is
   refused, since writing the file again would lose data. The file on disk then stays as it is, and nothing is put beside it.
+  Copper and stack edits require each track, arc and via to belong to its own stream and include its full geometry
+  (at least 33, 45 and 31 bytes respectively, including both via layer bytes). Older records can omit later fields.
 - **AT-ED-1.4** Ids of parts are `UNIQUEID`, else `SOURCEUNIQUEID`, else the designator; two parts with the same have none.
   Ids of tracks, arcs and vias are their places in the file.
 - **AT-ED-1.5** No id has: what is locked, copper of a part or a polygon, a track with its own mask or paste opening or on
@@ -36,6 +38,8 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **AT-ED-2.4** New copper goes on signal layers only.
 - **AT-ED-2.5** A new record is as long as the longest of its kind in the file, since each version of Altium added fields at the
   end. In a file without one it is as a recent Altium Designer writes it.
+- **AT-ED-2.6** New tracks, arcs and vias use the first matching `Nets6` index by the Unicode name that the reader
+  displays. Index `0xFFFF` always means no net, even when the table has that many or more entries.
 
 ## AT-ED-3 Parts
 

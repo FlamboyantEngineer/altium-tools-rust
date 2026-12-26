@@ -176,6 +176,12 @@ impl Writer {
         })
     }
 
+    /// A storage in the way of a new stream must keep all of its children.
+    pub(crate) fn is_storage(&self, path: &str) -> bool {
+        self.find(path)
+            .is_some_and(|i| self.nodes[i].kind == STORAGE)
+    }
+
     /// The bytes of the stream at `path`, such as `Library/Models/Data`.
     pub(crate) fn stream(&self, path: &str) -> Option<&[u8]> {
         let node = &self.nodes[self.find(path)?];

@@ -289,6 +289,113 @@ fn adding_leaves_other_section_keys_as_they_are() {
 }
 
 #[test]
+fn section_keys_recover_a_missing_pattern_and_keep_legacy_names_on_edit() {
+    let base = footprints(&["A/B", "Y/Z"]).bytes;
+    let nameless = with_stream(&base, "/A_B/Parameters", &block(b"|HEIGHT=0mil\0"));
+    let wide = block(b"|PATTERN=Y/Z|UNICODE__PATTERN=937,47,90\0");
+    let nameless = with_stream(&nameless, "/Y_Z/Parameters", &wide);
+    let second = [block(b"Y/Z\0"), block(b"\x03Y_Z")].concat();
+    for display in [b"A/B\0", b"\x03A/B"] {
+        let first = [block(display), block(b"\x03a_b")].concat();
+        let keys = [&2u32.to_le_bytes()[..], &first, &second].concat();
+        let library = with_stream(&nameless, "/SectionKeys", &keys);
+        let want = ["A/B", "\u{3a9}/Z"];
+        assert_eq!(footprint_names(&library), want);
+        let part = altium_tools::library::read_footprint(&library, "A/B").unwrap();
+        let kept = update_footprint(&library, "A/B", &part).unwrap();
+        assert_eq!(footprint_names(&kept.bytes), want);
+        let removed = altium_tools::write::remove_footprint(&library, "A/B").unwrap();
+        let remaining = [&1u32.to_le_bytes()[..], &second].concat();
+        assert_eq!(contents(&removed).0["/SectionKeys"], remaining);
+        assert_eq!(footprint_names(&removed), &want[1..]);
+    }
+}
+
+#[test]
+fn a_cut_section_index_does_not_rename_a_footprint_or_lose_unread_pairs() {
+    let base = footprints(&["A"]).bytes;
+    let nameless = with_stream(&base, "/A/Parameters", &block(b"|HEIGHT=0mil\0"));
+    let keys = [
+        &u32::MAX.to_le_bytes()[..],
+        &block(b"X/Y\0"),
+        &[3, 0, 0, 0, 1, b'A'],
+    ]
+    .concat();
+    let library = with_stream(&nameless, "/SectionKeys", &keys);
+    assert_eq!(footprint_names(&library), ["A"]);
+    let removed = altium_tools::write::remove_footprint(&library, "A");
+    assert!(matches!(removed, Err(UpdateError::NotLibrary(_))));
+}
+
+#[test]
+fn the_table_of_contents_counts_only_pad_records_written() {
+    let mut board = footprint("A");
+    let mut inner = board.pads[0].clone();
+    inner.copper = Some(LayerSpan {
+        from: Layer::Copper(1),
+        to: Layer::Copper(1),
+    });
+    board.pads.push(inner);
+    let written = pcblib(&[board], &LibraryOptions::default());
+    let read = read_pcblib("", &written.bytes).unwrap();
+    assert_eq!(read.footprints[0].pads.len(), 1);
+    let toc = &contents(&written.bytes).0["/Library/ComponentParamsTOC/Data"];
+    assert!(toc[4..].starts_with(b"Name=A|Pad Count=1|"));
+}
+
+#[test]
+fn model_updates_keep_side_streams_and_compact_only_the_known_payloads() {
+    let side = "/Library/Models/Other";
+    let library = with_stream(&sample("Simple.PcbLib"), side, b"keep");
+    let before = saved_contents(&library).0;
+    let mut part = altium_tools::library::read_footprint(&library, "CAPC1608X09L").unwrap();
+    part.components[0].footprint = "New".into();
+    let added = add_footprint(&library, &part, false).unwrap();
+    let streams = contents(&added.bytes).0;
+    assert_eq!(streams[side], b"keep");
+    assert_eq!(streams["/Library/Models/Header"], 3u32.to_le_bytes());
+    let removed = altium_tools::write::remove_footprint(&added.bytes, "CAPC1608X09L").unwrap();
+    let streams = contents(&removed).0;
+    assert_eq!(streams[side], b"keep");
+    assert_eq!(streams["/Library/Models/0"], before["/Library/Models/1"]);
+    assert!(!streams.contains_key("/Library/Models/2"));
+}
+
+#[test]
+fn model_updates_refuse_a_rebuild_that_would_drop_data() {
+    let empty = footprints(&["A"]).bytes;
+    let native = sample("Simple.PcbLib");
+    let part = altium_tools::library::read_footprint(&native, "CAPC1608X09L").unwrap();
+    let data = "/Library/Models/Data";
+    let header = "/Library/Models/Header";
+    let row = block(b"EMBED=TRUE|ID=old\0");
+    let missing = with_stream(&empty, data, &row);
+    let mut cf = cfb::CompoundFile::open(Cursor::new(empty.clone())).unwrap();
+    cf.create_storage("/Library/Models/0").unwrap();
+    cf.create_stream("/Library/Models/0/custom")
+        .unwrap()
+        .write_all(b"nested")
+        .unwrap();
+    for old in [
+        with_stream(&empty, data, &[1, 0, 0, 0]),
+        with_stream(&empty, header, &1u32.to_le_bytes()),
+        with_stream(&missing, header, &1u32.to_le_bytes()),
+        with_stream(&empty, "/Library/Models/0", b"unindexed"),
+        cf.into_inner().into_inner(),
+    ] {
+        let rejected = add_footprint(&old, &part, false);
+        assert!(matches!(rejected, Err(UpdateError::NotLibrary(_))));
+        let added = add_footprint(&old, &footprint("B"), false).unwrap();
+        let after = contents(&added.bytes).0;
+        for (path, bytes) in saved_contents(&old).0 {
+            if path.starts_with("/Library/Models/") {
+                assert_eq!(after[&path], bytes);
+            }
+        }
+    }
+}
+
+#[test]
 fn updates_change_only_what_they_must() {
     let old_bytes = sample("Simple.PcbLib");
     let old = saved_contents(&old_bytes);
