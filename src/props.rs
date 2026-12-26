@@ -43,7 +43,23 @@ impl Props {
             // A tool may add the key and leave the value in Windows-1252: then the plain one is
             // the good one.
             if let Ok(text) = std::str::from_utf8(v) {
-                map.insert(k, text.to_owned());
+                // A literal pipe appears as a broken bar in the UTF-8 value
+                // and byte 0x8E in its Windows-1252 twin. Require the pair
+                // so a real broken bar or a letter Z with caron stays intact.
+                let mut value = text.to_owned();
+                if text.contains('¦')
+                    && let Some(plain) = map.get(&k)
+                {
+                    let mut twin = plain.chars();
+                    value = text
+                        .chars()
+                        .map(|c| match (c, twin.next()) {
+                            ('¦', Some('Ž')) => '|',
+                            _ => c,
+                        })
+                        .collect();
+                }
+                map.insert(k, value);
             } else {
                 map.entry(k)
                     .or_insert_with(|| String::from_utf8_lossy(v).into_owned());

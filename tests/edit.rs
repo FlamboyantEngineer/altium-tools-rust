@@ -577,6 +577,146 @@ fn some_via() -> Change {
     }
 }
 
+fn guid_row(tag: u32, index: u32, byte: u8) -> [u8; 24] {
+    let mut row = [byte; 24];
+    row[..4].copy_from_slice(&tag.to_le_bytes());
+    row[4..8].copy_from_slice(&index.to_le_bytes());
+    row
+}
+
+fn with_guids(count: u32, data: &[u8]) -> Vec<u8> {
+    let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(sample())).unwrap();
+    cf.create_storage("/PrimitiveGuids").unwrap();
+    cf.create_stream("/PrimitiveGuids/Header")
+        .unwrap()
+        .write_all(&count.to_le_bytes())
+        .unwrap();
+    cf.create_stream("/PrimitiveGuids/Data")
+        .unwrap()
+        .write_all(data)
+        .unwrap();
+    cf.flush().unwrap();
+    cf.into_inner().into_inner()
+}
+
+fn guid_rows(bytes: &[u8]) -> Vec<[u8; 24]> {
+    let data = stream(bytes, "PrimitiveGuids");
+    let (rows, tail) = data.as_chunks::<24>();
+    assert_eq!(tail, &[] as &[u8]);
+    let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+    let mut header = Vec::new();
+    cf.open_stream("/PrimitiveGuids/Header")
+        .unwrap()
+        .read_to_end(&mut header)
+        .unwrap();
+    assert_eq!(header, (rows.len() as u32).to_le_bytes());
+    rows.to_vec()
+}
+
+/// AT-ED-2.7. The ordinal counts all records, including non-routing graphics.
+/// Keep sparse entries in file order and preserve shared IDs of the two region streams.
+#[test]
+fn copper_guids_follow_their_owners_across_batches() {
+    let rows = [
+        guid_row(0x0F03, 1, 10),
+        guid_row(0x0D01, 0, 11),
+        guid_row(0x0F03, 0, 12),
+        guid_row(0x1004, 18, 13),
+        guid_row(0x1359, 0, 14),
+        guid_row(0x1004, 6, 15),
+        guid_row(0x1459, 0, 14),
+    ];
+    let bytes = with_guids(rows.len() as u32, rows.as_flattened());
+    let mut changes = reroute(&read_board("t", &bytes).unwrap());
+    changes.push(Change::RemoveVia {
+        id: "via:0".to_owned(),
+    });
+    let edited = change_board("t", &bytes, &changes).unwrap();
+    assert_eq!(edited.added, ["via:1", "track:18", "arc:1"]);
+    let after = guid_rows(&edited.bytes);
+    let kept = [
+        guid_row(0x0F03, 0, 10),
+        rows[1],
+        guid_row(0x1004, 17, 13),
+        rows[4],
+        rows[6],
+    ];
+    assert_eq!(&after[..5], &kept);
+    assert_eq!(after.len(), 8);
+    let mut used: BTreeSet<_> = rows.iter().map(|r| &r[8..]).collect();
+    for (tag, index) in [(0x0F03, 1), (0x1004, 18), (0x0D01, 1)] {
+        let key = guid_row(tag, index, 0);
+        let row = after.iter().find(|r| r[..8] == key[..8]).unwrap();
+        assert!(used.insert(&row[8..]));
+        assert_eq!((row[15] >> 4, row[16] >> 6), (4, 2));
+    }
+    let remove = [
+        Change::RemoveVia {
+            id: "via:1".to_owned(),
+        },
+        Change::RemoveTrack {
+            id: "track:18".to_owned(),
+        },
+        Change::RemoveTrack {
+            id: "arc:1".to_owned(),
+        },
+    ];
+    let undone = change_board("t", &edited.bytes, &remove).unwrap();
+    assert_eq!(guid_rows(&undone.bytes), kept);
+}
+
+/// AT-ED-2.7. A replacement gets a new ID even if its index and the row count stay the same.
+#[test]
+fn new_guids_only_for_types_already_tracked() {
+    let via = guid_row(0x0F03, 0, 20);
+    let bytes = with_guids(1, &via);
+    let mut changes = reroute(&read_board("t", &bytes).unwrap());
+    changes.extend(["via:0", "via:1"].map(|id| Change::RemoveVia { id: id.to_owned() }));
+    let edited = change_board("t", &bytes, &changes).unwrap();
+    let after = guid_rows(&edited.bytes);
+    assert_eq!(after.len(), 1);
+    assert_eq!(&after[0][..8], &via[..8]);
+    assert_ne!(after[0], via);
+    let added = change_board("t", &edited.bytes, &[some_via(), some_via()]).unwrap();
+    let more = guid_rows(&added.bytes);
+    assert_eq!(more.len(), 3);
+    assert_eq!(more[0], after[0]);
+    assert_eq!(&more[1][..8], &guid_row(0x0F03, 1, 0)[..8]);
+    assert_eq!(&more[2][..8], &guid_row(0x0F03, 2, 0)[..8]);
+    assert_ne!(&more[1][8..], &more[2][8..]);
+}
+
+/// AT-ED-2.7. A new via must not occupy a stale entry, even if it would be in range after the edit.
+#[test]
+fn malformed_guid_tables_stop_the_edit() {
+    let via = guid_row(0x0F03, 0, 21);
+    for bad in [
+        with_guids(1, &via[..23]),
+        with_guids(2, &via),
+        with_guids(1, &guid_row(0x0F03, 2, 22)),
+        with_guids(2, &[via, guid_row(0x0F03, 0, 23)].concat()),
+    ] {
+        assert!(matches!(
+            change_board("t", &bad, &[some_via()]),
+            Err(EditError::Damaged(what)) if what == "PrimitiveGuids"
+        ));
+    }
+}
+
+/// AT-ED-2.7. The table is checked before publishing any other stream change or backup.
+#[test]
+fn a_bad_guid_count_leaves_the_original_file_alone() {
+    let dir = fixture::Fixture::new();
+    let path = dir.join("board.PcbDoc");
+    let input = with_guids(2, &guid_row(0x0F03, 1, 30));
+    std::fs::write(&path, &input).unwrap();
+    let mut file = BoardFile::new(&path);
+    let start = file.read().unwrap();
+    assert!(file.apply("", &start, &reroute(&start)).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), input);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
 fn net_record(fields: &str) -> Vec<u8> {
     let mut data = ((fields.len() + 1) as u32).to_le_bytes().to_vec();
     data.extend_from_slice(fields.as_bytes());

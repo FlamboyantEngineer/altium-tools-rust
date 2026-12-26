@@ -99,6 +99,11 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
   (`ExtendedPrimitiveInformation`, mode `Manual` or `Rule`) become filled or stroked openings on the
   mask and paste layers. One that shrinks to nothing is dropped
   (`altium.pcb.collapsed-opening`).
+  In a board, `Rule` without a stored `_MANUAL` value follows the highest-priority enabled
+  `All`, `IsTrack`, `IsArc`, `IsFill` or `IsRegion` rule that applies to the object.
+  An explicit value, including zero, is preserved. If the winning scope or priority is
+  ambiguous, the winning rule is tented or side-dependent, or no rule matches, the
+  missing value remains zero. Footprint libraries do not inherit board rules.
 
 ## AT-PCB-7 Vias
 
@@ -147,7 +152,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-9.2** Region kind 0 on copper is its own zone with its shape as fill. On a plane or another
   layer it is a filled graphic. Kind 1 (polygon cut-out) is ignored, since the fill already leaves it
   out. Kind 2 is a dashed outline 0.1 mm wide. Kind 3, or `ISBOARDCUTOUT`, is a board cut-out.
-  Kind 4 (cavity) is not supported and reported.
+  Kind 4 (cavity) is not supported and reported. The dimension line leaves out the text, by its advances in the stroke font,
+  and `TEXTGAP` (default 10 mil) at either end. The text stands at `TEXT1ANGLE`, or without it at `ANGLE`.
 - **AT-PCB-9.3** A region that lacks a vertex or a hole is skipped whole and reported.
 - **AT-PCB-9.4** Region arcs are kept as arcs in outlines. Holes are straight segments.
 - **AT-PCB-9.5** A plane without split-plane polygons gets a zone over each outline with the net of

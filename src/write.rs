@@ -398,6 +398,14 @@ const PAD_STACK_TAIL: &str = "00000000000000000000000000000000000000000000000000
 const PACKAGE_LENGTH: std::ops::Range<usize> = 158..162;
 const PACKAGE_DELAY: std::ops::Range<usize> = 194..202;
 
+/// The length word at 172 excludes itself. A pad with a delay grows the
+/// extension from 18 to 26 bytes, even when its delay happens to be zero.
+fn extend_pad_geometry(g: &mut Vec<u8>) {
+    g.resize(PACKAGE_DELAY.end, 0);
+    g[171] = 1;
+    g[172..176].copy_from_slice(&((PACKAGE_DELAY.end - 176) as u32).to_le_bytes());
+}
+
 pub(crate) fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
         .step_by(2)
@@ -1010,7 +1018,7 @@ impl Footprint<'_> {
         g[126..142].copy_from_slice(&id);
         if let Some(die) = &pad.die {
             // Where the reader finds the pin package length and delay (AT-PCB-8.8).
-            g.resize(PACKAGE_DELAY.end, 0);
+            extend_pad_geometry(&mut g);
             g[PACKAGE_LENGTH].copy_from_slice(&iu(die.length).to_le_bytes());
             let seconds = die.delay_ps.unwrap_or(0.0) * 1e-12;
             g[PACKAGE_DELAY].copy_from_slice(&seconds.to_le_bytes());
@@ -1579,9 +1587,10 @@ impl Parts {
             fp.body(model, &id, &file, checksum, height.max(1));
             // The model table stores the same bits as a signed decimal, the body as unsigned.
             let checksum = checksum as i32;
+            let dz = iu(model.offset.z);
             let [x, y, z] = model.rotation.map(|r| normalize_degrees(finite(r)));
             let mut record = to_windows_1252(&format!(
-                "EMBED=TRUE|MODELSOURCE=Undefined|ID={id}|ROTX={x:.3}|ROTY={y:.3}|ROTZ={z:.3}|DZ=0|CHECKSUM={checksum}|NAME={file}"
+                "EMBED=TRUE|MODELSOURCE=Undefined|ID={id}|ROTX={x:.3}|ROTY={y:.3}|ROTZ={z:.3}|DZ={dz}|CHECKSUM={checksum}|NAME={file}"
             ));
             record.push(0);
             let packed = miniz_oxide::deflate::compress_to_vec_zlib(data, 6);

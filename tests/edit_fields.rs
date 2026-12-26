@@ -105,6 +105,33 @@ fn fields_change_and_all_else_stays() {
     assert_eq!(again.bytes, result.bytes);
 }
 
+/// AT-ED-6.1: setting another property keeps the two empty fields of a Unicode pair.
+#[test]
+fn unicode_field_name_and_text_keep_their_native_separators() {
+    use std::io::{Cursor, Read as _};
+
+    let name = "T\u{b0}";
+    let first = change("U?", name, None, "20\u{b0}C");
+    let added = change_fields(&sample(), &[first]).unwrap();
+    let next = change("U?", name, Some("20\u{b0}C"), "21\u{b0}C");
+    let edited = change_fields(&added.bytes, &[next]).unwrap();
+    for (result, pair) in [
+        (&added, &b"|%UTF8%Text=20\xc2\xb0C|||Text=20\xb0C|"[..]),
+        (&edited, &b"|%UTF8%TEXT=21\xc2\xb0C|||TEXT=21\xb0C|"[..]),
+    ] {
+        assert_eq!(result.changed, [0]);
+        let mut file = cfb::CompoundFile::open(Cursor::new(&result.bytes)).unwrap();
+        let mut data = Vec::new();
+        file.open_stream("/FileHeader")
+            .unwrap()
+            .read_to_end(&mut data)
+            .unwrap();
+        for expected in [pair, b"|%UTF8%Name=T\xc2\xb0|||Name=T\xb0|"] {
+            assert!(data.windows(expected.len()).any(|w| w == expected));
+        }
+    }
+}
+
 /// AT-ED-6.3
 #[test]
 fn what_was_changed_meanwhile_stays() {
@@ -184,10 +211,23 @@ fn what_cannot_be_changed_is_explained() {
     );
     assert_eq!(result.bytes, before);
 
-    let bar = change_fields(&before, &[change("U?", "Note", None, "a|b")]);
+    let bar = change_fields(&before, &[change("U?", "No|te", None, "a")]);
     assert!(matches!(bar, Err(EditError::Unsupported(_))));
     let text = change_fields(b"|HEADER=Protel|WEIGHT=1\r\n", &[]);
     assert!(matches!(text, Err(EditError::Unsupported(_))));
+}
+
+#[test]
+fn pipe_in_a_parameter_is_data_and_cannot_start_a_new_property() {
+    let value = "Ž Ω|OwnerIndex=77||¦|";
+    let first = change_fields(&sample(), &[change("U?", "Note", None, value)]).unwrap();
+    assert_eq!(field(part(&sheet(&first.bytes), "U?"), "Note"), Some(value));
+    let changed = change_fields(&first.bytes, &[change("U?", "Note", Some(value), "A|B")]).unwrap();
+    assert_eq!(changed.conflicts, []);
+    assert_eq!(
+        field(part(&sheet(&changed.bytes), "U?"), "Note"),
+        Some("A|B")
+    );
 }
 
 /// AT-ED-6.6

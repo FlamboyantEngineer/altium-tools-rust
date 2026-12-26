@@ -230,13 +230,16 @@ impl Sheet {
 /// ```
 ///
 /// # Errors
-/// When the file is damaged, or a text document and no compound file, or when a text has a line break or a `|`, which
-/// a record cannot hold.
+/// Rejects damaged or plain-text sheets, field names containing a pipe, and
+/// names or values containing line breaks or NUL characters.
 pub fn change_fields(bytes: &[u8], changes: &[FieldChange]) -> Result<FieldsChanged, EditError> {
-    let whole = |t: &str| !t.contains(['|', '\0', '\r', '\n']);
-    if let Some(bad) = changes.iter().find(|c| !whole(&c.text) || !whole(&c.field)) {
+    let whole = |t: &str| !t.contains(['\0', '\r', '\n']);
+    if let Some(bad) = changes
+        .iter()
+        .find(|c| !whole(&c.text) || !whole(&c.field) || c.field.contains('|'))
+    {
         return Err(unsupported(format!(
-            "{} of {}: a field cannot hold a line break or a |",
+            "{} of {}: invalid field name or line break in field text",
             bad.field, bad.part
         )));
     }
