@@ -321,6 +321,29 @@ fn updates_change_only_what_they_must() {
 }
 
 #[test]
+fn pcb_header_matches_altium_and_old_lengths_are_repaired_on_edit() {
+    let reference = saved_contents(&sample("Simple.PcbLib")).0;
+    let library = footprints(&["A"]).bytes;
+    let header = &contents(&library).0["/FileHeader"];
+    let native = &reference["/FileHeader"];
+    assert_eq!(header.len(), native.len());
+    let id = header.len() - 8;
+    assert_eq!(header[..id], native[..id]);
+
+    let mut old = header.clone();
+    old[0] += 1;
+    old[id - 5] += 1;
+    let replace = |bytes: &[u8]| {
+        let input = with_stream(&library, "/FileHeader", bytes);
+        let edited = add_footprint(&input, &footprint("A"), true).unwrap();
+        contents(&edited.bytes).0.remove("/FileHeader").unwrap()
+    };
+    assert_eq!(replace(&old), *header);
+    old.push(0);
+    assert_eq!(replace(&old), old);
+}
+
+#[test]
 fn libraries_have_ids_of_their_own() {
     let id = |names: &[&str]| {
         let (streams, _) = contents(&footprints(names).bytes);

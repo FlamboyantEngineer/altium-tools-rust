@@ -1667,6 +1667,22 @@ impl Parts {
     }
 }
 
+/// `FileHeader` stores each text length twice. Both counts exclude the Pascal length
+/// byte, unlike the blocks that list footprint names in Library/Data.
+/// The previous writer included one extra byte in both outer counts.
+fn pcb_header(id: &[u8], extra: u32) -> Vec<u8> {
+    let text = |out: &mut Vec<u8>, bytes: &[u8]| {
+        put32(out, bytes.len() as u32 + extra);
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    };
+    let mut header = Vec::new();
+    text(&mut header, b"PCB 6.0 Binary Library File");
+    header.extend_from_slice(&5.01f64.to_le_bytes());
+    text(&mut header, id);
+    header
+}
+
 /// Writes `footprints` into a `.PcbLib`. Each board holds one footprint, as the readers make
 /// them; its first component names it ([`Component::footprint`], else the designator) and gives
 /// its height and description. The library knows footprints by name, so one named like an
@@ -1731,13 +1747,8 @@ pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {
         diagnostics.extend(parts.diagnostics);
     }
 
-    // File header: format name, version 5.01, eight-character id.
-    let mut fh = Vec::new();
-    block(&mut fh, &pascal("PCB 6.0 Binary Library File"));
-    fh.extend_from_slice(&5.01f64.to_le_bytes());
-    // The id that tells this library from others, made from its names.
-    block(&mut fh, &pascal(&unique_id(&listed.join("/"))));
-    cf.add_stream("FileHeader", fh);
+    let id = unique_id(&listed.join("/"));
+    cf.add_stream("FileHeader", pcb_header(id.as_bytes(), 0));
 
     let mut data = Vec::new();
     let mut text = String::new();

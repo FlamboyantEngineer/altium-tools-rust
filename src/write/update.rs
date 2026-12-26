@@ -93,7 +93,17 @@ pub(super) fn open_footprints(bytes: &[u8]) -> Result<Writer, UpdateError> {
         stream("Data").is_some_and(|d| matches!(primitives(d), Err(Damage::Cut)))
             || stream("Data").is_some() && stream("Parameters").is_some_and(nameless)
     };
-    open(bytes, FOOTPRINTS, &PCBLIB_ENTRIES, cut)
+    let mut library = open(bytes, FOOTPRINTS, &PCBLIB_ENTRIES, cut)?;
+    // Older releases counted the Pascal length bytes too. Recognise only that exact
+    // header, keeping the library id and leaving other versions and extensions alone.
+    if let Some(old) = library.stream("FileHeader")
+        && let Some((_, id)) = old.split_last_chunk::<8>()
+        && id.iter().all(u8::is_ascii_uppercase)
+        && old == super::pcb_header(id, 1)
+    {
+        library.set_stream("FileHeader", super::pcb_header(id, 0));
+    }
+    Ok(library)
 }
 
 /// The symbols of a library: each one's storage, and its name as the reader gives it.

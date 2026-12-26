@@ -71,6 +71,9 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   on the Keep-Out layer, are tracks, arcs and regions with Altium's keep-out mark and the
   restriction bits of AT-PCB-10.2, on their own layer or the Keep-Out layer. Altium cannot restrict
   footprints: that part is reported, and a keep-out of nothing else is left out.
+- **AT-WR-2.14** In `FileHeader` both lengths of the format name and the library id count only
+  text bytes. The intervening version is 5.01. Editing a library with the old writer's exact
+  off-by-one counts corrects them while preserving its id. Other headers stay byte for byte.
 
 ## AT-WR-3 Symbol libraries
 
