@@ -1360,6 +1360,8 @@ pub fn change_stackup(
     new: &Stackup,
 ) -> Result<StackupChanged, EditError> {
     let cf = open(bytes)?;
+    // Missing copper can make a layer look safe to remove.
+    super::unbroken(&cf)?;
     let (snapshot, places) = read(file_name, &cf).map_err(EditError::Read)?;
     let old = snapshot.board.stack();
     let mut new = new.clone();

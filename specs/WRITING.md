@@ -78,6 +78,10 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   text bytes. The intervening version is 5.01. Editing a library with the old writer's exact
   off-by-one counts corrects them while preserving its id. Other headers stay byte for byte.
 
+- **AT-WR-2.15** The table of contents counts only the pad records actually written. Edits to the
+  footprint index keep unrelated `SectionKeys` pairs in their original encoding, including older
+  NUL-terminated display names. A truncated index cannot be rewritten.
+
 ## AT-WR-3 Symbol libraries
 
 - **AT-WR-3.1** The name is `lib_id`. A KiCad library prefix (`Device:R`) is removed. A symbol read from
@@ -129,7 +133,10 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   counts, contents and models are brought up to date. A new footprint's assembly and courtyard go
   to the layers that have the role in the library. Only a role no layer has goes to its layer of
   AT-WR-2.12, when that layer is free; else the drawings are written there and the role reported.
-- **AT-WR-4.3** Replacing a footprint removes the 3D models that only it used.
+- **AT-WR-4.3** Replacing a footprint removes the 3D models that only it used. Rebuilding the
+  model table preserves unrelated streams. It refuses a cut table, a mismatched count, a missing
+  payload or a stream or storage that a new entry would overwrite. Changes that leave the table
+  untouched do not require a rebuild.
 - **AT-WR-4.4** A file that is no library of the kind, or damaged so that data would be lost, is
   `UpdateError::NotLibrary`. So is every change of a library with an item whose records, or whose
   name, are cut. The input is never changed.
@@ -156,8 +163,11 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   field's text without its property, a pin's text sizes, name offset and decoration width, "do not
   populate", the placement, other component attributes of a footprint, and what a pad cannot hold.
 - **AT-WR-5.6** A pin's long texts in `PinWideText` and its fractions in `PinFrac` go when the pin's
-  record gets a new value for them. The other settings beside the records follow their pin,
-  also when it gets a new number and a new place at once.
+  record gets a new value for them. Changing the pin number clears both `DESIG` and `DESIGNATOR`
+  in the wide text. The other settings beside the records follow their pin, also when it gets
+  a new number and a new place at once. Removing pins renumbers the surviving entries, including
+  descriptions, pair swap IDs, package lengths, propagation delays and vertical margins,
+  without changing their compressed payloads.
 - **AT-WR-5.7** A pad's fields are written by groups (place, size, hole, margins, openings, number), only
   those that changed. A place counts from what the reader gives, so the offset of a pad without a
   hole stays. A square hole stays square, and flags the reader does not give stay. A changed

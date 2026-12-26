@@ -292,12 +292,17 @@ impl PinRecord {
 }
 
 /// The streams beside a symbol's records that hold more about its pins, by pin ordinal.
-const PIN_STREAMS: [&str; 5] = [
+const PIN_STREAMS: [&str; 10] = [
     "PinFrac",
-    "PinWideText",
+    "PinDesc",
+    "PinMiscData",
     "PinTextData",
+    "PinWideText",
     "PinSymbolLineWidth",
+    "PinPackageLength",
+    "PinPropagationDelay",
     "PinFunctionData",
+    "PinVerticalMarginData",
 ];
 
 /// Renumbers the entries of a pin stream: `ordinal` gives an entry's new pin, or `None` when it
@@ -722,6 +727,7 @@ impl Symbol {
                     }
                     if was.number != is.number {
                         o.number = a.number;
+                        self.renamed.push((ordinal, "DESIG"));
                         self.renamed.push((ordinal, "DESIGNATOR"));
                         off |= !super::fits(&is.number);
                     }
@@ -2037,26 +2043,31 @@ fn set_footprint_name(
     data.splice(setup..end, list);
     streams.set_stream("Library/Data", data);
 
-    let mut keys: Vec<(String, String)> = Vec::new();
-    if let Some(sk) = streams.stream("SectionKeys").and_then(|d| d.get(4..)) {
-        for pair in blocks(sk).as_chunks::<2>().0 {
-            keys.push((pascal_text(pair[0]), pascal_text(pair[1])));
+    // Keep unrelated pairs in their original encoding, including older display names.
+    let data = streams.stream("SectionKeys").unwrap_or(&[0; 4]);
+    let mut c = crate::binary::Cursor::new(data);
+    let mut sk = vec![0; 4];
+    let mut count = 0u32;
+    for _ in 0..c.u32() {
+        let at = c.pos();
+        let name = crate::pcb::section_name(c.block());
+        let key = pascal_text(c.block());
+        let pair = data.get(at..c.pos())?;
+        if name != old || !same_name(&key, storage) {
+            sk.extend_from_slice(pair);
+            count += 1;
         }
     }
-    keys.retain(|(n, s)| n != old || !same_name(s, storage));
-    keys.extend(
-        new.filter(|(name, storage)| name != storage)
-            .map(|(n, s)| (n.to_owned(), s.to_owned())),
-    );
-    if keys.is_empty() {
+    if let Some((name, key)) = new.filter(|(name, key)| name != key) {
+        block(&mut sk, &pascal(name));
+        block(&mut sk, &pascal(key));
+        count += 1;
+    }
+    sk.extend_from_slice(data.get(c.pos()..)?);
+    if sk.len() == 4 {
         streams.remove("SectionKeys");
     } else {
-        let mut sk = Vec::new();
-        put32(&mut sk, keys.len() as u32);
-        for (full, storage) in &keys {
-            block(&mut sk, &pascal(full));
-            block(&mut sk, &pascal(storage));
-        }
+        sk[..4].copy_from_slice(&count.to_le_bytes());
         streams.set_stream("SectionKeys", sk);
     }
     Some(())
@@ -2298,7 +2309,7 @@ pub(crate) fn changed_footprint(
         streams.set_stream(&format!("{storage}/Data"), unused);
         removed.extend(gone);
         // This can change the ids of the models, to be unique.
-        models(&mut streams, &mut made);
+        models(&mut streams, &mut made)?;
         let (_, made_records) = primitives(&made.data).map_err(|_| bad())?;
         for r in made_records.into_iter().filter(|r| r.kind == kind::BODY) {
             records.push(r);
@@ -2456,7 +2467,7 @@ pub(crate) fn changed_footprint(
     }
 
     // What the footprint reads as now has to be what was asked for.
-    let alone = streams.part(&["Library", &storage]);
+    let alone = streams.part(&["Library", "SectionKeys", &storage]);
     let got = library::footprint(&alone.finish(), |_| true)?.ok_or_else(bad)?;
     let part = got.components.first().ok_or_else(bad)?;
     if part.footprint != *new_name {
@@ -2539,7 +2550,7 @@ pub fn remove_footprint(library: &[u8], name: &str) -> Result<Vec<u8>, UpdateErr
     models(
         &mut streams,
         &mut Parts::new(&Board::default(), name, own, 0, Roles::default()),
-    );
+    )?;
     streams.remove(&storage);
     set_footprint_name(&mut streams, &storage, &listed, None)
         .ok_or(UpdateError::NotLibrary(FOOTPRINTS))?;

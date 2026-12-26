@@ -228,6 +228,37 @@ fn graphics_keep_their_layers_and_arcs() {
 }
 
 #[test]
+fn legacy_layer_and_checksum_conflicts_warn_without_losing_recoverable_data() {
+    let original = pcblib(&[footprint()], &LibraryOptions::default()).bytes;
+    let expected = altium_tools::read_pcblib("old.PcbLib", &original).unwrap();
+    let mut broken = original;
+    // Simulate the old pad template's top-layer id on a drilled pad.
+    let multi = [15, 0, 3, 1];
+    let pos = broken
+        .windows(4)
+        .enumerate()
+        .find(|(i, w)| *w == multi && *i >= 114 && broken[*i - 114] == 74)
+        .unwrap()
+        .0;
+    broken[pos..pos + 4].copy_from_slice(&[1, 0, 0, 1]);
+    for key in [b"MODEL.CHECKSUM=".as_slice(), b"|CHECKSUM="] {
+        let mut bytes = broken.clone();
+        let at = bytes.windows(key.len()).position(|w| w == key).unwrap() + key.len();
+        let digit = at + usize::from(bytes[at] == b'-');
+        bytes[digit] = if bytes[digit] == b'1' { b'2' } else { b'1' };
+        let read = altium_tools::read_pcblib("old.PcbLib", &bytes).unwrap();
+        assert_eq!(read.footprints, expected.footprints);
+        for code in ["altium.pcb.pad-layer-conflict", "altium.pcb.step-checksum"] {
+            assert!(expected.diagnostics.iter().all(|d| d.code != code));
+            assert_eq!(
+                read.diagnostics.iter().filter(|d| d.code == code).count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
 fn embedded_model_name_height_and_description() {
     let (fp, back, _) = round_trip();
     let c = &back.components[0];

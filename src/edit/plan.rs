@@ -11,8 +11,7 @@ use ecad_model::layer::{Layer, LayerSpan};
 use super::records::{self, Kind};
 use super::{EditError, copper, in_range, part_places, unsupported, via};
 use crate::compound::Compound;
-use crate::pcb::Places;
-use crate::props::records as properties;
+use crate::pcb::{Places, pcb_records};
 
 /// The changes that cannot be made, by their places in the list, and why.
 pub(super) type Refused = Vec<(usize, String)>;
@@ -87,9 +86,10 @@ impl<'a> Planner<'a> {
         changes: &[Change],
     ) -> Self {
         let nets = cf.stream("/Nets6/Data").unwrap_or_default();
-        // Of two nets with one name the first counts.
-        let nets = properties(&nets).into_iter().enumerate().rev();
-        let nets = nets.map(|(i, p)| (p.str("NAME").to_owned(), u16::try_from(i)));
+        // Match the reader's Unicode names. Their Windows-1252 copies can be identical.
+        // Index 0xFFFF means no net. Of two nets with one name the first counts.
+        let nets = pcb_records(&nets);
+        let nets = nets.iter().zip(0..u16::MAX).rev();
         let removes =
             |c: &Change| matches!(c, Change::RemoveTrack { .. } | Change::RemoveVia { .. });
         let mut owners = BTreeSet::new();
@@ -102,7 +102,7 @@ impl<'a> Planner<'a> {
         Self {
             on,
             places,
-            nets: nets.filter_map(|(n, i)| Some((n, i.ok()?))).collect(),
+            nets: nets.map(|(p, i)| (p.str("NAME").to_owned(), i)).collect(),
             spans: on.board.vias.iter().map(|v| v.span).collect(),
             owners,
         }

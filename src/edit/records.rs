@@ -48,9 +48,9 @@ impl Kind {
     /// The bytes up to the last field that a record needs.
     pub(super) fn shortest(self) -> usize {
         match self {
-            Self::Arc => 45,
-            Self::Track => 33,
-            Self::Via => 31,
+            Self::Arc => crate::pcb::ARC_GEOMETRY,
+            Self::Track => crate::pcb::TRACK_GEOMETRY,
+            Self::Via => crate::pcb::VIA_GEOMETRY + 2,
         }
     }
 

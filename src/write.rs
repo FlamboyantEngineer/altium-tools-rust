@@ -57,6 +57,7 @@ use ecad_model::geometry::{
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
 use crate::compound_writer::{StorageNames, Writer};
+use crate::pcb::{BOTTOM, MULTI, PAD_LAYER_ID, TOP, model_checksum};
 use crate::props::{to_windows_1252, windows_1252, windows_1252_byte};
 
 /// Root entries of a `.PcbLib` that are not footprints.
@@ -274,11 +275,6 @@ fn draws_on(board: &Board, layer: Layer) -> bool {
 /// The V7 id of mechanical layer 0.
 const MECHANICAL: u32 = 0x0102_0000;
 
-/// Legacy and V7 layer ids used by pads, drawings and the layer stack.
-const TOP: (u8, u32) = (1, 0x0100_0001);
-const BOTTOM: (u8, u32) = (32, 0x0100_FFFF);
-const MULTI: (u8, u32) = (74, 0x0103_000F);
-
 /// Layer ids of one model layer: the legacy byte and the V7 id.
 fn layer_ids(layer: Layer, roles: Roles) -> Option<(u8, u32)> {
     let mech = |n: u8| (56 + n, MECHANICAL + u32::from(n));
@@ -397,9 +393,6 @@ mod kind {
 const PAD_GEOMETRY: &str = "010c00ffffffffffffffffffff5c8b030000000000d50b050087340400d50b050087340400d50b0500873404000000000001010100000000008056400100000000000000a08601000400a0860100400d0300400d030000000000409c0000000000000000000101010000000000000000000001000001000000409c000000dfad45bb7f04a04da2a69719e1019a317763603e27e4dd4cabe5ec7caf5cd0a200000000ffffff7fffffff7f000112000000000000000000000001030000000000000000";
 /// The tail of a pad's size-and-shape block after the corner radii (bytes 596 to 651).
 const PAD_STACK_TAIL: &str = "0000000000000000000000000000000000000000000000000000000000000000010000000f0000000400800109d50b0500873404001900";
-
-/// Altium uses this id in preference to the layer byte at the start of the pad.
-const PAD_LAYER_ID: std::ops::Range<usize> = 114..118;
 
 /// Where a pad geometry block holds the pin package length (internal units) and delay (seconds).
 const PACKAGE_LENGTH: std::ops::Range<usize> = 158..162;
@@ -592,6 +585,7 @@ struct Footprint<'a> {
     board: &'a Board,
     data: Vec<u8>,
     count: u32,
+    pad_count: u32,
     skipped: BTreeMap<&'static str, usize>,
     /// Pad numbers and model names with characters that were replaced.
     changed: usize,
@@ -1061,6 +1055,7 @@ impl Footprint<'_> {
         block(&mut self.data, &g);
         block(&mut self.data, &s);
         self.count += 1;
+        self.pad_count += 1;
 
         for side in [Side::Top, Side::Bottom] {
             let lands = copper.contains(foil(side));
@@ -1209,14 +1204,6 @@ fn spelled(text: &str) -> bool {
 /// Whether Altium's lists can hold `name`: Windows-1252, and at most 255 bytes of it.
 fn fits(name: &str) -> bool {
     spelled(name) && name.chars().count() <= 255
-}
-
-/// Altium leaves the body empty if this sum of the uncompressed STEP bytes differs.
-/// The first two bytes both have weight one, then the weight is the zero-based index.
-fn model_checksum(data: &[u8]) -> u32 {
-    data.iter().enumerate().fold(0u32, |sum, (index, &byte)| {
-        sum.wrapping_add((index.max(1) as u32).wrapping_mul(u32::from(byte)))
-    })
 }
 
 /// The library's layer setup: a two-layer stack and the mechanical layers footprints use
@@ -1465,6 +1452,7 @@ impl Parts {
             board,
             data: Vec::new(),
             count: 0,
+            pad_count: 0,
             skipped: BTreeMap::new(),
             changed: 0,
             extended: 0,
@@ -1637,7 +1625,7 @@ impl Parts {
         }
         let contents = to_windows_1252(&format!(
             "Name={listed}|Pad Count={}|Height={}|Description={description}\r\n",
-            board.pads.iter().filter(|p| p.copper.is_some()).count(),
+            fp.pad_count,
             mil(height).trim_end_matches("mil")
         ));
         let mut parameters = vec![

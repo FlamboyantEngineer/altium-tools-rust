@@ -17,7 +17,9 @@ Entry points: `read_pcblib`, `read_any`. Writing is in [WRITING.md](WRITING.md).
 ## AT-FPL-2 Footprint
 
 - **AT-FPL-2.1** The name is `PATTERN` of the `Parameters` stream (`UNICODE__PATTERN` first), else the
-  storage name.
+  display name mapped by `SectionKeys`, else the storage name. Display names in this index can
+  be Pascal strings or older NUL-terminated Windows-1252 text. The first complete mapping for a
+  storage wins, matching storage names by the compound file rules.
 - **AT-FPL-2.2** `HEIGHT` is the component height. A description is in both the `Description` and
   `description` properties.
 - **AT-FPL-2.3** Primitives follow [BOARD.md](BOARD.md), with region and body vertices as plain pairs.
@@ -26,6 +28,10 @@ Entry points: `read_pcblib`, `read_any`. Writing is in [WRITING.md](WRITING.md).
 - **AT-FPL-2.5** Placeholders such as `.Designator` stay as written. Only `.Layer_Name`, `.PCB_File_Name` and
   `.PCB_File_Name_No_Path` are resolved.
 - **AT-FPL-2.6** 3D models come from `Library/Models`. Footprints that use one model share its bytes.
+- **AT-FPL-2.7** A conflicting top, bottom or multi-layer V7 id warns once per footprint and
+  keeps the legacy pad geometry available for re-export. A nonzero model or body checksum
+  that differs from the inflated STEP bytes warns once per footprint. Both signed and
+  unsigned decimal spellings are accepted. The embedded data stays available.
 
 ## Known gaps
 

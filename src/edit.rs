@@ -177,7 +177,16 @@ fn unbroken(cf: &Compound<'_>) -> Result<(), EditError> {
         "Regions6",
         "ShapeBasedRegions6",
     ] {
-        split(&data(name)).ok_or_else(|| damaged(name))?;
+        let records = split(&data(name)).ok_or_else(|| damaged(name))?;
+        // A length prefix can fit even when the geometry was cut. A foreign kind
+        // would also shift the record indices the editor uses to remove copper.
+        if let Some(kind) = Kind::of_stream(name)
+            && records
+                .iter()
+                .any(|r| r.kind != kind.byte() || r.main.len() < kind.shortest())
+        {
+            return Err(damaged(name));
+        }
     }
     Ok(())
 }

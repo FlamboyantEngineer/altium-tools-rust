@@ -540,8 +540,21 @@ pub(crate) fn read_symbols(
                 .iter_mut()
                 .filter(|r| r.int("RECORD") == Some(rec::PIN));
             for (k, pin) in pins.enumerate() {
-                for (key, value) in props.get(&k).into_iter().flat_map(Props::iter) {
-                    pin.set(key, value);
+                let Some(extra) = props.get(&k) else {
+                    continue;
+                };
+                // Only the text or line width belongs to this stream. A stray record
+                // or owner field here must never change the pin's place in the symbol.
+                if stream == "PinWideText" {
+                    if let Some(name) = extra.get("NAME") {
+                        pin.set("NAME", name);
+                    }
+                    // Altium shortens the designator key in the wide text stream.
+                    if let Some(number) = extra.get("DESIG").or_else(|| extra.get("DESIGNATOR")) {
+                        pin.set("DESIGNATOR", number);
+                    }
+                } else if let Some(width) = extra.get("SYMBOL_LINEWIDTH") {
+                    pin.set("SYMBOL_LINEWIDTH", width);
                 }
             }
         }

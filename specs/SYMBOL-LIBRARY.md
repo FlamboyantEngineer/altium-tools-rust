@@ -25,8 +25,9 @@ Entry points: `read_schlib`, `read_any`. Writing is in [WRITING.md](WRITING.md).
 
 - **AT-SYM-3.1** Binary pins hold whole 10 mil units. The `PinFrac` stream adds the fractions of
   position and length.
-- **AT-SYM-3.2** `PinWideText` replaces names that the record cuts at 255 bytes. `PinSymbolLineWidth`
-  gives the width of the decoration.
+- **AT-SYM-3.2** `PinWideText` overrides the pin name and number with their full Unicode values.
+  The number uses `DESIG`, with `DESIGNATOR` as a fallback. `PinSymbolLineWidth` gives the width
+  of the decoration. Neither stream changes the pin's owner or electrical type.
 - **AT-SYM-3.3** `PinTextData` gives custom name and number fonts and the name offset.
 - **AT-SYM-3.4** Side stream entries for pins that do not exist are skipped. Together the side streams
   of one library may inflate to 64 MiB (`altium.sch.pin-side-stream-limit`).

@@ -119,6 +119,8 @@ at a time: it lists the names, reads one item, and returns a changed item as the
 
 [examples/summary.rs](examples/summary.rs) prints what a file holds, and
 [examples/pcblib_roundtrip.rs](examples/pcblib_roundtrip.rs) compares a library with its copy.
+[Check a collection of native files](docs/interoperability.md) with the read-only
+[verify_files example](examples/verify_files.rs).
 
 ## Documentation
 
