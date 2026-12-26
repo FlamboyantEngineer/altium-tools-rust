@@ -2638,3 +2638,45 @@ fn dashed_outline_regions_are_drawn_and_cavities_reported() {
         design.diagnostics
     );
 }
+
+#[test]
+fn a_dimension_line_leaves_out_its_text() {
+    // AT-PCB-12.1: a line drawn from right to left (`ANGLE` 180) with upright text on it.
+    let mut dimensions = vec![0, 0];
+    block(
+        &mut dimensions,
+        concat!(
+            "|LAYER=MECHANICAL1|DIMENSIONKIND=1|REFERENCES_COUNT=2|X1=10000mil|Y1=500mil",
+            "|REFERENCE0POINTX=10000mil|REFERENCE0POINTY=0mil",
+            "|REFERENCE1POINTX=0mil|REFERENCE1POINTY=0mil",
+            "|LINEWIDTH=10mil|ARROWSIZE=60mil|TEXTHEIGHT=210mil|TEXTLINEWIDTH=6mil|TEXTGAP=20mil",
+            "|TEXTDIMENSIONUNIT=Millimeters|TEXTPRECISION=1|TEXTSUFFIX= mm",
+            "|TEXT1X=4000mil|TEXT1Y=400mil|TEXT1ANGLE=0|ANGLE=180|\0",
+        )
+        .as_bytes(),
+    );
+    let board = read_board(&[("Dimensions6", &dimensions)]);
+    let text = &board.texts[0].text;
+    assert_eq!(text.text, "254.0 mm");
+    assert_eq!((text.position, text.rotation), (mil_point(4000, 400), 0.0));
+    let along: Vec<_> = board
+        .graphics
+        .iter()
+        .filter_map(|g| match g.shape {
+            Shape::Line { start, end } if start.y == end.y => Some((start, end)),
+            _ => None,
+        })
+        .collect();
+    // "254.0 mm" is 162 of the font's 21 units wide: 1620 mil.
+    assert_eq!(
+        along,
+        [
+            (mil_point(10_000, 500), mil_point(5640, 500)),
+            (mil_point(3980, 500), mil_point(0, 500)),
+        ]
+    );
+}
+
+fn mil_point(x: i64, y: i64) -> Point {
+    Point::new(x * 25_400, y * 25_400)
+}

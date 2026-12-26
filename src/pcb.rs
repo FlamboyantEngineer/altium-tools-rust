@@ -20,6 +20,7 @@ use ecad_model::geometry::{
 use ecad_model::layer::{
     DEFAULT_BOARD_THICKNESS, Layer, LayerInfo, LayerSpan, Side, StackEntry, StackMaterial,
 };
+use ecad_model::lettering::{TextBox, stroke_width};
 use ecad_model::stackup::{DielectricKind, ViaKind, ViaSpan};
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
@@ -2655,7 +2656,8 @@ impl<'d> PcbReader<'d> {
     /// their layer (AP5-5): extension lines from `REFERENCE0POINT` / `REFERENCE1POINT` to the
     /// dimension line through `X1/Y1`, the dimension line with an open arrow head at each end
     /// (`ARROWSIZE` long, `LINEWIDTH` wide) and the value text at `TEXT1X/Y`
-    /// (`TEXTPREFIX`, the measured distance in `TEXTDIMENSIONUNIT` to `TEXTPRECISION` places,
+    /// at `TEXT1ANGLE` (`TEXTPREFIX`, the measured distance in `TEXTDIMENSIONUNIT` to
+    /// `TEXTPRECISION` places,
     /// `TEXTSUFFIX`). Other kinds are counted as unsupported.
     fn dimensions(&mut self, data: &[u8]) {
         let mut c = Cursor::new(data);
@@ -2705,12 +2707,47 @@ impl<'d> PcbReader<'d> {
         let width = p.length("LINEWIDTH").unwrap_or(10 * 25_400);
         let arrow = p.length("ARROWSIZE").unwrap_or(60 * 25_400) as f64;
         let to_point = |q: [f64; 2]| Point::from_f64(q[0], q[1]);
+        let nm_per_unit = match p.str("TEXTDIMENSIONUNIT") {
+            "Mils" => 25_400.0,
+            "Inches" => 25_400_000.0,
+            "Centimeters" => 10_000_000.0,
+            _ => 1_000_000.0,
+        };
+        let precision = p
+            .int("TEXTPRECISION")
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(2)
+            .min(9);
+        let value = format!(
+            "{}{:.*}{}",
+            p.str("TEXTPREFIX"),
+            precision,
+            distance / nm_per_unit,
+            p.str("TEXTSUFFIX")
+        );
+        let height = p.length("TEXTHEIGHT").unwrap_or(10 * 25_400);
+        let thickness = p.length("TEXTLINEWIDTH").unwrap_or(6 * 25_400);
+        let position = self.mil_pt(p, "TEXT1X", "TEXT1Y");
+        // `ANGLE` is that of the dimension: a line drawn from right to left has 180° there and
+        // upright text.
+        let angle = p.float("TEXT1ANGLE").or_else(|| p.float("ANGLE"));
+        let rotation = normalize_degrees(angle.unwrap_or(0.0));
+        // The dimension line leaves out its text and `TEXTGAP` at either end of it.
+        let half_width = stroke_width(&value) * height as f64 / 2.0;
+        let half_height = height as f64 / 2.0;
+        let gap = p.length("TEXTGAP").unwrap_or(10 * 25_400) as f64;
+        let middle = (position + to_point([half_width, half_height])).rotated(position, rotation);
+        let text_box = TextBox {
+            centre: (middle.x as f64, middle.y as f64),
+            half: (half_width + gap, half_height),
+            angle: rotation,
+        };
         let mut lines = Vec::new();
         if offset_len > 0.0 {
             lines.push((r0, to_point(dim_start)));
             lines.push((r1, to_point(dim_end)));
         }
-        lines.push((to_point(dim_start), to_point(dim_end)));
+        lines.extend(text_box.outside(to_point(dim_start), to_point(dim_end)));
         let along = [dim_end[0] - dim_start[0], dim_end[1] - dim_start[1]];
         let len = along[0].hypot(along[1]);
         if len > 0.0 && arrow > 0.0 {
@@ -2747,32 +2784,12 @@ impl<'d> PcbReader<'d> {
                 net: None,
             });
         }
-        let nm_per_unit = match p.str("TEXTDIMENSIONUNIT") {
-            "Mils" => 25_400.0,
-            "Inches" => 25_400_000.0,
-            "Centimeters" => 10_000_000.0,
-            _ => 1_000_000.0,
-        };
-        let precision = p
-            .int("TEXTPRECISION")
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(2)
-            .min(9);
-        let value = format!(
-            "{}{:.*}{}",
-            p.str("TEXTPREFIX"),
-            precision,
-            distance / nm_per_unit,
-            p.str("TEXTSUFFIX")
-        );
-        let height = p.length("TEXTHEIGHT").unwrap_or(10 * 25_400);
-        let thickness = p.length("TEXTLINEWIDTH").unwrap_or(6 * 25_400);
         self.board.texts.push(BoardText {
             layer,
             text: Text {
                 text: value,
-                position: self.mil_pt(p, "TEXT1X", "TEXT1Y"),
-                rotation: normalize_degrees(p.float("ANGLE").unwrap_or(0.0)),
+                position,
+                rotation,
                 style: TextStyle {
                     height,
                     thickness,
