@@ -208,9 +208,9 @@ pub(crate) fn read_with_places(
 
     let read = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
     r.wide_strings = wide_string_table(&read("WideStrings6"));
-    r.expansions = expansions(&read("ExtendedPrimitiveInformation"));
+    let (via_mask_from_hole, mut length_rules, masks) = signals::read_rules(&read("Rules6"));
+    r.expansions = expansions(&read("ExtendedPrimitiveInformation"), &masks);
     r.via_structures = via_structures(&read("ViaStructureManager"), &read("ViaStructures"));
-    let (via_mask_from_hole, mut length_rules) = signals::read_rules(&read("Rules6"));
     r.via_mask_from_hole = via_mask_from_hole;
     for (i, p) in pcb_records(&read("Models")).into_iter().enumerate() {
         let compressed = cf.stream(&format!("/Models/{i}"));
@@ -456,6 +456,7 @@ pub(crate) fn footprints_and_records(
         r.expansions = expansions(
             &cf.stream(&format!("/{name}/ExtendedPrimitiveInformation/Data"))
                 .unwrap_or_default(),
+            &signals::MaskRules::default(),
         );
         // Here these are streams of their own, which begin with the number of records.
         let counted = |stream: &str| {
@@ -656,9 +657,9 @@ struct Expansion {
 }
 
 /// Reads `ExtendedPrimitiveInformation`: property records naming a primitive by type and index
-/// in its stream, with `TYPE=Mask` and the solder and paste expansion modes. Like KiCad's
-/// importer, the `_MANUAL` value is used when the mode is `Manual` or `Rule`.
-fn expansions(data: &[u8]) -> HashMap<(u8, usize), Expansion> {
+/// in its stream, with `TYPE=Mask` and the solder and paste expansion modes. A stored
+/// `_MANUAL` value, including zero, takes precedence over a board-rule fallback.
+fn expansions(data: &[u8], rules: &signals::MaskRules) -> HashMap<(u8, usize), Expansion> {
     let mut out: HashMap<(u8, usize), Expansion> = HashMap::new();
     for p in records(data) {
         if !p.str("TYPE").trim().eq_ignore_ascii_case("Mask") {
@@ -682,16 +683,30 @@ fn expansions(data: &[u8]) -> HashMap<(u8, usize), Expansion> {
         else {
             continue;
         };
-        let value = |mode: &str, manual: &str| {
+        let fallback = rules.for_kind(record);
+        let value = |mode: &str, manual: &str, default: Option<Coord>| {
             let mode = p.str(mode).trim();
-            (mode.eq_ignore_ascii_case("Manual") || mode.eq_ignore_ascii_case("Rule"))
-                .then(|| p.length(manual).unwrap_or(0))
+            if mode.eq_ignore_ascii_case("Rule") && !p.has(manual) {
+                Some(default.unwrap_or(0))
+            } else if mode.eq_ignore_ascii_case("Manual") || mode.eq_ignore_ascii_case("Rule") {
+                Some(p.length(manual).unwrap_or(0))
+            } else {
+                None
+            }
         };
         let e = out.entry((record, index)).or_default();
-        if let Some(m) = value("SOLDERMASKEXPANSIONMODE", "SOLDERMASKEXPANSION_MANUAL") {
+        if let Some(m) = value(
+            "SOLDERMASKEXPANSIONMODE",
+            "SOLDERMASKEXPANSION_MANUAL",
+            fallback.mask,
+        ) {
             e.mask = Some(m);
         }
-        if let Some(m) = value("PASTEMASKEXPANSIONMODE", "PASTEMASKEXPANSION_MANUAL") {
+        if let Some(m) = value(
+            "PASTEMASKEXPANSIONMODE",
+            "PASTEMASKEXPANSION_MANUAL",
+            fallback.paste,
+        ) {
             e.paste = Some(m);
         }
     }

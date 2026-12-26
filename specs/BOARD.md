@@ -99,6 +99,11 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
   (`ExtendedPrimitiveInformation`, mode `Manual` or `Rule`) become filled or stroked openings on the
   mask and paste layers. One that shrinks to nothing is dropped
   (`altium.pcb.collapsed-opening`).
+  In a board, `Rule` without a stored `_MANUAL` value follows the highest-priority enabled
+  `All`, `IsTrack`, `IsArc`, `IsFill` or `IsRegion` rule that applies to the object.
+  An explicit value, including zero, is preserved. If the winning scope or priority is
+  ambiguous, the winning rule is tented or side-dependent, or no rule matches, the
+  missing value remains zero. Footprint libraries do not inherit board rules.
 
 ## AT-PCB-7 Vias
 

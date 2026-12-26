@@ -259,6 +259,25 @@ fn legacy_layer_and_checksum_conflicts_warn_without_losing_recoverable_data() {
 }
 
 #[test]
+fn model_table_and_body_agree_on_signed_vertical_offset() {
+    for (nm, raw) in [(3_632_200, 1_430_000), (-1_500_000, -590_551), (0, 0)] {
+        let mut fp = footprint();
+        fp.components[0].models[0].offset.z = nm;
+        let bytes = pcblib(&[fp], &LibraryOptions::default()).bytes;
+        let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(&bytes)).unwrap();
+        let mut record = Vec::new();
+        std::io::Read::read_to_end(
+            &mut cf.open_stream("/Library/Models/Data").unwrap(),
+            &mut record,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&record[4..]).contains(&format!("|DZ={raw}|")));
+        let read = altium_tools::read_pcblib("", &bytes).unwrap();
+        assert_eq!(read.footprints[0].components[0].models[0].offset.z, nm);
+    }
+}
+
+#[test]
 fn embedded_model_name_height_and_description() {
     let (fp, back, _) = round_trip();
     let c = &back.components[0];

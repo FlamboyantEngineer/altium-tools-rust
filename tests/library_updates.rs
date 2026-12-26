@@ -469,20 +469,71 @@ fn altium_step_checksums_match_the_model_table_and_body_in_a_native_library() {
     }
 }
 
+/// Geometry and size/shape blocks of the first pad in a library's Data stream.
+fn pad_blocks(data: &[u8]) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let block = |at: usize| {
+        let start = at + 4;
+        let bytes = data[at..start].try_into().unwrap();
+        start..start + u32::from_le_bytes(bytes) as usize
+    };
+    let record = block(0).end;
+    assert_eq!(data[record], 2);
+    let mut pos = record + 1;
+    for _ in 0..4 {
+        pos = block(pos).end;
+    }
+    let geometry = block(pos);
+    let stack = block(geometry.end);
+    (geometry, stack)
+}
+
+#[test]
+fn pad_extensions_describe_the_bytes_written() {
+    let original = footprints(&["A"]).bytes;
+    let mut data = contents(&original).0.remove("/A/Data").unwrap();
+    let (geometry, stack) = pad_blocks(&data);
+    assert_eq!(geometry.len(), 194);
+    // A pad in a native library can have the per-layer shape array disabled.
+    data[stack.start + 531] = 0;
+    let bytes = with_stream(&original, "/A/Data", &data);
+    let mut part = read_pcblib("", &bytes).unwrap().footprints.remove(0);
+    part.pads[0].die = Some(ecad_model::board::PinLength {
+        length: 2_540_000,
+        delay_ps: Some(12.5),
+        source: ecad_model::board::ValueSource::File,
+        note: String::new(),
+    });
+    part.pads[0].shape = ecad_model::board::PadShape::RoundRect {
+        corner_radius: MM / 4,
+    };
+    // Do not grow the extension over unrelated bytes after its declared end.
+    data[geometry.start + 172] = 9;
+    let short = with_stream(&original, "/A/Data", &data);
+    assert!(matches!(
+        update_footprint(&short, "A", &part),
+        Err(UpdateError::Unsupported(_))
+    ));
+    let changed = update_footprint(&bytes, "A", &part).unwrap();
+    let new = pcblib(&[part], &LibraryOptions::default());
+    for output in [changed, new] {
+        let data = &contents(&output.bytes).0["/A/Data"];
+        let (geometry, stack) = pad_blocks(data);
+        let g = &data[geometry];
+        assert_eq!(g.len(), 202);
+        assert_eq!(g[171], 1);
+        assert_eq!(g[172..176], 26_u32.to_le_bytes());
+        let s = &data[stack];
+        assert_eq!((s[531], s[532], s[564]), (1, 9, 50));
+    }
+}
+
 #[test]
 fn altium_pad_layers_agree_on_write_and_in_place_edits() {
     // Altium prefers the V7 id. Reading the legacy layer alone misses an SMT pad
     // on the wrong side or a through pad with no visible hole.
     let check = |bytes: &[u8], layer: u8, id: u32| {
         let data = &contents(bytes).0["/A/Data"];
-        let skip = |d: &[u8]| 4 + u32::from_le_bytes(d[..4].try_into().unwrap()) as usize;
-        let mut pos = skip(data);
-        assert_eq!(data[pos], 2);
-        pos += 1;
-        for _ in 0..4 {
-            pos += skip(&data[pos..]);
-        }
-        let geometry = &data[pos + 4..pos + skip(&data[pos..])];
+        let geometry = &data[pad_blocks(data).0];
         assert_eq!(geometry[0], layer);
         assert_eq!(geometry[114..118], id.to_le_bytes());
     };

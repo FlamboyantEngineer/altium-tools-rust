@@ -13,7 +13,7 @@ use crate::binary::Cursor;
 use crate::props::Props;
 
 use super::limits::Quota;
-use super::{pcb_records, prefer_unicode};
+use super::{Coord, Expansion, kind, pcb_records, prefer_unicode};
 
 /// Class memberships from `Classes6` and `SignalClasses`: (kind, class) → members.
 #[derive(Default)]
@@ -172,10 +172,81 @@ pub(super) fn read_xsignals(
     }
 }
 
+/// For an object without a cached expansion, only infer a value if its winning board
+/// rule is known. An unresolved higher-priority scope may override a general one.
+#[derive(Clone, Copy, Default)]
+struct MaskRule {
+    priority: Option<i64>,
+    expansion: Option<Coord>,
+}
+
+#[derive(Default)]
+pub(super) struct MaskRules {
+    solder: HashMap<u8, MaskRule>,
+    paste: HashMap<u8, MaskRule>,
+}
+
+impl MaskRules {
+    pub(super) fn for_kind(&self, kind: u8) -> Expansion {
+        Expansion {
+            mask: self.solder.get(&kind).and_then(|r| r.expansion),
+            paste: self.paste.get(&kind).and_then(|r| r.expansion),
+        }
+    }
+}
+
+fn mask_rule(target: &mut HashMap<u8, MaskRule>, p: &Props) {
+    let scope = ungroup(p.str("SCOPE1EXPRESSION")).to_ascii_lowercase();
+    let applies = match scope.as_str() {
+        "isvia" | "ispad" => return,
+        "isarc" => Some(kind::ARC),
+        "isfill" => Some(kind::FILL),
+        "isregion" => Some(kind::REGION),
+        "istrack" => Some(kind::TRACK),
+        _ => None,
+    };
+    // One value serves both sides of a multi-layer primitive. Do not infer an
+    // opening from asymmetric, tented or otherwise unrecognised rules.
+    let mut expansion = p.length("EXPANSION");
+    if (applies.is_none() && scope != "all")
+        || (p.has("SCOPE2EXPRESSION")
+            && !ungroup(p.str("SCOPE2EXPRESSION")).eq_ignore_ascii_case("All"))
+        || p.bool("ISTENTINGTOP")
+        || p.bool("ISTENTINGBOTTOM")
+        || ((p.bool("USESEPARATEEXPANSIONS") || p.has("EXPANSIONBOTTOM"))
+            && p.length("EXPANSIONBOTTOM") != expansion)
+    {
+        expansion = None;
+    }
+    let rule = MaskRule {
+        priority: p.int("PRIORITY"),
+        expansion,
+    };
+    for kind in [kind::ARC, kind::FILL, kind::REGION, kind::TRACK] {
+        if applies.is_some_and(|k| k != kind) {
+            continue;
+        }
+        target
+            .entry(kind)
+            .and_modify(|old| {
+                // Without both priorities there is no safe ordering.
+                if rule.priority.is_none() || old.priority.is_none() {
+                    *old = MaskRule::default();
+                } else if rule.priority < old.priority {
+                    *old = rule;
+                } else if rule.priority == old.priority && rule.expansion != old.expansion {
+                    old.expansion = None;
+                }
+            })
+            .or_insert(rule);
+    }
+}
+
 /// Read `Rules6` once. The enabled `SolderMaskExpansion` rule for `All` or `IsVia` with
 /// the lowest priority number decides whether to expand from the hole edge. Length scopes
 /// can only be resolved after the board's nets, pads, pairs and xSignals are known.
-pub(super) fn read_rules(data: &[u8]) -> (bool, Vec<LengthRule>) {
+pub(super) fn read_rules(data: &[u8]) -> (bool, Vec<LengthRule>, MaskRules) {
+    let mut masks = MaskRules::default();
     let mut c = Cursor::new(data);
     let mut best: Option<(i64, bool)> = None;
     let mut rules = Vec::new();
@@ -187,11 +258,15 @@ pub(super) fn read_rules(data: &[u8]) -> (bool, Vec<LengthRule>) {
         let enabled = !p.has("ENABLED") || p.bool("ENABLED");
         let priority = p.int("PRIORITY");
         let kind = match p.str("RULEKIND").trim().to_ascii_lowercase().as_str() {
-            "soldermaskexpansion" => {
+            "pastemaskexpansion" if enabled => {
+                mask_rule(&mut masks.paste, &p);
+                continue;
+            }
+            "soldermaskexpansion" if enabled => {
+                mask_rule(&mut masks.solder, &p);
                 let scope = ungroup(scope);
                 let priority = priority.unwrap_or(i64::MAX);
-                if enabled
-                    && (scope.eq_ignore_ascii_case("All") || scope.eq_ignore_ascii_case("IsVia"))
+                if (scope.eq_ignore_ascii_case("All") || scope.eq_ignore_ascii_case("IsVia"))
                     && best.is_none_or(|(b, _)| priority < b)
                 {
                     best = Some((priority, p.bool("SOLDERMASKFROMHOLE")));
@@ -228,7 +303,7 @@ pub(super) fn read_rules(data: &[u8]) -> (bool, Vec<LengthRule>) {
         }
         rules.push(rule);
     }
-    (best.is_some_and(|(_, from_hole)| from_hole), rules)
+    (best.is_some_and(|(_, from_hole)| from_hole), rules, masks)
 }
 
 /// Match the model's xSignal length calculation: a single (designator, number)

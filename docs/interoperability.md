@@ -9,7 +9,8 @@ or more local files or example directories.
 python ../pcb-dev.py altium run --locked --example verify_files -- tests/samples
 ```
 
-The example reads supported design files and checks project document lists. For each
+The example reads supported design files and checks project document lists. A project
+with recognized sections but no documents is counted separately. For each
 nonempty library it passes the first item through the edit API without changes, then
 reads the entire result and compares the parsed items. All changes stay in memory.
 The command returns an error on a read failure or a changed comparison. Diagnostics
@@ -59,6 +60,42 @@ The original STEP bytes survived decompression unchanged.
   Reserve index `0xFFFF` for no net. Refuse copper or stack edits when a track, arc or
   via has missing geometry or belongs to a different stream. Tests include valid short
   legacy records and controlled malformed inputs. See [editing limits](../specs/EDIT.md).
+
+## Second pass with independent fixtures
+
+The second pass added the CAD files from [AltiumSharp at 544728d](https://github.com/issus/AltiumSharp/tree/544728d4aad1cc7fc4a484b49e4baeae5622e0b8/TestData)
+and its blank templates. The combined collection has 362 files. It includes generated
+examples and templates as well as designs saved by Altium. All 16 boards, 94 sheets,
+98 footprint libraries, 141 symbol libraries and 13 project indexes parsed. One project
+was a valid empty template. The checker recorded eight unsupported PCB record diagnostics,
+four schematic display mode diagnostics and one approximated hole.
+
+The 239 libraries passed both comparisons. The checker also adds a component with a name
+longer than a compound storage name, reads it by that name, removes it and compares the
+remaining parsed contents. This checks the library indexes and other components. It does
+not establish that fresh exports reproduce every source record.
+
+| Area | Evidence and change |
+| --- | --- |
+| Embedded STEP | All 245 sampled PcbLib body references agreed with their model-table offsets, including 129 nonzero offsets. The writer now stores signed [DZ in the table](https://github.com/akiselev/altium-cli/blob/18062d6ce5404fbf022fbd4e9b97f5d5550584c0/crates/altium-format/src/pcblib/library.rs#L276-L312). Board placements can differ from their shared model. |
+| Pad shapes and package data | The [extension length](https://github.com/issus/AltiumSharp/blob/544728d4aad1cc7fc4a484b49e4baeae5622e0b8/src/OriginalCircuit.Altium/Serialization/Writers/PcbLibWriter.cs#L1185-L1195) must grow from 18 to 26 when a 194-byte record grows to 202 bytes. All 2,261 sampled 202-byte pads had that length. An edit to a rounded rectangle must enable its [alternate shapes](https://github.com/issus/AltiumSharp/blob/544728d4aad1cc7fc4a484b49e4baeae5622e0b8/src/OriginalCircuit.Altium/Serialization/Readers/PcbLibReader.cs#L1419-L1425). |
+| Schematic values | All 206 sampled SchLib UTF-8 pairs used three separators. Older sheets also used one. The reader accepts both. The writer follows the [paired spellings](https://github.com/akiselev/altium-cli/blob/18062d6ce5404fbf022fbd4e9b97f5d5550584c0/crates/altium-format/src/param_collection.rs#L187-L229) and preserves literal pipes in text. |
+| Long drawings | The [split after vertex 50](https://github.com/akiselev/altium-cli/blob/18062d6ce5404fbf022fbd4e9b97f5d5550584c0/crates/altium-format/src/param_collection.rs#L132-L180) occurs on long wires in the installed Arria10 example. Tests check both new and edited library drawings at the boundary, including fractional coordinates. |
+| PCB copper | Ten boards contained 19,539 [primitive identity records](https://github.com/issus/AltiumSharp/blob/544728d4aad1cc7fc4a484b49e4baeae5622e0b8/src/OriginalCircuit.Altium/Serialization/PcbIdentityReconciler.cs#L100-L139). Edits now keep the GUID of each surviving track, arc and via attached to its new index. |
+| Mask openings | In the Mini PC board, 511 fills specify rule mode without a stored expansion. Their enabled rule gives 1.5748 mil solder expansion. For unambiguous [board rules](https://www.altium.com/documentation/altium-designer/pcb/design-rule-types/mask), the reader uses [rule priority](https://www.altium.com/documentation/altium-designer/pcb/defining-scoping-managing-design-rules) and respects explicit zero. |
+
+### Open questions from the second pass
+
+- Embedded panel arrays, alternative schematic display modes and square drills are still
+  incomplete. Check these in Altium before relying on rendered geometry.
+- On a full symbol rebuild, resolved references such as `=Value` may be written as fixed
+  text. Prefer in-place edits to preserve untouched parameter expressions.
+- Both [altium-cli](https://github.com/akiselev/altium-cli/blob/18062d6ce5404fbf022fbd4e9b97f5d5550584c0/crates/altium-format/src/pcblib/primitives/pad.rs) and [KiCad](https://github.com/KiCad/kicad-source-mirror/blob/master/pcbnew/pcb_io/altium/altium_parser_pcb.cpp#L1219-L1225)
+  interpret pad extension bytes, but disagree on where the propagation delay belongs.
+  The framing fix leaves the existing KiCad-compatible field placement unchanged. The
+  sampled pads do not establish a new layout for nonzero delays.
+- A stored expansion wins over inference. No rule value is inferred for a higher-priority
+  unresolved scope, incompatible sides or tenting. This is not a general Altium rule engine.
 
 ## Remaining limits
 

@@ -62,8 +62,9 @@ fn texts_that_change_are_reported() {
         ..Pin::default()
     }];
     let (w, read) = round_trip(s);
-    reports(&w, &["in the name", "2 bar(s), line breaks"]);
-    assert_eq!((&read.lib_id[..], &read.value[..]), ("A B", "a b c"));
+    reports(&w, &["in the name", "1 bar(s), line breaks"]);
+    assert_eq!((&read.lib_id[..], &read.value[..]), ("A B", "a|b c"));
+    assert_eq!(read.properties["Note"], "x|y");
     // A pin's record has room for any character.
     let p = &read.pins[0];
     assert_eq!((&p.number[..], &p.name[..]), ("1|2", "a|b"));
