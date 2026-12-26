@@ -431,6 +431,83 @@ fn what_cannot_be_written_is_refused() {
     );
 }
 
+/// AT-ED-7.5: a separator in a text would give the row other fields.
+#[test]
+fn texts_with_separators_are_refused() {
+    let bytes = with_document(DOCUMENT);
+    for text in ["FR-4|LAYER1COPTHICK=9mil", "FR-4\r", "FR\n4", "FR\u{0}4"] {
+        let why = refused(&bytes, |s| s.layers[CORE].entry.substance = text.to_owned());
+        assert!(why.contains("the material"), "{why}");
+        let why = refused(&bytes, |s| s.layers[TOP].entry.name = text.to_owned());
+        assert!(why.contains("the name"), "{why}");
+    }
+    let maker = change(&bytes, |s| {
+        s.layers[CORE].entry.properties.manufacturer = Some("Smith | Sons".to_owned());
+    });
+    let stack = board(&maker.bytes).stack();
+    let maker = stack.layers[CORE].entry.properties.manufacturer.as_deref();
+    assert_eq!(maker, Some("Smith | Sons"));
+}
+
+/// How each line of the board's record begins, with the name of its first own field.
+fn line_starts(bytes: &[u8]) -> Vec<String> {
+    let record = record(bytes);
+    let start = |line: &str| {
+        let fields = line.split('|').take(3);
+        let keys = fields.map(|f| f.split('=').next().unwrap_or_default());
+        keys.collect::<Vec<_>>().join("|")
+    };
+    record.split('\r').map(start).collect()
+}
+
+/// AT-ED-7.2: the chain's fifth layer is the last one of a line.
+#[test]
+fn the_lines_of_the_record_stay() {
+    // Six copper layers, so that the chain gets to the fifth.
+    let six = change(&sample(), |stack| {
+        four_layers(stack);
+        let new = [
+            layer("Prepreg C", StackMaterial::Dielectric, 100_000),
+            layer("Signal", StackMaterial::Copper, 17_500),
+            layer("Prepreg D", StackMaterial::Dielectric, 100_000),
+            layer("Ground 2", StackMaterial::Copper, 17_500),
+        ];
+        stack.layers.splice(CORE..CORE, new);
+    })
+    .bytes;
+    let starts = line_starts(&six);
+    assert_eq!(starts, line_starts(&sample()));
+    assert!(starts.contains(&"|RECORD|LAYER6NAME".to_owned()));
+    // Every gap changes, which reaches the ends of the lines.
+    for substance in ["TU-883", "", "Ω-4"] {
+        let new = change(&six, |stack| {
+            for l in &mut stack.layers {
+                if l.entry.material == StackMaterial::Dielectric {
+                    l.entry.substance = substance.to_owned();
+                    l.entry.loss_tangent = Some(0.004);
+                }
+            }
+        });
+        assert_eq!(line_starts(&new.bytes), starts);
+        let record = record(&new.bytes);
+        let fifth = record.split('\r').find(|l| l.contains("|LAYER5NAME="));
+        let fifth = fifth.unwrap();
+        assert!(fifth.contains("|LAYER5DIELLOSSTANGENT=0.004"), "{fifth}");
+    }
+}
+
+/// AT-ED-7.4: row 6 of version 8 is not rows 60 to 69.
+#[test]
+fn the_rows_of_other_layers_stay() {
+    let used =
+        "|LAYER_V8_60LAYERID=16973900|LAYER_V8_60NAME=Mechanical 60|LAYER_V8_60USEDBYPRIMS=TRUE";
+    let bytes = with_record(|r| format!("{r}{used}"));
+    let four = record(&change(&bytes, four_layers).bytes);
+    let row = four.split("NAME=Mechanical 60|").nth(1).unwrap();
+    let row = row.split('|').next().unwrap();
+    assert!(row.ends_with("USEDBYPRIMS=TRUE"), "{row}");
+}
+
 /// Puts another document into a file that has one.
 fn with_document_of(bytes: &[u8], text: &str) -> Vec<u8> {
     let new = record(&with_document(text));
@@ -476,6 +553,27 @@ fn notes_name_what_is_not_written() {
     assert!(notes[0].contains("Design rules"), "{notes:?}");
 }
 
+/// AT-ED-7.6: what reads back as it was is in the notes too.
+#[test]
+fn notes_name_what_the_file_keeps() {
+    let bytes = with_document(DOCUMENT);
+    let changed = change(&bytes, |stack| {
+        assert!(stack.layers[CORE].entry.kind.is_some());
+        stack.layers[CORE].entry.kind = None;
+        assert!(stack.plating.hole_wall.is_some());
+        stack.plating.hole_wall = None;
+    });
+    let notes = changed.notes.join("\n");
+    assert!(notes.contains("core or prepreg of Dielectric 1"), "{notes}");
+    assert!(notes.contains("plating of holes"), "{notes}");
+    let kept = board(&changed.bytes).stack();
+    assert_eq!(kept.plating.hole_wall, Some(18_000));
+    // The rows alone can be without.
+    let plain = change(&sample(), |s| s.layers[CORE].entry.kind = None);
+    assert_eq!(plain.notes, [""; 0]);
+    assert_eq!(board(&plain.bytes).stack().layers[CORE].entry.kind, None);
+}
+
 /// AT-ED-7.7: on disk the old file stays as a backup, and a stack that changed meanwhile is not overwritten.
 #[test]
 fn a_file_changes_with_a_backup() {
@@ -498,4 +596,70 @@ fn a_file_changes_with_a_backup() {
     assert!(late.to_string().contains("changed meanwhile"), "{late}");
     assert_eq!(std::fs::read(&path).unwrap(), now);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// AT-ED-7.1, 7.2, 7.4: every board in the folder `ALTIUM_BOARDS`.
+#[test]
+#[ignore = "needs a folder with boards"]
+fn boards() {
+    let folder = std::env::var_os("ALTIUM_BOARDS").expect("ALTIUM_BOARDS names a folder");
+    let files = std::fs::read_dir(folder).unwrap();
+    let boards = files.map(|e| e.unwrap().path()).filter(|p| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("PcbDoc"))
+    });
+    // Each in a thread of its own, so that one failure does not hide the others.
+    std::thread::scope(|scope| {
+        for path in boards {
+            scope.spawn(move || {
+                let name = path.file_name().unwrap().to_string_lossy();
+                let bytes = std::fs::read(&path).unwrap();
+                let old = read_board(&name, &bytes).unwrap().board.stack();
+                let starts = line_starts(&bytes);
+                assert!(change_stackup(&name, &bytes, &old).unwrap().bytes == bytes);
+
+                let mut new = old.clone();
+                for l in &mut new.layers {
+                    if l.entry.material == StackMaterial::Dielectric {
+                        l.entry.thickness += 25_400;
+                        l.entry.substance = "TU-883".to_owned();
+                        l.entry.dielectric_constant = Some(3.7);
+                        l.entry.loss_tangent = Some(0.004);
+                    }
+                }
+                let changed = change_stackup(&name, &bytes, &new).unwrap();
+                assert_eq!(line_starts(&changed.bytes), starts, "{name}");
+                let got = read_board(&name, &changed.bytes).unwrap().board.stack();
+                for (a, b) in got.layers.iter().zip(&new.layers) {
+                    assert_eq!(a.entry.substance, b.entry.substance, "{name}");
+                    assert_eq!(a.entry.loss_tangent, b.entry.loss_tangent, "{name}");
+                    let off = (a.entry.thickness - b.entry.thickness).abs();
+                    assert!(off <= 3, "{name}: {off} nm");
+                }
+                assert_eq!(changed.notes.iter().find(|n| n.starts_with("Not")), None);
+
+                // Two more copper layers, below the top one.
+                let mut more = old.clone();
+                let top = more.copper()[0];
+                let added = [
+                    layer("Extra prepreg 1", StackMaterial::Dielectric, 100_000),
+                    layer("Extra 1", StackMaterial::Copper, 17_500),
+                    layer("Extra prepreg 2", StackMaterial::Dielectric, 100_000),
+                    layer("Extra 2", StackMaterial::Copper, 17_500),
+                ];
+                more.layers.splice(top + 1..=top, added);
+                let more = match change_stackup(&name, &bytes, &more) {
+                    Ok(more) => {
+                        assert_eq!(line_starts(&more.bytes), starts, "{name}");
+                        let got = read_board(&name, &more.bytes).unwrap().board;
+                        assert_eq!(got.stack().copper().len(), old.copper().len() + 2);
+                        "layers added".to_owned()
+                    }
+                    Err(EditError::Unsupported(why)) => why,
+                    Err(e) => panic!("{name}: {e}"),
+                };
+                println!("{name}: {} copper layers, {more}", old.copper().len());
+            });
+        }
+    });
 }

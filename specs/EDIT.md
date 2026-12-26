@@ -102,6 +102,8 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   between two copper layers as one figure, and the document of the Layer Stack Manager. Values that are the same stay as they are
   written, and so does the rest of the file. The same stack gives the same bytes.
 - **AT-ED-7.2** Lengths keep the unit of the file, mil or mm. Text that is not in Windows-1252 also gets its `%UTF8%` twin.
+  The board's record has lines, each with its own `RECORD=Board`. The carriage return after the last value of a line, such as
+  `LAYER5DIELMATERIAL`, stays when that value changes.
 - **AT-ED-7.3** The document also takes the construction, resin content, frequency, glass transition, maker, description
   and process of a layer, the finish of each side and the plating of holes. A material that was a reference to a library
   becomes plain text. The weight of copper follows its thickness. What the document has besides stays.
@@ -110,9 +112,11 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   is not the same from both sides is no longer marked as symmetric.
 - **AT-ED-7.5** Refused, with the reason: copper with items on it or that a drill pair, via span or impedance profile
   uses is removed; other kinds of layers are added or coatings removed; layers change places; layers of a board with several
-  substacks or from before the version 8 rows are added or removed; and what `Stackup::check_change` refuses. Nothing is changed then.
+  substacks or from before the version 8 rows are added or removed; new names and materials with `|`, a NUL or a line end; and
+  what `Stackup::check_change` refuses. Nothing is changed then.
 - **AT-ED-7.6** Notes say what is not written since the file has no place for it, that impedance profiles keep their old
-  widths, that polygons have to be repoured, and that rules which name a renamed layer keep the old name.
+  widths, that polygons have to be repoured, and that rules which name a renamed layer keep the old name. They also name what
+  still reads back as it was: a dielectric in the document is always core or prepreg, and the plating of holes is not cleared.
 - **AT-ED-7.7** The result is read back and compared before it is given. On disk, AT-ED-5.7 and AT-ED-5.8 hold, and a file
   whose stack is no longer the expected one is refused.
 - **AT-ED-7.8** KiCad 11's Altium importer opened the changed files with the planned layers. Altium Designer has not been tried.
