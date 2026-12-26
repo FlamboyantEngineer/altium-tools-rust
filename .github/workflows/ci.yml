@@ -79,12 +79,11 @@ jobs:
         run: |
           cargo deny --config ../pcb-viewer-rust/deny.toml --locked check
           cargo machete
-      - name: Lint and test the reader in one clean build, without the clock and for wasm too
+      - name: Lint and test the reader in one clean build, and for wasm too
         if: runner.os == 'Linux'
         working-directory: altium-tools-rust
         run: >-
           python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings
-          ::: clippy --locked --no-default-features -- -D warnings
           ::: clippy --locked --all-targets --features edit -- -D warnings
           ::: test --locked --features edit
           ::: check --locked --target wasm32-unknown-unknown

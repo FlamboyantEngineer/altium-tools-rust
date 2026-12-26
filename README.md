@@ -52,12 +52,11 @@ ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
 
 | Feature | Default | Adds | Cost |
 | --- | --- | --- | --- |
-| `clock` | Yes | The current date and time for sheets and boards that print them | The crate `jiff` |
 | `edit` | No | `edit`: moves parts and changes tracks and vias of a `.PcbDoc` in place, many at once; changes its layer stack; sets values and other fields of the parts in a `.SchDoc` | The crate `ecad-edit` of pcb-viewer-rust |
 
-Without `clock`, pass a `DocumentTime` to `read_any_at` or `read_project_with_time`; the other
-readers leave such fields as written. In a browser, an application that keeps `clock` must enable
-the `js` feature of `jiff` itself, or `DocumentTime::now` panics.
+To show the current date and time in the title blocks that print them, pass a `DocumentTime` to
+`read_any_at` or `read_project_with_time`; the other readers leave such fields as written. The
+library reads no clock itself.
 
 To serialize a design, enable the `serde` feature of `ecad-model`, which is on by default there.
 

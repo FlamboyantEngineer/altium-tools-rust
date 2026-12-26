@@ -127,7 +127,8 @@ pub(crate) fn model_checksum(data: &[u8]) -> u32 {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    let params = crate::parameters::Parameters::new(&BTreeMap::new(), &crate::DocumentTime::now());
+    let params =
+        crate::parameters::Parameters::new(&BTreeMap::new(), &crate::DocumentTime::default());
     let mut design = read_document(file_name, bytes, &params, None)?;
     design.diagnostics.extend(params.limit());
     Ok(design)

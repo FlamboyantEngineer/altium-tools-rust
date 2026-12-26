@@ -18,13 +18,10 @@ ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0",
 # Changes for many items at once, and their merge with a board that changed meanwhile.
 ecad-edit = { path = "../pcb-viewer-rust/crates/ecad-edit", version = "0.1.0", default-features = false, optional = true }
 miniz_oxide = "0.9"
-jiff = { version = "1", default-features = false, features = ["tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"], optional = true }
 i_overlay = { version = "9.3.0", default-features = false }
 
 [features]
-default = ["clock"]
-# Reads the local date and time for documents that print them (`DocumentTime::now`).
-clock = ["dep:jiff"]
+default = []
 # Changes boards in place (`edit`).
 edit = ["dep:ecad-edit"]
 

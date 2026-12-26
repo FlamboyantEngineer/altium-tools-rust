@@ -152,7 +152,7 @@ pub(crate) mod rec {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_schdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    read_document(file_name, bytes, &crate::DocumentTime::now())
+    read_document(file_name, bytes, &crate::DocumentTime::default())
 }
 
 pub(crate) fn read_document(

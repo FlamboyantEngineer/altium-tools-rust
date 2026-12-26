@@ -822,7 +822,7 @@ pub fn read_project_with(
     bytes: &[u8],
     load: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Design {
-    read_project_with_time(name, bytes, &crate::DocumentTime::now(), load)
+    read_project_with_time(name, bytes, &crate::DocumentTime::default(), load)
 }
 
 /// Like [`read_project_with`], using the same supplied date and time across
@@ -840,8 +840,9 @@ pub fn read_project_with_time(
     open_project(name, bytes, &options, load).design
 }
 
-/// Options for [`open_project`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Options for [`open_project`]. By default the board is read, and texts that print the time stay
+/// as written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectOptions {
     /// The time that documents print.
     pub time: crate::DocumentTime,
@@ -849,20 +850,6 @@ pub struct ProjectOptions {
     /// [`ProjectDocuments::board`] is the first one listed. Parts of repeated sheets can have
     /// other names then, where only the board tells the order of the channels.
     pub skip_board: bool,
-}
-
-impl Default for ProjectOptions {
-    /// The time is now, and the board is read.
-    ///
-    /// # Panics
-    ///
-    /// With the feature `clock` in a browser, as [`DocumentTime::now`](crate::DocumentTime::now).
-    fn default() -> Self {
-        Self {
-            time: crate::DocumentTime::now(),
-            skip_board: false,
-        }
-    }
 }
 
 /// Reads an Altium project as [`read_project_with`] does, and tells which file each part of the
