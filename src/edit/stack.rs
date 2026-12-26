@@ -71,6 +71,17 @@ impl Field {
         windows_1252(start.map_or(&[], |s| &self.bytes[s + 1..]))
     }
 
+    /// Takes the line end off. The board's record has lines, each with a `RECORD=Board` of its own, and what ends one is
+    /// at the end of its last value.
+    fn take_line_end(&mut self) -> Vec<u8> {
+        let end = self
+            .bytes
+            .iter()
+            .rposition(|b| !matches!(b, b'\r' | b'\n'))
+            .map_or(0, |i| i + 1);
+        self.bytes.split_off(end)
+    }
+
     /// The same field in another row: `from` is the start of its key now.
     fn moved(&self, from: &str, to: &str) -> Self {
         let mut bytes = to.as_bytes().to_vec();
@@ -105,26 +116,43 @@ impl Fields {
     fn set(&mut self, row: &str, name: &str, value: &str) {
         let key = format!("{row}{name}");
         let twin = format!("%UTF8%{key}");
-        self.parts.retain(|f| f.key != twin);
+        self.discard(|f| f.key == twin);
         let mut made = vec![Field::made(&key, value)];
         if windows_1252(&to_windows_1252(value)) != value {
             let mut wide = Field::made(&twin, "");
             wide.bytes.extend_from_slice(value.as_bytes());
             made.push(wide);
         }
-        if let Some(at) = self.parts.iter().position(|f| f.key == key) {
-            self.parts.splice(at..=at, made);
-        } else {
-            let last = self.parts.iter().rposition(|f| f.key.starts_with(row));
-            let at = last.map_or(self.parts.len(), |i| i + 1);
-            self.parts.splice(at..at, made);
+        let own = self.parts.iter().position(|f| f.key == key);
+        let last = own.or_else(|| self.parts.iter().rposition(|f| Family::has(&f.key, row)));
+        // The line ends after the new fields then.
+        let end = last.map(|i| self.parts[i].take_line_end());
+        if let (Some(end), Some(field)) = (end, made.last_mut()) {
+            field.bytes.extend(end);
         }
+        let at = last.map_or(self.parts.len(), |i| i + 1);
+        self.parts.splice(own.unwrap_or(at)..at, made);
+    }
+
+    /// Takes fields out. The line that one of them ended ends with the field before it.
+    fn discard(&mut self, gone: impl Fn(&Field) -> bool) {
+        let mut kept: Vec<Field> = Vec::with_capacity(self.parts.len());
+        for mut field in std::mem::take(&mut self.parts) {
+            if !gone(&field) {
+                kept.push(field);
+            } else if let Some(last) = kept.last_mut() {
+                let (end, before) = (field.take_line_end(), last.take_line_end());
+                last.bytes
+                    .extend(if before.is_empty() { end } else { before });
+            }
+        }
+        self.parts = kept;
     }
 
     fn remove(&mut self, row: &str, name: &str) {
         let key = format!("{row}{name}");
         let twin = format!("%UTF8%{key}");
-        self.parts.retain(|f| f.key != key && f.key != twin);
+        self.discard(|f| f.key == key || f.key == twin);
     }
 
     /// Sets a length unless it is the same already, in the unit of the file.
@@ -701,7 +729,7 @@ impl<'a> Change<'a> {
         self.fields.set(row, "ID", &new.guid);
         self.fields.set(row, "LAYERID", &new.place.id.to_string());
         for part in &mut self.fields.parts {
-            if part.key.starts_with(row) && part.key.ends_with("USEDBYPRIMS") {
+            if Family::has(&part.key, row) && part.key.ends_with("USEDBYPRIMS") {
                 *part = Field::made(&part.key, "FALSE");
             }
         }
@@ -1344,6 +1372,7 @@ pub fn change_stackup(
             "the file has no layer stack that can be changed",
         ));
     }
+    check_texts(&old, &new)?;
     let mut edit = Edit {
         cf: &cf,
         streams: std::collections::BTreeMap::new(),
@@ -1405,8 +1434,10 @@ pub fn change_stackup(
         notes.push("Copper layers changed: repour the polygons in Altium Designer.".to_owned());
     }
 
+    let described = change.fields.get(stack_document::KEY).is_some();
     let changed = change.fields.bytes();
     if changed == record {
+        notes.extend(unwritten(&old, &new, described));
         return Ok(StackupChanged {
             bytes: bytes.to_vec(),
             notes,
@@ -1423,12 +1454,75 @@ pub fn change_stackup(
     out.extend_from_slice(data.get(4 + records[0].1.len()..).unwrap_or_default());
     edit.set("Board6", out, 0);
     let bytes = edit.finish()?;
-    verify(file_name, &bytes, &new, &snapshot.board)?;
+    let got = verify(file_name, &bytes, &new, &snapshot.board)?;
+    notes.extend(unwritten(&got, &new, described));
     Ok(StackupChanged { bytes, notes })
 }
 
-/// Reads the result again: the stack must be the new one and the board must hold what it did.
-fn verify(file_name: &str, bytes: &[u8], new: &Stackup, old: &Board) -> Result<(), EditError> {
+/// Refuses new names and materials with what separates the fields of a record: the rest would be read as other fields.
+fn check_texts(old: &Stackup, new: &Stackup) -> Result<(), EditError> {
+    for layer in &new.layers {
+        let before = layer.was.and_then(|w| old.layers.get(w)).map(|l| &l.entry);
+        let entry = &layer.entry;
+        for (what, text, same) in [
+            (
+                "name",
+                &entry.name,
+                before.is_some_and(|b| b.name == entry.name),
+            ),
+            (
+                "material",
+                &entry.substance,
+                before.is_some_and(|b| b.substance == entry.substance),
+            ),
+        ] {
+            if !same && text.contains(['|', '\0', '\r', '\n']) {
+                return Err(unsupported(format!(
+                    "the {what} {text:?} has a character that separates fields in Altium's files: leave out | and line ends"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Notes what is still as it was in the file although it should have changed. The Layer Stack Manager has no layer
+/// that is neither core nor prepreg, for one. `described` says that the file has its document.
+fn unwritten(got: &Stackup, new: &Stackup, described: bool) -> Option<String> {
+    let mut lost = Vec::new();
+    for (a, b) in got.layers.iter().zip(&new.layers) {
+        let (a, b) = (&a.entry, &b.entry);
+        // Without the document this is in a note already.
+        let material = described || b.material != StackMaterial::Copper;
+        let tangent = |e: &StackEntry| e.loss_tangent.filter(|v| *v > 0.0);
+        for (what, differs) in [
+            ("core or prepreg", a.kind != b.kind && is_dielectric(b)),
+            (
+                "material",
+                material && a.substance.trim() != b.substance.trim(),
+            ),
+            ("loss tangent", tangent(a) != tangent(b)),
+        ] {
+            if differs {
+                lost.push(format!("{what} of {}", b.name));
+            }
+        }
+    }
+    let (a, b) = (got.plating.hole_wall, new.plating.hole_wall);
+    let same = a == b || a.zip(b).is_some_and(|(a, b)| (a - b).abs() <= 3);
+    if described && !same {
+        lost.push("plating of holes".to_owned());
+    }
+    (!lost.is_empty()).then(|| {
+        format!(
+            "Not changed, because the file has to say something here: {}. Look at them in the Layer Stack Manager.",
+            lost.join("; ")
+        )
+    })
+}
+
+/// Reads the result again and gives its stack, which must be the new one. The board must hold what it did.
+fn verify(file_name: &str, bytes: &[u8], new: &Stackup, old: &Board) -> Result<Stackup, EditError> {
     let cf = open(bytes)?;
     let (snapshot, _) = read(file_name, &cf).map_err(EditError::Read)?;
     let got = snapshot.board.stack();
@@ -1447,7 +1541,7 @@ fn verify(file_name: &str, bytes: &[u8], new: &Stackup, old: &Board) -> Result<(
         (items, b.graphics.len(), b.components.len())
     };
     if same && count(&snapshot.board) == count(old) {
-        Ok(())
+        Ok(got)
     } else {
         Err(unsupported(
             "the changed file does not read back as planned; the board is as before",
