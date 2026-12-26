@@ -31,7 +31,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   spaces, reported.
 - **AT-WR-2.3** Circle, oval, rectangle, octagon and rounded rectangle pads are native, with hole, slot,
   offset, plating, mask and paste margins, and pin package length and delay. A circle is as wide as
-  its longer side.
+  its longer side. The legacy layer byte and the V7 layer id agree on top, bottom or
+  multi-layer for both new pads and changes to the layer or drill.
 - **AT-WR-2.4** Chamfered, trapezoid and custom pads become a square pad inside the copper, of half the
   shorter side at most, plus regions of the exact shape on copper, mask and paste. The square is
   moved where the middle of the shape has no copper, by the hole offset for pads with a hole. Its
@@ -52,6 +53,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-2.9** Embedded STEP models are written as 3D bodies with offset, rotation and opacity. The
   body outline is the box around the top assembly drawing, else around the pad positions. A model
   name without a STEP extension gets `.step`, reported, since the extension tells the format.
+  Altium verifies the uncompressed bytes against a 32-bit sum with weights 1, 1, 2, 3, ...
+  The model table stores it as signed decimal and the body as unsigned decimal.
 - **AT-WR-2.10** Left out and reported (`altium.lib.not-written`): items on other layers, pads on inner
   layers, shapes per layer (the top shape is written), ellipses, vias, plain texts, holes outside
   pads, holes of pads without copper, board outlines and cut-outs, models that are not embedded STEP,

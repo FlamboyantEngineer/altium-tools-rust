@@ -1671,7 +1671,13 @@ fn pad_record(board: &Board, pad: &Pad) -> Result<(Primitive, Vec<Diagnostic>), 
 type Group = &'static [(usize, usize, usize)];
 const GROUPS: [Group; 5] = [
     // Layer, hole, plating; then the hole's shape, slot and offsets from the copper.
-    &[(4, 0, 1), (4, 45, 4), (4, 60, 1), (5, 262, 269)],
+    &[
+        (4, 0, 1),
+        (4, 45, 4),
+        (4, 60, 1),
+        (4, super::PAD_LAYER_ID.start, 4),
+        (5, 262, 269),
+    ],
     // Sizes, shapes and the kind of pad stack; sizes, shapes and corners by layer.
     &[
         (4, 21, 24),

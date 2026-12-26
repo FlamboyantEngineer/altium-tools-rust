@@ -10,11 +10,11 @@ use altium_tools::pcb::read_pcblib;
 use altium_tools::sch::read_schlib;
 use altium_tools::write::{
     LibraryOptions, SymbolLibraryOptions, UpdateError, Written, add_footprint, add_symbol, pcblib,
-    schlib,
+    schlib, update_footprint,
 };
 use ecad_model::board::{
     Board, BoardText, Component, Drill, Graphic, Hole, Model3d, ModelFormat, ModelSource, Pad,
-    TextRole,
+    PadKind, TextRole,
 };
 use ecad_model::geometry::{
     Contour, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text, TextStyle, VAlign,
@@ -341,6 +341,72 @@ fn pcb_header_matches_altium_and_old_lengths_are_repaired_on_edit() {
     assert_eq!(replace(&old), *header);
     old.push(0);
     assert_eq!(replace(&old), old);
+}
+
+#[test]
+fn altium_step_checksums_match_the_model_table_and_body_in_a_native_library() {
+    let sample = sample("Simple.PcbLib");
+    let read = read_pcblib("", &sample).unwrap();
+    let written = pcblib(&read.footprints, &LibraryOptions::default());
+    // The two native models exercise both sides of the signed 32-bit boundary.
+    for streams in [saved_contents(&sample).0, contents(&written.bytes).0] {
+        let table = String::from_utf8_lossy(&streams["/Library/Models/Data"]);
+        for (storage, checksum) in [
+            ("CAPC1608X09L", 1_687_024_371u32),
+            ("SQFP50P800X800X300_HS-33T300X30", 2_311_354_243),
+        ] {
+            let body = String::from_utf8_lossy(&streams[&format!("/{storage}/Data")]);
+            assert!(table.contains(&format!("|CHECKSUM={}|", checksum as i32)));
+            assert!(body.contains(&format!("|MODEL.CHECKSUM={checksum}|")));
+        }
+    }
+}
+
+#[test]
+fn altium_pad_layers_agree_on_write_and_in_place_edits() {
+    // Altium prefers the V7 id. Reading the legacy layer alone misses an SMT pad
+    // on the wrong side or a through pad with no visible hole.
+    let check = |bytes: &[u8], layer: u8, id: u32| {
+        let data = &contents(bytes).0["/A/Data"];
+        let skip = |d: &[u8]| 4 + u32::from_le_bytes(d[..4].try_into().unwrap()) as usize;
+        let mut pos = skip(data);
+        assert_eq!(data[pos], 2);
+        pos += 1;
+        for _ in 0..4 {
+            pos += skip(&data[pos..]);
+        }
+        let geometry = &data[pos + 4..pos + skip(&data[pos..])];
+        assert_eq!(geometry[0], layer);
+        assert_eq!(geometry[114..118], id.to_le_bytes());
+    };
+    let mut library = footprints(&["A"]).bytes;
+    check(&library, 1, 0x0100_0001);
+    for (kind, layer, id) in [
+        (PadKind::ThroughHole, 74, 0x0103_000F),
+        (PadKind::Smd, 32, 0x0100_FFFF),
+        (PadKind::NonPlated, 74, 0x0103_000F),
+    ] {
+        let mut board = read_pcblib("", &library).unwrap().footprints.remove(0);
+        let pad = &mut board.pads[0];
+        pad.kind = kind;
+        pad.copper = Some(if kind == PadKind::Smd {
+            LayerSpan {
+                from: Layer::BOTTOM_COPPER,
+                to: Layer::BOTTOM_COPPER,
+            }
+        } else {
+            LayerSpan::THROUGH
+        });
+        pad.drill = (kind != PadKind::Smd).then_some(Drill {
+            diameter: MM / 2,
+            plated: kind == PadKind::ThroughHole,
+            ..Drill::default()
+        });
+        let replaced = add_footprint(&library, &board, true).unwrap();
+        check(&replaced.bytes, layer, id);
+        library = update_footprint(&library, "A", &board).unwrap().bytes;
+        check(&library, layer, id);
+    }
 }
 
 #[test]
