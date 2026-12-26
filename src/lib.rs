@@ -59,6 +59,7 @@ mod file_kind;
 pub mod library;
 mod parameters;
 pub mod pcb;
+mod primitive_guids;
 pub mod project;
 mod props;
 pub mod sch;

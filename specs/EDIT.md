@@ -17,10 +17,13 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   refused, since writing the file again would lose data. The file on disk then stays as it is, and nothing is put beside it.
   Copper and stack edits require each track, arc and via to belong to its own stream and include its full geometry
   (at least 33, 45 and 31 bytes respectively, including both via layer bytes). Older records can omit later fields.
+  For arcs, pads, vias, tracks, fills and both region streams, the four-byte header must count the complete records
+  in the data stream. A missing header is allowed for an empty or absent stream.
 - **AT-ED-1.4** Ids of parts are `UNIQUEID`, else `SOURCEUNIQUEID`, else the designator; two parts with the same have none.
   Ids of tracks, arcs and vias are their places in the file.
 - **AT-ED-1.5** No id has: what is locked, copper of a part or a polygon, a track with its own mask or paste opening or on
-  all layers, and a part that owns polygons, dimensions or coordinates.
+  all layers, copper anchored by a dimension or coordinate, and a part that owns polygons, dimensions or coordinates.
+  A part also stays fixed when a dimension or coordinate points at one of its pads, tracks, arcs or vias.
 - **AT-ED-1.6** A place more than 5.4 m from the file's origin is an error, since Altium's coordinates end there. So is an arc
   that ends where it starts, which Altium takes for a full circle.
 - **AT-ED-1.7** `BoardFile` tells beforehand which changes the file cannot take (`Target::unsupported`), with the
@@ -46,6 +49,10 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   New objects get fresh GUIDs for types already present in the input table, even in a batch that replaces every object
   of a type. The four-byte header counts rows. A malformed table, or duplicate or out-of-range indices of a changed
   type, stops the edit before writing the file.
+- **AT-ED-2.8** Dimensions and coordinates have a two-byte kind before each property block. Removing arcs, tracks
+  or vias updates the corresponding `REFERENCE<n>PRIM` ordinals, counting every record of that type in the file.
+  Objects used as anchors cannot be removed. The kind, anchor points and unrelated references are preserved.
+  A truncated block, conflicting object type or invalid ordinal for the affected type stops the removal.
 
 ## AT-ED-3 Parts
 

@@ -577,6 +577,137 @@ fn some_via() -> Change {
     }
 }
 
+fn dimension(prefix: u16, properties: &str) -> Vec<u8> {
+    let mut record = prefix.to_le_bytes().to_vec();
+    record.extend_from_slice(&((properties.len() + 1) as u32).to_le_bytes());
+    record.extend_from_slice(properties.as_bytes());
+    record.push(0);
+    record
+}
+
+/// AT-ED-2.8. A dimension can reference a mechanical track after removable copper.
+/// Its ordinal can even shrink from two digits to one, moving the next record.
+#[test]
+fn dimension_anchors_follow_tracks_and_vias_by_stream_ordinal() {
+    let data = |graphic: usize, line: usize, via: usize| {
+        [
+            dimension(5, &format!("|REFERENCE0PRIM={graphic}|REFERENCE0OBJECTID=4|REFERENCE0OBJECTSTRING=Track|REFERENCE0POINTX=40mil|REFERENCE0ANCHOR=2|REFERENCE1PRIM=1|REFERENCE1OBJECTID=2|REFERENCE1OBJECTSTRING=Pad|")),
+            dimension(1, &format!("|REFERENCE0PRIM={line}|REFERENCE0OBJECTID=4|REFERENCE1PRIM={via}|REFERENCE1OBJECTID=3|REFERENCE1OBJECTSTRING=Via|")),
+            dimension(1, "|REFERENCE0PRIM=-1|REFERENCE0OBJECTID=-1|REFERENCE0OBJECTSTRING=NoObject|REFERENCE1PRIM=0|REFERENCE1OBJECTID=1|REFERENCE1OBJECTSTRING=Arc|"),
+        ].concat()
+    };
+    let input = with_stream(&sample(), "Dimensions6", &data(10, 18, 1));
+    let changes = [
+        Change::RemoveTrack {
+            id: "track:6".to_owned(),
+        },
+        Change::RemoveTrack {
+            id: "track:7".to_owned(),
+        },
+        Change::RemoveVia {
+            id: "via:0".to_owned(),
+        },
+    ];
+    let edited = change_board("t", &input, &changes).unwrap();
+    assert_eq!(stream(&edited.bytes, "Dimensions6"), data(8, 16, 0));
+    let current = read_board("t", &edited.bytes).unwrap();
+    assert!(
+        !current
+            .ids
+            .tracks
+            .iter()
+            .flatten()
+            .any(|id| id == "track:16")
+    );
+    assert_eq!(current.ids.vias, [None]);
+    for change in [
+        Change::RemoveVia {
+            id: "via:0".to_owned(),
+        },
+        Change::RemoveTrack {
+            id: "track:16".to_owned(),
+        },
+    ] {
+        assert!(matches!(
+            change_board("t", &edited.bytes, &[change]),
+            Err(EditError::Unsupported(_))
+        ));
+    }
+}
+
+/// AT-ED-1.5. The two-byte prefix belongs to every dimension and coordinate, not just the first.
+#[test]
+fn dimension_and_coordinate_owners_are_not_moved() {
+    let bytes = sample();
+    let start = read_board("t", &bytes).unwrap();
+    let index = start
+        .ids
+        .components
+        .iter()
+        .position(Option::is_some)
+        .unwrap();
+    let data = [
+        dimension(5, "|COMPONENT=-1|"),
+        dimension(1, &format!("|COMPONENT={index}|")),
+    ]
+    .concat();
+    for name in ["Dimensions6", "Coordinates6"] {
+        let input = with_stream(&bytes, name, &data);
+        let after = read_board("t", &input).unwrap();
+        assert_eq!(after.ids.components[index], None);
+    }
+}
+
+#[test]
+fn a_board_dimension_can_anchor_a_components_pad() {
+    let bytes = sample();
+    let start = read_board("t", &bytes).unwrap();
+    let (index, owner) = start
+        .board
+        .pads
+        .iter()
+        .enumerate()
+        .find_map(|(index, pad)| {
+            let owner = pad.component?;
+            start.ids.components[owner]
+                .is_some()
+                .then_some((index, owner))
+        })
+        .unwrap();
+    let data = dimension(
+        1,
+        &format!(
+            "|COMPONENT=-1|REFERENCE0PRIM={index}|REFERENCE0OBJECTID=2|REFERENCE0OBJECTSTRING=Pad|"
+        ),
+    );
+    let input = with_stream(&bytes, "Dimensions6", &data);
+    let after = read_board("t", &input).unwrap();
+    let mut expected = start.ids.components;
+    expected[owner] = None;
+    assert_eq!(after.ids.components, expected);
+}
+
+#[test]
+fn unsafe_dimension_references_stop_removal() {
+    let remove = Change::RemoveTrack {
+        id: "track:6".to_owned(),
+    };
+    for data in [
+        dimension(1, "|REFERENCE1PRIM=19|REFERENCE1OBJECTID=4|"),
+        dimension(
+            1,
+            "|REFERENCE1PRIM=9|REFERENCE1OBJECTID=4|REFERENCE1OBJECTSTRING=Via|",
+        ),
+        dimension(1, "|REFERENCE1PRIM=9|REFERENCE1OBJECTID=4|")[..8].to_vec(),
+    ] {
+        let input = with_stream(&sample(), "Dimensions6", &data);
+        assert!(matches!(
+            change_board("t", &input, std::slice::from_ref(&remove)),
+            Err(EditError::Damaged(what)) if what == "Dimensions6"
+        ));
+    }
+}
+
 fn guid_row(tag: u32, index: u32, byte: u8) -> [u8; 24] {
     let mut row = [byte; 24];
     row[..4].copy_from_slice(&tag.to_le_bytes());
@@ -933,6 +1064,34 @@ fn blocks(data: &[u8]) -> Vec<Vec<u8>> {
         rest = &rest[5 + length..];
     }
     out
+}
+
+/// AT-ED-1.3. Losing a complete final record leaves a valid prefix of the stream.
+#[test]
+fn primitive_counts_detect_a_missing_whole_record() {
+    let bytes = sample();
+    let stack = read_board("t", &bytes).unwrap().board.stack();
+    let vias = stream(&bytes, "Vias6");
+    let first = 5 + blocks(&vias)[0].len();
+    assert!(first < vias.len());
+    for (name, remaining) in [
+        ("Vias6", &vias[..first]),
+        ("Tracks6", &[][..]),
+        ("Arcs6", &[][..]),
+        ("Pads6", &[][..]),
+        ("Regions6", &[][..]),
+        ("ShapeBasedRegions6", &[][..]),
+    ] {
+        let bad = with_stream(&bytes, name, remaining);
+        assert!(matches!(
+            change_board("t", &bad, &[some_via()]),
+            Err(EditError::Damaged(what)) if what == name
+        ));
+        assert!(matches!(
+            altium_tools::edit::change_stackup("t", &bad, &stack),
+            Err(EditError::Damaged(what)) if what == name
+        ));
+    }
 }
 
 /// AT-ED-1.3. Every length fits the stream. A reader can skip bad geometry,

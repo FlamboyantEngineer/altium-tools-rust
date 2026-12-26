@@ -1,13 +1,12 @@
 //! A `PcbDoc`'s `PrimitiveGuids` table addresses each object by its index in its own stream.
 //! The rows can be in any order, and some objects have no row.
 
+use crate::primitive_guids::Table;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::hash::{BuildHasher, RandomState};
 
 use super::{Edit, EditError, Kind, damaged, split};
 
 pub(super) const STORAGE: &str = "PrimitiveGuids";
-const SIZE: usize = 24;
 
 // The upper bytes are part of the type. In particular these are not PcbLib object IDs.
 const TYPES: [(u32, Kind); 3] = [
@@ -15,29 +14,6 @@ const TYPES: [(u32, Kind); 3] = [
     (0x0F03, Kind::Via),
     (0x1004, Kind::Track),
 ];
-
-/// A fresh object identity, including when an ordinal from an earlier edit gets used again.
-/// These are local identifiers. Check against all old IDs, including those just removed.
-fn fresh(
-    state: &RandomState,
-    tag: u32,
-    index: u32,
-    used: &mut HashSet<[u8; 16]>,
-) -> Result<[u8; 16], EditError> {
-    for attempt in 0..=used.len() {
-        let mut id = [0; 16];
-        for (half, bytes) in id.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            bytes.copy_from_slice(&state.hash_one((tag, index, attempt, half)).to_le_bytes());
-        }
-        // The first three fields of a Windows GUID are little endian.
-        id[7] = (id[7] & 0x0F) | 0x40;
-        id[8] = (id[8] & 0x3F) | 0x80;
-        if used.insert(id) {
-            return Ok(id);
-        }
-    }
-    Err(super::unsupported("cannot allocate a new primitive GUID"))
-}
 
 /// Apply removals and additions together. A replacement can leave the count unchanged
 /// but must never inherit the deleted object's GUID.
@@ -62,18 +38,8 @@ pub(super) fn update(
         .cf
         .stream("/PrimitiveGuids/Data")
         .ok_or_else(|| damaged(STORAGE))?;
-    let (rows, tail) = data.as_chunks::<SIZE>();
-    let count = u32::try_from(rows.len()).map_err(|_| damaged(STORAGE))?;
-    if !tail.is_empty() || header.as_deref() != Some(count.to_le_bytes().as_slice()) {
-        return Err(damaged(STORAGE));
-    }
-    // Plain and shape-based versions of regions and bodies can share a GUID.
-    let mut used: HashSet<[u8; 16]> = rows
-        .iter()
-        .map(|row| std::array::from_fn(|i| row[8 + i]))
-        .collect();
-    let state = RandomState::new();
-    let mut rows = rows.to_vec();
+    let mut table = Table::parse(header.as_deref(), &data).ok_or_else(|| damaged(STORAGE))?;
+    let mut rows = table.rows.to_vec();
     for (tag, kind) in TYPES {
         let removed: Vec<_> = gone.get(&kind).into_iter().flatten().copied().collect();
         let added = new.get(&kind).map_or(0, Vec::len);
@@ -109,16 +75,15 @@ pub(super) fn update(
             let end = first.checked_add(added).ok_or_else(|| damaged(stream))?;
             for index in first..end {
                 let index = u32::try_from(index).map_err(|_| damaged(stream))?;
-                let mut row = [0; SIZE];
-                row[..4].copy_from_slice(&tag.to_le_bytes());
-                row[4..8].copy_from_slice(&index.to_le_bytes());
-                row[8..].copy_from_slice(&fresh(&state, tag, index, &mut used)?);
+                let row = table
+                    .new_row(tag, index)
+                    .ok_or_else(|| super::unsupported("cannot allocate a new primitive GUID"))?;
                 out.push(row);
             }
         }
         rows = out;
     }
-    let more = rows.len() as i64 - i64::from(count);
+    let more = rows.len() as i64 - table.rows.len() as i64;
     edit.set(&name, rows.into_flattened(), more);
     Ok(())
 }

@@ -119,6 +119,88 @@ pub(super) fn split_properties(data: &[u8]) -> Option<Vec<(u32, &[u8])>> {
     (at == data.len()).then_some(records)
 }
 
+/// Unlike polygons, each dimension and coordinate has a two-byte kind before its property block.
+pub(super) fn markers(data: &[u8]) -> Option<Vec<(u16, &[u8])>> {
+    let mut cursor = crate::binary::Cursor::new(data);
+    let mut rows = Vec::new();
+    while cursor.remaining() >= 6 {
+        rows.push((cursor.u16(), cursor.block()));
+    }
+    (cursor.pos() == data.len()).then_some(rows)
+}
+
+/// A dimension's `REFERENCE<n>PRIM` points into the complete stream of that object type,
+/// including graphic objects. Read only keys present, regardless of `REFERENCES_COUNT`.
+pub(super) fn anchors(p: &Props) -> Option<Vec<(&str, &'static str, usize)>> {
+    let mut found = Vec::new();
+    for (key, value) in p.iter() {
+        let Some(base) = key.strip_suffix("PRIM") else {
+            continue;
+        };
+        let Some(number) = base.strip_prefix("REFERENCE") else {
+            continue;
+        };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let object = p.int(&format!("{base}OBJECTID"));
+        let name = p.str(&format!("{base}OBJECTSTRING")).trim();
+        let by_id = Kind::ALL
+            .into_iter()
+            .find(|k| Some(i64::from(k.byte())) == object)
+            .map(Kind::stream)
+            .or((object == Some(2)).then_some("Pads6"));
+        let by_name = Kind::ALL
+            .into_iter()
+            .find(|k| k.id().eq_ignore_ascii_case(name))
+            .map(Kind::stream)
+            .or(name.eq_ignore_ascii_case("Pad").then_some("Pads6"));
+        let Some(kind) = by_id.or(by_name) else {
+            continue;
+        };
+        if (object.is_some() && by_id != Some(kind)) || (!name.is_empty() && by_name != Some(kind))
+        {
+            return None;
+        }
+        let index = value.trim().parse::<i64>().ok()?;
+        if index != -1 {
+            found.push((key, kind, usize::try_from(index).ok()?));
+        }
+    }
+    Some(found)
+}
+
+/// Count down surviving anchors without changing points, other object types or the kind prefix.
+pub(super) fn renumber_markers(
+    data: &[u8],
+    kind: Kind,
+    total: usize,
+    gone: &BTreeSet<usize>,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len());
+    let removed: Vec<_> = gone.iter().copied().collect();
+    for (prefix, record) in markers(data)? {
+        let p = Props::parse(record);
+        let mut record = record.to_vec();
+        for (key, target, index) in anchors(&p)? {
+            if kind.stream() != target {
+                continue;
+            }
+            if index >= total {
+                return None;
+            }
+            let before = removed.binary_search(&index).err()?;
+            if before != 0 {
+                record = set_property(&record, key, &(index - before).to_string());
+            }
+        }
+        out.extend_from_slice(&prefix.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(record.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(&record);
+    }
+    Some(out)
+}
+
 /// The stream without some of its records.
 pub(super) fn without(data: &[u8], records: &[Record], gone: &BTreeSet<usize>) -> Vec<u8> {
     let kept = records

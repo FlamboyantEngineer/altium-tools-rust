@@ -25,7 +25,7 @@ use super::{
 };
 use crate::compound_writer::{StorageNames, Writer, same_name};
 use crate::library::{self, Changed};
-use crate::props::{Props, raw_records, to_windows_1252, windows_1252};
+use crate::props::{Props, fold, raw_records, to_windows_1252, windows_1252};
 use crate::sch::{self, rec};
 
 pub(crate) const SYMBOLS: &str = "Altium symbol library (.SchLib)";
@@ -956,6 +956,50 @@ impl Symbol {
         true
     }
 
+    /// A displayed value can be the result of a plain parameter reference. Follow the
+    /// original records, since the reader resolves both fields and properties for display.
+    /// Never infer the source of a concatenation or overwrite a separate edit to the source.
+    fn value_source(
+        &self,
+        before: &SchSymbol,
+        after: &SchSymbol,
+    ) -> Option<(usize, HashSet<String>)> {
+        if before.value.starts_with('=') || after.value.is_empty() || after.value.starts_with('=') {
+            return None;
+        }
+        let unique = |name: &str| {
+            let mut matches = self.own(41).filter_map(|i| {
+                let p = self.props(i);
+                (fold(p.str("NAME")) == name).then_some((i, p))
+            });
+            let found = matches.next()?;
+            matches.next().is_none().then_some(found)
+        };
+        let mut key = "COMMENT".to_owned();
+        let mut names = HashSet::new();
+        loop {
+            let (i, p) = unique(&key)?;
+            let name = p.str("NAME");
+            let wanted = after.properties.get(name)?;
+            if !names.insert(name.to_owned())
+                || before.properties.get(name)? != &before.value
+                || (wanted != &before.value && wanted != &after.value)
+            {
+                return None;
+            }
+            let text = p.str("TEXT");
+            let Some(next) = text.strip_prefix('=') else {
+                let writable = !matches!(p.int("READONLYSTATE"), Some(2 | 3));
+                return (names.len() > 1 && writable && text == before.value).then_some((i, names));
+            };
+            let next = next.trim();
+            if next.is_empty() || next.starts_with('\'') || next.contains('+') {
+                return None;
+            }
+            key = fold(next);
+        }
+    }
+
     /// Changes the texts: designator, comment, description and parameters.
     fn change_fields(&mut self, before: &SchSymbol, after: &SchSymbol) {
         let designator = self.own(34).next();
@@ -976,7 +1020,13 @@ impl Symbol {
             }
         }
         if before.value != after.value {
-            changed.insert("Comment", Some(&after.value));
+            if let Some((i, linked)) = self.value_source(before, after) {
+                // Callers can also mirror the displayed value into the linked properties.
+                changed.retain(|name, _| !linked.contains(*name));
+                self.set(i, "Text", Some(&after.value));
+            } else {
+                changed.insert("Comment", Some(&after.value));
+            }
         }
         for (key, value) in changed {
             // What the reader takes from the component's own record.
@@ -1893,71 +1943,71 @@ fn same_look(got: &Pad, want: &Pad) -> bool {
         && margin(mask(got), mask(want))
 }
 
-/// Gives the entries of a footprint's id list the new places of their primitives.
-fn renumber_ids(data: &[u8], order: &[Option<usize>]) -> (Vec<u8>, u32) {
-    let places = order.iter().enumerate();
-    let places: HashMap<usize, usize> = places
-        .filter_map(|(new, old)| Some(((*old)?, new)))
-        .collect();
-    let mut kept = Vec::new();
-    for (kind, body) in raw_records(data) {
-        let mut r = Raw::new(kind, body.to_vec());
-        let old = r.props().int("PRIMITIVEINDEX");
-        let old = old.and_then(|i| usize::try_from(i).ok());
-        let Some(new) = old.and_then(|old| places.get(&old)) else {
-            continue;
-        };
-        r.set("PRIMITIVEINDEX", Some(&new.to_string()));
-        kept.push(r);
-    }
-    (joined(&kept), kept.len() as u32)
-}
-
-/// [`renumber_ids`] for a list that counts the primitives of each kind on their own; `kinds` are those
-/// of the old primitives. `None` when it lists one of a kind this crate does not know.
-fn renumber_by_kind(data: &[u8], kinds: &[u8], order: &[Option<usize>]) -> Option<(Vec<u8>, u32)> {
-    let mut seen: HashMap<u8, usize> = HashMap::new();
-    let mut places: HashMap<(u8, usize), usize> = HashMap::new();
-    let staying = order.iter().flatten().copied().collect::<HashSet<_>>();
-    let mut left: HashMap<u8, usize> = HashMap::new();
-    for (i, &kind) in kinds.iter().enumerate() {
-        let old = seen.entry(kind).or_default();
-        if staying.contains(&i) {
-            let new = left.entry(kind).or_default();
-            places.insert((kind, *old), *new);
-            *new += 1;
-        }
-        *old += 1;
-    }
-    let mut kept = Vec::new();
-    for (raw, body) in raw_records(data) {
-        let mut r = Raw::new(raw, body.to_vec());
-        let p = r.props();
-        let kind = match p
-            .str("PRIMITIVEOBJECTID")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "arc" => kind::ARC,
-            "pad" => kind::PAD,
-            "via" => kind::VIA,
-            "track" => kind::TRACK,
-            "text" => kind::TEXT,
-            "fill" => kind::FILL,
-            "region" => kind::REGION,
-            "componentbody" => kind::BODY,
-            _ => return None,
-        };
+/// Keep IDs and settings on their original primitives. Read complete records only:
+/// the display reader tolerates a cut final block, but an edit must not rewrite one.
+fn renumber_links(
+    mut data: &[u8],
+    header: Option<&[u8]>,
+    kinds: &[u8],
+    places: &[Option<u32>],
+    extended: bool,
+) -> Option<(Vec<u8>, u32)> {
+    let mut by_kind: HashMap<u8, Vec<usize>> = HashMap::new();
+    let mut out = Vec::with_capacity(data.len());
+    let mut original = 0u32;
+    let mut count = 0u32;
+    while !data.is_empty() {
+        let (size, tail) = data.split_first_chunk::<4>()?;
+        let (body, rest) = tail.split_at_checked(u32::from_le_bytes(*size) as usize)?;
+        data = rest;
+        original += 1;
+        let p = Props::parse(body);
         let old = usize::try_from(p.int("PRIMITIVEINDEX")?).ok()?;
-        if let Some(new) = places.get(&(kind, old)) {
-            if *new != old {
-                r.set("PRIMITIVEINDEX", Some(&new.to_string()));
+        let mut at = old;
+        if extended {
+            let kind = match p
+                .str("PRIMITIVEOBJECTID")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "arc" => kind::ARC,
+                "pad" => kind::PAD,
+                "via" => kind::VIA,
+                "track" => kind::TRACK,
+                "text" => kind::TEXT,
+                "fill" => kind::FILL,
+                "region" => kind::REGION,
+                "componentbody" => kind::BODY,
+                _ => return None,
+            };
+            // Only fall back to per-kind numbering when the absolute index cannot match.
+            if kinds.get(old) != Some(&kind) {
+                let positions = by_kind.entry(kind).or_insert_with(|| {
+                    kinds
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &k)| (kind == k).then_some(i))
+                        .collect()
+                });
+                at = *positions.get(old)?;
             }
-            kept.push(r);
+        }
+        if let Some(new) = *places.get(at)? {
+            if new as usize == old {
+                block(&mut out, body);
+            } else {
+                let mut r = Raw::new(0, body.to_vec());
+                r.set("PRIMITIVEINDEX", Some(&new.to_string()));
+                block(&mut out, &r.body);
+            }
+            count += 1;
         }
     }
-    Some((joined(&kept), kept.len() as u32))
+    if header.is_some_and(|n| n != original.to_le_bytes()) {
+        return None;
+    }
+    Some((out, count))
 }
 
 /// Whether `board` has what `start` has besides pads, graphics and models, and adds to it at the end
@@ -2273,7 +2323,7 @@ pub(crate) fn changed_footprint(
         order.extend(made.iter().map(|_| None));
         asked.extend(made.iter().map(|_| None));
         records.extend(made);
-        Some((fresh.len(), added, !gone.is_empty()))
+        Some((fresh.len(), added))
     };
 
     if old.models != new.models {
@@ -2326,6 +2376,7 @@ pub(crate) fn changed_footprint(
             asked.push(None);
         }
     }
+    let removed_any = !removed.is_empty();
     removed.sort_unstable();
     for at in removed.into_iter().rev() {
         records.remove(at);
@@ -2372,15 +2423,28 @@ pub(crate) fn changed_footprint(
             block(&mut out, b);
         }
     }
-    let kept = order.iter().flatten().copied();
-    let untouched = kept.eq(0..order.len());
+    // A removed suffix leaves the surviving indices unchanged, but changes the count.
+    let untouched = order.iter().copied().eq((0..kinds.len()).map(Some));
     streams.set_stream(&format!("{storage}/Data"), out);
     if !untouched {
         let count = records.len() as u32;
         streams.set_stream(&format!("{storage}/Header"), count.to_le_bytes().to_vec());
+        let mut places = vec![None; kinds.len()];
+        for (new, old) in order.iter().enumerate() {
+            if let Some(old) = *old {
+                places[old] = Some(new as u32);
+            }
+        }
+        if super::identity::remap(&mut streams, &storage, &kinds, &places, &order, &records)
+            .is_none()
+        {
+            return unsupported("the footprint's PrimitiveGuids table does not match its records");
+        }
         let path = format!("{storage}/ViaStructures");
-        if let Some(links) = streams.stream(&path).and_then(|s| s.get(4..)) {
-            let (links, count) = renumber_ids(links, &order);
+        if let Some(links) = streams.stream(&path).filter(|s| !s.is_empty()) {
+            let (header, links) = links.split_at_checked(4).ok_or_else(bad)?;
+            let (links, count) =
+                renumber_links(links, Some(header), &kinds, &places, false).ok_or_else(bad)?;
             let mut new = count.to_le_bytes().to_vec();
             new.extend(links);
             streams.set_stream(&path, new);
@@ -2391,29 +2455,28 @@ pub(crate) fn changed_footprint(
         ] {
             let path = format!("{storage}/{list}/Data");
             if let Some(old) = streams.stream(&path) {
-                // The second list counts each kind on its own.
-                let by_kind = list.starts_with("Extended");
-                if by_kind && !old.is_empty() && pads_removed {
+                let extended = list.starts_with("Extended");
+                if extended && !old.is_empty() && pads_removed {
                     return unsupported(
                         "pads of a footprint with extended pad settings cannot be removed",
                     );
                 }
-                let drawings_removed = drawings.is_some_and(|(_, _, removed)| removed);
-                if by_kind && !old.is_empty() && !drawings_removed {
+                if extended && !removed_any {
                     continue;
                 }
-                let renumbered = if by_kind {
-                    renumber_by_kind(old, &kinds, &order)
+                let header = format!("{storage}/{list}/Header");
+                let matched =
+                    renumber_links(old, streams.stream(&header), &kinds, &places, extended);
+                let renumbered = if extended {
+                    matched
                 } else {
-                    Some(renumber_ids(old, &order))
+                    matched
+                        .and_then(|rows| super::identity::add_pad_ids(old, &order, &records, rows))
                 };
                 let Some((new, count)) = renumbered else {
-                    return unsupported(
-                        "drawings of a footprint with settings for unknown objects cannot be removed",
-                    );
+                    return unsupported("footprint settings cannot be matched to their primitives");
                 };
                 streams.set_stream(&path, new);
-                let header = format!("{storage}/{list}/Header");
                 streams.set_stream(&header, count.to_le_bytes().to_vec());
             }
         }
@@ -2451,11 +2514,12 @@ pub(crate) fn changed_footprint(
         contents.push(("Pad Count", after.pads.len().to_string()));
     }
     let path = format!("{storage}/Parameters");
-    let first = raw_records(streams.stream(&path).unwrap_or_default()).next();
-    let first = first.map(|(kind, body)| Raw::new(kind, body.to_vec()));
+    let original = streams.stream(&path).unwrap_or_default();
+    let first = raw_records(original).next();
     if !params.is_empty()
-        && let Some(mut r) = first
+        && let Some((kind, body)) = first
     {
+        let mut r = Raw::new(kind, body.to_vec());
         for (key, value) in &params {
             r.set(key, Some(value));
             r.set(&format!("UNICODE__{key}"), None);
@@ -2463,7 +2527,9 @@ pub(crate) fn changed_footprint(
         for (key, value) in unicode_twins(&twins) {
             r.set(&key, Some(&value));
         }
-        streams.set_stream(&path, joined(&[r]));
+        let mut updated = joined(&[r]);
+        updated.extend_from_slice(&original[4 + body.len()..]);
+        streams.set_stream(&path, updated);
     }
     if !contents.is_empty() {
         set_contents(&mut streams, &old_listed, Some(&contents));
@@ -2482,7 +2548,7 @@ pub(crate) fn changed_footprint(
     if part.footprint != *new_name {
         return unsupported("the footprint cannot be renamed in place");
     }
-    if let Some((fresh, added, _)) = drawings {
+    if let Some((fresh, added)) = drawings {
         let from = paired(&before.graphics, &after.graphics, |_, _| false);
         let kept = from
             .iter()

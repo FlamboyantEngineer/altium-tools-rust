@@ -23,7 +23,8 @@ Entry points: `read_pcblib`, `read_any`. Writing is in [WRITING.md](WRITING.md).
 - **AT-FPL-2.2** `HEIGHT` is the component height. A description is in both the `Description` and
   `description` properties.
 - **AT-FPL-2.3** Primitives follow [BOARD.md](BOARD.md), with region and body vertices as plain pairs.
-  Records in `Data` count per type for the mask and paste expansions.
+  Mask and paste expansions use the primitive's index among all records in `Data`. When the
+  type at that index does not match, the index among primitives of that type is accepted.
 - **AT-FPL-2.4** Long and Unicode texts come from the `WideStrings` stream (`ENCODEDTEXT<n>`).
 - **AT-FPL-2.5** Placeholders such as `.Designator` stay as written. Only `.Layer_Name`, `.PCB_File_Name` and
   `.PCB_File_Name_No_Path` are resolved.

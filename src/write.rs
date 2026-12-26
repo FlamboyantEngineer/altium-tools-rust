@@ -33,6 +33,7 @@
 //! (the `Simple.PcbLib` sample of the Apache-2.0 `altium` crate, see `tests/samples/NOTICE.md`).
 
 mod edit;
+mod identity;
 mod schlib;
 mod update;
 
@@ -1415,19 +1416,16 @@ fn unique_names(wanted: Vec<String>, what: &str, diagnostics: &mut Vec<Diagnosti
 /// hold, or have for another footprint (`listed`), is listed under its storage's name, which is
 /// unique and spelled in Windows-1252.
 fn place(name: &str, names: &mut StorageNames, listed: impl Fn(&str) -> bool) -> (String, String) {
-    if fits(name) && !listed(name) {
-        return (names.give(name), name.to_owned());
-    }
-    let plain: String = name
+    // Greek mu and the micro sign share byte B5. Check the spelling that the
+    // list actually stores, while Parameters keeps the full Unicode name.
+    let bytes: Vec<u8> = name
         .chars()
-        .map(|c| {
-            if windows_1252_byte(c).is_some() {
-                c
-            } else {
-                '_'
-            }
-        })
+        .map(|c| windows_1252_byte(c).unwrap_or(b'_'))
         .collect();
+    let plain = windows_1252(&bytes);
+    if fits(name) && !listed(&plain) {
+        return (names.give(&plain), plain);
+    }
     let mut storage = names.give(&plain);
     while listed(&storage) {
         storage = names.give(&plain);

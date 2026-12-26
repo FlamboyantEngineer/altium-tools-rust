@@ -12,7 +12,8 @@ python ../pcb-dev.py altium run --locked --example verify_files -- tests/samples
 The example reads supported design files and checks project document lists. A project
 with recognized sections but no documents is counted separately. For each
 nonempty library it passes the first item through the edit API without changes, then
-reads the entire result and compares the parsed items. All changes stay in memory.
+reads the entire result and compares the parsed items. In each nonempty footprint library it
+also adds and removes a silkscreen line and compares the reopened library. All changes stay in memory.
 The command returns an error on a read failure or a changed comparison. Diagnostics
 are counted separately because a file can contain features the model cannot represent.
 
@@ -103,6 +104,38 @@ without following a sector pointer when there are no bytes to read.
   sampled pads do not establish a new layout for nonzero delays.
 - A stored expansion wins over inference. No rule value is inferred for a higher-priority
   unresolved scope, incompatible sides or tenting. This is not a general Altium rule engine.
+
+## Third pass on edits and cross-references
+
+The 362-file collection above and temporary copies of 210 local footprint libraries
+gave 572 inputs. All 449 library item insertions and removals, 449 unchanged edits and
+308 drawing round trips preserved the parsed items. The 13 project checks covered their
+indexes only. Diagnostics remained for nine unsupported board records, four schematic
+display modes and one approximated hole. These checks ran in memory. No native application
+reopen was performed for this pass.
+
+- [AltiumSharp's footprint identities](https://github.com/issus/AltiumSharp/blob/544728d4aad1cc7fc4a484b49e4baeae5622e0b8/src/OriginalCircuit.Altium/Serialization/PcbFootprintIdentity.cs#L24-L44)
+  and [altium-cli's expansion checks](https://github.com/akiselev/altium-cli/blob/18062d6ce5404fbf022fbd4e9b97f5d5550584c0/crates/altium-format/src/pcblib/sidecar.rs#L352-L378)
+  both use the mixed footprint record order. In 50 local libraries with GUID tables, 2,500
+  primitive rows matched that order. Five native mask records pointed at regions by absolute
+  index. The regression suite checks deletion of a preceding line, deletion of the last pad,
+  a sparse table, a replacement pad and a truncated list. Edits keep the footprint's own
+  GUID separate from the primitives. A new library without an identity table still omits it.
+- [Dimensions and coordinates](https://github.com/akiselev/altium-cli/blob/18062d6ce5404fbf022fbd4e9b97f5d5550584c0/crates/altium-format/src/prefixed_param_stream.rs#L1-L29)
+  have a two-byte prefix per record. All 13 track references examined in the native dimensions
+  matched endpoints of the indicated tracks. Removing an earlier track must update those
+  ordinals. Moves that would leave an associated dimension behind are refused. The coordinate
+  ownership, via and arc cases use constructed records. A separate check of 70 native sections
+  confirmed their four-byte headers count whole records.
+- Both [AltiumSharp](https://github.com/issus/AltiumSharp/blob/544728d4aad1cc7fc4a484b49e4baeae5622e0b8/src/OriginalCircuit.Altium/Serialization/Writers/SchLibWriter.cs#L1241-L1269)
+  and [altium-cli](https://github.com/akiselev/altium-cli/blob/18062d6ce5404fbf022fbd4e9b97f5d5550584c0/crates/altium-format/src/schlib/snapshot/children.rs#L1206-L1225)
+  write the stored parameter text. When a symbol's displayed value comes from a simple,
+  unambiguous local reference such as `=Part Number`, in-place value edits now change the
+  underlying parameter. The [writing spec](../specs/WRITING.md#at-wr-5-changing-an-item-in-place)
+  describes cases where the edit applies to the comment itself.
+- Additional tests cover two Unicode names with the same Windows-1252 spelling, a second
+  metadata record after the footprint parameters and an embedded STEP model whose generated
+  ID also occurs in an unrelated pad number and filename.
 
 ## Remaining limits
 

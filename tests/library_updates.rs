@@ -262,6 +262,26 @@ fn footprint_names_outside_ascii_are_kept() {
 }
 
 #[test]
+fn distinct_unicode_names_that_encode_identically_keep_separate_list_entries() {
+    let greek = "\u{3bc}F";
+    let micro = "\u{b5}F";
+    for [first, second] in [[greek, micro], [micro, greek]] {
+        let original = footprints(&[first, second]).bytes;
+        let list = &contents(&original).0["/Library/Data"];
+        assert!(list.ends_with(b"\x03\0\0\0\x02\xB5F\x05\0\0\0\x04\xB5F~1"));
+        assert_eq!(footprint_names(&original), [micro, greek]);
+
+        let mut part = altium_tools::library::read_footprint(&original, second).unwrap();
+        part.components[0].height = Some(2_540_000);
+        let edited = update_footprint(&original, second, &part).unwrap();
+        let left = altium_tools::write::remove_footprint(&edited.bytes, first).unwrap();
+        assert_eq!(footprint_names(&left), [second]);
+        let toc = &contents(&left).0["/Library/ComponentParamsTOC/Data"];
+        assert!(toc[4..].starts_with(b"Name=\xB5F~1|Pad Count=1|Height=100|"));
+    }
+}
+
+#[test]
 fn a_symbol_and_its_footprint_agree_on_a_name() {
     let mut s = symbol("R");
     s.footprint = Some("Lib:RÉS_0603".into());
@@ -328,6 +348,58 @@ fn a_cut_section_index_does_not_rename_a_footprint_or_lose_unread_pairs() {
 }
 
 #[test]
+fn removing_the_last_pads_updates_counts_and_ids_even_when_no_pad_moves() {
+    let library = sample("Simple.PcbLib");
+    let data = "/Four pads/UniqueIDPrimitiveInformation/Data";
+    let header = "/Four pads/UniqueIDPrimitiveInformation/Header";
+    let original = &saved_contents(&library).0[data];
+    for keep in [3u32, 0] {
+        let mut part = altium_tools::library::read_footprint(&library, "Four pads").unwrap();
+        part.pads.truncate(keep as usize);
+        let updated = update_footprint(&library, "Four pads", &part).unwrap();
+        let streams = contents(&updated.bytes).0;
+        assert_eq!(streams["/Four pads/Header"], keep.to_le_bytes());
+        assert_eq!(streams[header], keep.to_le_bytes());
+        // The four original records are the same length and already in pad order.
+        let end = original.len() / 4 * keep as usize;
+        assert_eq!(streams[data], original[..end]);
+    }
+}
+
+#[test]
+fn a_partial_or_stale_identity_list_is_not_written_back() {
+    let base = sample("Simple.PcbLib");
+    let name = "Four pads";
+    let mut part = altium_tools::library::read_footprint(&base, name).unwrap();
+    part.pads.pop();
+    let path = "/Four pads/UniqueIDPrimitiveInformation/Data";
+    let rows = &saved_contents(&base).0[path];
+    for data in [&rows[..rows.len() - 1], &rows[..rows.len() / 4 * 3]] {
+        let broken = with_stream(&base, path, data);
+        assert!(matches!(
+            update_footprint(&broken, name, &part),
+            Err(UpdateError::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
+fn footprint_metadata_edits_keep_records_after_the_parameters() {
+    let path = "/A/Parameters";
+    let base = footprints(&["A"]).bytes;
+    let mut params = contents(&base).0[path].clone();
+    let tail = block(b"|FUTURE=preserved\0");
+    params.extend_from_slice(&tail);
+    let library = with_stream(&base, path, &params);
+    let mut part = altium_tools::library::read_footprint(&library, "A").unwrap();
+    part.components[0].height = Some(MM);
+    let updated = update_footprint(&library, "A", &part).unwrap();
+    let written = &contents(&updated.bytes).0[path];
+    assert_ne!(written, &params);
+    assert!(written.ends_with(&tail));
+}
+
+#[test]
 fn the_table_of_contents_counts_only_pad_records_written() {
     let mut board = footprint("A");
     let mut inner = board.pads[0].clone();
@@ -341,6 +413,46 @@ fn the_table_of_contents_counts_only_pad_records_written() {
     assert_eq!(read.footprints[0].pads.len(), 1);
     let toc = &contents(&written.bytes).0["/Library/ComponentParamsTOC/Data"];
     assert!(toc[4..].starts_with(b"Name=A|Pad Count=1|"));
+}
+
+#[test]
+fn reusing_a_footprint_name_changes_only_the_new_model_id_fields() {
+    let model = |name: String, bytes: &[u8]| Model3d {
+        source: ModelSource::Embedded {
+            name,
+            data: bytes.to_vec().into(),
+        },
+        format: ModelFormat::Step,
+        ..Model3d::from_path("")
+    };
+    let mut first = footprint("A");
+    let old_model = model("old.step".into(), b"ISO-10303-21; first");
+    first.components[0].models.push(old_model.clone());
+    let original = pcblib(&[first], &LibraryOptions::default()).bytes;
+    let table = &contents(&original).0["/Library/Models/Data"];
+    let row = std::str::from_utf8(&table[4..]).unwrap();
+    let id = row.split_once("|ID=").unwrap().1.split('|').next().unwrap();
+
+    // A rename keeps the original model and its ID. Adding another A will
+    // generate this same ID for its first model, which needs a separate payload.
+    let mut renamed = altium_tools::library::read_footprint(&original, "A").unwrap();
+    renamed.components[0].footprint = "B".into();
+    let library = update_footprint(&original, "A", &renamed).unwrap();
+    let mut next = footprint("A");
+    next.pads[0].number = format!("|MODELID={id}|");
+    let new_model = model(format!("{id}.step"), b"ISO-10303-21; second");
+    next.components[0].models.push(new_model.clone());
+    let added = add_footprint(&library.bytes, &next, false).unwrap();
+
+    let a = altium_tools::library::read_footprint(&added.bytes, "A").unwrap();
+    let b = altium_tools::library::read_footprint(&added.bytes, "B").unwrap();
+    assert_eq!(a.pads[0].number, next.pads[0].number);
+    assert_eq!(a.components[0].models, [new_model]);
+    assert_eq!(b.components[0].models, [old_model]);
+    assert_eq!(
+        contents(&added.bytes).0["/Library/Models/Header"],
+        2u32.to_le_bytes()
+    );
 }
 
 #[test]
@@ -359,6 +471,151 @@ fn model_updates_keep_side_streams_and_compact_only_the_known_payloads() {
     assert_eq!(streams[side], b"keep");
     assert_eq!(streams["/Library/Models/0"], before["/Library/Models/1"]);
     assert!(!streams.contains_key("/Library/Models/2"));
+}
+
+fn identity_row(tag: u32, index: u32, id: u8) -> [u8; 24] {
+    let mut row = [id; 24];
+    row[..4].copy_from_slice(&tag.to_le_bytes());
+    row[4..8].copy_from_slice(&index.to_le_bytes());
+    row
+}
+
+fn with_guids(base: Vec<u8>, name: &str, rows: &[[u8; 24]]) -> Vec<u8> {
+    let mut cf = cfb::CompoundFile::open(Cursor::new(base)).unwrap();
+    let path = format!("/{name}/PrimitiveGuids");
+    cf.create_storage_all(&path).unwrap();
+    let bytes = cf.into_inner().into_inner();
+    let bytes = with_stream(
+        &bytes,
+        &format!("{path}/Header"),
+        &(rows.len() as u32).to_le_bytes(),
+    );
+    with_stream(&bytes, &format!("{path}/Data"), rows.as_flattened())
+}
+
+#[test]
+fn surviving_and_new_pads_keep_separate_identities() {
+    let name = "Four pads";
+    let root = identity_row(85, 0, 9);
+    let original = [
+        root,
+        identity_row(2, 3, 4),
+        identity_row(2, 1, 2),
+        identity_row(2, 2, 3),
+    ];
+    let base = with_guids(sample("Simple.PcbLib"), name, &original);
+    let mut part = altium_tools::library::read_footprint(&base, name).unwrap();
+    let pad = part.pads.remove(1);
+    let less = update_footprint(&base, name, &part).unwrap();
+    let table = "/Four pads/PrimitiveGuids/Data";
+    let header = "/Four pads/PrimitiveGuids/Header";
+    let short = "/Four pads/UniqueIDPrimitiveInformation/Data";
+    let kept = [root, identity_row(2, 2, 4), identity_row(2, 1, 3)];
+    let streams = contents(&less.bytes).0;
+    assert_eq!(streams[header], 3u32.to_le_bytes());
+    assert_eq!(streams[table], kept.as_flattened());
+    part.pads.push(pad);
+    let more = update_footprint(&less.bytes, name, &part).unwrap();
+    let streams = contents(&more.bytes).0;
+    assert_eq!(streams[header], 4u32.to_le_bytes());
+    let rows = &streams[table];
+    assert_eq!(&rows[..72], kept.as_flattened());
+    assert_eq!(&rows[72..80], &identity_row(2, 3, 0)[..8]);
+    assert!(original.iter().all(|row| row[8..] != rows[80..]));
+    let previous = &contents(&less.bytes).0[short];
+    let extra = streams[short].strip_prefix(previous.as_slice()).unwrap();
+    let id = extra[4..]
+        .strip_prefix(b"|PRIMITIVEINDEX=3|PRIMITIVEOBJECTID=Pad|UNIQUEID=")
+        .unwrap();
+    assert_eq!(id.len(), 9);
+    assert!(id[..8].iter().all(u8::is_ascii_uppercase));
+    assert!(!previous.windows(8).any(|old| old == &id[..8]));
+}
+
+#[test]
+fn a_damaged_guid_table_blocks_structural_changes() {
+    let pad = identity_row(2, 0, 1);
+    for rows in [
+        vec![pad, pad],
+        vec![identity_row(4, 0, 1)],
+        vec![identity_row(2, 1, 1)],
+    ] {
+        let base = with_guids(footprints(&["A"]).bytes, "A", &rows);
+        let mut part = altium_tools::library::read_footprint(&base, "A").unwrap();
+        part.pads.clear();
+        assert!(matches!(
+            update_footprint(&base, "A", &part),
+            Err(UpdateError::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
+fn footprint_mask_settings_follow_the_region_after_a_drawing_is_removed() {
+    let mut board = footprint("A");
+    let silk = Layer::Silkscreen(Side::Top);
+    let line = Graphic {
+        layer: silk,
+        shape: Shape::Line {
+            start: Point::ZERO,
+            end: Point::new(MM, 0),
+        },
+        stroke: Stroke {
+            width: MM / 10,
+            ..Stroke::default()
+        },
+        filled: false,
+        clear: false,
+        keepout: None,
+        component: Some(0),
+        net: None,
+    };
+    board.graphics.push(line.clone());
+    board.graphics.push(Graphic {
+        layer: Layer::TOP_COPPER,
+        shape: Shape::Rect {
+            min: Point::ZERO,
+            max: Point::new(MM, MM),
+            corner_radius: 0,
+        },
+        filled: true,
+        stroke: Stroke {
+            width: 0,
+            ..Stroke::default()
+        },
+        ..line
+    });
+    let base = pcblib(&[board], &LibraryOptions::default()).bytes;
+    let base = with_guids(base, "A", &[identity_row(4, 1, 5), identity_row(89, 2, 6)]);
+    let mut cf = cfb::CompoundFile::open(Cursor::new(base)).unwrap();
+    let table = "/A/ExtendedPrimitiveInformation";
+    cf.create_storage(table).unwrap();
+    let base = cf.into_inner().into_inner();
+    let base = with_stream(&base, &format!("{table}/Header"), &1u32.to_le_bytes());
+    let path = format!("{table}/Data");
+    let row = |index: usize| {
+        let fields = format!(
+            "|PRIMITIVEINDEX={index}|PRIMITIVEOBJECTID=Region|TYPE=Mask|\
+             SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=4mil|\
+             PASTEMASKEXPANSIONMODE=Manual|PASTEMASKEXPANSION_MANUAL=0mil\0"
+        );
+        block(fields.as_bytes())
+    };
+    // One pad, then the silk track, then the first region at mixed index 2.
+    for index in [2, 0] {
+        let library = with_stream(&base, &path, &row(index));
+        let mut part = altium_tools::library::read_footprint(&library, "A").unwrap();
+        part.graphics.retain(|g| g.layer != silk);
+        assert_eq!(part.graphics.len(), 2);
+        assert_eq!(part.graphics[0].layer, Layer::SolderMask(Side::Top));
+        assert_eq!(part.graphics[1].layer, Layer::SolderPaste(Side::Top));
+        let updated = update_footprint(&library, "A", &part).unwrap();
+        let streams = contents(&updated.bytes).0;
+        assert_eq!(streams[&path], row(1));
+        assert_eq!(streams["/A/PrimitiveGuids/Data"], identity_row(89, 1, 6));
+        let got = altium_tools::library::read_footprint(&updated.bytes, "A").unwrap();
+        assert_eq!(got.graphics, part.graphics);
+    }
 }
 
 #[test]

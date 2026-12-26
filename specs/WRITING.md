@@ -27,8 +27,9 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-2.2** A name outside Windows-1252 or over 255 characters is listed under its storage name,
   with `_` for characters that do not fit, and kept whole in the footprint's record
   (`altium.lib.name-changed`). Listed names are unique without regard to case: names that fit keep
-  theirs, others get a `~1` suffix. Bars and line breaks in a name end a field, so they become
-  spaces, reported.
+  theirs, others get a `~1` suffix. Names that map to the same Windows-1252 bytes have separate
+  list entries and keep their original Unicode names. Bars and line breaks in a name end a field,
+  so they become spaces, reported.
 - **AT-WR-2.3** Circle, oval, rectangle, octagon and rounded rectangle pads are native, with hole, slot,
   offset, plating, mask and paste margins, and pin package length and delay. A circle is as wide as
   its longer side. The legacy layer byte and the V7 layer id agree on top, bottom or
@@ -143,7 +144,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-4.3** Replacing a footprint removes the 3D models that only it used. Rebuilding the
   model table preserves unrelated streams. It refuses a cut table, a mismatched count, a missing
   payload or a stream or storage that a new entry would overwrite. Changes that leave the table
-  untouched do not require a rebuild.
+  untouched do not require a rebuild. Resolving a model ID collision changes the new table
+  entry and its body reference only. The same text in a pad number or file name stays intact.
 - **AT-WR-4.4** A file that is no library of the kind, or damaged so that data would be lost, is
   `UpdateError::NotLibrary`. So is every change of a library with an item whose records, or whose
   name, are cut. The input is never changed.
@@ -160,9 +162,20 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   map, simulation model, the flags for BOM and board, drawings (AT-WR-5.13), and pins:
   place, length, name, number, type, decoration, colour, visibility and hidden net. Pins can be
   added and removed. `simulation` of `None` leaves the model in the file, since models are not read.
+  An edit to the displayed value follows a `Comment` such as `=Part Number` through simple local
+  references and changes the source text, keeping the references. The edit goes to `Comment`
+  itself for a new expression, an empty value, an ambiguous or unresolved reference, a formula,
+  a locked source or a conflicting edit to the source.
 - **AT-WR-5.3** Footprints take changes of the name, description (under either key), height, 3D models,
   graphics (AT-WR-5.14), and pads of a native shape, which can be added and removed. A 3D model that did not change keeps
-  its record, whatever its format.
+  its record, whatever its format. Editing the first `Parameters` record keeps any later records.
+  Removing primitives updates the footprint count and identity lists even when only the
+  last primitives are removed. In existing `PrimitiveGuids` and `UniqueIDPrimitiveInformation`
+  tables, surviving primitives keep their IDs. Added primitives receive new GUIDs and added pads
+  receive new short IDs. The footprint's own GUID (85) stays separate. Regions (89) and bodies (90)
+  use the same mixed record order as pads. Invalid GUID framing or inconsistent indices for
+  known primitive types stop structural edits. A cut link record, an out-of-range index or
+  a mismatched count in a rewritten ID, via or expansion list also stops the edit.
 - **AT-WR-5.4** `UpdateError::Unsupported`, and nothing written: changes to texts, images, tracks,
   zones, vias and holes; parts added or removed; pins and drawings that several parts or display
   modes share; pads with a shape of their own or one per layer; items the file does not match.
@@ -201,7 +214,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   New ones come after all others, with the records and layers of AT-WR-3; a layer kind that the
   library does not have yet is set up as for a new footprint. A graphic that the reader gives on
   several layers from one record can only go from all of them. The lists that name primitives by
-  their number follow.
+  their number follow. Rewriting `ExtendedPrimitiveInformation` after a removal uses the new
+  index in the mixed `Data` stream, including for settings originally matched by type.
 
 ## AT-WR-6 Single items
 
