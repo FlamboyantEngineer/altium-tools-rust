@@ -33,9 +33,9 @@
 //! be read is skipped and listed in [`Design::diagnostics`]. The `specs` folder of the repository
 //! lists what is read and written, the defaults, the limits and the diagnostic codes.
 //!
-//! The default feature `clock` reads the local date and time for the documents that print them
-//! ([`DocumentTime::now`]). Without it, the readers that take no [`DocumentTime`] leave those
-//! fields as written, such as `=CurrentDate`.
+//! Some documents print the date and time. The caller passes them as a [`DocumentTime`] to
+//! [`read_any_at`] and [`project::ProjectOptions`]; readers that take none leave those fields as
+//! written, such as `=CurrentDate`.
 //!
 //! Licensed under MIT or Apache-2.0, at your option.
 
@@ -83,10 +83,6 @@ use ecad_model::Design;
 /// Returns [`Error::Unsupported`] for unknown extensions, projects included, or the reader's
 /// error.
 ///
-/// # Panics
-///
-/// With the feature `clock` in a browser, as [`DocumentTime::now`]; [`read_any_at`] does not.
-///
 /// # Examples
 ///
 /// ```
@@ -97,12 +93,12 @@ use ecad_model::Design;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_any(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    read_any_at(file_name, bytes, &DocumentTime::now())
+    read_any_at(file_name, bytes, &DocumentTime::default())
 }
 
-/// Local time displayed by document and print fields. A caller can supply
-/// fixed values for reproducible exports, or use the default local clock.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Local time displayed by document and print fields, as the caller gives it: this library reads
+/// no clock. In the default, both texts are empty and the fields stay as the document has them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DocumentTime {
     /// Display text for `CurrentDate` and `.Print_Date`.
     pub date: String,
@@ -111,34 +107,23 @@ pub struct DocumentTime {
 }
 
 impl DocumentTime {
-    /// Snapshot the local clock once for all documents in a project, as `12/31/2026` and
-    /// `1:05:09 PM`.
+    /// The texts for a local date and time, as `12/31/2026` and `1:05:09 PM`. Months and days
+    /// count from 1, hours from 0 to 23.
     ///
-    /// # Panics
-    ///
-    /// On `wasm32-unknown-unknown` unless the application enables the `js` feature of `jiff`.
-    #[cfg(feature = "clock")]
-    pub fn now() -> Self {
-        let now = jiff::ZonedDateTime::now();
-        let hour = now.hour();
+    /// ```
+    /// let at = altium_tools::DocumentTime::of([2026, 12, 31], [13, 5, 9]);
+    /// assert_eq!((at.date.as_str(), at.time.as_str()), ("12/31/2026", "1:05:09 PM"));
+    /// ```
+    #[must_use]
+    pub fn of([year, month, day]: [u16; 3], [hour, minute, second]: [u8; 3]) -> Self {
+        let half = if hour < 12 { "AM" } else { "PM" };
+        let hour = match hour % 12 {
+            0 => 12,
+            hour => hour,
+        };
         Self {
-            date: format!("{}/{}/{}", now.month(), now.day(), now.year()),
-            time: format!(
-                "{}:{:02}:{:02} {}",
-                (hour + 11) % 12 + 1,
-                now.minute(),
-                now.second(),
-                if hour < 12 { "AM" } else { "PM" }
-            ),
-        }
-    }
-
-    /// Stands in for the clock: a field without a value stays as the document has it.
-    #[cfg(not(feature = "clock"))]
-    pub(crate) fn now() -> Self {
-        Self {
-            date: String::new(),
-            time: String::new(),
+            date: format!("{month}/{day}/{year}"),
+            time: format!("{hour}:{minute:02}:{second:02} {half}"),
         }
     }
 }

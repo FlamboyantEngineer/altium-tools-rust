@@ -484,7 +484,7 @@ mod tests {
                 ("N".into(), "42".into()),
             ]
             .into(),
-            &crate::DocumentTime::now(),
+            &crate::DocumentTime::default(),
         );
         for s in ["=A", "=Unknown", "=N+'unterminated", "=N+", "=N+Unknown"] {
             let mut t = s.to_owned();
@@ -500,7 +500,7 @@ mod tests {
     fn unset_and_unmanaged_title_block_strings_print_as_altium_does() {
         let p = Parameters::new(
             &[("ProjectTotal".into(), "3".into())].into(),
-            &crate::DocumentTime::now(),
+            &crate::DocumentTime::default(),
         );
         let mut sheet = Sheet::default();
         for (k, v) in [
@@ -545,7 +545,7 @@ mod tests {
     fn names_match_without_case_beyond_ascii() {
         let p = Parameters::new(
             &[("R\u{e9}vision".into(), "B".into())].into(),
-            &crate::DocumentTime::now(),
+            &crate::DocumentTime::default(),
         );
         let mut t = "=R\u{c9}VISION".to_owned();
         p.resolve(&mut t);
@@ -564,7 +564,7 @@ mod tests {
         for i in 1..10 {
             values.insert(format!("D{i}"), format!("=D{0}+D{0}", i - 1));
         }
-        let at = crate::DocumentTime::now();
+        let at = crate::DocumentTime::default();
         for order in [1, -1] {
             let p = Parameters::new(&values, &at);
             for i in 0..20 {
@@ -585,7 +585,10 @@ mod tests {
     #[test]
     fn board_texts_share_one_allowance() {
         let long = "x".repeat(60_000);
-        let p = Parameters::new(&[("LONG".into(), long)].into(), &crate::DocumentTime::now());
+        let p = Parameters::new(
+            &[("LONG".into(), long)].into(),
+            &crate::DocumentTime::default(),
+        );
         let mut board = Board::default();
         for text in ["=Long", ".Long", "a '.Long'"].iter().cycle().take(3000) {
             board.texts.push(ecad_model::board::BoardText {

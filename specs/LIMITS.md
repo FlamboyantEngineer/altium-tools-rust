@@ -94,8 +94,6 @@ messages are for people.
 
 ## AT-LIM-4 Features and targets
 
-- **AT-LIM-4.1** `clock` (default) reads the local time with `jiff`. Without it the crate has no
-  `DocumentTime::now`.
-- **AT-LIM-4.2** The crate builds for `wasm32-unknown-unknown`. There an application that keeps `clock`
-  must enable the `js` feature of `jiff` itself, else `DocumentTime::now` panics.
+- **AT-LIM-4.1** The crate reads no clock and has no feature for one. The caller gives the date and time.
+- **AT-LIM-4.2** The crate builds for `wasm32-unknown-unknown`.
 - **AT-LIM-4.3** `edit` changes boards in place, see [EDIT.md](EDIT.md). It needs `ecad-edit`.

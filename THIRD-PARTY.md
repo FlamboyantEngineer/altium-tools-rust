@@ -33,7 +33,6 @@ in `Cargo.lock`.
 | [`miniz_oxide`](https://github.com/Frommi/miniz_oxide), [`adler2`](https://github.com/oyvindln/adler2) | MIT OR Apache-2.0 (among others) | Compressed models, images and shapes |
 | [`i_overlay`](https://github.com/iShape-Rust/iOverlay) | MIT OR Apache-2.0 | Joining and comparing outlines |
 | [`i_float`](https://github.com/iShape-Rust/iFloat), [`i_key_sort`](https://github.com/iShape-Rust/iKeySort), [`i_shape`](https://github.com/iShape-Rust/i_shape), [`i_tree`](https://github.com/iShape-Rust/iTree), [`libm`](https://github.com/rust-lang/compiler-builtins) | MIT | Used by `i_overlay` |
-| [`jiff`](https://github.com/BurntSushi/jiff), `jiff-core` | Unlicense OR MIT | The local date and time, only with the feature `clock` |
 | [`cfb`](https://github.com/mdsteele/rust-cfb) | MIT | Tests only |
 
 ## Where facts about the file formats come from

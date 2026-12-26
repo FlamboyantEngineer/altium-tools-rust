@@ -44,7 +44,7 @@ Altium prints computed text: `=Title` on sheets, `.Designator` on boards.
 
 ## AT-TXT-4 Clock
 
-- **AT-TXT-4.1** `DocumentTime::now` formats local time as `M/D/YYYY` and `H:MM:SS AM`. A project uses
-  one snapshot for all its documents.
-- **AT-TXT-4.2** Without the `clock` feature, readers that take no `DocumentTime` leave date and time
-  fields as written.
+- **AT-TXT-4.1** `DocumentTime::of` writes a local time as `M/D/YYYY` and `H:MM:SS AM`. A project uses
+  one time for all its documents.
+- **AT-TXT-4.2** Without a `DocumentTime`, the date and time
+  fields stay as written.
