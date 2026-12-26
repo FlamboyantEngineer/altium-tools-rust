@@ -274,12 +274,17 @@ fn draws_on(board: &Board, layer: Layer) -> bool {
 /// The V7 id of mechanical layer 0.
 const MECHANICAL: u32 = 0x0102_0000;
 
+/// Legacy and V7 layer ids used by pads, drawings and the layer stack.
+const TOP: (u8, u32) = (1, 0x0100_0001);
+const BOTTOM: (u8, u32) = (32, 0x0100_FFFF);
+const MULTI: (u8, u32) = (74, 0x0103_000F);
+
 /// Layer ids of one model layer: the legacy byte and the V7 id.
 fn layer_ids(layer: Layer, roles: Roles) -> Option<(u8, u32)> {
     let mech = |n: u8| (56 + n, MECHANICAL + u32::from(n));
     Some(match layer {
-        Layer::TOP_COPPER => (1, 0x0100_0001),
-        Layer::BOTTOM_COPPER => (32, 0x0100_FFFF),
+        Layer::TOP_COPPER => TOP,
+        Layer::BOTTOM_COPPER => BOTTOM,
         Layer::Silkscreen(Side::Top) => (33, 0x0103_0006),
         Layer::Silkscreen(Side::Bottom) => (34, 0x0103_0007),
         Layer::SolderPaste(Side::Top) => (35, 0x0103_0008),
@@ -392,6 +397,9 @@ mod kind {
 const PAD_GEOMETRY: &str = "010c00ffffffffffffffffffff5c8b030000000000d50b050087340400d50b050087340400d50b0500873404000000000001010100000000008056400100000000000000a08601000400a0860100400d0300400d030000000000409c0000000000000000000101010000000000000000000001000001000000409c000000dfad45bb7f04a04da2a69719e1019a317763603e27e4dd4cabe5ec7caf5cd0a200000000ffffff7fffffff7f000112000000000000000000000001030000000000000000";
 /// The tail of a pad's size-and-shape block after the corner radii (bytes 596 to 651).
 const PAD_STACK_TAIL: &str = "0000000000000000000000000000000000000000000000000000000000000000010000000f0000000400800109d50b0500873404001900";
+
+/// Altium uses this id in preference to the layer byte at the start of the pad.
+const PAD_LAYER_ID: std::ops::Range<usize> = 114..118;
 
 /// Where a pad geometry block holds the pin package length (internal units) and delay (seconds).
 const PACKAGE_LENGTH: std::ops::Range<usize> = 158..162;
@@ -887,12 +895,12 @@ impl Footprint<'_> {
             }
             return;
         };
-        let layer = if through {
-            74
+        let (layer, layer_id) = if through {
+            MULTI
         } else if copper.from == Layer::BOTTOM_COPPER {
-            32
+            BOTTOM
         } else if copper.from == Layer::TOP_COPPER {
-            1
+            TOP
         } else {
             self.skip("pad(s) on inner layers");
             return;
@@ -948,6 +956,7 @@ impl Footprint<'_> {
 
         let mut g = hex(PAD_GEOMETRY);
         g[0] = layer;
+        g[PAD_LAYER_ID].copy_from_slice(&layer_id.to_le_bytes());
         g[1] = FLAGS
             | if pad.mask[0] || !copper.contains(Layer::TOP_COPPER) {
                 0
@@ -1068,7 +1077,7 @@ impl Footprint<'_> {
     }
 
     /// A 3D body holding an embedded STEP model.
-    fn body(&mut self, model: &Model3d, id: &str, name: &str, checksum: i32, height: Coord) {
+    fn body(&mut self, model: &Model3d, id: &str, name: &str, checksum: u32, height: Coord) {
         let fab: Vec<&Graphic> = self
             .board
             .graphics
@@ -1202,11 +1211,12 @@ fn fits(name: &str) -> bool {
     spelled(name) && name.chars().count() <= 255
 }
 
-/// The checksum Altium stores beside an embedded model. Altium's own algorithm is not
-/// documented; this is a stable 32-bit sum of the bytes, which readers do not check.
-fn model_checksum(data: &[u8]) -> i32 {
-    data.iter()
-        .fold(0u32, |a, &b| a.wrapping_mul(31).wrapping_add(u32::from(b))) as i32
+/// Altium leaves the body empty if this sum of the uncompressed STEP bytes differs.
+/// The first two bytes both have weight one, then the weight is the zero-based index.
+fn model_checksum(data: &[u8]) -> u32 {
+    data.iter().enumerate().fold(0u32, |sum, (index, &byte)| {
+        sum.wrapping_add((index.max(1) as u32).wrapping_mul(u32::from(byte)))
+    })
 }
 
 /// The library's layer setup: a two-layer stack and the mechanical layers footprints use
@@ -1255,7 +1265,7 @@ fn layer_keys(roles: Roles) -> String {
         },
         L {
             name: "Top Layer",
-            id: 0x0100_0001,
+            id: TOP.1,
             extra: "|COPTHICK=1.4mil|COMPONENTPLACEMENT=1",
         },
         L {
@@ -1265,7 +1275,7 @@ fn layer_keys(roles: Roles) -> String {
         },
         L {
             name: "Bottom Layer",
-            id: 0x0100_FFFF,
+            id: BOTTOM.1,
             extra: "|COPTHICK=1.4mil|COMPONENTPLACEMENT=2",
         },
         L {
@@ -1299,7 +1309,7 @@ fn layer_keys(roles: Roles) -> String {
         .iter()
         .map(|l| (l.name.to_owned(), l.id, l.extra.to_owned()))
         .collect();
-    cache.push(("Multi-Layer".to_owned(), 0x0103_000F, String::new()));
+    cache.push(("Multi-Layer".to_owned(), MULTI.1, String::new()));
     cache.push(("Keep-Out Layer".to_owned(), 0x0103_000D, String::new()));
     for n in 1..=16u32 {
         let (name, kind) = mech_role(n, roles);
@@ -1579,6 +1589,8 @@ impl Parts {
                 fp.extended += 1;
             }
             fp.body(model, &id, &file, checksum, height.max(1));
+            // The model table stores the same bits as a signed decimal, the body as unsigned.
+            let checksum = checksum as i32;
             let [x, y, z] = model.rotation.map(|r| normalize_degrees(finite(r)));
             let mut record = to_windows_1252(&format!(
                 "EMBED=TRUE|MODELSOURCE=Undefined|ID={id}|ROTX={x:.3}|ROTY={y:.3}|ROTZ={z:.3}|DZ=0|CHECKSUM={checksum}|NAME={file}"
