@@ -68,8 +68,12 @@ fn streams(bytes: &[u8]) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
     for entry in paths {
         let mut data = Vec::new();
-        let mut stream = cf.open_stream(entry.path()).unwrap();
-        stream.read_to_end(&mut data).unwrap();
+        // The blank AltiumSharp boards use FREESECT for zero-length streams.
+        // They have no sector to read, but cfb tries to follow the sentinel.
+        if !entry.is_empty() {
+            let mut stream = cf.open_stream(entry.path()).unwrap();
+            stream.read_to_end(&mut data).unwrap();
+        }
         out.insert(entry.path().to_owned(), data);
     }
     out

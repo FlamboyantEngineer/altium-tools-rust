@@ -52,6 +52,23 @@ const NAME_MARGIN: Coord = 1_270_000;
 /// The library header of a new library, between its fonts and its component list.
 const HEADER: &str = "|UseMBCS=T|IsBOC=T|SheetStyle=9|BorderOn=T|SheetNumberSpaceSize=12|AreaColor=16317695|SnapGridOn=T|SnapGridSize=10|VisibleGridOn=T|VisibleGridSize=10|CustomX=18000|CustomY=18000|UseCustomSheet=T|ReferenceZonesOn=T|Display_Unit=0";
 
+/// Keep any empty fields with the preceding property. In particular, a UTF-8 spelling
+/// ends in two extra pipes before its Windows-1252 twin, even when another key changes.
+pub(super) fn raw_fields(text: &[u8]) -> impl Iterator<Item = (&[u8], usize)> {
+    let mut fields = text
+        .split(|&b| b == b'|')
+        .skip_while(|f| f.is_empty())
+        .peekable();
+    std::iter::from_fn(move || {
+        let field = fields.next()?;
+        let mut extra = 0;
+        while fields.next_if(|f| f.is_empty()).is_some() {
+            extra += 1;
+        }
+        Some((field, extra))
+    })
+}
+
 /// Property text of one record: `|Key=Value…` without the closing NUL. Then how many of its
 /// values held characters that end a field, which became spaces.
 #[derive(Default)]
@@ -61,27 +78,46 @@ pub(super) struct Record(pub(super) Vec<u8>, pub(super) usize);
 pub(super) const SEPARATORS: &str =
     "bar(s), line breaks and such in values, which would end them (spaces are)";
 
+/// Schematic text and descriptions can store a literal pipe. Names in library
+/// indexes and binary pin strings have different encoding rules.
+pub(super) fn property_value(key: &str, value: &str) -> String {
+    if key.eq_ignore_ascii_case("Text")
+        || key.eq_ignore_ascii_case(COMPONENT_DESCRIPTION)
+        || key.starts_with("CompDescr")
+    {
+        value.replace(['\0', '\r', '\n'], " ")
+    } else {
+        clean(value)
+    }
+}
+
 impl Record {
     fn new(kind: u8) -> Self {
         Self::default().with("RECORD", kind)
     }
 
-    /// Adds a property. Text outside Windows-1252 also gets Altium's UTF-8 form.
+    /// Adds a property. Non-ASCII text also gets Altium's UTF-8 form.
     pub(super) fn with(mut self, key: &str, value: impl std::fmt::Display) -> Self {
         let given = value.to_string();
-        let value = clean(&given);
+        let value = property_value(key, &given);
         self.1 += usize::from(value != given);
-        if !value.is_ascii() {
+        let escaped = value.contains('|');
+        if escaped || !value.is_ascii() {
             self.0.extend_from_slice(b"|%UTF8%");
             self.0.extend_from_slice(key.as_bytes());
             self.0.push(b'=');
-            self.0.extend_from_slice(value.as_bytes());
+            if escaped {
+                self.0.extend_from_slice(value.replace('|', "¦").as_bytes());
+            } else {
+                self.0.extend_from_slice(value.as_bytes());
+            }
+            self.0.extend_from_slice(b"||");
         }
         self.0.push(b'|');
         self.0.extend_from_slice(key.as_bytes());
         self.0.push(b'=');
         // Altium keeps a bar inside a value as a broken bar, which it saves as 0x8E.
-        let bar = |b: u8| if b == 0xA6 { 0x8E } else { b };
+        let bar = |b: u8| if b == b'|' { 0x8E } else { b };
         self.0.extend(to_windows_1252(&value).into_iter().map(bar));
         self
     }
@@ -108,11 +144,17 @@ impl Record {
 
     /// Adds numbered points: `LocationCount`, `X1`, `Y1`, ….
     fn points(mut self, points: &[Point]) -> Self {
-        self = self.with("LocationCount", points.len());
+        // Altium continues numbering from EX51/EY51 in a second group.
+        let first = points.len().min(50);
+        self = self.with("LocationCount", first);
         for (i, p) in points.iter().enumerate() {
+            if i == first {
+                self = self.with("ExtraLocationCount", points.len() - first);
+            }
+            let prefix = if i < first { "" } else { "E" };
             self = self
-                .length(&format!("X{}", i + 1), p.x)
-                .length(&format!("Y{}", i + 1), p.y);
+                .length(&format!("{prefix}X{}", i + 1), p.x)
+                .length(&format!("{prefix}Y{}", i + 1), p.y);
         }
         self
     }
@@ -719,10 +761,10 @@ impl Component {
         // `?P|…|` stands for its text when P is set. Altium keeps the bars as broken bars, since
         // a bar ends a field.
         if prefix == "X" && !named.is_empty() {
-            netlist.push_str(" #¦PARAMS:¦");
+            netlist.push_str(" #|PARAMS:|");
         }
         for (k, _) in named {
-            let _ = write!(netlist, " ?{k}¦{k}=@{k}¦");
+            let _ = write!(netlist, " ?{k}|{k}=@{k}|");
         }
         let mut all = vec![
             ("Kind", kind),
@@ -1367,19 +1409,21 @@ pub(super) fn updated_header(
     let rest = &old[4 + len..];
     // The record ends at its first NUL. What a file has behind it must not come into force.
     let text = text.split(|&b| b == 0).next().unwrap_or_default();
-    let props: Vec<(&[u8], &[u8])> = text
-        .split(|&b| b == b'|')
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            let at = p.iter().position(|&b| b == b'=').unwrap_or(p.len());
-            (&p[..at], p.get(at + 1..).unwrap_or_default())
+    let props: Vec<_> = raw_fields(text)
+        .map(|(field, extra)| {
+            let at = field.iter().position(|&b| b == b'=').unwrap_or(field.len());
+            (&field[..at], &field[at..], extra)
         })
         .collect();
     let number = |key: &str| {
-        props
+        let (_, value, _) = props
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key.as_bytes()))
-            .and_then(|(_, v)| std::str::from_utf8(v).ok()?.trim().parse::<i64>().ok())
+            .find(|(k, ..)| k.eq_ignore_ascii_case(key.as_bytes()))?;
+        std::str::from_utf8(value.strip_prefix(b"=")?)
+            .ok()?
+            .trim()
+            .parse::<i64>()
+            .ok()
     };
     let count = usize::try_from(number("CompCount").unwrap_or(0)).ok()?;
     count.checked_add(1)?;
@@ -1404,7 +1448,7 @@ pub(super) fn updated_header(
         dropped.push("FontIdCount".to_owned());
     }
     let mut out = Record::default();
-    for (key, value) in &props {
+    for &(key, value, extra) in &props {
         if key.eq_ignore_ascii_case(b"Weight") {
             let weight = number("Weight").unwrap_or(0).saturating_add(records);
             out = out.with("Weight", weight.max(0));
@@ -1416,8 +1460,8 @@ pub(super) fn updated_header(
         {
             out.0.push(b'|');
             out.0.extend_from_slice(key);
-            out.0.push(b'=');
             out.0.extend_from_slice(value);
+            out.0.extend(std::iter::repeat_n(b'|', extra));
         }
     }
     if number("CompCount").is_none() {
@@ -1493,7 +1537,7 @@ pub(super) fn shorter_header(old: &[u8], name: &str, records: i64) -> Option<Vec
     let count = usize::try_from(parsed.int("COMPCOUNT")?).ok()?;
     let place = (0..count.min(parsed.len())).find(|i| parsed.str(&format!("LIBREF{i}")) == name)?;
     let mut out = Record::default();
-    for field in text.split(|&b| b == b'|').filter(|f| !f.is_empty()) {
+    for (field, extra) in raw_fields(text) {
         let at = field.iter().position(|&b| b == b'=').unwrap_or(field.len());
         let (key, value) = field.split_at(at);
         // The numbered keys of the symbols after it move down.
@@ -1528,6 +1572,7 @@ pub(super) fn shorter_header(old: &[u8], name: &str, records: i64) -> Option<Vec
             _ => out.0.extend_from_slice(key),
         }
         out.0.extend_from_slice(value);
+        out.0.extend(std::iter::repeat_n(b'|', extra));
     }
     out.0.push(0);
     let mut bytes = Vec::new();

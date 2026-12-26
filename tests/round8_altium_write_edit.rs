@@ -346,6 +346,38 @@ fn rect(x: i64, width: i64) -> SchGraphic {
     }
 }
 
+/// AT-WR-3.3: the 51st point starts the extra coordinates, including their fractions.
+#[test]
+fn long_polylines_keep_the_native_vertex_split() {
+    let mut s = new_symbol("A");
+    let points = (1..=50)
+        .map(|x| Point::new(x * 10 * MIL, 10 * MIL))
+        .collect();
+    s.graphics.push(SchGraphic {
+        shape: Shape::Polyline { points },
+        stroke: Stroke::default(),
+        fill: Fill::None,
+    });
+    let library = new_symbols(&[s]);
+    assert_eq!(count(&library, "|LocationCount=50|"), 1);
+    assert_eq!(count(&library, "|X50=50|Y50=1|"), 1);
+    assert_eq!(count(&library, "|ExtraLocationCount="), 0);
+
+    let mut after = symbol(&library, "A");
+    let Shape::Polyline { points } = &mut after.graphics[0].shape else {
+        panic!("expected a polyline");
+    };
+    points.push(Point::new(515 * MIL, -5 * MIL / 2));
+    let edited = update_symbol(&library, "A", &after).unwrap();
+    for bytes in [edited.bytes, new_symbols(std::slice::from_ref(&after))] {
+        let extra = "|X50=50|Y50=1|ExtraLocationCount=1|EX51=51|EX51_Frac=50000|EY51_Frac=-25000|";
+        assert_eq!(count(&bytes, "|LocationCount=50|"), 1);
+        assert_eq!(count(&bytes, extra), 1);
+        assert_eq!(count(&bytes, "|X51="), 0);
+        assert_eq!(symbol(&bytes, "A").graphics, after.graphics);
+    }
+}
+
 /// AT-WR-5.2
 #[test]
 fn rectangles_that_change_places_stay_apart() {
@@ -495,7 +527,11 @@ fn a_new_name_that_changes_is_reported() {
     after.pins[0].hidden = true;
     after.pins[0].hidden_net = Some("GND|x".into());
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &["2 bar(s), line breaks"]);
+    // The line break is lost, but the hidden net is an escaped Text property.
+    reports(&w, &["1 bar(s), line breaks"]);
+    let read = symbol(&w.bytes, "A");
+    assert_eq!(read.value, "1 2");
+    assert_eq!(read.pins[0].hidden_net.as_deref(), Some("GND|x"));
 }
 
 /// AT-WR-5.9
@@ -680,6 +716,40 @@ fn the_map_of_a_large_part_changes_in_linear_time() {
 }
 
 // ---------------------------------------------------------------- lists and damage
+
+/// AT-WR-3.6, AT-WR-4.2: Altium separates the UTF-8 spelling from its ANSI twin with three pipes.
+#[test]
+fn unicode_pairs_survive_symbol_and_header_edits() {
+    let mut b = new_symbol("B");
+    b.properties
+        .insert("COMPONENTDESCRIPTION".into(), "155\u{b0}C".into());
+    b.value = "1\u{3a9}".into();
+    let library = new_symbols(&[new_symbol("A"), b]);
+    let contains = |bytes: &[u8], pair: &[u8]| bytes.windows(pair.len()).any(|s| s == pair);
+    let header = b"|%UTF8%CompDescr1=155\xc2\xb0C|||CompDescr1=155\xb0C|";
+    assert!(contains(&stream(&library, "/FileHeader"), header));
+    assert!(contains(
+        &stream(&library, "/B/Data"),
+        b"|%UTF8%Text=1\xce\xa9|||Text=1?|"
+    ));
+
+    // An edit to another symbol rewrites the header. Removal also renumbers both keys.
+    let added = add_symbol(&library, &new_symbol("C"), false).unwrap();
+    assert!(contains(&stream(&added.bytes, "/FileHeader"), header));
+    let left = remove_symbol(&added.bytes, "A").unwrap();
+    assert!(contains(
+        &stream(&left, "/FileHeader"),
+        b"|%UTF8%CompDescr0=155\xc2\xb0C|||CompDescr0=155\xb0C|"
+    ));
+
+    let mut b = symbol(&left, "B");
+    b.value = "2\u{3a9}".into();
+    let changed = update_symbol(&left, "B", &b).unwrap();
+    let data = stream(&changed.bytes, "/B/Data");
+    assert!(contains(&data, b"|%UTF8%Text=2\xce\xa9|||Text=2?|"));
+    assert!(!contains(&data, b"1\xce\xa9"));
+    assert_eq!(symbol(&changed.bytes, "B").value, b.value);
+}
 
 /// AT-WR-4.2: the list behind the header spells names in Windows-1252.
 #[test]

@@ -219,7 +219,7 @@ impl Raw {
         };
         let mut new = value.map(|v| Record::default().with(key, v).0);
         let mut out = Vec::new();
-        for field in text.split(|&b| b == b'|').filter(|f| !f.is_empty()) {
+        for (field, extra) in schlib::raw_fields(text) {
             if named(field, &twin) {
                 continue;
             }
@@ -229,6 +229,7 @@ impl Raw {
             }
             out.push(b'|');
             out.extend_from_slice(field);
+            out.extend(std::iter::repeat_n(b'|', extra));
         }
         out.extend(new.unwrap_or_default());
         out.push(0);
@@ -520,7 +521,7 @@ impl Symbol {
     fn set(&mut self, at: usize, key: &str, value: Option<&str>) {
         self.lose(
             schlib::SEPARATORS,
-            usize::from(value.is_some_and(|v| clean(v) != v)),
+            usize::from(value.is_some_and(|v| schlib::property_value(key, v) != v)),
         );
         self.records[at].raw.set(key, value);
     }
@@ -1690,7 +1691,8 @@ const GROUPS: [Group; 5] = [
         (4, 49, 3),
         (4, 62, 1),
         (5, 0, 261),
-        (5, 532, 64),
+        // The enable byte precedes the 32 alternate shapes and 32 radii.
+        (5, 531, 65),
         (5, 640, 10),
     ],
     // Paste and mask expansion, each with its mode.
@@ -1744,7 +1746,14 @@ fn change_pad(
             g.blocks[4].resize(end, 0);
         }
         let own = &mut o.blocks[4];
-        own.resize(own.len().max(end), 0);
+        if own.len() < end {
+            // The declared extension can be followed by separate thermal records.
+            // Growing it over them would turn those records into package data.
+            if own.len() > 176 && int(own, 172) != (own.len() - 176) as i32 {
+                return unsupported("cannot extend a pad with extra records after its header");
+            }
+            super::extend_pad_geometry(own);
+        }
     }
     let [old, new] = &both;
     let by_layer = o.blocks[5].len() >= 596;

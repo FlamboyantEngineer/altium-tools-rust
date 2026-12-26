@@ -32,7 +32,9 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-2.3** Circle, oval, rectangle, octagon and rounded rectangle pads are native, with hole, slot,
   offset, plating, mask and paste margins, and pin package length and delay. A circle is as wide as
   its longer side. The legacy layer byte and the V7 layer id agree on top, bottom or
-  multi-layer for both new pads and changes to the layer or drill.
+  multi-layer for both new pads and changes to the layer or drill. When package data extends the
+  geometry block to 202 bytes, the extension length at byte 172 becomes 26. Shape edits set the
+  enable byte at 531 with the per-layer shapes and corner radii.
 - **AT-WR-2.4** Chamfered, trapezoid and custom pads become a square pad inside the copper, of half the
   shorter side at most, plus regions of the exact shape on copper, mask and paste. The square is
   moved where the middle of the shape has no copper, by the hole offset for pads with a hole. Its
@@ -54,7 +56,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   body outline is the box around the top assembly drawing, else around the pad positions. A model
   name without a STEP extension gets `.step`, reported, since the extension tells the format.
   Altium verifies the uncompressed bytes against a 32-bit sum with weights 1, 1, 2, 3, ...
-  The model table stores it as signed decimal and the body as unsigned decimal.
+  The model table stores it as signed decimal and the body as unsigned decimal. The signed
+  table offset `DZ` is in 1/10,000 mil and agrees with the body's `MODEL.3D.DZ`.
 - **AT-WR-2.10** Left out and reported (`altium.lib.not-written`): items on other layers, pads on inner
   layers, shapes per layer (the top shape is written), ellipses, vias, plain texts, holes outside
   pads, holes of pads without copper, board outlines and cut-outs, models that are not embedded STEP,
@@ -92,7 +95,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-3.3** Graphics become the matching records. Bézier curves become polylines, turned ellipses
   polygons of 36 corners. Line widths become the four Altium widths of 2, 10, 30 and 50 mil: under
   6, up to 15 and 30 mil, and above. A shape without an outline has none in the file either. Arcs
-  follow AT-WR-2.7.
+  follow AT-WR-2.7. Polylines and polygons list up to 50 points under `LocationCount`. Further
+  vertices use `ExtraLocationCount` and continue with `EX51`, `EY51` and their `_Frac` keys.
 - **AT-WR-3.4** Pins are binary records on the 10 mil grid with names and numbers in Windows-1252, 255
   bytes at most. A pin that changes is reported (`altium.lib.pin-rounded`). `~{RST}` becomes
   Altium's backslash overbar. Power outputs become power pins. Unspecified, free and
@@ -103,7 +107,9 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-3.6** The designator gets a `?` unless it ends in `?` or `*`. The value is the `Comment`
   parameter. Other properties are parameters, except KiCad's `ki_` keys and copies of a value
   written elsewhere. So are fields without a property, and empty ones. Of fields with one name the
-  first is written and the others are reported.
+  first is written and the others are reported. Non-ASCII values in property records, including
+  the header, use Altium's `|%UTF8%Key=value|||Key=value` form. The second value uses Windows-1252.
+  Editing another property or renumbering a header entry keeps the separators between spellings.
 - **AT-WR-3.7** The footprint is a `PCBLIB` model by name. When a pin has `pad_numbers` other than its
   number, the model holds the pads of all pins. Pins that share a number share their pads; other
   pads, and a map without a footprint, are reported. A simulation model is a `SIM` model with pin
@@ -112,7 +118,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   placement that is not at the origin, fields named `Designator` or `Comment` whose value
   differs, `do_not_populate`, line endings, fills of open shapes, dash styles of curves and polygons,
   opacities other than none, half and full, text angles between quarter turns, angles that are not
-  numbers, and bars, line breaks and such in values, which become spaces.
+  numbers, and unsupported separators, which become spaces. Literal pipes in schematic text
+  and component descriptions use a broken bar in UTF-8 and byte `0x8E` in Windows-1252.
 - **AT-WR-3.9** A text that names a font, or a height other than 1.27 mm, gets a font of the library's
   list with its name, bold, italic and height in whole points. Without a name it is Times New
   Roman. Other texts use font 1, which is Times New Roman of 10 points in a new library.

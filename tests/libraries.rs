@@ -115,6 +115,23 @@ fn a_written_symbol_library_reads_back() {
 }
 
 #[test]
+fn literal_pipes_in_symbol_values_have_both_native_spellings() {
+    let mut part = symbol("FILTER");
+    part.properties.insert("MPN".into(), "A|B".into());
+    part.value = "A | B=1".into();
+    let written = schlib(&[part], &SymbolLibraryOptions::default());
+    assert_eq!(written.diagnostics, []);
+    let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(&written.bytes)).unwrap();
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut cf.open_stream("/FILTER/Data").unwrap(), &mut data).unwrap();
+    let native = b"|%UTF8%Text=A\xc2\xa6B|||Text=A\x8eB|Name=MPN";
+    assert!(data.windows(native.len()).any(|w| w == native));
+    let back = read_schlib("", &written.bytes).unwrap();
+    assert_eq!(back.symbols[0].properties["MPN"], "A|B");
+    assert_eq!(back.symbols[0].value, "A | B=1");
+}
+
+#[test]
 fn writes_a_simulation_model_beside_the_footprint() {
     let node = |name: &str, pin: Option<&str>| SimNode {
         name: name.into(),

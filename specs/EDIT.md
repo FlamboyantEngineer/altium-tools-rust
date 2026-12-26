@@ -40,6 +40,12 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   end. In a file without one it is as a recent Altium Designer writes it.
 - **AT-ED-2.6** New tracks, arcs and vias use the first matching `Nets6` index by the Unicode name that the reader
   displays. Index `0xFFFF` always means no net, even when the table has that many or more entries.
+- **AT-ED-2.7** In a board with `PrimitiveGuids`, each 24-byte row holds a little-endian type and index (four bytes each)
+  and a 16-byte GUID. Removing arcs (`0x0D01`), vias (`0x0F03`) or tracks (`0x1004`) removes their rows and shifts
+  later indices of the same type. Surviving GUIDs, row order, gaps in coverage and unrelated rows are preserved.
+  New objects get fresh GUIDs for types already present in the input table, even in a batch that replaces every object
+  of a type. The four-byte header counts rows. A malformed table, or duplicate or out-of-range indices of a changed
+  type, stops the edit before writing the file.
 
 ## AT-ED-3 Parts
 
@@ -84,14 +90,16 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 `change_fields` sets texts of many parts in the bytes of a `.SchDoc` file; `change_fields_in_file` does it on disk.
 
 - **6.1** Only the records of the changed fields are written, in both spellings when the text is not ASCII. All others stay
-  byte for byte. A new parameter is hidden and comes at the end, since records name their owner by its place.
+  byte for byte. Three pipes separate the UTF-8 spelling from its Windows-1252 twin in names and values.
+  A new parameter is hidden and comes at the end, since records name their owner by its place.
 - **6.2** A part is named by its designator or its unique id. The units of one part are changed together. Field names count
   in any case; `Description` is that of the part when it has no such parameter.
 - **6.3** Each change stands for itself. With `was`, a field that has another text by now stays and is a conflict; a field that
   has the new text already is none. A field that does not exist counts as empty.
 - **6.4** A comment such as `=Value` changes the parameter it refers to, unless `was` is that reference.
 - **6.5** Designators, locked parameters, parts that share their designator without being units of one, texts with line
-  breaks or `|`, and sheets saved as text are not changed.
+  breaks, field names containing `|` and sheets saved as text are not changed. Pipes inside a
+  field value are escaped in both spellings.
 - **6.6** The file before is kept as in AT-ED-5.7, with the same protection as AT-ED-5.2.
   When it was saved between reading and writing, the changes are made
   again on the new one.

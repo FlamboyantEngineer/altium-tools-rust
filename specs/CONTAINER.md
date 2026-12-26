@@ -41,6 +41,8 @@ Altium's binary documents are OLE compound files (MS-CFB) that hold streams of r
 - **AT-CF-3.2** Values are Windows-1252. A `%UTF8%KEY` twin holds UTF-8 and replaces the plain value,
   in any order. A twin that is not UTF-8 counts only when there is no plain value.
   In a text schematic with a UTF-8 byte order mark every value is UTF-8.
+  A broken bar in the UTF-8 value paired with byte `0x8E` at the same character position
+  in its Windows-1252 twin denotes a literal pipe.
 - **AT-CF-3.3** Text on boards and in footprints can have a `UNICODE__KEY` twin: UTF-16 code units,
   or single code points, in decimal with commas between. It wins over the plain value. A twin with
   an invalid number or a broken surrogate pair is ignored.

@@ -1380,6 +1380,120 @@ fn empty_wide_strings_carry_no_bytes() {
     assert_eq!(got, ["legacy", "ok"]);
 }
 
+/// AT-PCB-6.5. A board can carry a rule mode without a stored expansion, even on a fill.
+#[test]
+fn primitive_masks_inherit_the_winning_board_rule() {
+    let mut info = Vec::new();
+    let mut rules =
+        rule("|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=All|PRIORITY=9|EXPANSION=9mil|");
+    for (kind, value) in [("Arc", 1), ("Track", 2), ("Fill", 3), ("Region", 4)] {
+        let row = format!(
+            "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID={kind}|TYPE=Mask|SOLDERMASKEXPANSIONMODE=Rule|"
+        );
+        block(&mut info, row.as_bytes());
+        rules.extend(rule(&format!("|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=( Is{kind} )|PRIORITY={value}|EXPANSION={value}mil|")));
+    }
+    // All has a lower priority number than the object-specific paste rule.
+    block(
+        &mut info,
+        b"|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Fill|TYPE=Mask|PASTEMASKEXPANSIONMODE=Rule|",
+    );
+    rules.extend(rule(
+        "|RULEKIND=PasteMaskExpansion|SCOPE1EXPRESSION=IsFill|PRIORITY=2|EXPANSION=7mil|",
+    ));
+    rules.extend(rule(
+        "|RULEKIND=PasteMaskExpansion|SCOPE1EXPRESSION=All|PRIORITY=1|EXPANSION=5mil|",
+    ));
+    let mut arc = region_head(1, 0);
+    arc.resize(45, 0);
+    arc[21..25].copy_from_slice(&200_000_i32.to_le_bytes());
+    arc[33..41].copy_from_slice(&90.0_f64.to_le_bytes());
+    arc[41..45].copy_from_slice(&100_000_i32.to_le_bytes());
+    let mut arcs = vec![1];
+    block(&mut arcs, &arc);
+    let board = read_board(&[
+        ("ExtendedPrimitiveInformation", &info),
+        ("Rules6", &rules),
+        ("Arcs6", &arcs),
+        ("Tracks6", &track(1, (0, 50), (100, 50))),
+        ("Fills6", &fill(32, 0, (10, 0), (15, 5))),
+        (
+            "Regions6",
+            &plain_region(1, "|KIND=0|", &square(0.0, 0.0, 10.0), &[]),
+        ),
+    ]);
+    let openings: Vec<_> = board
+        .graphics
+        .iter()
+        .filter(|g| !g.layer.is_copper())
+        .map(|g| (g.layer, g.stroke.width))
+        .collect();
+    let top = Layer::SolderMask(Side::Top);
+    assert_eq!(
+        openings,
+        [
+            (top, 12 * MIL),
+            (top, 14 * MIL),
+            (Layer::SolderMask(Side::Bottom), 6 * MIL),
+            (Layer::SolderPaste(Side::Bottom), 10 * MIL),
+            (top, 8 * MIL),
+        ]
+    );
+}
+
+/// The default remains zero when a scoped rule could override the general one.
+#[test]
+fn primitive_mask_fallback_requires_a_known_rule_and_no_stored_value() {
+    let width = |mode: &str, other: &str| {
+        let mut info = Vec::new();
+        let row = format!(
+            "|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Fill|TYPE=Mask|SOLDERMASKEXPANSIONMODE={mode}|"
+        );
+        block(&mut info, row.as_bytes());
+        let mut rules = rule(
+            "|RULEKIND=SolderMaskExpansion|SCOPE1EXPRESSION=All|PRIORITY=2|EXPANSION=1.5748mil|USESEPARATEEXPANSIONS=TRUE|EXPANSIONBOTTOM=1.5748mil|",
+        );
+        rules.extend(rule(&format!(
+            "|RULEKIND=SolderMaskExpansion|EXPANSION=3mil|{other}|"
+        )));
+        let board = read_board(&[
+            ("ExtendedPrimitiveInformation", &info),
+            ("Rules6", &rules),
+            ("Fills6", &fill(32, 0, (10, 0), (15, 5))),
+        ]);
+        board
+            .graphics
+            .iter()
+            .find(|g| g.layer == Layer::SolderMask(Side::Bottom))
+            .map(|g| g.stroke.width)
+    };
+    let via = "SCOPE1EXPRESSION=IsVia|PRIORITY=1";
+    assert_eq!(width("Rule", via), Some(80_000));
+    assert_eq!(
+        width("Rule", "SCOPE1EXPRESSION=IsFill|PRIORITY=1|ENABLED=FALSE"),
+        Some(80_000)
+    );
+    assert_eq!(
+        width("Rule", "SCOPE1EXPRESSION=InNet('A')|PRIORITY=3"),
+        Some(80_000)
+    );
+    for scope in [
+        "SCOPE1EXPRESSION=InNet('A')|PRIORITY=1",
+        "SCOPE1EXPRESSION=IsFill|PRIORITY=2",
+        "SCOPE1EXPRESSION=All|PRIORITY=1|USESEPARATEEXPANSIONS=TRUE|EXPANSIONBOTTOM=1mil",
+        "SCOPE1EXPRESSION=All|PRIORITY=1|ISTENTINGTOP=TRUE",
+    ] {
+        assert_eq!(width("Rule", scope), Some(0), "{scope}");
+    }
+    assert_eq!(width("Rule|SOLDERMASKEXPANSION_MANUAL=0mil", via), Some(0));
+    assert_eq!(width("Manual", via), Some(0));
+    assert_eq!(
+        width("Manual|SOLDERMASKEXPANSION_MANUAL=2mil", via),
+        Some(4 * MIL)
+    );
+    assert_eq!(width("None", via), None);
+}
+
 #[test]
 fn extended_primitive_information_opens_mask_and_paste_over_copper() {
     // AP13 / R3: expansions by stream index; negative ones shrink the opening.

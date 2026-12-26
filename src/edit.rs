@@ -28,6 +28,7 @@
 mod backup;
 mod fields;
 mod file;
+mod guids;
 mod motion;
 mod plan;
 mod records;
@@ -332,6 +333,7 @@ fn change(
         *count += 1;
         new.entry(kind).or_default().push(record);
     }
+    guids::update(&mut edit, &gone, &new)?;
     for (kind, mut records) in new {
         // Every version of Altium added fields at the end. New records have those that the file's own have.
         let data = edit.cf.stream(&format!("/{}/Data", kind.stream()));
@@ -520,6 +522,9 @@ impl Edit<'_> {
         self.set(name, without(&data, &ranges, gone), -(gone.len() as i64));
         // These name a record by its type and number.
         for storage in self.cf.root_storages() {
+            if storage.eq_ignore_ascii_case(guids::STORAGE) {
+                continue;
+            }
             let data = self.get(&storage);
             if !records::names_primitives(&data) {
                 continue;
