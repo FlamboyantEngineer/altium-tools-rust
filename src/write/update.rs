@@ -516,13 +516,18 @@ fn contains(data: &[u8], text: &str) -> bool {
     !text.is_empty() && data.windows(text.len()).any(|w| w == text.as_bytes())
 }
 
-/// Replaces `from` by `to`, of the same length.
-fn replace_all(data: &mut [u8], from: &[u8], to: &[u8]) {
-    let mut at = 0;
-    while let Some(i) = data[at..].windows(from.len()).position(|w| w == from) {
-        data[at + i..at + i + from.len()].copy_from_slice(to);
-        at += i + from.len();
-    }
+/// Change only the generated GUID field. A pad number can contain even the entire
+/// field, so search from the end: Parts writes the model bodies after all pads.
+/// Model names cannot contain field separators.
+fn replace_model_id(data: &mut [u8], key: &str, from: &str, to: &str) -> Result<(), UpdateError> {
+    let field = format!("|{key}={from}|");
+    let at = data
+        .windows(field.len())
+        .rposition(|w| w == field.as_bytes())
+        .ok_or(UpdateError::NotLibrary(FOOTPRINTS))?;
+    let start = at + key.len() + 2;
+    data[start..start + from.len()].copy_from_slice(to.as_bytes());
+    Ok(())
 }
 
 /// Adds the new footprint's models to the library's store, without those only the footprint it
@@ -583,8 +588,8 @@ pub(super) fn models(library: &mut Writer, parts: &mut Parts) -> Result<(), Upda
             fresh = super::guid(&fresh);
         }
         if fresh != id {
-            replace_all(record, id.as_bytes(), fresh.as_bytes());
-            replace_all(&mut parts.data, id.as_bytes(), fresh.as_bytes());
+            replace_model_id(record, "ID", &id, &fresh)?;
+            replace_model_id(&mut parts.data, "MODELID", &id, &fresh)?;
         }
     }
     for model in std::mem::take(&mut parts.models) {

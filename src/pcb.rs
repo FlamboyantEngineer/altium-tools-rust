@@ -1946,8 +1946,6 @@ impl<'d> PcbReader<'d> {
         shape_based: bool,
     ) {
         let mut c = Cursor::new(data);
-        // `ExtendedPrimitiveInformation` numbers each record type on its own: a PcbDoc stream
-        // holds one type, but a footprint's `Data` mixes them, and "Track 0" is its first track.
         let mut seen = [0usize; 256];
         for record in 0.. {
             if c.at_end() {
@@ -1957,6 +1955,15 @@ impl<'d> PcbReader<'d> {
             let t = c.u8();
             self.primitive_index = seen[usize::from(t)];
             seen[usize::from(t)] += 1;
+            // Native PcbLibs index the mixed Data stream. Move a matching entry to the
+            // per-kind slot used below so a later primitive cannot use it a second time.
+            // If the global slot has another kind, a per-kind entry still works.
+            if fixed_component.is_some()
+                && record != self.primitive_index
+                && let Some(expansion) = self.expansions.remove(&(t, record))
+            {
+                self.expansions.insert((t, self.primitive_index), expansion);
+            }
             // A shorter, complete record from an older writer may omit
             // optional fields. A block that overruns its stream is damaged:
             // zero-padding it could invent a via or a track to the origin.

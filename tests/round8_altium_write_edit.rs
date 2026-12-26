@@ -534,6 +534,93 @@ fn a_new_name_that_changes_is_reported() {
     assert_eq!(read.pins[0].hidden_net.as_deref(), Some("GND|x"));
 }
 
+/// AT-WR-5.2: Comment and its source have the same displayed text but different stored text.
+#[test]
+fn a_value_edit_keeps_the_link_to_its_parameter() {
+    let mut s = new_symbol("A");
+    s.value = "=Part Number".into();
+    s.properties.insert("Part Number".into(), "=code".into());
+    s.properties.insert("Code".into(), "100k".into());
+    let library = new_symbols(&[s]);
+    let mut after = symbol(&library, "A");
+    assert_eq!(after.value, "100k");
+    for mirrored in [false, true] {
+        after.value = "47k".into();
+        if mirrored {
+            for name in ["Comment", "Part Number", "Code"] {
+                after.properties.insert(name.into(), "47k".into());
+            }
+        }
+        let w = update_symbol(&library, "A", &after).unwrap();
+        reports(&w, &[]);
+        assert_eq!(count(&w.bytes, "|Text==Part Number|Name=Comment|"), 1);
+        assert_eq!(count(&w.bytes, "|Text==code|Name=Part Number|"), 1);
+        assert_eq!(count(&w.bytes, "|Text=47k|Name=Code|"), 1);
+        let mut next = symbol(&w.bytes, "A");
+        assert_eq!(next.value, "47k");
+        next.properties.insert("Code".into(), "22k".into());
+        let w = update_symbol(&w.bytes, "A", &next).unwrap();
+        assert_eq!(symbol(&w.bytes, "A").value, "22k");
+    }
+}
+
+#[test]
+fn a_value_edit_leaves_locked_sources_and_formula_inputs_alone() {
+    let base = new_symbols(&[new_symbol("A")]);
+    for (expression, lock) in [("=Code", 2), ("=Code", 3), ("=Code+' units'", 0)] {
+        let source = format!("|RECORD=41|Name=Code|Text=10|ReadOnlyState={lock}");
+        let data = [
+            record("|RECORD=1|LibReference=A|PartCount=2|CurrentPartId=1"),
+            record(&format!("|RECORD=41|Name=Comment|Text={expression}")),
+            record(&source),
+        ]
+        .concat();
+        let library = with_stream(&base, "/A/Data", &data);
+        let mut after = symbol(&library, "A");
+        after.value = "replacement".into();
+        let w = update_symbol(&library, "A", &after).unwrap();
+        assert_eq!(count(&w.bytes, &source), 1);
+        assert_eq!(symbol(&w.bytes, "A").value, "replacement");
+    }
+}
+
+#[test]
+fn a_value_edit_does_not_guess_between_parameter_sources() {
+    let mut s = new_symbol("A");
+    s.value = "=Code".into();
+    s.properties.insert("Code".into(), "part".into());
+    s.properties.insert("code".into(), "other".into());
+    let library = new_symbols(&[s]);
+    let mut after = symbol(&library, "A");
+    after.value = "label".into();
+    let w = update_symbol(&library, "A", &after).unwrap();
+    let got = symbol(&w.bytes, "A");
+    assert_eq!(got.value, "label");
+    assert_eq!(got.properties["Code"], "part");
+    assert_eq!(got.properties["code"], "other");
+}
+
+#[test]
+fn a_value_edit_leaves_explicit_source_changes_and_cycles_alone() {
+    for text in ["part", "=Comment"] {
+        let mut s = new_symbol("A");
+        s.value = "=Code".into();
+        s.properties.insert("Code".into(), text.into());
+        let library = new_symbols(&[s]);
+        let mut after = symbol(&library, "A");
+        after.value = "label".into();
+        let source = if text == "part" {
+            after.properties.insert("Code".into(), "other".into());
+            "other"
+        } else {
+            text
+        };
+        let w = update_symbol(&library, "A", &after).unwrap();
+        assert_eq!(symbol(&w.bytes, "A").value, "label");
+        assert_eq!(count(&w.bytes, &format!("|Text={source}|Name=Code|")), 1);
+    }
+}
+
 /// AT-WR-5.9
 #[test]
 fn parameters_that_differ_in_case_are_told_apart() {

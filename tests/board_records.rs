@@ -1784,9 +1784,8 @@ fn truetype_cap_heights_use_the_model_font_families() {
 }
 
 #[test]
-fn library_extended_primitive_information_counts_each_record_type() {
-    // AL2: in a footprint's mixed `Data` stream, `PRIMITIVEINDEX` counts records of its own
-    // type: "Track 0" is the first track even after a fill, and "Fill 0" is the first fill.
+fn library_extended_information_accepts_per_type_indices_when_the_kind_differs() {
+    // Neither index names a matching record in Data. Track 0 and Fill 1 are per-type indices.
     let mut data = Vec::new();
     block(&mut data, b"FP");
     data.extend(fill(1, 0, (0, 0), (5, 5)));

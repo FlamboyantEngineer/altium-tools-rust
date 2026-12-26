@@ -6,7 +6,9 @@ use std::error::Error;
 use std::path::Path;
 
 use altium_tools::{FileKind, library, project, read_any, write};
-use ecad_model::board::{Board, Component};
+use ecad_model::board::{Board, Component, Graphic};
+use ecad_model::geometry::{Point, Shape, Stroke};
+use ecad_model::layer::{Layer, Side};
 use ecad_model::schematic::SchSymbol;
 
 /// Exercise section names longer than one compound storage name.
@@ -20,6 +22,7 @@ struct Report {
     edits: usize,
     insertions: usize,
     blank_projects: usize,
+    drawing_edits: usize,
 }
 
 impl Report {
@@ -75,6 +78,8 @@ impl Report {
                 return Err("unchanged footprint edit changed library content".into());
             }
             self.edits += 1;
+            drawing_round_trip(&file, &data, &design.footprints, first, name)?;
+            self.drawing_edits += 1;
         }
         if let Some(first) = design.symbols.first() {
             let saved = write::update_symbol(&data, &first.lib_id, first)?;
@@ -135,6 +140,44 @@ impl Report {
     }
 }
 
+/// A no-op save never has to change counts or primitive identities. Exercise both
+/// directions of that edit with a line on a layer that all library versions support.
+fn drawing_round_trip(
+    file: &str,
+    data: &[u8],
+    footprints: &[Board],
+    first: &Board,
+    name: &str,
+) -> Result<(), Box<dyn Error>> {
+    let mut edited = first.clone();
+    edited.graphics.push(Graphic {
+        layer: Layer::Silkscreen(Side::Top),
+        shape: Shape::Line {
+            start: Point::new(25_400, 50_800),
+            end: Point::new(787_400, 1_041_400),
+        },
+        stroke: Stroke {
+            width: 152_400,
+            ..Stroke::default()
+        },
+        filled: false,
+        clear: false,
+        keepout: None,
+        component: Some(0),
+        net: None,
+    });
+    let added = write::update_footprint(data, name, &edited)?;
+    let found = library::read_footprint(&added.bytes, name)?;
+    if found.graphics.len() != edited.graphics.len() {
+        return Err("drawing count did not increase by one".into());
+    }
+    let restored = write::update_footprint(&added.bytes, name, first)?;
+    if read_any(file, &restored.bytes)?.footprints != footprints {
+        return Err("adding and removing a drawing changed the library".into());
+    }
+    Ok(())
+}
+
 fn free_name(used: impl Fn(&str) -> bool) -> String {
     let mut index = 0;
     loop {
@@ -157,6 +200,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("Files by kind: {:?}", report.files);
     println!("Unchanged library edits checked: {}", report.edits);
     println!("Add and remove checks: {}", report.insertions);
+    println!("Drawing add and remove checks: {}", report.drawing_edits);
     println!("Empty projects: {}", report.blank_projects);
     println!("Read diagnostics: {:?}", report.diagnostics);
     if report.failures > 0 {

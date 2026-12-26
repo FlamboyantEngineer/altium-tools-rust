@@ -126,12 +126,70 @@ fn read(file_name: &str, cf: &Compound<'_>) -> Result<(Snapshot, Places), Error>
     let (design, mut places) = crate::pcb::read_with_places(file_name, cf, &params, None)?;
     let data = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
     // These hold absolute places too and are not moved with their part.
+    let mut anchored = BTreeSet::new();
+    let mut by_stream = BTreeMap::<_, BTreeSet<_>>::new();
     for name in ["Polygons6", "Dimensions6", "Coordinates6"] {
-        for p in properties(&data(name)) {
+        let data = data(name);
+        let rows = if name == "Polygons6" {
+            properties(&data)
+        } else {
+            // The editor validates these blocks again before updating their indices.
+            let Some(markers) = records::markers(&data) else {
+                // Missing ownership information makes moving parts unsafe.
+                places.components.fill(None);
+                continue;
+            };
+            markers
+                .into_iter()
+                .map(|(_, row)| Props::parse(row))
+                .collect()
+        };
+        for p in rows {
             let owner = p.int("COMPONENT").and_then(|i| usize::try_from(i).ok());
             if let Some(id) = owner.and_then(|i| places.components.get_mut(i)) {
                 *id = None;
             }
+            if name != "Polygons6" {
+                let Some(refs) = records::anchors(&p) else {
+                    places.components.fill(None);
+                    continue;
+                };
+                for (_, stream, index) in refs {
+                    by_stream.entry(stream).or_default().insert(index);
+                    if let Some(kind) = Kind::of_stream(stream) {
+                        anchored.insert(format!("{}:{index}", kind.id()));
+                    }
+                }
+            }
+        }
+    }
+    // A dimension may belong to the board but point at a pad or a line of a component.
+    // Moving that component would leave the dimension's absolute points behind.
+    for (stream, indices) in by_stream {
+        let data = data(stream);
+        let Some(records) = split(&data) else {
+            places.components.fill(None);
+            break;
+        };
+        for index in indices {
+            let Some(record) = records.get(index) else {
+                continue;
+            };
+            let owner = data[record.main.clone()]
+                .get(records::COMPONENT..)
+                .and_then(<[u8]>::first_chunk::<2>);
+            if let Some(owner) = owner
+                && let Some(id) = places
+                    .components
+                    .get_mut(usize::from(u16::from_le_bytes(*owner)))
+            {
+                *id = None;
+            }
+        }
+    }
+    if !anchored.is_empty() {
+        for id in places.tracks.iter_mut().chain(&mut places.vias) {
+            id.take_if(|value| anchored.contains(value));
         }
     }
     // Two parts with one id cannot be told apart.
@@ -179,6 +237,13 @@ fn unbroken(cf: &Compound<'_>) -> Result<(), EditError> {
         "ShapeBasedRegions6",
     ] {
         let records = split(&data(name)).ok_or_else(|| damaged(name))?;
+        // Losing a complete final record leaves every remaining length valid. Adding
+        // copper would miss that object and carry the stale count into the edited board.
+        let header = cf.stream(&format!("/{name}/Header"));
+        let count = u32::try_from(records.len()).map_err(|_| damaged(name))?;
+        if header.map_or(count != 0, |bytes| bytes != count.to_le_bytes()) {
+            return Err(damaged(name));
+        }
         // A length prefix can fit even when the geometry was cut. A foreign kind
         // would also shift the record indices the editor uses to remove copper.
         if let Some(kind) = Kind::of_stream(name)
@@ -526,6 +591,17 @@ impl Edit<'_> {
                 continue;
             }
             let data = self.get(&storage);
+            if storage.eq_ignore_ascii_case("Dimensions6")
+                || storage.eq_ignore_ascii_case("Coordinates6")
+            {
+                if data.is_empty() {
+                    continue;
+                }
+                let data = records::renumber_markers(&data, kind, ranges.len(), gone)
+                    .ok_or_else(|| damaged(&storage))?;
+                self.set(&storage, data, 0);
+                continue;
+            }
             if !records::names_primitives(&data) {
                 continue;
             }
