@@ -797,6 +797,7 @@ pub(super) fn as_read(p: &Pin, mapped: bool) -> Pin {
         name_size: 0,
         number_size: 0,
         decoration_width: None,
+        stack: None,
         ..p.clone()
     }
 }
