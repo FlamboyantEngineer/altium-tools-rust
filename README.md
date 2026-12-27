@@ -37,12 +37,16 @@ result. The [specifications](specs/README.md) have the details, including the
 ## Install
 
 The crate is not published. It uses `ecad-model` from a checkout of
-[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) next to its own:
+[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) next to its own, and needs Rust 1.95 or newer:
 
 ```sh
 git clone https://github.com/FlamboyantEngineer/pcb-viewer-rust
 git clone https://github.com/FlamboyantEngineer/altium-tools-rust
+cd altium-tools-rust
+cargo build --locked
 ```
+
+In a project beside them:
 
 ```toml
 [dependencies]
@@ -135,36 +139,25 @@ library item, also when the library it came from is lost.
 ## Documentation
 
 - [specs/](specs/README.md): what is read and written, area by area, with limits and diagnostics.
-- API documentation: `python3 scripts/clean-build.py doc --locked --no-deps --open`. Every public item is documented.
+- API documentation: `cargo doc --locked --no-deps --open`. Every public item is documented.
 
 ## Build and test
 
-### Local development
-
-Run `python ../pcb-dev.py --help` from this checkout. With v2 installed beside
-the repositories, use the following commands (`python3` on Linux and WSL).
+With `pcb-viewer-rust` beside this checkout, plain Cargo is all it takes:
 
 ```sh
-python ../pcb-dev.py preview
-python ../pcb-dev.py altium check ::: test --features edit
+cargo test --locked --features edit
+cargo clippy --locked --all-targets --features edit -- -D warnings
+cargo run --locked --example summary -- tests/samples/simple.PcbDoc
 ```
 
-The launcher checks disk space and locks the shared `../.pcb-cache` through the
-last stage. It reuses compatible Cargo outputs across invocations and supplies
-`--locked`. Launcher v2.2 makes both dev and test builds incremental with
-`debug = 0`. Use `python ../pcb-dev.py altium --full-debug test` for breakpoints.
-Inspect storage with `python ../pcb-dev.py storage`.
-Release settings are unchanged. Only PCB Copilot maintains the
-shared cache. If the launcher is absent, explicitly choose the cold workflow
-below. Resolve safety errors before retrying.
-
-The runner checks SHA-256 digests of the original Altium samples before and after
-tests. Use `test --test input_integrity` for in-memory comparison failures and
-`test --features edit` for changes to test copies. Keep old `sample-readonly`
+The clean build script below checks SHA-256 digests of the original Altium samples before and after
+tests. Use `cargo test --locked --test input_integrity` for in-memory comparison failures and
+`cargo test --locked --features edit` for changes to test copies. Keep old `sample-readonly`
 and `verify-devmerge-diff` source snapshots, logs and arguments in `target/evidence`.
 Do not create another scratch Cargo project for those comparisons.
 
-Use `python ../pcb-dev.py altium test --features edit --test input_integrity --test edit`
+Use `cargo test --locked --features edit --test input_integrity --test edit`
 to verify an unreadable comparison copy and repeated edits with multiple backups.
 The original sample stays read-only. Each writable copy has its own job directory,
 and tests validate the owner and hold the run's shared lease.
@@ -174,10 +167,9 @@ tests. Tests hold a shared file lock. The runner removes known outputs on
 success or failure and checks interrupted runs again on the next test.
 Busy, redirected, unmarked or unexpected files stay in place.
 
-### Cold verification and CI
+### Clean builds, as in CI
 
-Rust 1.95 or newer and Python 3.11 or newer are needed, with `pcb-viewer-rust` next to this
-folder. The cold runner starts each invocation with a clean private `target`.
+CI builds through a script that starts each build with a clean `target`. It needs Python 3.11 or newer.
 
 ```sh
 python3 scripts/clean-build.py build --locked
@@ -193,7 +185,7 @@ In PowerShell use `python` in place of `python3`.
 - Only the local `target` is cleaned; output folders set in the environment are ignored. Keep
   nothing of yours in it. If a cleanup is blocked, let other builds finish and check the paths it
   prints.
-- Plain Cargo and an IDE bypass the script. Building this library as a dependency never cleans.
+- Plain Cargo and an IDE do not go through the script. Building this library as a dependency never cleans.
 - The script is a launcher for the one in `pcb-viewer-rust`, which also has its tests.
 
 Files in `tests/samples` are read-only: tests work on them in memory, and `input_integrity`
