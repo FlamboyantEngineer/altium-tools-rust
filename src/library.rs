@@ -12,6 +12,7 @@
 //! | Add one, or write one anew | [`put_symbol`] | [`put_footprint`] |
 //! | Change or rename one in place | [`update_symbol`] | [`update_footprint`] |
 //! | Remove one | [`remove_symbol`] | [`remove_footprint`] |
+//! | Take one out of a design | [`extract_symbol`] | [`extract_footprint`] |
 //!
 //! The functions for symbols have the names, order of arguments and errors of those in
 //! `kicad_tools::library`. [`crate::write`] tells what the files hold.
@@ -41,6 +42,7 @@ use crate::compound_writer::same_name;
 use crate::write::{self, FOOTPRINTS, LibraryOptions, SYMBOLS, SymbolLibraryOptions};
 use crate::{pcb, sch};
 
+pub use crate::extract::{ExtractOptions, Extracted, Pick, extract_footprint, extract_symbol};
 pub use crate::write::{UpdateError as LibraryError, remove_footprint, remove_symbol};
 
 /// A library with one item added or changed.

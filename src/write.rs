@@ -53,7 +53,7 @@ use ecad_model::board::{
     TextRole,
 };
 use ecad_model::geometry::{
-    BBox, Contour, Coord, Dash, PathSegment, Point, Polygon, Shape, Size, normalize_degrees,
+    BBox, Contour, Coord, Dash, PathSegment, Point, Point3, Polygon, Shape, Size, normalize_degrees,
 };
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
@@ -1107,46 +1107,12 @@ impl Footprint<'_> {
                 Point::new(bbox.min.x, bbox.max.y),
             ]
         };
-        self.data.push(kind::BODY);
-        let mut r = Vec::new();
-        head(&mut r, 69, false);
-        r.push(0);
-        r.extend_from_slice(&[0; 4]);
         let f3 = |v: f64| format!("{:.3}", normalize_degrees(finite(v)));
-        props_block(
-            &mut r,
-            &[
-                ("V7_LAYER", "MECHANICAL13".to_owned()),
-                ("NAME", " ".to_owned()),
-                ("KIND", "0".to_owned()),
-                ("SUBPOLYINDEX", "-1".to_owned()),
-                ("UNIONINDEX", "0".to_owned()),
-                ("ARCRESOLUTION", "0.5mil".to_owned()),
-                ("ISSHAPEBASED", "FALSE".to_owned()),
-                ("CAVITYHEIGHT", "0mil".to_owned()),
-                ("STANDOFFHEIGHT", "0mil".to_owned()),
-                ("OVERALLHEIGHT", mil(height)),
-                ("BODYPROJECTION", "0".to_owned()),
-                ("ARCRESOLUTION", "0.5mil".to_owned()),
-                ("BODYCOLOR3D", "8421504".to_owned()),
-                (
-                    "BODYOPACITY3D",
-                    format!(
-                        "{:.3}",
-                        if model.opacity.is_finite() {
-                            model.opacity.clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        }
-                    ),
-                ),
-                ("IDENTIFIER", String::new()),
-                ("TEXTURE", String::new()),
-                ("TEXTURECENTERX", "0mil".to_owned()),
-                ("TEXTURECENTERY", "0mil".to_owned()),
-                ("TEXTURESIZEX", "0mil".to_owned()),
-                ("TEXTURESIZEY", "0mil".to_owned()),
-                ("TEXTUREROTATION", " 0.00000000000000E+0000".to_owned()),
+        self.body_record(
+            [0, height],
+            8_421_504,
+            model.opacity,
+            vec![
                 ("MODELID", id.to_owned()),
                 ("MODEL.CHECKSUM", checksum.to_string()),
                 ("MODEL.EMBED", "TRUE".to_owned()),
@@ -1161,9 +1127,109 @@ impl Footprint<'_> {
                 ("MODEL.MODELTYPE", "1".to_owned()),
                 ("MODEL.MODELSOURCE", "Undefined".to_owned()),
             ],
-            false,
+            &outline,
         );
-        vertices(&mut r, &outline);
+    }
+
+    /// A 3D body of an outline between two heights. Moved, turned or scaled ones have no form.
+    fn extruded(&mut self, model: &Model3d) {
+        let ModelSource::Extruded {
+            outline,
+            standoff,
+            height,
+            color,
+        } = &model.source
+        else {
+            return;
+        };
+        let is_placed = model.offset != Point3::default()
+            || model.rotation.iter().any(|&r| r != 0.0)
+            || model.scale.iter().any(|&s| (s - 1.0).abs() > 1e-9);
+        if is_placed {
+            self.skip("extruded 3D body(ies) with a placement of their own");
+            return;
+        }
+        let points = outline.flatten(1_000.0);
+        if points.len() < 3 {
+            self.skip("extruded 3D body(ies) without an area");
+            return;
+        }
+        if self.too_far(&points) {
+            return;
+        }
+        if !model.visible {
+            self.skip("hidden state(s) of 3D models (written as shown)");
+        }
+        let id = guid(&format!("{}/extruded/{}", self.name, self.count));
+        self.body_record(
+            [*standoff, *height],
+            color.map_or(8_421_504, schlib::color),
+            model.opacity,
+            vec![
+                ("MODELID", id),
+                ("MODEL.CHECKSUM", "0".to_owned()),
+                ("MODEL.EMBED", "FALSE".to_owned()),
+                ("MODEL.NAME", String::new()),
+                ("MODEL.2D.X", "0mil".to_owned()),
+                ("MODEL.2D.Y", "0mil".to_owned()),
+                ("MODEL.2D.ROTATION", "0.000".to_owned()),
+                ("MODEL.3D.ROTX", "0.000".to_owned()),
+                ("MODEL.3D.ROTY", "0.000".to_owned()),
+                ("MODEL.3D.ROTZ", "0.000".to_owned()),
+                ("MODEL.3D.DZ", "0mil".to_owned()),
+                ("MODEL.MODELTYPE", "0".to_owned()),
+                ("MODEL.EXTRUDED.MINZ", mil(*standoff)),
+                ("MODEL.EXTRUDED.MAXZ", mil(*height)),
+            ],
+            &points,
+        );
+    }
+
+    /// The record of a 3D body between two heights, with what its kind of `model` needs.
+    fn body_record(
+        &mut self,
+        [standoff, height]: [Coord; 2],
+        color: u32,
+        opacity: f64,
+        model: Vec<(&str, String)>,
+        outline: &[Point],
+    ) {
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let mut props = vec![
+            ("V7_LAYER", "MECHANICAL13".to_owned()),
+            ("NAME", " ".to_owned()),
+            ("KIND", "0".to_owned()),
+            ("SUBPOLYINDEX", "-1".to_owned()),
+            ("UNIONINDEX", "0".to_owned()),
+            ("ARCRESOLUTION", "0.5mil".to_owned()),
+            ("ISSHAPEBASED", "FALSE".to_owned()),
+            ("CAVITYHEIGHT", "0mil".to_owned()),
+            ("STANDOFFHEIGHT", mil(standoff)),
+            ("OVERALLHEIGHT", mil(height)),
+            ("BODYPROJECTION", "0".to_owned()),
+            ("ARCRESOLUTION", "0.5mil".to_owned()),
+            ("BODYCOLOR3D", color.to_string()),
+            ("BODYOPACITY3D", format!("{opacity:.3}")),
+            ("IDENTIFIER", String::new()),
+            ("TEXTURE", String::new()),
+            ("TEXTURECENTERX", "0mil".to_owned()),
+            ("TEXTURECENTERY", "0mil".to_owned()),
+            ("TEXTURESIZEX", "0mil".to_owned()),
+            ("TEXTURESIZEY", "0mil".to_owned()),
+            ("TEXTUREROTATION", " 0.00000000000000E+0000".to_owned()),
+        ];
+        props.extend(model);
+        self.data.push(kind::BODY);
+        let mut r = Vec::new();
+        head(&mut r, 69, false);
+        r.push(0);
+        r.extend_from_slice(&[0; 4]);
+        props_block(&mut r, &props, false);
+        vertices(&mut r, outline);
         block(&mut self.data, &r);
         self.count += 1;
     }
@@ -1542,6 +1608,10 @@ impl Parts {
         }
         let height = component.and_then(|c| c.height).unwrap_or(0);
         for model in component.map_or(&[][..], |c| &c.models[..]) {
+            if matches!(model.source, ModelSource::Extruded { .. }) {
+                fp.extruded(model);
+                continue;
+            }
             let (
                 ModelSource::Embedded {
                     name: model_name,
@@ -1550,7 +1620,7 @@ impl Parts {
                 ModelFormat::Step,
             ) = (&model.source, model.format)
             else {
-                fp.skip("3D model(s) that are not embedded STEP files");
+                fp.skip("3D model(s) that are neither embedded STEP files nor extruded outlines");
                 continue;
             };
             if model.scale.iter().any(|&s| (s - 1.0).abs() > 1e-9) {

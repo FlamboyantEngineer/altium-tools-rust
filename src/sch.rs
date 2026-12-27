@@ -200,13 +200,17 @@ pub(super) fn read_project_schdoc(
     read_sheet_document(file_name, bytes, documents, at)
 }
 
-/// Reads one sheet. `at` tells which dates and times its expressions can be answered with.
-fn read_sheet_document(
-    file_name: &str,
-    bytes: &[u8],
-    documents: &crate::project::SheetTargets<'_>,
-    at: crate::DocumentTime,
-) -> Result<(Design, SheetFacts), Error> {
+/// What a sheet's file holds, before it is read as a drawing.
+struct SheetFile {
+    /// All records, the sheet itself first, with owners by their index in the list.
+    records: Vec<Props>,
+    images: EmbeddedImages,
+    header: String,
+    damage: Option<Diagnostic>,
+    unreadable_images: usize,
+}
+
+fn open_sheet(bytes: &[u8]) -> Result<SheetFile, Error> {
     let utf8 = bytes.strip_prefix(b"\xef\xbb\xbf");
     let data = utf8.unwrap_or(bytes);
     let parse: fn(&[u8]) -> Props = if utf8.is_some() {
@@ -290,6 +294,29 @@ fn read_sheet_document(
         }
         (records, images)
     };
+    Ok(SheetFile {
+        records,
+        images,
+        header: header_text,
+        damage,
+        unreadable_images,
+    })
+}
+
+/// Reads one sheet. `at` tells which dates and times its expressions can be answered with.
+fn read_sheet_document(
+    file_name: &str,
+    bytes: &[u8],
+    documents: &crate::project::SheetTargets<'_>,
+    at: crate::DocumentTime,
+) -> Result<(Design, SheetFacts), Error> {
+    let SheetFile {
+        records,
+        images,
+        header: header_text,
+        damage,
+        unreadable_images,
+    } = open_sheet(bytes)?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
     design.source.version = header_version(&header_text);
     design.diagnostics.extend(damage);
@@ -343,6 +370,79 @@ fn read_sheet_document(
     }
     design.schematic = Some(schematic);
     Ok((design, facts))
+}
+
+/// The components of a sheet, to take one out as a library symbol.
+pub(crate) struct PlacedParts {
+    file: SheetFile,
+}
+
+impl PlacedParts {
+    pub(crate) fn open(bytes: &[u8]) -> Result<Self, Error> {
+        open_sheet(bytes).map(|file| Self { file })
+    }
+
+    /// The index of each component's record.
+    pub(crate) fn indices(&self) -> impl Iterator<Item = usize> {
+        let kinds = self.file.records.iter().map(|r| r.int("RECORD"));
+        let components = kinds.enumerate();
+        components.filter_map(|(i, kind)| (kind == Some(rec::COMPONENT)).then_some(i))
+    }
+
+    /// The value `key` of a component's record.
+    pub(crate) fn text(&self, component: usize, key: &str) -> &str {
+        self.file.records.get(component).map_or("", |r| r.str(key))
+    }
+
+    pub(crate) fn designator(&self, component: usize) -> &str {
+        let mut records = self.file.records.iter();
+        let own = records
+            .find(|r| r.int("RECORD") == Some(rec::DESIGNATOR) && owner_of(r) == Some(component));
+        own.map_or("", |r| r.str("TEXT"))
+    }
+
+    /// The component with all its parts, still at its place on the sheet, and with expressions as
+    /// they are written. What is not read is added to `diagnostics`.
+    pub(crate) fn symbol(
+        &self,
+        component: usize,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<SchSymbol> {
+        // The sheet has the fonts. An owner comes before what it owns, so one pass finds all.
+        let mut places = HashMap::new();
+        let mut records: Vec<Props> = Vec::new();
+        for (i, record) in self.file.records.iter().enumerate() {
+            let owner = owner_of(record).and_then(|o| places.get(&o).copied());
+            let is_sheet = record.int("RECORD") == Some(rec::SHEET);
+            if !is_sheet && i != component && owner.is_none() {
+                continue;
+            }
+            let mut record = record.clone();
+            if let Some(owner) = owner.filter(|_| i != component) {
+                record.set("OWNERINDEX", &usize::to_string(&owner));
+            }
+            if !is_sheet {
+                places.insert(i, records.len());
+            }
+            records.push(record);
+        }
+        let mode = self.text(component, "DISPLAYMODE").parse().unwrap_or(0);
+        let other = |r: &Props| r.int("OWNERPARTDISPLAYMODE").is_some_and(|m| m != mode);
+        if records.iter().any(other) {
+            diagnostics.push(Diagnostic::info(
+                "altium.sch.display-mode",
+                "the part has alternate display modes; only the one on the sheet is read",
+            ));
+        }
+        let mut reader = SheetReader::new(&records, &self.file.images, diagnostics);
+        let symbol = reader.library_symbol(&mut { MAX_REPEATED_BYTES });
+        reader.report();
+        symbol
+    }
+}
+
+fn owner_of(record: &Props) -> Option<usize> {
+    usize::try_from(record.int("OWNERINDEX")?).ok()
 }
 
 /// Whether `p` lies within a micrometre of the segment from `a` to `b`.
