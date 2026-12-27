@@ -1360,7 +1360,10 @@ fn a_board_in_memory_takes_a_burst() {
     let codes = report.diagnostics.iter().map(|d| d.code.as_str());
     assert_eq!(
         codes.collect::<Vec<_>>(),
-        ["altium.pcb.via-protection-not-written"]
+        [
+            "altium.pcb.via-protection-not-written",
+            "altium.pcb.pours-not-filled"
+        ]
     );
     let now = read_board("simple.PcbDoc", board.bytes()).unwrap();
     assert_eq!(now.board.vias.len(), start.board.vias.len() + 1);
