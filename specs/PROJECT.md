@@ -1,7 +1,8 @@
 # Projects (`.PrjPcb`)
 
 Entry points: `read_project` (from disk), `read_project_with` and `read_project_with_time` (any file
-source), `open_project` and `open_project_files` (also tell the files), `project::project_documents` (only tells the files), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alone).
+source), `open_project` and `open_project_files` (also tell the files), `project::project_documents` (only tells the files), `parse_prjpcb` and `project::parse_prjpcb_bytes` (the project file alone),
+`project::library_sources` (the libraries it lists) and `project::add_documents` (lists more documents).
 
 ## AT-PRJ-1 Project file
 
@@ -17,6 +18,12 @@ source), `open_project` and `open_project_files` (also tell the files), `project
 - **AT-PRJ-1.4** `[Design]` gives the net scope (`HierarchyMode`), net naming options, the channel
   designator format and the room separator.
 - **AT-PRJ-1.5** Unknown sections and keys are ignored.
+
+- **AT-PRJ-1.6** `add_documents` lists more documents in a project or library package (`.LibPkg`). The bytes so far stay,
+  and each new document gets a section at the end with the number after the highest one, its path with `\` and in the encoding
+  of the file: that of its byte order mark, else UTF-8 when the file is that, else Windows-1252. A document that is listed by
+  AT-PRJ-1.2 is not added again. Nothing is added when a path is empty, has spaces around it or a line end, or has a
+  character that the encoding lacks, or when the file has text and no section of a project.
 
 ## AT-PRJ-2 Documents
 
