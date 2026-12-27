@@ -63,9 +63,10 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 
 ## AT-ED-4 Rules
 
-- **AT-ED-4.1** Clearance, width, via size, hole to hole and board outline clearance come from the enabled rules for all nets, or for
+- **AT-ED-4.1** Clearance, width, via size, the width and gap of differential pairs, hole to hole and board outline clearance come from the enabled rules for all nets, or for
   one `InNetClass('…')`, in any case; `All Nets` is all of them. Hole to hole and board outline distances are only read for
-  all nets. The lowest `PRIORITY` wins. Without a rule the defaults of `ecad-edit` count.
+  all nets. The lowest `PRIORITY` wins. Without a rule the defaults of `ecad-edit` count. A rule for
+  pairs counts with its preferred gap and the preferred width of the top layer, for all layers.
 - **AT-ED-4.2** Such rules with other scopes or for a class that no net has, and clearances by kind of object, are not read. `Changed::notes` names them.
 
 ## AT-ED-5 Files

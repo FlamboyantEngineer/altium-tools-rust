@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use ecad_edit::{NetRule, Rules};
+use ecad_edit::{NetRule, PairRule, Rules};
 use ecad_model::geometry::Coord;
 
 use crate::binary::Cursor;
@@ -54,6 +54,7 @@ pub(super) fn read(data: &[u8], classes: &BTreeSet<&str>) -> (Rules, Vec<String>
             "clearance",
             "width",
             "routingvias",
+            "diffpairsrouting",
             "holetoholeclearance",
             "boardoutlineclearance",
         ];
@@ -100,6 +101,14 @@ pub(super) fn read(data: &[u8], classes: &BTreeSet<&str>) -> (Rules, Vec<String>
             .unwrap_or(other.via_diameter),
         via_drill: value("routingvias", scope, &["HOLEWIDTH", "MINHOLEWIDTH"])
             .unwrap_or(other.via_drill),
+        pair: (|| {
+            // The gap and width can differ by layer. Those of the top layer stand for all.
+            Some(PairRule {
+                width: value("diffpairsrouting", scope, &["TOPLAYER_PREFWIDTH"])?,
+                gap: value("diffpairsrouting", scope, &["MOSTFREQGAP"])?,
+            })
+        })()
+        .or(other.pair),
     };
     let mut out = Rules::default();
     out.default = sizes(&Scope::All, &out.default);
@@ -137,6 +146,9 @@ mod tests {
             rule(&format!("|RULEKIND=Clearance{all}|PRIORITY=3|GAP=8mil")),
             rule(&format!("|RULEKIND=Clearance{class}|PRIORITY=1|GAP=20mil")),
             rule(&format!(
+                "|RULEKIND=DiffPairsRouting{class}|PRIORITY=1|MOSTFREQGAP=5mil|TOPLAYER_PREFWIDTH=8mil"
+            )),
+            rule(&format!(
                 "|RULEKIND=Width{all}|PRIORITY=1|PREFEREDWIDTH=6mil"
             )),
             rule("|RULEKIND=Clearance|SCOPE1EXPRESSION=InPoly|PRIORITY=2|GAP=40mil|NAME=Pours"),
@@ -150,6 +162,12 @@ mod tests {
         assert_eq!(rules.default.clearance, 203_200);
         assert_eq!(rules.classes["POWER"].clearance, 508_000);
         assert_eq!(rules.classes["POWER"].track_width, 152_400);
+        let pair = PairRule {
+            width: 203_200,
+            gap: 127_000,
+        };
+        assert_eq!(rules.classes["POWER"].pair, Some(pair));
+        assert_eq!(rules.default.pair, None);
         assert_eq!(unread, ["Pours"]);
         // No net has the class: nothing would use the rule.
         let (rules, unread) = read(&data, &BTreeSet::new());
