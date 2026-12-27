@@ -1367,6 +1367,7 @@ pub fn change_stackup(
     let mut new = new.clone();
     new.renumber();
     if let Err(why) = new.check_change(&old) {
+        let why: Vec<String> = why.into_iter().map(|issue| issue.text).collect();
         return Err(unsupported(why.join(". ")));
     }
     if old.assumed {

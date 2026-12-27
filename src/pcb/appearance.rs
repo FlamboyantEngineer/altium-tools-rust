@@ -7,16 +7,8 @@ use ecad_model::layer::{Layer, Side, StackEntry, StackMaterial};
 
 pub(super) fn color(text: &str) -> Option<Color> {
     let text = text.trim();
-    if let Some(hex) = text.strip_prefix('#') {
-        if hex.len() != 6 {
-            return None;
-        }
-        let value = u32::from_str_radix(hex, 16).ok()?;
-        return Some(Color::rgb(
-            (value >> 16) as u8,
-            (value >> 8) as u8,
-            value as u8,
-        ));
+    if text.starts_with('#') {
+        return text.parse().ok();
     }
     // Decimal Delphi TColor values are in BBGGRR order, including zero (black).
     text.parse::<i64>().ok().map(bgr)

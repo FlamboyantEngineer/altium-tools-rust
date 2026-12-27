@@ -1,5 +1,7 @@
 //! Damaged containers: what is lost is named, and is never written again as good data.
 
+mod source;
+
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
@@ -56,11 +58,10 @@ fn a_board_without_its_nets_says_so() {
         assert_eq!(found.len(), 1, "{link:x}: {:?}", design.diagnostics);
         assert!(found[0].contains("Nets6/Data"), "{found:?}");
         // In a project too, once.
-        let design = altium_tools::read_project_with(
-            "p.PrjPcb",
-            b"[Document1]\nDocumentPath=a.PcbDoc\n",
-            |_| Ok(bytes.clone()),
-        );
+        let design =
+            source::read_project("p.PrjPcb", b"[Document1]\nDocumentPath=a.PcbDoc\n", |_| {
+                Ok(bytes.clone())
+            });
         assert_eq!(damage(&design).len(), 1, "{:?}", design.diagnostics);
     }
 }

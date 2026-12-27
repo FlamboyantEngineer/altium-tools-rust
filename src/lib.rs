@@ -7,9 +7,10 @@
 //! | `.PcbLib` footprints | [`read_pcblib`] | `footprints`, one board each | [`write::pcblib`], [`write::add_footprint`] |
 //! | `.SchDoc`, `.SchDot` sheet | [`read_schdoc`] | `schematic` with one sheet | fields of parts changed in place with the feature `edit` |
 //! | `.SchLib` symbols | [`read_schlib`] | `symbols` | [`write::schlib`], [`write::add_symbol`] |
-//! | `.PrjPcb` project | [`read_project`], [`read_project_with`] | `schematic`, `board`, `variants` | |
+//! | `.PrjPcb` project | [`read_project`], [`read_project_from`] | `schematic`, `board`, `variants` | |
 //!
-//! [`read_any`] chooses the reader of a single file by its extension; [`FileKind`] holds them. A project is more than its
+//! [`read_any`] chooses the reader of a single file by its extension, or by what is in it when the name has none
+//! that is known ([`FileKind`]). A project is more than its
 //! files: it resolves sheet hierarchy, channels, net naming and project parameters, so open the
 //! project when there is one.
 //!
@@ -33,9 +34,9 @@
 //! be read is skipped and listed in [`Design::diagnostics`]. The `specs` folder of the repository
 //! lists what is read and written, the defaults, the limits and the diagnostic codes.
 //!
-//! Some documents print the date and time. The caller passes them as a [`DocumentTime`] to
-//! [`read_any_at`] and [`project::ProjectOptions`]; readers that take none leave those fields as
-//! written, such as `=CurrentDate`.
+//! Some documents print the date and time. The caller passes them as a [`DocumentTime`] in
+//! [`ReadOptions`]; readers that take none leave those fields as written, such as `=CurrentDate`. The same
+//! options leave out 3D models and pictures, or bound their memory.
 //!
 //! Licensed under MIT or Apache-2.0, at your option.
 
@@ -70,22 +71,19 @@ pub mod write;
 
 pub use file_kind::FileKind;
 pub use pcb::{read_pcbdoc, read_pcblib};
-pub use project::{
-    open_project, open_project_files, parse_prjpcb, project_documents, read_project,
-    read_project_with, read_project_with_time,
-};
+pub use project::{open_project, parse_prjpcb, project_documents, read_project, read_project_from};
 pub use sch::{read_schdoc, read_schlib};
 
 use std::fmt;
 
 use ecad_model::Design;
 
-/// Reads any supported Altium file, choosing the reader by file extension.
+/// Reads any supported Altium file. The extension of `file_name` chooses the reader. When it is none that is
+/// known, as in `upload` or `Main.PcbDoc.bak`, what is in the file does.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Unsupported`] for unknown extensions, projects included, or the reader's
-/// error.
+/// Returns [`Error::Unsupported`] for unknown files, projects included, or the reader's error.
 ///
 /// # Examples
 ///
@@ -97,7 +95,7 @@ use ecad_model::Design;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_any(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    read_any_at(file_name, bytes, &DocumentTime::default())
+    read_any_with(file_name, bytes, &ReadOptions::default())
 }
 
 /// Local time displayed by document and print fields, as the caller gives it: this library reads
@@ -132,7 +130,44 @@ impl DocumentTime {
     }
 }
 
-/// Like [`read_any`], with a supplied document clock.
+/// How much of a document is read. By default everything is, and texts that print the time stay as written.
+///
+/// ```
+/// use altium_tools::ReadOptions;
+///
+/// // For a parts list: no 3D models and no pictures.
+/// let options = ReadOptions { models: false, images: false, ..ReadOptions::default() };
+/// let bytes = std::fs::read("tests/samples/simple.PcbDoc")?;
+/// let design = altium_tools::read_any_with("simple.PcbDoc", &bytes, &options)?;
+/// assert_eq!(design.board.unwrap().components.len(), 3);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOptions {
+    /// The time that documents print.
+    pub time: DocumentTime,
+    /// Unpacks embedded 3D models. Without them a model keeps its name and place, as
+    /// [`ModelSource::Path`](ecad_model::board::ModelSource::Path).
+    pub models: bool,
+    /// Unpacks the pictures of sheets and symbols. Without them they are left out.
+    pub images: bool,
+    /// Most bytes that the 3D models or the pictures of one document unpack to. What does not fit is left out and
+    /// reported. Fixed limits, 256 MiB for one model or for the pictures of a document, hold as well.
+    pub max_embedded: usize,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        Self {
+            time: DocumentTime::default(),
+            models: true,
+            images: true,
+            max_embedded: 1 << 30,
+        }
+    }
+}
+
+/// Like [`read_any`], with a document clock and with limits.
 ///
 /// # Errors
 ///
@@ -141,52 +176,101 @@ impl DocumentTime {
 /// # Examples
 ///
 /// ```
-/// use altium_tools::{DocumentTime, read_any_at};
+/// use altium_tools::{DocumentTime, ReadOptions, read_any_with};
 ///
-/// let at = DocumentTime { date: "1/1/2026".into(), time: "12:00:00 PM".into() };
+/// let time = DocumentTime { date: "1/1/2026".into(), time: "12:00:00 PM".into() };
+/// let options = ReadOptions { time, ..ReadOptions::default() };
 /// let bytes = std::fs::read("tests/samples/simple.SchDoc")?;
-/// let design = read_any_at("simple.SchDoc", &bytes, &at)?;
+/// let design = read_any_with("simple.SchDoc", &bytes, &options)?;
 /// let texts = &design.schematic.unwrap().sheets[0].texts;
 /// assert!(texts.iter().any(|t| t.text == "1/1/2026"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn read_any_at(file_name: &str, bytes: &[u8], at: &DocumentTime) -> Result<Design, Error> {
-    match FileKind::of(file_name) {
-        Some(FileKind::Board) => {
-            let params = parameters::Parameters::new(&std::collections::BTreeMap::new(), at);
-            let mut design = pcb::read_document(file_name, bytes, &params, None)?;
-            design.diagnostics.extend(params.limit());
-            Ok(design)
+pub fn read_any_with(
+    file_name: &str,
+    bytes: &[u8],
+    options: &ReadOptions,
+) -> Result<Design, Error> {
+    match FileKind::of(file_name).or_else(|| FileKind::of_bytes(bytes)) {
+        Some(FileKind::Board) => pcb::read_board_document(file_name, bytes, options),
+        Some(FileKind::FootprintLibrary) => pcb::read_footprint_library(file_name, bytes, options),
+        Some(FileKind::Sheet | FileKind::SheetTemplate) => {
+            sch::read_document(file_name, bytes, options)
         }
-        Some(FileKind::FootprintLibrary) => read_pcblib(file_name, bytes),
-        Some(FileKind::Sheet | FileKind::SheetTemplate) => sch::read_document(file_name, bytes, at),
-        Some(FileKind::SymbolLibrary) => read_schlib(file_name, bytes),
-        Some(FileKind::Project | FileKind::Annotation | FileKind::Harness) | None => {
+        Some(FileKind::SymbolLibrary) => sch::read_symbol_library(file_name, bytes, options),
+        Some(FileKind::Project | FileKind::Annotation | FileKind::Harness) => {
             Err(Error::Unsupported)
         }
+        None if is_ascii_document(bytes) => Err(Error::Ascii),
+        None => Err(Error::Unsupported),
     }
+}
+
+/// A number for [`ecad_model::Diagnostic::times`].
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// `note` about `items`, all of them.
+fn about_all(mut note: ecad_model::Diagnostic, items: Vec<String>) -> ecad_model::Diagnostic {
+    note.count = Some(count(items.len()));
+    note.items = items;
+    note
+}
+
+/// Opens the container of a binary document.
+fn open_compound(bytes: &[u8]) -> Result<compound::Compound<'_>, Error> {
+    compound::Compound::open(bytes).map_err(|e| {
+        if is_ascii_document(bytes) {
+            Error::Ascii
+        } else {
+            Error::NotCompound(e)
+        }
+    })
+}
+
+/// Whether the file is one of property records without a container, as Altium Designer saves boards, sheets and
+/// libraries as ASCII.
+fn is_ascii_document(bytes: &[u8]) -> bool {
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let text = text.trim_ascii_start();
+    [&b"|RECORD="[..], b"|HEADER="].iter().any(|start| {
+        let head = text.get(..start.len());
+        head.is_some_and(|head| head.eq_ignore_ascii_case(start))
+    })
 }
 
 /// Errors returned by the readers. Adding to a library has its own, [`write::UpdateError`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// The file is not an OLE compound document.
     NotCompound(std::io::Error),
+    /// The file was saved as ASCII, which is read for sheets only. Altium Designer can save it in the binary format.
+    Ascii,
     /// A stream the format requires is missing.
     MissingStream(&'static str),
     /// The file type is not supported.
     Unsupported,
     /// A file could not be read.
-    Io(std::io::Error),
+    Io {
+        /// Its path, as given to the reader.
+        path: String,
+        /// Why.
+        error: std::io::Error,
+    },
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotCompound(e) => write!(f, "not an Altium compound file: {e}"),
+            Self::Ascii => f.write_str(
+                "the file was saved as ASCII, which cannot be read; save it as a binary file in Altium Designer",
+            ),
             Self::MissingStream(s) => write!(f, "missing stream {s}"),
             Self::Unsupported => f.write_str("unsupported file type"),
-            Self::Io(e) => write!(f, "cannot read file: {e}"),
+            Self::Io { path, error } => write!(f, "cannot read {path}: {error}"),
         }
     }
 }
@@ -194,8 +278,8 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotCompound(e) | Self::Io(e) => Some(e),
-            Self::MissingStream(_) | Self::Unsupported => None,
+            Self::NotCompound(e) | Self::Io { error: e, .. } => Some(e),
+            Self::Ascii | Self::MissingStream(_) | Self::Unsupported => None,
         }
     }
 }

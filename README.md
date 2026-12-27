@@ -52,17 +52,19 @@ ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
 
 | Feature | Default | Adds | Cost |
 | --- | --- | --- | --- |
+| `serde` | No | Serialization of the project types and `FileKind` | `serde` |
 | `edit` | No | `edit`: moves parts and changes tracks and vias of a `.PcbDoc` in place, many at once; changes its layer stack; sets values and other fields of the parts in a `.SchDoc` | The crate `ecad-edit` of pcb-viewer-rust |
 
 To show the current date and time in the title blocks that print them, pass a `DocumentTime` to
-`read_any_at` or `read_project_with_time`; the other readers leave such fields as written. The
-library reads no clock itself.
+`read_any_with` in its `ReadOptions`, or to `read_project_from` in its `ProjectOptions`; without one
+such fields stay as written. The library reads no clock itself. The options also leave out 3D models
+and pictures, or bound what they unpack to.
 
 To serialize a design, enable the `serde` feature of `ecad-model`, which is on by default there.
 
 ## Use
 
-Read one file. The extension of the name chooses the reader:
+Read one file. The extension of the name chooses the reader, or else what is in the file:
 
 ```rust
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -90,6 +92,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+`project::read_project_from` reads one from any source of files, such as an upload or an archive, and
+`project::open_project` also tells which document became what. Both can take another board than the first.
+
+`pcb::read_rules` gives the clearances, widths and via sizes that the design rules of a board ask for.
 
 Write a library, and add a symbol to an existing one:
 

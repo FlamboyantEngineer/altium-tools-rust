@@ -29,6 +29,9 @@ impl Classes {
         data: &[u8],
         named: &mut Quota,
     ) {
+        // A class of a net can come in several records and name the net more than once.
+        let mut numbers: HashMap<String, usize> = HashMap::new();
+        let mut assigned = HashSet::new();
         for p in pcb_records(data) {
             let (Some(kind), name) = (p.int("KIND"), p.str("NAME").trim()) else {
                 continue;
@@ -36,9 +39,9 @@ impl Classes {
             if name.is_empty() || !matches!(kind, NET_CLASS | PAIR_CLASS | XSIGNAL_CLASS) {
                 continue;
             }
-            // A net keeps its first non-superclass assignment. The rules below can
-            // still refer to any of its other classes.
             let assign = kind == NET_CLASS && !p.bool("SUPERCLASS");
+            let next = numbers.len();
+            let number = *numbers.entry(name.to_owned()).or_insert(next);
             let list = self.members.entry((kind, name.to_owned())).or_default();
             for i in 0.. {
                 let Some(m) = p.get(&format!("M{i}")) else {
@@ -46,10 +49,12 @@ impl Classes {
                 };
                 if assign
                     && let Some(id) = nets.get(m)
-                    && board.nets[id].class.is_none()
+                    && let Some(net) = board.nets.get_mut(id)
+                    && assigned.insert((id, number))
                     && named.take(weight(name))
                 {
-                    board.nets[id].class = Some(name.to_owned());
+                    net.class.get_or_insert_with(|| name.to_owned());
+                    net.classes.push(name.to_owned());
                 }
                 list.push(m.to_owned());
             }
@@ -242,13 +247,32 @@ fn mask_rule(target: &mut HashMap<u8, MaskRule>, p: &Props) {
     }
 }
 
+/// What a board is read with from its design rules.
+pub(super) struct FileRules {
+    /// Whether the solder mask of vias is measured from the edge of the hole.
+    pub(super) via_mask_from_hole: bool,
+    /// Between a hole and a plane.
+    pub(super) plane_clearance: Option<Coord>,
+    pub(super) lengths: Vec<LengthRule>,
+    pub(super) masks: MaskRules,
+}
+
+/// Whether the rule is for everything.
+fn is_general(p: &Props) -> bool {
+    ["SCOPE1EXPRESSION", "SCOPE2EXPRESSION"].iter().all(|key| {
+        let scope = ungroup(p.str(key));
+        scope.is_empty() || scope.eq_ignore_ascii_case("All")
+    })
+}
+
 /// Read `Rules6` once. The enabled `SolderMaskExpansion` rule for `All` or `IsVia` with
 /// the lowest priority number decides whether to expand from the hole edge. Length scopes
 /// can only be resolved after the board's nets, pads, pairs and xSignals are known.
-pub(super) fn read_rules(data: &[u8]) -> (bool, Vec<LengthRule>, MaskRules) {
+pub(super) fn read_rules(data: &[u8]) -> FileRules {
     let mut masks = MaskRules::default();
     let mut c = Cursor::new(data);
     let mut best: Option<(i64, bool)> = None;
+    let mut plane: Option<(i64, Coord)> = None;
     let mut rules = Vec::new();
     while c.remaining() >= 6 {
         c.skip(2);
@@ -270,6 +294,15 @@ pub(super) fn read_rules(data: &[u8]) -> (bool, Vec<LengthRule>, MaskRules) {
                     && best.is_none_or(|(b, _)| priority < b)
                 {
                     best = Some((priority, p.bool("SOLDERMASKFROMHOLE")));
+                }
+                continue;
+            }
+            "planeclearance" if enabled && is_general(&p) => {
+                let priority = priority.unwrap_or(i64::MAX);
+                if let Some(clearance) = p.length("CLEARANCE").filter(|&c| c >= 0)
+                    && plane.is_none_or(|(b, _)| priority < b)
+                {
+                    plane = Some((priority, clearance));
                 }
                 continue;
             }
@@ -303,7 +336,12 @@ pub(super) fn read_rules(data: &[u8]) -> (bool, Vec<LengthRule>, MaskRules) {
         }
         rules.push(rule);
     }
-    (best.is_some_and(|(_, from_hole)| from_hole), rules, masks)
+    FileRules {
+        via_mask_from_hole: best.is_some_and(|(_, from_hole)| from_hole),
+        plane_clearance: plane.map(|(_, clearance)| clearance),
+        lengths: rules,
+        masks,
+    }
 }
 
 /// Match the model's xSignal length calculation: a single (designator, number)

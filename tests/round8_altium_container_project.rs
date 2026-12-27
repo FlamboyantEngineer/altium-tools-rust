@@ -1,6 +1,7 @@
 //! Projects: which sheets a sheet symbol places, repeated sheets, variants and odd files.
 
-use altium_tools::read_project_with;
+mod source;
+
 use ecad_model::Design;
 use ecad_model::schematic::LabelKind;
 
@@ -36,7 +37,7 @@ fn placing(file: &str) -> Design {
     let child = sheet(&rows(&[
         "|RECORD=18|NAME=IN|WIDTH=10|LOCATION.X=1|LOCATION.Y=1",
     ]));
-    read_project_with(
+    source::read_project(
         "p.PrjPcb",
         b"[Design]\nHierarchyMode=2\n[Document1]\nDocumentPath=A.SchDoc\n\
           [Document2]\nDocumentPath=B.SchDoc\n[Document3]\nDocumentPath=Top.SchDoc\n",
@@ -113,7 +114,7 @@ fn documents_that_differ_in_case_are_told_apart_by_loading() {
                     [Document3]\nDocumentPath=power.SchDoc\n";
     let text = |t: &str| sheet(&[format!("|RECORD=4|TEXT={t}")]);
     let read = |second: Result<Vec<u8>, String>| {
-        read_project_with("p.PrjPcb", project, |path| match path {
+        source::read_project("p.PrjPcb", project, |path| match path {
             "Top.SchDoc" => Ok(top.clone()),
             "Power.SchDoc" => Ok(text("one")),
             _ => second.clone(),
@@ -153,7 +154,7 @@ fn repeated(channels: usize, entries: usize) -> Vec<u8> {
 #[test]
 fn copied_sheet_entries_are_bounded_for_the_project() {
     let read = |bytes: &[u8]| {
-        read_project_with(
+        source::read_project(
             "p.PrjPcb",
             b"[Document1]\nDocumentPath=Top.SchDoc\n[Document2]\nDocumentPath=Top2.SchDoc\n",
             |_| Ok(bytes.to_vec()),
@@ -193,7 +194,7 @@ fn designators_of_repeated_sheets_are_bounded() {
         sheet(&parts.collect::<Vec<_>>())
     };
     let read = |top: Vec<u8>, child: Vec<u8>| {
-        read_project_with("p.PrjPcb", project, |path| {
+        source::read_project("p.PrjPcb", project, |path| {
             Ok(if path == "Top.SchDoc" {
                 top.clone()
             } else {
@@ -223,7 +224,7 @@ fn very_many_project_parameters_reach_the_sheets_in_linear_time() {
     }
     let bytes = sheet(&rows(&["|RECORD=41|NAME=p7|TEXT=own"]));
     let started = std::time::Instant::now();
-    let design = read_project_with("p.PrjPcb", project.as_bytes(), |_| Ok(bytes.clone()));
+    let design = source::read_project("p.PrjPcb", project.as_bytes(), |_| Ok(bytes.clone()));
     let elapsed = started.elapsed();
     let title = &design.schematic.as_ref().unwrap().sheets[0].title_block;
     assert_eq!(title["p7"], "own");
@@ -251,7 +252,7 @@ fn a_variant_that_names_no_part_says_so() {
             "[Document1]\nDocumentPath=Top.SchDoc\n[Document2]\nDocumentPath=Child.SchDoc\n\
              [ProjectVariant1]\nDescription=Lite\nVariation1=Designator={part}|Kind=1\n"
         );
-        read_project_with("p.PrjPcb", project.as_bytes(), |path| match path {
+        source::read_project("p.PrjPcb", project.as_bytes(), |path| match path {
             "Top.SchDoc" => Ok(top.clone()),
             _ if with_child => Ok(child.clone()),
             _ => Err("no such file".to_owned()),
@@ -272,10 +273,10 @@ fn a_variant_that_names_no_part_says_so() {
 fn a_file_that_is_no_project_says_so() {
     let board = std::fs::read("tests/samples/simple.PcbDoc").unwrap();
     for bytes in [&b""[..], &board, b"[Settings]\nA=1\n"] {
-        let design = read_project_with("p.PrjPcb", bytes, |_| Err("none".to_owned()));
+        let design = source::read_project("p.PrjPcb", bytes, |_| Err("none".to_owned()));
         assert_eq!(codes(&design, "altium.project.empty").len(), 1);
     }
-    let design = read_project_with("p.PrjPcb", b"[Design]\nVersion=1.0\n", |_| {
+    let design = source::read_project("p.PrjPcb", b"[Design]\nVersion=1.0\n", |_| {
         Err("none".to_owned())
     });
     assert!(design.diagnostics.is_empty(), "{:?}", design.diagnostics);

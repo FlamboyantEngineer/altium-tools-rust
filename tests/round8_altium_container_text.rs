@@ -1,5 +1,7 @@
 //! Computed texts: limits of a whole document, and the resolved title block.
 
+mod source;
+
 use altium_tools::read_schdoc;
 use ecad_model::Design;
 use ecad_model::schematic::Sheet;
@@ -13,7 +15,7 @@ fn sheet(rows: &[String]) -> Vec<u8> {
 }
 
 fn project(sheet: &[u8]) -> Design {
-    altium_tools::read_project_with("p.PrjPcb", b"[Document1]\nDocumentPath=A.SchDoc\n", |_| {
+    source::read_project("p.PrjPcb", b"[Document1]\nDocumentPath=A.SchDoc\n", |_| {
         Ok(sheet.to_vec())
     })
 }
@@ -114,7 +116,7 @@ fn a_project_names_the_texts_that_it_resolves() {
         "|RECORD=33|OWNERINDEX=1|TEXT=A.SchDoc".to_owned(),
         "|RECORD=4|TEXT=top".to_owned(),
     ]);
-    let design = altium_tools::read_project_with_time(
+    let design = source::read_project_at(
         "p.PrjPcb",
         b"[Document1]\nDocumentPath=A.SchDoc\n[Document2]\nDocumentPath=T.SchDoc\n\
           [Parameter1]\nName=Client\nValue=ACME\n",

@@ -2,12 +2,13 @@
 
 ## AT-LIM-1 Errors
 
-- **AT-LIM-1.1** `read_any` and `read_any_at` choose the reader by file extension, in any case:
-  `.PcbDoc`, `.PcbLib`, `.SchDoc`, `.SchDot`, `.SchLib`. Any other is `Error::Unsupported`.
+- **AT-LIM-1.1** `read_any` and `read_any_with` choose the reader by file extension, in any case:
+  `.PcbDoc`, `.PcbLib`, `.SchDoc`, `.SchDot`, `.SchLib`. A name with another extension or none is
+  chosen by the bytes (AT-LIM-1.5). What is none of these is `Error::Unsupported`.
   Projects need `read_project`. `FileKind` has the extensions of all kinds of files.
 - **AT-LIM-1.2** `Error::NotCompound` means that the container cannot be opened,
-  `Error::MissingStream` that a required stream is missing, `Error::Io` that `read_project` could not
-  read the project file. The required streams are `Board6/Data` of a board and `FileHeader`
+  `Error::MissingStream` that a required stream is missing, `Error::Io` that a project file
+  could not be read, with its path. The required streams are `Board6/Data` of a board and `FileHeader`
   of a sheet. A symbol library needs `FileHeader` and a footprint library `Library/Data`, unless there
   are items to read without it. In libraries these streams may be damaged, which is reported. A
   `FileHeader` that says another kind of file, such as a sheet opened as a symbol library, is
@@ -16,6 +17,13 @@
 - **AT-LIM-1.3** Damage inside a document is reported as a diagnostic where the format allows reading
   on.
 - **AT-LIM-1.4** The crate has no `unsafe` code.
+- **AT-LIM-1.5** `FileKind::of_bytes` tells the kind from the bytes: the streams of a compound file, the
+  sections of a project or annotation file, or the first record of an ASCII document. A sheet template
+  is a sheet, and harness files are not known.
+- **AT-LIM-1.6** Boards and libraries saved as ASCII are `Error::Ascii`. ASCII sheets are read.
+- **AT-LIM-1.7** `ReadOptions` leaves out 3D models or pictures, or bounds the bytes that each of the two
+  unpacks to in one document. A model that is left out keeps its name and place; only what does not
+  fit is reported.
 
 ## AT-LIM-2 Limits
 
@@ -23,7 +31,7 @@
 | --- | --- | --- | --- |
 | **AT-LIM-2.1** | One embedded 3D model, inflated | 256 MiB | `limits::MAX_INFLATED` |
 | **AT-LIM-2.2** | One image, inflated | 64 MiB | `sch::MAX_IMAGE` |
-| **AT-LIM-2.3** | All images of a document | 256 MiB | `sch::MAX_IMAGES` |
+| **AT-LIM-2.3** | All images of a document | 256 MiB, or less by AT-LIM-1.7 | `sch::MAX_IMAGES` |
 | **AT-LIM-2.4** | Pin side streams of a symbol library | 64 MiB | `sch::MAX_PIN_SIDE_BYTES` |
 | **AT-LIM-2.5** | Parts read of a library symbol | 256 | `sch::MAX_LIBRARY_PARTS` |
 | **AT-LIM-2.6** | Sheet zones a side | 512 | `sch::MAX_FRAME_ZONES` |
@@ -33,7 +41,7 @@
 | **AT-LIM-2.10** | xSignals of a board | 100 000 | in `read_xsignals` |
 | **AT-LIM-2.11** | Resolved text | 65 536 bytes | `parameters::MAX_TEXT` |
 | **AT-LIM-2.12** | Sheet instances | 65 536 | in `ecad-model` |
-| **AT-LIM-2.13** | All 3D models of a board or footprint library, inflated | 1 GiB | `limits::MAX_MODELS` |
+| **AT-LIM-2.13** | All 3D models of a board or footprint library, inflated | 1 GiB, or as AT-LIM-1.7 says | `ReadOptions::max_embedded` |
 | **AT-LIM-2.14** | One board text, and all of a file (counted per layer, with model names); the total again for resolved special strings | 65 536 bytes, 16 MiB | `limits::MAX_TEXT`, `limits::MAX_TEXTS` |
 | **AT-LIM-2.15** | Bars of all barcodes of a file | 262 144 | `limits::MAX_BARS` |
 | **AT-LIM-2.16** | Substacks of a board, and the layer rows copied into substacks and board regions | 256, 32 MiB | `limits::MAX_SUBSTACKS`, `limits::MAX_STACK_COPIES` |
@@ -45,6 +53,7 @@
 | **AT-LIM-2.22** | Designators for parts of repeated sheets | 1 000 000, and 128 MiB with their paths | `project::MAX_CHANNEL_DESIGNATORS`, `MAX_CHANNEL_DESIGNATOR_BYTES` |
 | **AT-LIM-2.23** | One such designator | 4096 bytes | `project::MAX_DESIGNATOR` |
 | **AT-LIM-2.24** | Documents of a project whose paths differ in case only | 4 | `project::MAX_SPELLINGS` |
+| **AT-LIM-2.25** | The layer stack document of a board, inflated; a larger one is not read | 16 MiB | `limits::MAX_STACK_DOCUMENT` |
 
 The constants are private. What passes a limit is left out or reported as the area's file says; the
 model limit of sheet instances shows each sheet once instead.
@@ -52,7 +61,7 @@ model limit of sheet instances shows each sheet once instead.
 ## AT-LIM-3 Diagnostics
 
 `Design::diagnostics` (reading) and `Written::diagnostics` (writing) hold them. Codes are stable;
-messages are for people.
+messages are for people. `file`, `items`, `count` and `layer` say what a message is about, where that is known.
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
@@ -61,6 +70,8 @@ messages are for people.
 | `altium.pcb.approximated-body` | info | Sphere bodies became cylinders, or tilted cylinders were drawn upright |
 | `altium.pcb.approximated-hole` | info | Square pad holes became round |
 | `altium.pcb.collapsed-opening` | warning | Mask or paste openings shrank to nothing |
+| `altium.pcb.custom-mask-shape` | warning | Pad openings of a shape that is not known are read like the copper |
+| `altium.pcb.rule-not-read` | warning | `pcb::read_rules` left design rules out |
 | `altium.pcb.pad-layer-conflict` | warning | Inconsistent legacy and V7 pad layers in a footprint |
 | `altium.pcb.step-checksum` | warning | An embedded STEP checksum differs from the model bytes |
 | `altium.pcb.unmapped-layer` | warning | Items on a layer that is not in the stack were skipped |
@@ -79,7 +90,7 @@ messages are for people.
 | `altium.project.document` | error | A document could not be read |
 | `altium.project.extra-board` | info | A further board was not read |
 | `altium.project.harness-type` | info | Harness types were taken from the child sheet |
-| `altium.project.net-scope` | info | The net scope of the project and the one used |
+| `altium.project.board-not-listed` | warning | The board that the caller chose is not in the project |
 | `altium.lib.not-written` | warning | Items left out or approximated when writing |
 | `altium.lib.name-changed` | warning | A name was changed when writing |
 | `altium.lib.pin-rounded` | warning | Pins were moved to the grid or their texts changed |

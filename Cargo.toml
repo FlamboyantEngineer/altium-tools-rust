@@ -18,12 +18,15 @@ ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0",
 # Changes for many items at once, and their merge with a board that changed meanwhile.
 ecad-edit = { path = "../pcb-viewer-rust/crates/ecad-edit", version = "0.1.0", default-features = false, optional = true }
 miniz_oxide = "0.9"
+serde = { version = "1", default-features = false, features = ["derive", "std"], optional = true }
 i_overlay = { version = "9.3.0", default-features = false }
 
 [features]
 default = []
 # Changes boards in place (`edit`).
 edit = ["dep:ecad-edit"]
+# Serde derives of the types that describe files and projects, and those of the design model.
+serde = ["dep:serde", "ecad-model/serde"]
 
 [dev-dependencies]
 # Tests create synthetic documents and check the writer's compound files.

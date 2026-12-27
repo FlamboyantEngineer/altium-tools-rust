@@ -1,6 +1,6 @@
 # Boards (`.PcbDoc`)
 
-Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board` in
+Entry points: `read_pcbdoc`, `read_any`, `read_any_with`, and `pcb::read_rules` for the design rules. The result is one `Board` in
 `Design::board`. Values such as lengths are in [CONTAINER.md](CONTAINER.md).
 
 ## AT-PCB-1 Document
@@ -86,6 +86,10 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-5.4** Properties are `sourcelibreference`, `sourcecomponentlibrary`, `sourcedescription`,
   `footprintdescription` and `sourcehierarchicalpath`, plus `description` from the part's
   description, else the footprint's.
+- **AT-PCB-5.5** The parameters that `PrimitiveParameters` keeps of a part are properties under their own names,
+  after those of AT-PCB-5.4: a parameter with the name of one of these, in any case, is left out. The part is
+  known by its `UNIQUEID`, or by its number when it has none. Parameters of a variant or of the footprint are not read.
+- **AT-PCB-5.6** `id` is the `UNIQUEID` of the part, unless another part has the same.
 
 ## AT-PCB-6 Tracks, arcs and fills
 
@@ -139,9 +143,16 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-8.7** Tenting flags, or a margin that closes the opening, clear `mask`. Through pads have
   no paste.
 - **AT-PCB-8.8** Pin package length and delay become `die`.
-- **AT-PCB-8.9** A pad on a layer that is not copper becomes filled graphics there.
+- **AT-PCB-8.9** A pad on a layer that is not copper becomes filled graphics there. A mechanical layer above 16 comes
+  from the V7 layer id.
 - **AT-PCB-8.10** Pads of one component with the same jumper number, other than 0, are a `Jumper`. Altium Designer draws its
   wire as a curved line, and not when the net has `JUMPERSVISIBLE` off.
+- **AT-PCB-8.11** `CustomMaskShapes` gives a pad paste or mask openings of their own shape and size, around the centre
+  of its copper. Such an opening is a filled `Graphic` on the paste or mask layer with the part and net of the pad, and
+  `paste` or `mask` is off on that side. One like the copper stays the pad's own, with the margin 0. A shape
+  that is not known, or that the file does not give, is read like the copper and reported
+  (`altium.pcb.custom-mask-shape`).
+- **AT-PCB-8.12** `id` of a pad comes from `UniqueIDPrimitiveInformation`, unless another pad has the same.
 
 ## AT-PCB-9 Regions, polygons and planes
 
@@ -158,6 +169,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-9.4** Region arcs are kept as arcs in outlines. Holes are straight segments.
 - **AT-PCB-9.5** A plane without split-plane polygons gets a zone over each outline with the net of
   `PLANE<n>NETNAME`.
+- **AT-PCB-9.6** `Board::plane_clearance` is `CLEARANCE` of the enabled `PlaneClearance` rule for `All` with the lowest
+  priority number. Rules for some nets only are not looked at.
 
 ## AT-PCB-10 Keep-outs
 
@@ -202,7 +215,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 
 ## AT-PCB-13 Rules and signals
 
-- **AT-PCB-13.1** A net's `class` is its first net class that is not a superclass.
+- **AT-PCB-13.1** `classes` of a net are its net classes that are not superclasses, in the order of the file, and
+  `class` is the first of them.
 - **AT-PCB-13.2** Differential pairs, xSignals and their classes are read. A pair whose nets are not on
   the board is dropped.
 - **AT-PCB-13.3** `Length` rules give `min` and `max`, `MatchedLengths` rules a `tolerance`. Matched
@@ -210,13 +224,23 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board
 - **AT-PCB-13.4** A rule scope resolves to nets and xSignals when it is one call with one quoted name:
   `InNet`, `InNetClass`, `InDifferentialPair`, `InDifferentialPairClass`, `InxSignal`,
   `InxSignalClass`. Other scopes keep their text and resolve to nothing.
-- **AT-PCB-13.5** Routed lengths are computed after reading.
-- **AT-PCB-13.6** Other design rules (clearance, width and so on) are not supported and not reported.
+- **AT-PCB-13.5** Routed lengths are not measured: `Board::update_lengths` does it.
+- **AT-PCB-13.6** Reading a board leaves the other design rules out and does not report them.
 - **AT-PCB-13.7** `COLOR` of a net is the colour of its connection lines and `VISIBLE` whether they are shown:
   `Board::net_display`. The file holds no such lines unless a From-To was made; `ecad_model::ratsnest` works them out.
 
+- **AT-PCB-13.8** `pcb::read_rules` gives the sizes and distances that new copper has to keep. Clearance, width, via
+  size, hole to hole and board outline clearance come from the enabled rules for all nets, or for one
+  `InNetClass('…')`, in any case; `All Nets` is all of them. Hole to hole and board outline distances are only
+  read for all nets. The lowest `PRIORITY` wins. Without a rule the defaults of `ecad_model::rules` count. A net in
+  several classes with rules takes the first class in the order of the file, not the rule with the lowest priority.
+- **AT-PCB-13.9** Such rules with other scopes or for a class that no net has, and clearances by kind of object,
+  are not read and reported by their names (`altium.pcb.rule-not-read`).
+
 ## Known gaps
 
+- Mask and paste shapes of pads in a footprint library are not known to be in a stream of their own. A pad there that
+  should have one is read as AT-PCB-8.11 says.
 - From-Tos and net topologies are not read. Missing connections follow the shortest way.
 - That `VISIBLE` of a net means its connection lines was concluded from the name. No sample has it off.
 - Coordinate markers, embedded board arrays and embedded objects are reported, not read.

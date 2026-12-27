@@ -1,6 +1,8 @@
 //! Checks the PCB readers against the sample files. Expected values come from
 //! the CSV export Altium Designer produced for the same board.
 
+mod source;
+
 use ecad_model::board::PadShape;
 use ecad_model::geometry::Shape;
 use ecad_model::layer::Layer;
@@ -124,15 +126,19 @@ fn export_time() -> altium_tools::DocumentTime {
 #[test]
 fn sample_models_are_unchanged() {
     let expected: [(&str, u64); 4] = [
-        ("simple.PcbDoc", 0x2fa7_2d96_0f80_8348),
-        ("Simple.PcbLib", 0x9849_2d1e_8612_9a34),
-        ("simple.SchDoc", 0x5876_e6df_c5cd_e562),
-        ("simple.SchLib", 0x713c_ac7e_b52e_6fdd),
+        ("simple.PcbDoc", 0x3853_03b1_3a2d_0e97),
+        ("Simple.PcbLib", 0xa2e3_8823_117d_1b92),
+        ("simple.SchDoc", 0xc4df_0106_887d_eeb7),
+        ("simple.SchLib", 0x1238_82af_92a7_7470),
     ];
+    let options = altium_tools::ReadOptions {
+        time: export_time(),
+        ..altium_tools::ReadOptions::default()
+    };
     let mut wrong = Vec::new();
     for (name, hash) in expected {
         let bytes = std::fs::read(format!("tests/samples/{name}")).unwrap();
-        let design = altium_tools::read_any_at(name, &bytes, &export_time()).expect("readable");
+        let design = altium_tools::read_any_with(name, &bytes, &options).expect("readable");
         let got = fnv(&format!("{design:?}"));
         if got != hash {
             wrong.push(format!("{name}: {got:#018x}"));
@@ -144,17 +150,16 @@ fn sample_models_are_unchanged() {
 #[test]
 fn project_model_is_unchanged() {
     let prj = std::fs::read("tests/samples/simple-proj.PrjPcb").unwrap();
-    let design =
-        altium_tools::read_project_with_time("simple-proj.PrjPcb", &prj, &export_time(), |rel| {
-            let sample = match rel {
-                "First Doc.SchDoc" => "simple.SchDoc",
-                "First PCB.PcbDoc" => "simple.PcbDoc",
-                other => return Err(format!("{other} is not a sample")),
-            };
-            std::fs::read(format!("tests/samples/{sample}")).map_err(|e| e.to_string())
-        });
+    let design = source::read_project_at("simple-proj.PrjPcb", &prj, &export_time(), |rel| {
+        let sample = match rel {
+            "First Doc.SchDoc" => "simple.SchDoc",
+            "First PCB.PcbDoc" => "simple.PcbDoc",
+            other => return Err(format!("{other} is not a sample")),
+        };
+        std::fs::read(format!("tests/samples/{sample}")).map_err(|e| e.to_string())
+    });
     let got = fnv(&format!("{design:?}"));
-    assert_eq!(got, 0x0938_92b6_a5e1_9c88, "model changed: {got:#018x}");
+    assert_eq!(got, 0xa919_afde_e914_c5d9, "model changed: {got:#018x}");
 }
 
 #[test]

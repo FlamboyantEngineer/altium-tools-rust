@@ -32,7 +32,6 @@ mod guids;
 mod motion;
 mod plan;
 mod records;
-mod rules;
 mod stack;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -47,7 +46,7 @@ pub use stack::{StackupChanged, change_stackup};
 
 use crate::Error;
 use crate::compound::Compound;
-use crate::pcb::Places;
+use crate::pcb::{Places, rules};
 use crate::props::{Props, records as properties};
 use crate::write::{arc_record, iu, mil, track_record};
 use motion::Motion;
@@ -208,17 +207,8 @@ fn read(file_name: &str, cf: &Compound<'_>) -> Result<(Snapshot, Places), Error>
         stable: false,
     };
     let board = design.board.unwrap_or_default();
-    let (rules, _) = rules::read(&data("Rules6"), &classes(&board));
+    let (rules, _) = rules::read(&data("Rules6"), &rules::classes(&board));
     Ok((Snapshot::new(board, ids, rules), places))
-}
-
-/// The net classes that rules can be for.
-fn classes(board: &Board) -> BTreeSet<&str> {
-    board
-        .nets
-        .iter()
-        .filter_map(|n| n.class.as_deref())
-        .collect()
 }
 
 /// Looks whether all copper of a board can be read. New copper would short what is missing.
@@ -418,7 +408,7 @@ fn change(
             notes.push("Polygon pours are as before: repour them in Altium Designer.".to_owned());
         }
     }
-    let (_, unread) = rules::read(&edit.get("Rules6"), &classes(&snapshot.board));
+    let (_, unread) = rules::read(&edit.get("Rules6"), &rules::classes(&snapshot.board));
     if !unread.is_empty() && !changes.is_empty() {
         notes.push(format!(
             "These design rules were not looked at: {}. Run Altium's rule check.",
