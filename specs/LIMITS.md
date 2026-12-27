@@ -71,7 +71,7 @@ messages are for people. `file`, `items`, `count` and `layer` say what a message
 | `altium.pcb.approximated-hole` | info | Square pad holes became round |
 | `altium.pcb.collapsed-opening` | warning | Mask or paste openings shrank to nothing |
 | `altium.pcb.custom-mask-shape` | warning | Pad openings of a shape that is not known are read like the copper |
-| `altium.pcb.rule-not-read` | warning | `pcb::read_rules` left design rules out |
+| `altium.pcb.rule-not-read` | warning | `pcb::read_rules` or a change of the board left design rules out |
 | `altium.pcb.pad-layer-conflict` | warning | Inconsistent legacy and V7 pad layers in a footprint |
 | `altium.pcb.step-checksum` | warning | An embedded STEP checksum differs from the model bytes |
 | `altium.pcb.unmapped-layer` | warning | Items on a layer that is not in the stack were skipped |
@@ -91,8 +91,22 @@ messages are for people. `file`, `items`, `count` and `layer` say what a message
 | `altium.project.extra-board` | info | A further board was not read |
 | `altium.project.harness-type` | info | Harness types were taken from the child sheet |
 | `altium.project.board-not-listed` | warning | The board that the caller chose is not in the project |
-| `altium.lib.not-written` | warning | Items left out or approximated when writing |
+| `altium.lib.<what>-not-written` | warning | Left out when writing (AT-LIM-3.1) |
+| `altium.lib.<what>-approximated` | warning | Something near it was written (AT-LIM-3.1) |
+| `altium.lib.pin-out-of-range` | warning | Pins off the sheet stop at its edge |
+| `altium.lib.pad-number-changed` | warning | Pad numbers were cut or changed when writing |
+| `altium.lib.fields-not-extracted` | warning | Comment and parameters of a part stay out of its symbol |
+| `altium.lib.image-not-extracted` | warning | Images and text frames of a part stay out of its symbol |
+| `altium.lib.layer-not-changed` | warning | Mechanical layers of a part from the bottom side have no counterpart |
+| `altium.pcb.pours-not-filled` | warning | Polygon pours are as before a change |
+| `altium.pcb.via-protection-not-written` | warning | A new via is written without the filling, plugging or capping of the change |
+| `altium.pcb.stackup-not-written` | warning | Figures of a layer have no place in the file |
+| `altium.pcb.stackup-not-changed` | warning | The file has to keep a figure of the stack, or its layer stack document lacks the layer |
+| `altium.pcb.profiles-not-calculated` | warning | Impedance profiles keep their old widths and figures |
+| `altium.pcb.via-spans-not-written` | warning | Via spans of the board file stay as they were |
+| `altium.pcb.rules-keep-layer-name` | warning | Design rules name a layer that got another name |
 | `altium.lib.name-changed` | warning | A name was changed when writing |
+| `altium.lib.model-name-changed` | warning | The file name of a 3D model was changed when writing |
 | `altium.lib.pin-rounded` | warning | Pins were moved to the grid or their texts changed |
 | `altium.pcb.size-limit` | warning | One of the limits AT-LIM-2.1 and AT-LIM-2.13 to 2.17 was reached: what is past it is left out, or left unresolved (texts, rules, class lists) |
 | `altium.container.damaged-stream` | warning | Streams of the file are damaged, cut or hidden behind another of the same name |
@@ -102,6 +116,13 @@ messages are for people. `file`, `items`, `count` and `layer` say what a message
 | `altium.project.empty` | warning | The project file has no section of a project |
 | `altium.sch.part-limit` | warning | Limit AT-LIM-2.5 or AT-LIM-2.19 was reached |
 | `altium.sch.junction-limit` | warning | Limit AT-LIM-2.18 was reached |
+
+- **AT-LIM-3.1** `<what>` of the codes that end in `-not-written`: `alternate-footprint`, `angle`, `attribute`,
+  `component`, `do-not-populate`, `drawing`, `field-look`, `field`, `fill`, `footprint-removal`, `hole`, `image`,
+  `keepout`, `keepout-rule`, `layer`, `layer-role`, `line-ending`, `model-hidden`, `model`, `model-scale`, `net`,
+  `opening`, `out-of-range`, `outline`, `pad-change`, `pad-map`, `pad`, `pin-look`, `placement`, `polygon-hole`,
+  `region`, `text-box`, `text`, `via`, `via-protection`. Of those that end in `-approximated`: `angle`, `change`,
+  `dash`, `layer`, `line-break`, `opacity`, `pad-layers`, `paste-margin`, `pin-type`, `separator`, `text`.
 
 ## AT-LIM-4 Features and targets
 

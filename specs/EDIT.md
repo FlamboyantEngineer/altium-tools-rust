@@ -34,7 +34,8 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 
 - **AT-ED-2.1** New tracks and arcs go to the end of `Tracks6` and `Arcs6`, vias to that of `Vias6`. Places and sizes are rounded
   to Altium's 2.54 nm. The number of records in `Header` follows.
-- **AT-ED-2.2** New vias are covered by solder mask and have the same land on all layers. A blind or buried via is an error
+- **AT-ED-2.2** New vias are covered by solder mask and have the same land on all layers unless the change has a
+  `finish`: then its mask openings and lands by layer are written, and the record is never too short for them (AT-ED-2.5). A blind or buried via is an error
   unless the board has one between the same layers.
 - **AT-ED-2.3** Removing a record removes what other streams say about it by `PRIMITIVEINDEX` and counts the later ones down.
   When it has parameters of its own, that is an error. `ViaStructures`, which names no type, is about vias.
@@ -53,6 +54,9 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   or vias updates the corresponding `REFERENCE<n>PRIM` ordinals, counting every record of that type in the file.
   Objects used as anchors cannot be removed. The kind, anchor points and unrelated references are preserved.
   A truncated block, conflicting object type or invalid ordinal for the affected type stops the removal.
+- **AT-ED-2.9** What closes the hole of a new via is a link in `ViaStructures` to the first type of `ViaStructureManager`
+  that means the same (AT-PCB-7.5). The list of types is not extended: a via with another protection is written without it, and
+  a diagnostic (`altium.pcb.via-protection-not-written`) says so. A removed via comes back as it was, since its type stays.
 
 ## AT-ED-3 Parts
 
@@ -71,7 +75,7 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **AT-ED-5.1** `BoardFile` reads the file again right before it writes. When the design in it changed, the burst is refused; a file
   that was only saved again is no change.
 - **AT-ED-5.2** The new file is read back before it takes the place of the old one in one step. Parts, pads and new
-  copper have to be where they were planned, and new copper has the planned sizes, layers and nets. The old file stays
+  copper have to be where they were planned, and new copper has the planned sizes, layers, nets, lands and mask openings. The old file stays
   beside it (AT-ED-5.7). Editing through a symbolic link changes the target and preserves the link. No unrelated file is overwritten. An existing `<name>.editing`
   blocks the edit, and the error names it: another edit is at work, or one was interrupted. The kind of error tells a file that changed, is
   read-only or is being edited from a change that the format cannot take. If a lock prevents replacement, the board and any existing backup stay unchanged.
@@ -90,7 +94,6 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **AT-ED-5.8** The new file is on the disk before it gets its name, and the backup is the old file itself under a second
   name, or a copy that is on the disk where the file system has no second names. A power cut leaves the old or the new
   board, and the backup.
-
 - **AT-ED-5.9** With `Keep::Nothing` there is no backup, for a folder that has versions of its own. All else is the same.
 - **AT-ED-5.10** `replace_file` does the same for a file of any kind, with the bytes that it should have and the new ones.
 - **AT-ED-5.11** `BoardBytes` is a target for a board in memory. It refuses, leaves out and reads back as `BoardFile` does,

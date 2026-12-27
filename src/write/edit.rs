@@ -1176,7 +1176,46 @@ impl Symbol {
         self.lose(loss::SEPARATORS, changed);
     }
 
-    /// Changes the footprint and the simulation model.
+    /// Removes the footprints other than the current one that `after` no longer has, and gives those that it has more.
+    /// `added` is a current one that the symbol will get.
+    fn change_other_footprints<'a>(
+        &mut self,
+        before: &SchSymbol,
+        after: &'a SchSymbol,
+        added: &'a str,
+    ) -> Vec<&'a str> {
+        if before.alternate_footprints == after.alternate_footprints {
+            return Vec::new();
+        }
+        let current = self.footprint_model();
+        let name = |s: &Self, i: usize| s.props(i).str("MODELNAME").to_owned();
+        let own = current.map_or_else(|| added.to_owned(), |i| name(self, i));
+        let mut wanted: Vec<&str> = if owns_colons(before) {
+            let all = after.alternate_footprints.iter().map(String::as_str);
+            all.collect()
+        } else {
+            schlib::other_footprints(after, "")
+        };
+        wanted.retain(|name| *name != own);
+        if own.is_empty() {
+            self.lose(loss::FOOTPRINTS_ALONE, wanted.len());
+            wanted.clear();
+        }
+        let models = self.models("PCBLIB").into_iter();
+        let others: Vec<_> = models
+            .filter(|i| Some(*i) != current)
+            .map(|i| (i, name(self, i)))
+            .collect();
+        let gone = others.iter().filter(|(_, name)| !wanted.contains(&&**name));
+        let gone: Vec<_> = gone.map(|(i, _)| *i).collect();
+        wanted.retain(|name| others.iter().all(|(_, there)| there != name));
+        if !gone.is_empty() {
+            self.remove(&gone);
+        }
+        wanted
+    }
+
+    /// Changes the footprints and the simulation model.
     fn change_models(&mut self, before: &SchSymbol, after: &SchSymbol) {
         let mut only = SchSymbol {
             lib_id: after.lib_id.clone(),
@@ -1199,6 +1238,9 @@ impl Symbol {
                 .copied()
                 .find(|&i| Some(i) != current && self.props(i).str("MODELNAME") == name);
             match (current, wanted) {
+                (Some(_), _) if name.is_empty() && after.alternate_footprints.is_empty() => {
+                    self.remove(&models);
+                }
                 (Some(i), _) if name.is_empty() => {
                     self.remove(&[i]);
                     self.lose(loss::OTHER_FOOTPRINTS, models.len() - 1);
@@ -1236,12 +1278,17 @@ impl Symbol {
             }
             only.simulation.clone_from(&after.simulation);
         }
-        if added.is_empty() && only.simulation.is_none() {
+        let others = self.change_other_footprints(before, after, added);
+        if added.is_empty() && others.is_empty() && only.simulation.is_none() {
             return;
+        }
+        if !others.is_empty() {
+            only.pins.clone_from(&after.pins);
+            only.other_units.clone_from(&after.other_units);
         }
         let count = self.records.len();
         let list = (0..count).find(|&i| self.records[i].raw.record == Some(44));
-        let (data, changed) = Component::models(&only, added, list, count);
+        let (data, changed) = Component::models(&only, added, &others, list, count);
         self.lose(loss::SEPARATORS, changed);
         let records: Vec<_> = raw_records(&data)
             .map(|(kind, body)| {
@@ -1342,6 +1389,15 @@ impl Symbol {
                 let bare = schlib::bare(after, &a);
                 none(got).is_some_and(|g| g == a || g == bare)
             });
+            let others = |s: &SchSymbol| -> Vec<String> {
+                let own = none(got).unwrap_or_default();
+                let names = schlib::other_footprints(s, &own).into_iter();
+                names.map(str::to_owned).collect()
+            };
+            let kept = kept
+                && (before.alternate_footprints == after.alternate_footprints
+                    || known(&[loss::FOOTPRINTS_ALONE])
+                    || others(after) == others(got));
             different.push((footprint, usize::from(!kept)));
         }
         let of = |s: &SchSymbol| (s.exclude_from_bom, s.exclude_from_board);

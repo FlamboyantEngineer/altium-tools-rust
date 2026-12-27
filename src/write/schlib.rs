@@ -435,12 +435,13 @@ impl Component {
         out
     }
 
-    /// The records of the footprint `footprint` and the simulation model of `symbol`, to follow
-    /// the `records` of a symbol whose list of models is record `list`, or which has none. Also
+    /// The records of the footprint `footprint`, the other footprints and the simulation model of `symbol`,
+    /// to follow the `records` of a symbol whose list of models is record `list`, or which has none. Also
     /// counts the values with characters that end a field.
     pub fn models(
         symbol: &SchSymbol,
         footprint: &str,
+        others: &[&str],
         list: Option<usize>,
         records: usize,
     ) -> (Vec<u8>, usize) {
@@ -451,7 +452,7 @@ impl Component {
             side: Vec::new(),
             lost: Losses::default(),
         };
-        out.implementations(symbol, footprint, symbol_name(symbol), list);
+        out.implementations(symbol, footprint, others, symbol_name(symbol), list);
         let changed = out.lost.count(loss::SEPARATORS);
         (out.data, changed)
     }
@@ -594,7 +595,13 @@ impl Component {
         let footprint = s.footprint.as_deref().unwrap_or_default();
         self.skip(loss::MAP_ALONE, usize::from(mapped && footprint.is_empty()));
         self.skip(loss::MAP_SHARED, conflicting_maps(s, &map));
-        self.implementations(s, bare(s, footprint), name, None);
+        let footprint = bare(s, footprint);
+        let mut others = other_footprints(s, footprint);
+        if footprint.is_empty() {
+            self.skip(loss::FOOTPRINTS_ALONE, others.len());
+            others.clear();
+        }
+        self.implementations(s, footprint, &others, name, None);
     }
 
     fn fields(&mut self, s: &SchSymbol, name: &str, fonts: &mut Fonts) {
@@ -655,6 +662,9 @@ impl Component {
                 .with("Name", "Comment")
                 .with("UniqueID", unique_id(&format!("{name}/Comment"))),
         );
+        // A parameter of an Altium symbol can be called `Description` beside its own one.
+        let described = s.properties.contains_key(COMPONENT_DESCRIPTION)
+            || altium && s.properties.contains_key("description");
         for (key, value) in &s.properties {
             let same_elsewhere = || s.properties.iter().any(|(k, v)| k != key && v == value);
             let known = match key.as_str() {
@@ -666,7 +676,7 @@ impl Component {
                 | "SOURCELIBRARYNAME"
                 | "LIBRARYPATH" => true,
                 "datasheet" => same_elsewhere(),
-                "Description" => !s.properties.contains_key(COMPONENT_DESCRIPTION),
+                "Description" => !described,
                 "Reference" | "Value" | "Footprint" => !altium,
                 _ if written_above(key) => true,
                 // The ki_ keys are KiCad's own.
@@ -729,26 +739,38 @@ impl Component {
         self.skip(loss::TURNED, turned);
     }
 
-    /// The list of models: the footprint and the simulation model, each current for its type.
-    fn implementations(&mut self, s: &SchSymbol, footprint: &str, name: &str, list: Option<usize>) {
+    /// The list of models: the footprint and the simulation model, each current for its type, and the
+    /// `others` that the footprint can be exchanged for, with the same pads.
+    fn implementations(
+        &mut self,
+        s: &SchSymbol,
+        footprint: &str,
+        others: &[&str],
+        name: &str,
+        list: Option<usize>,
+    ) {
         let list = list.unwrap_or_else(|| {
             self.text(Record::new(44));
             self.records - 1
         });
-        if !footprint.is_empty() {
+        let current = Some(footprint).filter(|f| !f.is_empty());
+        for model in current.into_iter().chain(others.iter().copied()) {
             let own = self.records;
-            self.text(
-                Record::new(45)
-                    .with("OwnerIndex", list)
-                    .with("IndexInSheet", -1)
-                    .with("ModelName", footprint)
-                    .with("ModelType", "PCBLIB")
-                    .with("DatafileCount", 1)
-                    .with("ModelDatafileEntity0", footprint)
-                    .with("ModelDatafileKind0", "PCBLib")
-                    .with("IsCurrent", "T")
-                    .with("UniqueID", unique_id(&format!("{name}/footprint"))),
-            );
+            let mut record = Record::new(45)
+                .with("OwnerIndex", list)
+                .with("IndexInSheet", -1)
+                .with("ModelName", model)
+                .with("ModelType", "PCBLIB")
+                .with("DatafileCount", 1)
+                .with("ModelDatafileEntity0", model)
+                .with("ModelDatafileKind0", "PCBLib");
+            let id = if Some(model) == current {
+                record = record.with("IsCurrent", "T");
+                format!("{name}/footprint")
+            } else {
+                format!("{name}/footprint/{model}")
+            };
+            self.text(record.with("UniqueID", unique_id(&id)));
             let list = self.records;
             self.text(Record::new(46).with("OwnerIndex", own));
             let map = pin_map(s);
@@ -844,6 +866,14 @@ impl Component {
             );
         }
     }
+}
+
+/// The other footprints of a symbol whose own is `current`, each once, by their names in Altium.
+pub(super) fn other_footprints<'a>(s: &'a SchSymbol, current: &'a str) -> Vec<&'a str> {
+    let mut known = HashSet::from(["", "*", current]);
+    let names = s.alternate_footprints.iter();
+    let names = names.map(|name| bare(s, name));
+    names.filter(|name| known.insert(name.trim())).collect()
 }
 
 /// Where the designator and the value of a symbol go that has no place for them: above and below its first part.

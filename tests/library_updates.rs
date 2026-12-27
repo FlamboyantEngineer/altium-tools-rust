@@ -1119,7 +1119,6 @@ fn parameters_are_written_once_under_their_own_names() {
     s.designator = "*".into();
     s.value = "RES".into();
     s.properties = [
-        ("COMPONENTDESCRIPTION", "A part"),
         ("Comment", "RES"),
         ("ComponentLink1Description", "Datasheet"),
         ("ComponentLink1URL", "http://x"),

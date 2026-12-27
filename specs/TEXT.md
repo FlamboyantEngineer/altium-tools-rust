@@ -30,7 +30,8 @@ Altium prints computed text: `=Title` on sheets, `.Designator` on boards.
 ## AT-TXT-2 Component values
 
 - **AT-TXT-2.1** `SchSymbol::value` is the resolved `Comment`, else `Value`.
-- **AT-TXT-2.2** The property `description` comes from `COMPONENTDESCRIPTION`. The property
+- **AT-TXT-2.2** The property `description` comes from the `COMPONENTDESCRIPTION` of the part's record, which is no
+  property of its own. The property
   `datasheet` comes from a datasheet parameter, else the first component link whose description
   contains `datasheet`. `*` and blanks do not count.
 

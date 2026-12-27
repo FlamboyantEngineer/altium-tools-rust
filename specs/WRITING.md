@@ -28,8 +28,8 @@ items of one. Boards are changed in place, see
 - **AT-WR-2.1** Each `Board` is one footprint. The first component names it: `footprint`, else
   `designator`, else `Footprint <n>`. It also gives height, description and models. A name used
   before in the same call gets a `~1` suffix (`altium.lib.name-changed`). The description is
-  the one `ecad_model::fields::description` finds, for symbols after Altium's own
-  `COMPONENTDESCRIPTION`: an empty one or KiCad's `~` gives way to `ki_description`.
+  the one `ecad_model::fields::description` finds, for symbols after a
+  property `COMPONENTDESCRIPTION`: an empty one or KiCad's `~` gives way to `ki_description`.
 - **AT-WR-2.2** A name outside Windows-1252 or over 255 characters is listed under its storage name,
   with `_` for characters that do not fit, and kept whole in the footprint's record
   (`altium.lib.name-changed`). Listed names are unique without regard to case: names that fit keep
@@ -138,7 +138,8 @@ items of one. Boards are changed in place, see
   Editing another property or renumbering a header entry keeps the separators between spellings.
 - **AT-WR-3.7** The footprint is a `PCBLIB` model by name. When a pin has `pad_numbers` other than its
   number, the model holds the pads of all pins. Pins that share a number share their pads; other
-  pads, and a map without a footprint, are reported. A simulation model is a `SIM` model with pin
+  pads, and a map without a footprint, are reported. `alternate_footprints` are further models with the
+  same pads, none of them current; without a `footprint` they are reported and left out. A simulation model is a `SIM` model with pin
   map, netlist line and parameters; its text belongs in a file of the project.
 - **AT-WR-3.8** Left out and reported: images, text boxes, polygon holes, line breaks in texts, a
   placement that is not at the origin, fields named `Designator` or `Comment` whose value
@@ -226,7 +227,8 @@ items of one. Boards are changed in place, see
   that differ only in case stay apart.
 - **AT-WR-5.10** With several footprints, `footprint` is the current one. `None` removes that one and
   reports that the next is current. The name of another makes that one current; any other name
-  renames the current one.
+  renames the current one. A change of `alternate_footprints` adds and removes the others; with none of either all
+  footprints go. Their order stays that of the file, and a wish for another one is reported.
 - **AT-WR-5.11** The changed item is read again and compared with what was asked. A name or pads that
   differ without a report are `LibraryError::Unsupported`; other differences are reported.
 - **AT-WR-5.12** A record of properties ends at its first NUL (AT-CF-3.1). A record that is written again

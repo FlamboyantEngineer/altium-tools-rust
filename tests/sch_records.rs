@@ -1156,7 +1156,7 @@ fn component_expressions_resolve_once_across_fields_project_and_metadata() {
     assert_eq!(s.designator, "U1");
     assert_eq!(s.value, "Local-B");
     assert_eq!(s.fields[1].text.text, s.value);
-    for key in ["Comment", "LongName", "COMPONENTDESCRIPTION", "description"] {
+    for key in ["Comment", "LongName", "description"] {
         assert_eq!(s.properties[key], s.value);
     }
     assert_eq!(s.properties["datasheet"], "https://example.com/Local.pdf");
@@ -1196,7 +1196,7 @@ fn canonical_title_block_and_property_keys() {
     assert!(!tb.contains_key("date"));
     let props = &s.symbols[0].properties;
     assert_eq!(props["description"], "Bridge IC");
-    assert_eq!(props["COMPONENTDESCRIPTION"], "Bridge IC");
+    assert!(!props.contains_key("COMPONENTDESCRIPTION"));
     assert_eq!(props["datasheet"], "https://example.com/ds.pdf");
 }
 

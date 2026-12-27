@@ -269,6 +269,10 @@ pub(super) const OTHER_FOOTPRINTS: Loss = Loss {
     what: "removal(s) of the symbol's other footprints (the next one is current)",
     code: "altium.lib.footprint-removal-not-written",
 };
+pub(super) const FOOTPRINTS_ALONE: Loss = Loss {
+    what: "other footprint(s) of a symbol that has none of its own",
+    code: "altium.lib.alternate-footprint-not-written",
+};
 pub(super) const ATTRIBUTES: Loss = Loss {
     what: "component change(s) other than name, description, height and models",
     code: "altium.lib.attribute-not-written",

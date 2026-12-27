@@ -3175,3 +3175,54 @@ fn the_design_rules_are_read_on_their_own() {
         altium_tools::Error::MissingStream("Board6")
     ));
 }
+
+/// AT-PCB-8.11, AT-WR-6.2: openings with a shape of their own go with the part into a library, the pad keeps none
+/// like its copper.
+#[test]
+fn openings_of_their_own_shape_go_into_a_library() {
+    let mut components = Vec::new();
+    block(&mut components, b"|SOURCEDESIGNATOR=U1|PATTERN=QFN|");
+    let mut shapes = Vec::new();
+    for (pad, layer) in [(0, "TOPPASTE"), (1, "TOPSOLDER")] {
+        let text = format!(
+            "|PRIMITIVEINDEX={pad}|SPM0.LAYER={layer}|SPM0.SHAPE=ROUND|SPM0.XSIZE=300000|SPM0.YSIZE=150000\0"
+        );
+        block(&mut shapes, text.as_bytes());
+    }
+    let pads = [custom_pad(1, 86, 101), custom_pad(1, 90, 102)].concat();
+    let mut props = Vec::new();
+    block(
+        &mut props,
+        b"|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let document = compound(&[
+        ("Components6", &components),
+        ("Pads6", &pads),
+        ("CustomMaskShapes", &shapes),
+        ("Board6", &props),
+    ]);
+    let taken = altium_tools::library::extract_footprints(&document).unwrap();
+    let taken = &taken[0].item;
+    let made = altium_tools::library::put_footprint(None, taken, &Default::default(), false);
+    let made = made.unwrap();
+    assert!(made.diagnostics.is_empty(), "{:?}", made.diagnostics);
+    let openings = |board: &Board| {
+        let pads: Vec<_> = board.pads.iter().map(|p| (p.paste, p.mask)).collect();
+        let sized = |layer| {
+            let own = board.graphics.iter().filter(|g| g.layer == layer);
+            let boxes = own.map(|g| g.shape.bbox());
+            boxes
+                .map(|b| [b.width(), b.height()].map(|v| v / 1000))
+                .collect::<Vec<_>>()
+        };
+        let sides = [Layer::SolderPaste(Side::Top), Layer::SolderMask(Side::Top)];
+        (pads, sides.map(sized))
+    };
+    let own = vec![[15 * MIL / 1000, 30 * MIL / 1000]];
+    let expected = (
+        vec![([false; 2], [true, false]), ([true, false], [false; 2])],
+        [own.clone(), own],
+    );
+    assert_eq!(openings(taken), expected);
+    assert_eq!(openings(&made.item), expected);
+}

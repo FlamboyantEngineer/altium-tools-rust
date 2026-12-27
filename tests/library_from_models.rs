@@ -421,3 +421,62 @@ fn a_3d_body_goes_to_the_layer_with_the_assembly_role() {
         assert!(text.contains("V7_LAYER=MECHANICAL2|"), "{text}");
     }
 }
+
+/// AT-WR-3.7, AT-WR-5.10
+#[test]
+fn a_symbol_keeps_the_other_footprints_it_can_have() {
+    let mut s = symbol("R");
+    s.footprint = Some("Resistor_SMD:R0603".into());
+    s.pins.push(Pin {
+        number: "1".into(),
+        length: 2_540_000,
+        pad_numbers: vec!["7".into()],
+        ..Pin::default()
+    });
+    let names = |all: &[&str]| -> Vec<String> { all.iter().map(|&n| n.into()).collect() };
+    s.alternate_footprints = names(&["Resistor_SMD:R0402", "R0805", "R0603", "R0805"]);
+    let made = put_symbol(None, &s, false).unwrap();
+    let ours = |all: &[Diagnostic]| all.iter().filter(|d| d.code.contains("footprint")).count();
+    assert_eq!(ours(&made.diagnostics), 0, "{:?}", made.diagnostics);
+    assert_eq!(made.item.footprint.as_deref(), Some("R0603"));
+    assert_eq!(made.item.alternate_footprints, ["R0402", "R0805"]);
+    assert_eq!(made.item.pins[0].pad_numbers, ["7"]);
+
+    let change = |bytes: &[u8], footprint: Option<&str>, others: &[&str]| {
+        let mut s = altium_tools::library::read_symbol(bytes, "R").unwrap().item;
+        s.footprint = footprint.map(str::to_owned);
+        s.alternate_footprints = names(others);
+        update_symbol(bytes, "R", &s).unwrap()
+    };
+    // One goes, one comes, and another is current.
+    let new = change(&made.bytes, Some("R0805"), &["R0603", "R1206"]);
+    assert_eq!(codes(&new.diagnostics), []);
+    assert_eq!(new.item.footprint.as_deref(), Some("R0805"));
+    assert_eq!(new.item.alternate_footprints, ["R0603", "R1206"]);
+    assert_eq!(new.item.pins[0].pad_numbers, ["7"]);
+    // Another order is not made, and told.
+    let order = change(&new.bytes, Some("R0805"), &["R1206", "R0603"]);
+    assert_eq!(
+        codes(&order.diagnostics),
+        [("altium.lib.change-approximated", 1)]
+    );
+    // Without any, and from none.
+    let none = change(&new.bytes, None, &[]);
+    assert_eq!(codes(&none.diagnostics), []);
+    assert_eq!(none.item.footprint, None);
+    let again = change(&none.bytes, Some("A"), &["B"]);
+    assert_eq!(codes(&again.diagnostics), []);
+    assert_eq!(again.item.footprint.as_deref(), Some("A"));
+    assert_eq!(again.item.alternate_footprints, ["B"]);
+
+    // Altium takes the only footprint for the current one.
+    let alone = [("altium.lib.alternate-footprint-not-written", 1)];
+    let lost = change(&none.bytes, None, &["B"]);
+    assert_eq!(codes(&lost.diagnostics), alone);
+    assert_eq!(lost.item.footprint, None);
+    s.pins[0].pad_numbers.clear();
+    (s.footprint, s.alternate_footprints) = (None, names(&["B"]));
+    let lost = put_symbol(None, &s, false).unwrap();
+    assert_eq!(codes(&lost.diagnostics), alone);
+    assert_eq!(lost.item.footprint, None);
+}
