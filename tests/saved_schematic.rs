@@ -1,6 +1,8 @@
 //! Regressions from saved Altium Designer project and library records.
 
-use altium_tools::{read_project_with, read_schdoc, read_schlib};
+mod source;
+
+use altium_tools::{read_schdoc, read_schlib};
 use ecad_model::geometry::{FontFamily, Point, Shape, mil};
 
 #[test]
@@ -20,7 +22,7 @@ fn annotation_uses_the_whole_instance_uid_path() {
         LogicalDesignator0=R1\r\nUniqueID0=\\A\\PART\r\nPhysicalDesignator0=R9\r\n\
         ChannelName0=Left2\r\nUniqueID2=\\Other\\PART\r\nPhysicalDesignator2=R10\r\n\
         [SheetNumberManager]\r\nUniqueID3=\\B\\PART\r\nPhysicalDesignator3=R11\r\n";
-    let design = read_project_with("Design.PrjPcb", manifest, |file| {
+    let design = source::read_project("Design.PrjPcb", manifest, |file| {
         Ok(match file {
             "Top.SchDoc" => top.as_slice(),
             "Child.SchDoc" => child.as_slice(),
@@ -80,7 +82,7 @@ fn ieee_mirror_field_reflects_the_mark_about_its_anchor() {
 
 #[test]
 fn annotation_can_follow_a_replaced_sheet_uid_on_a_unique_channel() {
-    let design = read_project_with(
+    let design = source::read_project(
         "Design.PrjPcb",
         b"[Document1]\nDocumentPath=Top.SchDoc\n[Document2]\nDocumentPath=Child.SchDoc\n[Document3]\nDocumentPath=Map.Annotation\n",
         |p| Ok(match p {
@@ -141,7 +143,7 @@ fn mini_pc_scope_and_directives_use_the_saved_sheet_hierarchy() {
         (b'4', Hierarchical, Local, Local),
     ] {
         manifest[index] = mode;
-        let design = read_project_with("MiniPC.PrjPcb", &manifest, |p| match p {
+        let design = source::read_project("MiniPC.PrjPcb", &manifest, |p| match p {
             "Arria10.SchDoc" | "2XSFP_Arria10.SchDoc" => {
                 std::fs::read(root.join(p)).map_err(|e| e.to_string())
             }
@@ -197,7 +199,7 @@ fn stale_entry_type_needs_a_confirmed_child_harness_definition() {
         |RECORD=216|OWNERINDEXADDITIONALLIST=T|OWNERINDEX=1|NAME=Data|SIDE=1|DISTANCEFROMTOP=2\n\
         |RECORD=217|OWNERINDEXADDITIONALLIST=T|OWNERINDEX=1|TEXT=New\n";
     let read = |declaration: &str| {
-        let design = read_project_with("Demo.PrjPcb", manifest, |file| {
+        let design = source::read_project("Demo.PrjPcb", manifest, |file| {
             Ok(match file {
                 "Top.SchDoc" => top.as_slice(),
                 "Child.SchDoc" => child.as_slice(),

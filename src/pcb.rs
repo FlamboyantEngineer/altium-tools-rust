@@ -24,11 +24,11 @@ use ecad_model::lettering::{TextBox, stroke_width};
 use ecad_model::stackup::{DielectricKind, ViaKind, ViaSpan};
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
-use crate::Error;
 use crate::binary::{Cursor, utf16_z};
 use crate::compound::Compound;
 use crate::props::{Props, records};
-use limits::{Limits, MAX_INFLATED, MAX_TEXT, Quota};
+use crate::{Error, ReadOptions};
+use limits::{Limits, MAX_INFLATED, MAX_STACK_DOCUMENT, MAX_TEXT, Quota};
 
 mod appearance;
 mod barcode;
@@ -128,21 +128,33 @@ pub(crate) fn model_checksum(data: &[u8]) -> u32 {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_pcbdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    let params =
-        crate::parameters::Parameters::new(&BTreeMap::new(), &crate::DocumentTime::default());
-    let mut design = read_document(file_name, bytes, &params, None)?;
+    read_board_document(file_name, bytes, &ReadOptions::default())
+}
+
+/// [`read_pcbdoc`] with options.
+pub(crate) fn read_board_document(
+    file_name: &str,
+    bytes: &[u8],
+    options: &ReadOptions,
+) -> Result<Design, Error> {
+    let params = crate::parameters::Parameters::new(&BTreeMap::new(), &options.time);
+    let mut design = read_document(file_name, bytes, &params, options, None)?;
     design.diagnostics.extend(params.limit());
     Ok(design)
 }
 
+/// [`read_board_document`] with the parameters of a project, which have the time. The places of the parts in the
+/// schematic are added to `source_paths`.
 pub(crate) fn read_document(
     file_name: &str,
     bytes: &[u8],
     params: &crate::parameters::Parameters,
+    options: &ReadOptions,
     source_paths: Option<&mut Vec<String>>,
 ) -> Result<Design, Error> {
-    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
-    read_with_places(file_name, &cf, Some(params), source_paths).map(|(design, _)| design)
+    let cf = crate::open_compound(bytes)?;
+    let read = read_items(file_name, &cf, Some(params), options, source_paths);
+    read.map(|(design, _)| design)
 }
 
 /// Where a board's items are in its file, each list beside the one of the same name in [`Board`].
@@ -184,6 +196,16 @@ pub(crate) fn read_with_places(
     file_name: &str,
     cf: &Compound<'_>,
     params: Option<&crate::parameters::Parameters>,
+    source_paths: Option<&mut Vec<String>>,
+) -> Result<(Design, Places), Error> {
+    read_items(file_name, cf, params, &ReadOptions::default(), source_paths)
+}
+
+fn read_items(
+    file_name: &str,
+    cf: &Compound<'_>,
+    params: Option<&crate::parameters::Parameters>,
+    options: &ReadOptions,
     mut source_paths: Option<&mut Vec<String>>,
 ) -> Result<(Design, Places), Error> {
     let board_props = cf
@@ -206,6 +228,7 @@ pub(crate) fn read_with_places(
     design.source.version = board_props.get("VERSION").map(str::to_owned);
     let mut r = PcbReader::new(&board_props, &mut design.diagnostics);
     r.read_outline(&board_props);
+    r.limits = Limits::new(options);
 
     let read = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
     r.wide_strings = wide_string_table(&read("WideStrings6"));
@@ -214,9 +237,9 @@ pub(crate) fn read_with_places(
     r.via_structures = via_structures(&read("ViaStructureManager"), &read("ViaStructures"));
     r.via_mask_from_hole = via_mask_from_hole;
     for (i, p) in pcb_records(&read("Models")).into_iter().enumerate() {
-        let compressed = cf.stream(&format!("/Models/{i}"));
+        let file = options.models.then(|| (cf, format!("/Models/{i}")));
         r.models
-            .insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
+            .insert(p.str("ID").to_owned(), EmbeddedModel::new(p, file));
     }
     // Primitives name nets by their index in Nets6; a net without a name is "no net".
     let mut interner = NetInterner::new(&r.board);
@@ -336,8 +359,17 @@ pub(crate) fn read_with_places(
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_pcblib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
-    read_footprints(file_name, &cf, None)
+    read_footprint_library(file_name, bytes, &ReadOptions::default())
+}
+
+/// [`read_pcblib`] with options.
+pub(crate) fn read_footprint_library(
+    file_name: &str,
+    bytes: &[u8],
+    options: &ReadOptions,
+) -> Result<Design, Error> {
+    let cf = crate::open_compound(bytes)?;
+    read_library(file_name, &cf, None, options).map(|(design, _)| design)
 }
 
 /// Older PcbLib indexes store the display name as NUL-terminated text. Storage
@@ -411,6 +443,15 @@ pub(crate) fn footprints_and_records(
     cf: &Compound<'_>,
     only: Option<&str>,
 ) -> Result<(Design, Vec<usize>), Error> {
+    read_library(file_name, cf, only, &ReadOptions::default())
+}
+
+fn read_library(
+    file_name: &str,
+    cf: &Compound<'_>,
+    only: Option<&str>,
+    options: &ReadOptions,
+) -> Result<(Design, Vec<usize>), Error> {
     let mut graphic_records = Vec::new();
     // Another kind of file. Footprints without the library's own data are still read.
     let footprints = || {
@@ -435,14 +476,15 @@ pub(crate) fn footprints_and_records(
     let mut models = HashMap::new();
     let model_list = cf.stream("/Library/Models/Data").unwrap_or_default();
     for (i, p) in pcb_records(&model_list).into_iter().enumerate() {
-        let compressed = cf.stream(&format!("/Library/Models/{i}"));
-        models.insert(p.str("ID").to_owned(), EmbeddedModel::new(p, compressed));
+        let file = options.models.then(|| (cf, format!("/Library/Models/{i}")));
+        models.insert(p.str("ID").to_owned(), EmbeddedModel::new(p, file));
     }
     // The library's layer stack, palette and mechanical roles, parsed once for all
     // footprints (A4-8). What it skips is reported once, after the footprints.
     let mut library_diagnostics = Vec::new();
     let mut library = PcbReader::new(&library_props, &mut library_diagnostics);
     library.origin = Point::ZERO;
+    library.limits = Limits::new(options);
     for (name, pattern) in footprint_names(cf) {
         if only.is_some_and(|only| only != name) {
             continue;
@@ -513,10 +555,9 @@ pub(crate) fn footprints_and_records(
     Ok((design, graphic_records))
 }
 
-/// Inflates a zlib stream, as used for embedded 3D models and images. Streams that would inflate
-/// past 256 MiB are refused.
-pub fn inflate(data: &[u8]) -> Option<Vec<u8>> {
-    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, MAX_INFLATED).ok()
+/// Inflates the zlib stream of a layer stack document. One past the limit is refused.
+pub(crate) fn inflate(data: &[u8]) -> Option<Vec<u8>> {
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, MAX_STACK_DOCUMENT).ok()
 }
 
 /// Reads a PcbDoc `WideStrings6` stream: entries of `u32` index, `u32` byte length and that many
@@ -593,22 +634,22 @@ enum Placement {
     AllCopper,
 }
 
-/// An entry of the `Models` table. The zlib stream is inflated on first use, and every body that
-/// uses the model shares the same bytes.
-struct EmbeddedModel {
+/// An entry of the `Models` table. Its stream is read and inflated on first use, so that one footprint of a library
+/// does not cost the models of the others, and every body that uses the model shares the same bytes.
+struct EmbeddedModel<'f> {
     props: Props,
-    /// The zlib stream until it is first inflated.
-    compressed: Option<Vec<u8>>,
+    /// Where the zlib stream is, until it is first read.
+    file: Option<(&'f Compound<'f>, String)>,
     data: Option<Arc<[u8]>>,
     /// Computed at most once, even when many bodies use the same large STEP.
     checksum: Option<u32>,
 }
 
-impl EmbeddedModel {
-    fn new(props: Props, compressed: Option<Vec<u8>>) -> Self {
+impl<'f> EmbeddedModel<'f> {
+    fn new(props: Props, file: Option<(&'f Compound<'f>, String)>) -> Self {
         Self {
             props,
-            compressed,
+            file,
             data: None,
             checksum: None,
         }
@@ -631,7 +672,9 @@ impl EmbeddedModel {
 
     /// The model's file name and its inflated bytes, if they inflate within the limits.
     fn get(&mut self, quota: &mut Quota) -> (String, Option<Arc<[u8]>>) {
-        if let Some(z) = self.compressed.take() {
+        if let Some((cf, path)) = self.file.take()
+            && let Some(z) = cf.stream(&path)
+        {
             self.data = inflate_model(&z, quota).map(Arc::from);
         }
         (self.props.str("NAME").to_owned(), self.data.clone())
@@ -1011,7 +1054,7 @@ fn layer_rows(props: &Props, family: &str, suffix: &str) -> Vec<(usize, i64)> {
     rows
 }
 
-struct PcbReader<'d> {
+struct PcbReader<'d, 'f> {
     board: Board,
     places: Places,
     origin: Point,
@@ -1025,7 +1068,7 @@ struct PcbReader<'d> {
     copper_faces: Vec<(Layer, Option<usize>)>,
     mech: HashMap<u8, Layer>,
     wide_strings: HashMap<u32, String>,
-    models: HashMap<String, EmbeddedModel>,
+    models: HashMap<String, EmbeddedModel<'f>>,
     component_visibility: Vec<ComponentVisibility>,
     polygons: Vec<PolygonInfo>,
     /// Barcode texts, drawn once their special strings are known.
@@ -1074,7 +1117,7 @@ struct PcbReader<'d> {
     diagnostics: &'d mut Vec<Diagnostic>,
 }
 
-impl<'d> PcbReader<'d> {
+impl<'d, 'f> PcbReader<'d, 'f> {
     fn new(p: &Props, diagnostics: &'d mut Vec<Diagnostic>) -> Self {
         let origin = Point::new(
             p.length("ORIGINX").unwrap_or(0),
@@ -1116,7 +1159,7 @@ impl<'d> PcbReader<'d> {
     /// mechanical layer roles, without parsing them again: one per library footprint (A4-8).
     /// Counts of skipped input are not copied; they stay with `self`. The source stack rows
     /// (only `BoardRegions` of a PcbDoc use them) are not copied either.
-    fn fork<'e>(&self, diagnostics: &'e mut Vec<Diagnostic>) -> PcbReader<'e> {
+    fn fork<'e>(&self, diagnostics: &'e mut Vec<Diagnostic>) -> PcbReader<'e, 'f> {
         let mut r = PcbReader::blank(
             self.origin,
             self.default_mask,

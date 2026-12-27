@@ -1,6 +1,6 @@
 # Boards (`.PcbDoc`)
 
-Entry points: `read_pcbdoc`, `read_any`, `read_any_at`. The result is one `Board` in
+Entry points: `read_pcbdoc`, `read_any`, `read_any_with`. The result is one `Board` in
 `Design::board`. Values such as lengths are in [CONTAINER.md](CONTAINER.md).
 
 ## AT-PCB-1 Document

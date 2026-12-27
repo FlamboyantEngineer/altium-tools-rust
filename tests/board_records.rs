@@ -1,5 +1,7 @@
 //! Binary record regressions for the board reader, built from synthetic documents.
 
+mod source;
+
 use std::io::{Cursor, Write as _};
 
 use ecad_model::Design;
@@ -679,6 +681,61 @@ fn instances_of_an_embedded_model_share_one_buffer() {
     let b = embedded(&board.components[1].models[0]);
     assert_eq!(&a[..], &b"Altium embedded model ".repeat(20)[..]);
     assert!(std::sync::Arc::ptr_eq(a, b));
+}
+
+/// AT-LIM-1.7
+#[test]
+fn a_caller_leaves_models_out_or_bounds_them() {
+    let mut models = Vec::new();
+    block(&mut models, b"|ID={M}|NAME=part.step|\0");
+    let mut footprint = Vec::new();
+    block(&mut footprint, b"A");
+    footprint.extend(step_body(0));
+    let library = compound(&[
+        ("Library/Models/Data", &models),
+        ("Library/Models/0", &ZMODEL),
+        ("A", &footprint),
+    ]);
+    let mut components = Vec::new();
+    block(&mut components, b"|X=0mil|Y=0mil|PATTERN=A|");
+    let document = compound(&[
+        ("Board6", b"\0\0\0\0"),
+        ("Models", &models),
+        ("Models/0", &ZMODEL),
+        ("Components6", &components),
+        ("ComponentBodies6", &step_body(0)),
+    ]);
+    let read = |models, max_embedded| {
+        let options = altium_tools::ReadOptions {
+            models,
+            max_embedded,
+            ..altium_tools::ReadOptions::default()
+        };
+        [("a.PcbLib", &library), ("a.PcbDoc", &document)].map(|(name, bytes)| {
+            let design = altium_tools::read_any_with(name, bytes, &options).unwrap();
+            let board = design.footprints.first().or(design.board.as_ref());
+            let model = board.unwrap().components[0].models[0].source.clone();
+            let limits = design.diagnostics.iter();
+            let limits = limits.filter(|d| d.code == "altium.pcb.size-limit").count();
+            (model, limits)
+        })
+    };
+    let named = ecad_model::board::ModelSource::Path {
+        path: "part.step".to_owned(),
+    };
+    let size = b"Altium embedded model ".len() * 20;
+    for (model, limits) in read(true, size) {
+        let ecad_model::board::ModelSource::Embedded { data, .. } = model else {
+            panic!("embedded model expected, got {model:?}")
+        };
+        assert_eq!((data.len(), limits), (size, 0));
+    }
+    for (model, limits) in read(true, size - 1) {
+        assert_eq!((model, limits), (named.clone(), 1));
+    }
+    for (model, limits) in read(false, size) {
+        assert_eq!((model, limits), (named.clone(), 0));
+    }
 }
 
 #[test]
@@ -2364,7 +2421,7 @@ fn project_uses_the_first_readable_board_without_importing_later_board_diagnosti
         [Document3]\nDocumentPath=Other.PcbDoc\n";
     let mut props = Vec::new();
     block(&mut props, b"|LAYER1NEXT=32|");
-    let design = altium_tools::read_project_with("Demo.PrjPcb", manifest, |name| match name {
+    let design = source::read_project("Demo.PrjPcb", manifest, |name| match name {
         "missing.PcbDoc" => Err("missing".to_owned()),
         "Boards/Main.PcbDoc" => Ok(compound(&[("Board6", &props)])),
         "Other.PcbDoc" => Ok(compound(&[("Board6", &props), ("Tracks6", &[255])])),
@@ -2406,7 +2463,7 @@ fn a_project_resolves_document_expressions_in_schematic_and_silk_text() {
     ]
     .concat();
     let board = compound(&[("Board6", &props), ("Texts6", &texts)]);
-    let d = altium_tools::read_project_with("Demo.PrjPcb", manifest.as_bytes(), |name| {
+    let d = source::read_project("Demo.PrjPcb", manifest.as_bytes(), |name| {
         Ok(if name.ends_with(".SchDoc") {
             sch.as_bytes().to_vec()
         } else {
@@ -2462,7 +2519,7 @@ fn indexed_channels_take_physical_order_from_their_placed_uid_paths() {
             ("Components6", &components),
             ("Texts6", &texts),
         ]);
-        let design = altium_tools::read_project_with("Demo.PrjPcb", manifest, |name| {
+        let design = source::read_project("Demo.PrjPcb", manifest, |name| {
             Ok(match name {
                 "Top.SchDoc" => top.to_vec(),
                 "Child.SchDoc" => child.to_vec(),

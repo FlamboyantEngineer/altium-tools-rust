@@ -3,6 +3,8 @@
 
 use ecad_model::Diagnostic;
 
+use crate::ReadOptions;
+
 /// Bytes of one board text. As long as the longest resolved text.
 pub(super) const MAX_TEXT: usize = 65_536;
 /// Bytes of all texts, a text on several layers counted for each. Many can name one long string.
@@ -15,10 +17,20 @@ pub(super) const MAX_SUBSTACKS: usize = 256;
 const MAX_STACK_COPIES: usize = 32 << 20;
 /// Entries of nets, xSignals and class names resolved for rules, pairs and signals.
 const MAX_NAMED: usize = 4_000_000;
+/// Bytes of the layer stack document of a board, which is text.
+pub(super) const MAX_STACK_DOCUMENT: usize = 16 << 20;
 /// Largest inflated size accepted for one embedded file (256 MiB).
 pub(super) const MAX_INFLATED: usize = 256 << 20;
-/// Inflated bytes of all embedded models.
-const MAX_MODELS: usize = 1 << 30;
+
+/// A number of bytes in words, exactly.
+fn size(bytes: usize) -> String {
+    for (shift, unit) in [(30, "GiB"), (20, "MiB"), (10, "KiB")] {
+        if bytes > 0 && bytes.trailing_zeros() >= shift {
+            return format!("{} {unit}", bytes >> shift);
+        }
+    }
+    format!("{bytes} bytes")
+}
 
 /// What is left of one limit.
 #[derive(Debug, Clone)]
@@ -56,24 +68,35 @@ pub(super) struct Limits {
     pub(super) stacks: Quota,
     pub(super) named: Quota,
     pub(super) models: Quota,
+    /// The total that `models` began with.
+    max_models: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
+        Self::new(&ReadOptions::default())
+    }
+}
+
+impl Limits {
+    pub(super) fn new(options: &ReadOptions) -> Self {
         Self {
             texts: Quota::new(MAX_TEXTS),
             resolved: Quota::new(MAX_TEXTS),
             bars: Quota::new(MAX_BARS),
             stacks: Quota::new(MAX_STACK_COPIES),
             named: Quota::new(MAX_NAMED),
-            models: Quota::new(MAX_MODELS),
+            models: Quota::new(options.max_embedded),
+            max_models: options.max_embedded,
         }
     }
-}
 
-impl Limits {
     /// Reports once per limit what it kept out.
     pub(super) fn report(&mut self, diagnostics: &mut Vec<Diagnostic>) {
+        let models = format!(
+            "3D model(s) not read: over 256 MiB, or over {} for the whole file",
+            size(self.max_models)
+        );
         for (quota, what) in [
             (
                 &mut self.texts,
@@ -95,17 +118,14 @@ impl Limits {
                 &mut self.named,
                 "rule scope(s) or class list(s) left unresolved: over 4000000 entries",
             ),
-            (
-                &mut self.models,
-                "3D model(s) not read: over 256 MiB, or over 1 GiB for the whole file",
-            ),
+            (&mut self.models, &models),
         ] {
             let count = std::mem::take(&mut quota.refused);
             if count > 0 {
-                diagnostics.push(Diagnostic::warning(
-                    "altium.pcb.size-limit",
-                    format!("{count} {what}"),
-                ));
+                diagnostics.push(
+                    Diagnostic::warning("altium.pcb.size-limit", format!("{count} {what}"))
+                        .times(crate::count(count)),
+                );
             }
         }
     }

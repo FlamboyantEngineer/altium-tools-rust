@@ -4,7 +4,7 @@
 use std::error::Error;
 use std::path::Path;
 
-use altium_tools::DocumentTime;
+use altium_tools::{DocumentTime, ReadOptions};
 use altium_tools::write::{LibraryOptions, pcblib};
 use ecad_model::board::Board;
 use ecad_model::layer::{Layer, Side};
@@ -28,12 +28,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/samples");
     let read = |name: &str| -> Result<ecad_model::Design, Box<dyn Error>> {
         // A fixed clock, so that the pictures do not change from day to day.
-        let at = DocumentTime {
-            date: "1/1/2026".to_owned(),
-            time: "12:00:00 PM".to_owned(),
+        let options = ReadOptions {
+            time: DocumentTime {
+                date: "1/1/2026".to_owned(),
+                time: "12:00:00 PM".to_owned(),
+            },
+            ..ReadOptions::default()
         };
         let bytes = std::fs::read(samples.join(name))?;
-        Ok(altium_tools::read_any_at(name, &bytes, &at)?)
+        Ok(altium_tools::read_any_with(name, &bytes, &options)?)
     };
 
     let board = read("simple.PcbDoc")?.board.ok_or("no board")?;

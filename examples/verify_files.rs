@@ -55,7 +55,12 @@ impl Report {
             let project = project::parse_prjpcb_bytes(&data);
             if project.documents.is_empty() {
                 // A new project may have a Design section but no documents yet.
-                let empty = project::read_project_with(&file, &data, |_| Err("no source".into()));
+                let empty = project::read_project_from(
+                    &file,
+                    &project::ProjectOptions::default(),
+                    &mut |asked: &str| Ok((asked == file).then(|| data.clone())),
+                )?
+                .design;
                 if empty
                     .diagnostics
                     .iter()

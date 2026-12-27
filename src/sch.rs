@@ -18,10 +18,10 @@ use ecad_model::schematic::{
 };
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
-use crate::Error;
 use crate::binary::Cursor;
 use crate::compound::Compound;
 use crate::props::{Props, snap_nm};
+use crate::{Error, FileKind, ReadOptions, about_all, count};
 
 mod artwork;
 mod directives;
@@ -152,18 +152,21 @@ pub(crate) mod rec {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_schdoc(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    read_document(file_name, bytes, &crate::DocumentTime::default())
+    read_document(file_name, bytes, &ReadOptions::default())
 }
 
+/// [`read_schdoc`] with options.
 pub(crate) fn read_document(
     file_name: &str,
     bytes: &[u8],
-    at: &crate::DocumentTime,
+    options: &ReadOptions,
 ) -> Result<Design, Error> {
+    let at = &options.time;
     let (mut design, _) = read_sheet_document(
         file_name,
         bytes,
         &crate::project::SheetTargets::default(),
+        options,
         at.clone(),
     )?;
     if let Some(schematic) = &mut design.schematic {
@@ -191,13 +194,14 @@ pub(super) fn read_project_schdoc(
     file_name: &str,
     bytes: &[u8],
     documents: &crate::project::SheetTargets<'_>,
+    options: &ReadOptions,
 ) -> Result<(Design, SheetFacts), Error> {
     // The project resolves the date and time later, and they may be unknown then too.
     let at = crate::DocumentTime {
         date: String::new(),
         time: String::new(),
     };
-    read_sheet_document(file_name, bytes, documents, at)
+    read_sheet_document(file_name, bytes, documents, options, at)
 }
 
 /// What a sheet's file holds, before it is read as a drawing.
@@ -210,7 +214,7 @@ struct SheetFile {
     unreadable_images: usize,
 }
 
-fn open_sheet(bytes: &[u8]) -> Result<SheetFile, Error> {
+fn open_sheet(bytes: &[u8], options: &ReadOptions) -> Result<SheetFile, Error> {
     let utf8 = bytes.strip_prefix(b"\xef\xbb\xbf");
     let data = utf8.unwrap_or(bytes);
     let parse: fn(&[u8]) -> Props = if utf8.is_some() {
@@ -228,8 +232,11 @@ fn open_sheet(bytes: &[u8]) -> Result<SheetFile, Error> {
         // A text document: one record per line. Every later `HEADER` line starts a section
         // whose records count their indices afresh, like the binary `Additional` stream.
         let mut sections: Vec<Vec<Props>> = vec![Vec::new()];
-        let mut images = EmbeddedImages::default();
-        let mut budget = MAX_IMAGES;
+        let mut images = EmbeddedImages {
+            unwanted: !options.images,
+            ..EmbeddedImages::default()
+        };
+        let mut budget = MAX_IMAGES.min(options.max_embedded);
         let mut lines = data.split(|&c| c == b'\n');
         if let Some(first) = lines.next() {
             header_text = parse(first.trim_ascii()).str("HEADER").to_owned();
@@ -240,7 +247,9 @@ fn open_sheet(bytes: &[u8]) -> Result<SheetFile, Error> {
                 continue;
             }
             let record = parse(line);
-            if record.has("BINARY") {
+            if record.has("BINARY") && images.unwanted {
+                continue;
+            } else if record.has("BINARY") {
                 // Embedded files of a text document (the binary `Storage` stream's content).
                 let image = binary_storage(&record, budget);
                 match &image {
@@ -263,7 +272,7 @@ fn open_sheet(bytes: &[u8]) -> Result<SheetFile, Error> {
         }
         (records, images)
     } else {
-        let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+        let cf = crate::open_compound(bytes)?;
         damage = cf.damage();
         let header = cf
             .stream("/FileHeader")
@@ -287,7 +296,7 @@ fn open_sheet(bytes: &[u8]) -> Result<SheetFile, Error> {
         }
         let (images, failed) = cf
             .stream("/Storage")
-            .map(|s| storage(&s))
+            .map(|s| storage(&s, options))
             .unwrap_or_default();
         if failed > 0 {
             unreadable_images = failed;
@@ -308,6 +317,7 @@ fn read_sheet_document(
     file_name: &str,
     bytes: &[u8],
     documents: &crate::project::SheetTargets<'_>,
+    options: &ReadOptions,
     at: crate::DocumentTime,
 ) -> Result<(Design, SheetFacts), Error> {
     let SheetFile {
@@ -316,7 +326,7 @@ fn read_sheet_document(
         header: header_text,
         damage,
         unreadable_images,
-    } = open_sheet(bytes)?;
+    } = open_sheet(bytes, options)?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
     design.source.version = header_version(&header_text);
     design.diagnostics.extend(damage);
@@ -380,7 +390,7 @@ pub(crate) struct PlacedParts {
 
 impl PlacedParts {
     pub(crate) fn open(bytes: &[u8]) -> Result<Self, Error> {
-        open_sheet(bytes).map(|file| Self { file })
+        open_sheet(bytes, &ReadOptions::default()).map(|file| Self { file })
     }
 
     /// The index of each component's record.
@@ -530,8 +540,51 @@ fn append_additional(records: &mut Vec<Props>, mut more: Vec<Props>) {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_schlib(file_name: &str, bytes: &[u8]) -> Result<Design, Error> {
-    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
-    read_symbols(file_name, &cf, None)
+    read_symbol_library(file_name, bytes, &ReadOptions::default())
+}
+
+/// [`read_schlib`] with options.
+pub(crate) fn read_symbol_library(
+    file_name: &str,
+    bytes: &[u8],
+    options: &ReadOptions,
+) -> Result<Design, Error> {
+    let cf = crate::open_compound(bytes)?;
+    read_library(file_name, &cf, None, options)
+}
+
+/// The kind of a container that is no board and has no index of footprints.
+pub(crate) fn kind_of_container(cf: &Compound<'_>) -> Option<FileKind> {
+    let header = cf.stream("/FileHeader");
+    if header.as_deref().is_some_and(is_pcb_header) {
+        // Footprints are read without the library's own data.
+        let storages = cf.root_storages();
+        let data = |name: &String| cf.has(&format!("/{name}/Data"));
+        return storages
+            .iter()
+            .any(data)
+            .then_some(FileKind::FootprintLibrary);
+    }
+    let first = header.and_then(|h| sch_records(&h).into_iter().next());
+    match first.and_then(|first| header_kind(first.str("HEADER"))) {
+        Some(HeaderKind::Sheet) => Some(FileKind::Sheet),
+        Some(HeaderKind::Library) => Some(FileKind::SymbolLibrary),
+        None => (!symbol_names(cf).is_empty()).then_some(FileKind::SymbolLibrary),
+    }
+}
+
+/// The kind of a document of property records without a container.
+pub(crate) fn kind_of_text(bytes: &[u8]) -> Option<FileKind> {
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let first = text.trim_ascii_start().split(|&b| b == b'\n').next()?;
+    let first = Props::parse(first.trim_ascii_end());
+    if first.str("RECORD").eq_ignore_ascii_case("Board") {
+        return Some(FileKind::Board);
+    }
+    match header_kind(first.str("HEADER"))? {
+        HeaderKind::Sheet => Some(FileKind::Sheet),
+        HeaderKind::Library => Some(FileKind::SymbolLibrary),
+    }
 }
 
 /// The symbols of a library with their storages, by the names that [`read_schlib`] gives them.
@@ -553,6 +606,15 @@ pub(crate) fn read_symbols(
     file_name: &str,
     cf: &Compound<'_>,
     only: Option<&str>,
+) -> Result<Design, Error> {
+    read_library(file_name, cf, only, &ReadOptions::default())
+}
+
+fn read_library(
+    file_name: &str,
+    cf: &Compound<'_>,
+    only: Option<&str>,
+    options: &ReadOptions,
 ) -> Result<Design, Error> {
     // Another kind of file. A missing or damaged header does not stop reading the symbols.
     let symbols = || {
@@ -578,16 +640,16 @@ pub(crate) fn read_symbols(
     design.source.version = header_version(header.str("HEADER"));
     let (images, failed) = cf
         .stream("/Storage")
-        .map(|s| storage(&s))
+        .map(|s| storage(&s, options))
         .unwrap_or_default();
     report_unreadable_images(&mut design, failed);
     let mut storages = cf.root_storages();
     storages.retain(|name| only.is_none_or(|only| only == name));
     // One allowance for the texts of all symbols.
     let params = crate::parameters::Parameters::default();
-    let mut with_modes = 0;
+    let mut with_modes = Vec::new();
     let mut repeats = MAX_REPEATED_BYTES;
-    let (mut parts_left_out, mut short_symbols) = (0u64, 0);
+    let (mut parts_left_out, mut short_symbols) = (0, Vec::new());
     let mut side = SideBudget {
         left: MAX_PIN_SIDE_BYTES,
         exhausted: false,
@@ -601,10 +663,11 @@ pub(crate) fn read_symbols(
             continue;
         }
         let mode = records[0].int("DISPLAYMODE").unwrap_or(0);
-        with_modes += usize::from(records[1..].iter().any(|r| {
-            r.int("OWNERPARTDISPLAYMODE")
-                .is_some_and(|other| other != mode)
-        }));
+        let other = |r: &Props| r.int("OWNERPARTDISPLAYMODE").is_some_and(|m| m != mode);
+        if records[1..].iter().any(other) {
+            let reference = records[0].get("LIBREFERENCE").filter(|r| !r.is_empty());
+            with_modes.push(reference.unwrap_or(&name).to_owned());
+        }
         // Side stream entries are by pin ordinal; entries for pins that do not exist are not
         // inflated (AS6-4).
         let pin_count = records
@@ -688,35 +751,40 @@ pub(crate) fn read_symbols(
             reader.report();
             // Units are what follows the symbol's own, up to its part count.
             let left_out =
-                u64::from(sym.unit_count.saturating_sub(1)) - sym.other_units.len() as u64;
-            parts_left_out += left_out;
-            short_symbols += usize::from(left_out > 0);
+                (sym.unit_count.saturating_sub(1) as usize).saturating_sub(sym.other_units.len());
             params.component(&mut sym);
             if sym.lib_id.is_empty() {
                 sym.lib_id.clone_from(&name);
             }
+            if left_out > 0 {
+                parts_left_out += left_out;
+                short_symbols.push(sym.lib_id.clone());
+            }
             design.symbols.push(sym);
         }
     }
-    if short_symbols > 0 {
-        design.diagnostics.push(Diagnostic::warning(
+    if !short_symbols.is_empty() {
+        let note = Diagnostic::warning(
             "altium.sch.part-limit",
             format!(
-                "{parts_left_out} part(s) of {short_symbols} symbol(s) not read: a symbol gives at \
+                "{parts_left_out} part(s) of {} symbol(s) not read: a symbol gives at \
                  most {MAX_LIBRARY_PARTS}, and what is common to all parts is repeated up to {} \
                  MiB in a library",
+                short_symbols.len(),
                 MAX_REPEATED_BYTES >> 20
             ),
-        ));
+        );
+        let note = about_all(note, short_symbols);
+        design.diagnostics.push(note.times(count(parts_left_out)));
     }
     design.diagnostics.extend(params.limit());
-    if with_modes > 0 {
-        design.diagnostics.push(Diagnostic::info(
+    if !with_modes.is_empty() {
+        let n = with_modes.len();
+        let note = Diagnostic::info(
             "altium.sch.display-mode",
-            format!(
-                "{with_modes} symbol(s) have alternate display modes; only the selected one is read"
-            ),
-        ));
+            format!("{n} symbol(s) have alternate display modes; only the selected one is read"),
+        );
+        design.diagnostics.push(about_all(note, with_modes));
     }
     if side.exhausted {
         design.diagnostics.push(Diagnostic::warning(
@@ -943,13 +1011,14 @@ const MAX_IMAGES: usize = 256 << 20;
 
 fn report_unreadable_images(design: &mut Design, failed: usize) {
     if failed > 0 {
-        design.diagnostics.push(Diagnostic::warning(
+        let note = Diagnostic::warning(
             "altium.sch.image-unreadable",
             format!(
-                "{failed} embedded image(s) are damaged or larger than {} MiB",
+                "{failed} embedded image(s) are damaged or larger than {} MiB, or all images over the limit",
                 MAX_IMAGE >> 20
             ),
-        ));
+        );
+        design.diagnostics.push(note.times(count(failed)));
     }
 }
 
@@ -957,6 +1026,8 @@ fn report_unreadable_images(design: &mut Design, failed: usize) {
 /// different drawing with the same basename.
 #[derive(Default)]
 struct EmbeddedImages {
+    /// Pictures are not to be read, so that one without data is none that is missing.
+    unwanted: bool,
     paths: HashMap<String, Option<Vec<u8>>>,
     names: HashMap<String, Option<String>>,
 }
@@ -1003,10 +1074,16 @@ impl EmbeddedImages {
 
 /// Embedded files from the `Storage` stream, by file name, and the number of entries that
 /// could not be inflated within the size limits.
-fn storage(data: &[u8]) -> (EmbeddedImages, usize) {
-    let mut out = EmbeddedImages::default();
+fn storage(data: &[u8], options: &ReadOptions) -> (EmbeddedImages, usize) {
+    let mut out = EmbeddedImages {
+        unwanted: !options.images,
+        ..EmbeddedImages::default()
+    };
     let mut failed = 0;
-    let mut budget = MAX_IMAGES;
+    if out.unwanted {
+        return (out, failed);
+    }
+    let mut budget = MAX_IMAGES.min(options.max_embedded);
     let mut c = Cursor::new(data);
     // The first record is a text header.
     if c.remaining() < 4 {
@@ -1714,7 +1791,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             }
         }
         let mut ports = Vec::new();
-        let mut footprints = vec![None; sheet.symbols.len()];
+        // The footprint models of each symbol, and the one that is used.
+        let mut footprints = vec![(Vec::new(), None); sheet.symbols.len()];
         // Shown parameters whose text depends on others: see `Computed`.
         let mut computed = Vec::new();
         let records = self.records;
@@ -1734,9 +1812,12 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     if let Some(&slot) = component_slot.get(&ci)
                         && p.str("MODELTYPE").eq_ignore_ascii_case("PCBLIB")
                         && !matches!(p.str("MODELNAME").trim(), "" | "*")
-                        && (p.bool("ISCURRENT") || footprints[slot].is_none())
                     {
-                        footprints[slot] = Some(i);
+                        let (models, used) = &mut footprints[slot];
+                        if p.bool("ISCURRENT") || used.is_none() {
+                            *used = Some(i);
+                        }
+                        models.push(p.str("MODELNAME"));
                     }
                     continue;
                 }
@@ -1880,9 +1961,13 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                  diagonal wires",
             ));
         }
-        for (sym, footprint) in sheet.symbols.iter_mut().zip(footprints) {
-            if let Some(model) = footprint {
-                self.apply_footprint(sym, model);
+        for (sym, (models, used)) in sheet.symbols.iter_mut().zip(footprints) {
+            let Some(used) = used else { continue };
+            self.apply_footprint(sym, used);
+            if !further_part {
+                let mut known = BTreeSet::from([records[used].str("MODELNAME")]);
+                let others = models.into_iter().filter(|name| known.insert(name));
+                sym.alternate_footprints = others.map(str::to_owned).collect();
             }
         }
         if junctions::add_automatic(sheet) {
@@ -1945,56 +2030,65 @@ impl<'a, 'd> SheetReader<'a, 'd> {
     /// One diagnostic per kind of record left out, and one for linked images.
     fn report(&mut self) {
         for ((kind, what), records) in std::mem::take(&mut self.dropped) {
-            self.diagnostics.push(Diagnostic::warning(
+            let note = Diagnostic::warning(
                 "altium.sch.unsupported-record",
                 format!(
                     "{} record(s) of kind {kind} ({what}) not shown",
                     records.len()
                 ),
-            ));
+            );
+            self.diagnostics
+                .push(note.about(what).times(count(records.len())));
         }
+        let mut push = |images: Vec<String>, note: Diagnostic| {
+            self.diagnostics.push(about_all(note, images));
+        };
         let ambiguous = std::mem::take(&mut self.ambiguous_images);
         if !ambiguous.is_empty() {
-            self.diagnostics.push(Diagnostic::warning(
+            let note = Diagnostic::warning(
                 "altium.sch.image-ambiguous",
                 format!(
                     "Multiple stored images match the file name of {}",
                     ambiguous.join(", ")
                 ),
-            ));
+            );
+            push(ambiguous, note);
         }
         let odd = std::mem::take(&mut self.odd_images);
         if !odd.is_empty() {
-            self.diagnostics.push(Diagnostic::warning(
+            let note = Diagnostic::warning(
                 "altium.sch.image-unreadable",
                 format!(
                     "{} embedded image(s) are not PNG, JPEG, GIF or BMP: {}",
                     odd.len(),
                     odd.join(", ")
                 ),
-            ));
+            );
+            push(odd, note);
         }
         let lost = std::mem::take(&mut self.lost_images);
         if !lost.is_empty() {
-            self.diagnostics.push(Diagnostic::warning(
+            let note = Diagnostic::warning(
                 "altium.sch.image-missing",
                 format!(
                     "{} image(s) without usable data among the embedded files: {}",
                     lost.len(),
                     lost.join(", ")
                 ),
-            ));
+            );
+            push(lost, note);
         }
         let missing = std::mem::take(&mut self.missing_images);
         if !missing.is_empty() {
-            self.diagnostics.push(Diagnostic::info(
+            let note = Diagnostic::info(
                 "altium.sch.image-missing",
                 format!(
                     "{} image(s) linked, not embedded: {}",
                     missing.len(),
                     missing.join(", ")
                 ),
-            ));
+            );
+            push(missing, note);
         }
     }
 
@@ -2300,7 +2394,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             // From the `PinSymbolLineWidth` side stream (AS6); absent: the pin's line.
             decoration_width: p.has("SYMBOL_LINEWIDTH").then(|| symbol_line_width(p)),
             stack: None,
-            description: String::new(),
+            description: p.str("DESCRIPTION").to_owned(),
         }
     }
 
@@ -2782,7 +2876,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
     fn image(&mut self, p: &Props) -> Option<SchImage> {
         // Extra library units keep pins and artwork only. Avoid copying a
         // common image for every part just to discard it immediately.
-        if self.part_override.is_some_and(|part| part > 1) {
+        if self.images.unwanted || self.part_override.is_some_and(|part| part > 1) {
             return None;
         }
         let a = pt(p, "LOCATION");

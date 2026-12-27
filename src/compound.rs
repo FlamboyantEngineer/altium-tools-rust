@@ -104,6 +104,12 @@ impl Listed {
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
+
+    /// `diagnostic` about these names, with how many there are.
+    pub fn note(&self, mut diagnostic: Diagnostic) -> Diagnostic {
+        diagnostic.items.extend_from_slice(&self.shown);
+        diagnostic.times(crate::count(self.count))
+    }
 }
 
 impl std::fmt::Display for Listed {
@@ -531,6 +537,9 @@ impl<'a> Compound<'a> {
         for &i in &self.broken {
             broken.add(|| path(i));
         }
+        let lists = [&broken, &unreadable, &cut, &hidden];
+        let items: Vec<String> = lists.iter().flat_map(|l| l.shown.iter().cloned()).collect();
+        let found = lists.iter().map(|list| list.count).sum();
         let parts: Vec<String> = [
             (broken, "missing from the storage(s)"),
             (unreadable, "damaged and not read"),
@@ -545,10 +554,10 @@ impl<'a> Compound<'a> {
         .map(|(list, what)| format!("{what}: {list}"))
         .collect();
         (!parts.is_empty()).then(|| {
-            Diagnostic::warning(
-                DAMAGED,
-                format!("Parts of the file are {}", parts.join("; ")),
-            )
+            let text = format!("Parts of the file are {}", parts.join("; "));
+            let mut note = Diagnostic::warning(DAMAGED, text).times(crate::count(found));
+            note.items = items;
+            note
         })
     }
 
