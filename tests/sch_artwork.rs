@@ -1,5 +1,7 @@
 //! Authored sheet coordinates, terminal artwork and additional-list ownership.
 
+mod source;
+
 use std::io::{Cursor, Write};
 
 use ecad_model::geometry::{Color, Fill, HAlign, Point, Shape, VAlign, mil};
@@ -290,7 +292,7 @@ fn managed_sheet_revision_beats_duplicate_basename_and_repeated_placements_are_d
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect::<Vec<_>>();
-    let design = altium_tools::read_project_with("Test.PrjPcb", &utf16, |path| {
+    let design = source::read_project("Test.PrjPcb", &utf16, |path| {
         Ok(if path == "Nested/Root.SchDoc" {
             root.as_bytes()
         } else {

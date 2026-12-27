@@ -336,17 +336,13 @@ impl Parameters<'_> {
     }
 }
 
-/// Keep tool-specific keys alongside the canonical source facts. An empty
+/// Gives the description of the component's record and the datasheet the names that all readers use. An empty
 /// datasheet placeholder must not hide a real component link.
 fn canonical_properties(sym: &mut SchSymbol) {
     let usable = |value: &str| !matches!(value.trim(), "" | "*");
-    if let Some(description) = sym
-        .properties
-        .get("COMPONENTDESCRIPTION")
-        .filter(|v| usable(v))
-    {
-        sym.properties
-            .insert("description".to_owned(), description.clone());
+    let own = sym.properties.remove("COMPONENTDESCRIPTION");
+    if let Some(description) = own.filter(|v| usable(v)) {
+        sym.properties.insert("description".to_owned(), description);
     }
     let mut direct = None;
     let mut links = BTreeMap::<u32, (bool, Option<&String>)>::new();
@@ -604,6 +600,7 @@ mod tests {
                 role: TextRole::Plain,
                 knockout: false,
                 frame: None,
+                id: None,
             });
         }
         board_texts(&mut board, "a.PcbDoc", Some(&p));

@@ -3,11 +3,11 @@
 use std::io::{Cursor, Write as _};
 
 use altium_tools::library::{
-    ExtractOptions, LibraryError, Pick, extract_footprint, extract_symbol, put_footprint,
-    put_symbol,
+    ExtractOptions, LibraryError, Pick, extract_footprint, extract_footprints, extract_symbol,
+    extract_symbols, put_footprint, put_symbol,
 };
 use altium_tools::write::LibraryOptions;
-use ecad_model::board::{Board, ModelSource};
+use ecad_model::board::{Board, ModelSource, ViaMask};
 use ecad_model::geometry::{Point, Shape, mil};
 use ecad_model::layer::{Layer, Side};
 use ecad_model::schematic::SchSymbol;
@@ -154,15 +154,19 @@ fn the_comment_and_parameters_stay_out_unless_wanted() {
         let taken = extract_symbol(&sheet, Pick::Id("IDR1"), &options).unwrap();
         (
             put_symbol(None, &taken.item, false).unwrap().item,
-            taken.notes,
+            taken.diagnostics,
         )
     };
     let (symbol, notes) = take(false);
     assert_eq!((symbol.lib_id.as_str(), symbol.value.as_str()), ("RES", ""));
     assert!(!symbol.properties.contains_key("Value"));
+    let [note] = &notes[..] else {
+        panic!("one report expected: {notes:?}");
+    };
+    assert_eq!(note.code, "altium.lib.fields-not-extracted");
     assert_eq!(
-        notes,
-        ["left out the part's comment and parameters: Comment, Value"]
+        note.message,
+        "left out the part's comment and parameters: Comment, Value"
     );
     let (symbol, notes) = take(true);
     // The comment still follows the parameter.
@@ -192,7 +196,7 @@ fn a_part_is_found_or_refused() {
         Err(LibraryError::Missing("U9".into()))
     );
     let not_a_sheet = extract_symbol(b"text", Pick::Reference("U1"), &PLAIN);
-    assert!(matches!(not_a_sheet, Err(LibraryError::NotLibrary(_))));
+    assert!(matches!(not_a_sheet, Err(LibraryError::WrongFile { .. })));
 }
 
 const MILS: i32 = 10_000;
@@ -316,6 +320,14 @@ fn content(footprint: &Board) -> Vec<String> {
             p.number, p.copper
         ));
     }
+    for via in &footprint.vias {
+        let drill = via.drill as f64 / 25_400.0;
+        out.push(format!(
+            "via {} {drill:.0} {:?}",
+            mils(via.position),
+            via.span
+        ));
+    }
     let tracks = footprint.tracks.iter().map(|t| (t.layer, &t.shape));
     let graphics = footprint.graphics.iter().map(|g| (g.layer, &g.shape));
     for (layer, shape) in tracks.chain(graphics) {
@@ -353,7 +365,7 @@ fn a_footprint_is_the_same_from_both_sides() {
         own[0].starts_with("pad \"1\" (100, 20) 30 false"),
         "{own:?}"
     );
-    assert!(own[1].starts_with("pad \"\" (0, 40) 0 true"), "{own:?}");
+    assert!(own[1].starts_with("via (0, 40) 12 "), "{own:?}");
     let layers = [Layer::Silkscreen(Side::Top), Layer::Mechanical(3)];
     for (line, layer) in own[2..4].iter().zip(layers) {
         assert_eq!(*line, format!("{layer:?} (0, 0) (50, 10)"));
@@ -375,7 +387,7 @@ fn a_footprint_is_the_same_from_both_sides() {
         );
         assert_eq!(part.height, Some(mil(40.0)));
         assert_eq!(part.designator, "");
-        assert_eq!(taken.notes, ["1 via(s) became pads without a number"]);
+        assert_eq!(taken.diagnostics, []);
     }
 
     let options = LibraryOptions::default();
@@ -403,42 +415,27 @@ fn a_reversed_through_via_keeps_its_lands_and_asymmetric_mask_on_the_bottom() {
         ("Vias6/Data", bytes),
     ]);
     let taken = extract_footprint(&board, Pick::Name("SOT"), &PLAIN).unwrap();
-    assert_eq!(taken.item.pads.len(), 1);
-    let pad = &taken.item.pads[0];
-    assert_eq!(pad.size.width, mil(30.0));
-    let back = pad.copper_on(Layer::BOTTOM_COPPER).unwrap();
-    assert_eq!(back.size.width, mil(26.0));
-    assert_eq!(pad.mask_margin, Some(mil(1.0)));
-    assert_eq!(pad.mask, [true, false]);
-    let mask = &taken.item.graphics[0];
-    assert_eq!(mask.layer, Layer::SolderMask(Side::Bottom));
-    assert_eq!(
-        mask.shape,
-        Shape::Circle {
-            center: pad.position,
-            radius: mil(17.0)
-        }
-    );
-    assert!(mask.filled);
+    let [via] = &taken.item.vias[..] else {
+        panic!("one via expected: {:?}", taken.item.vias);
+    };
+    assert_eq!(via.diameter_on(Layer::TOP_COPPER), Some(mil(30.0)));
+    assert_eq!(via.diameter_on(Layer::BOTTOM_COPPER), Some(mil(26.0)));
+    let open = |mils: f64| ViaMask::Open {
+        diameter: mil(mils),
+    };
+    assert_eq!(via.mask, [open(32.0), open(34.0)]);
     let written = put_footprint(None, &taken.item, &LibraryOptions::default(), false).unwrap();
     assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
-    let read = &written.item.pads[0];
-    assert_eq!(read.size, pad.size);
-    assert_eq!(read.copper_on(Layer::BOTTOM_COPPER), Some(back));
-    assert_eq!(read.mask_margin, pad.mask_margin);
-    assert_eq!(read.mask, pad.mask);
-    assert!(
-        written
-            .item
-            .graphics
-            .iter()
-            .any(|g| g.layer == Layer::SolderMask(Side::Bottom) && g.filled)
-    );
+    let read = &written.item.vias[0];
+    assert_eq!((read.position, read.mask), (via.position, via.mask));
+    for layer in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER] {
+        assert_eq!(read.diameter_on(layer), via.diameter_on(layer));
+    }
 }
 
-/// AT-WR-7.5
+/// AT-WR-7.5, AT-WR-2.18
 #[test]
-fn what_cannot_change_sides_or_be_a_pad_is_noted() {
+fn what_cannot_change_sides_or_go_to_a_library_is_reported() {
     let part = "|SOURCEDESIGNATOR=B1|PATTERN=SOT|LAYER=BOTTOM|X=0mil|Y=0mil".to_owned();
     let props =
         "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=2|V9_STACK_LAYER2_LAYERID=65535";
@@ -450,7 +447,59 @@ fn what_cannot_change_sides_or_be_a_pad_is_noted() {
     ]);
     let taken = extract_footprint(&board, Pick::Name("SOT"), &PLAIN).unwrap();
     assert_eq!(taken.item.pads, []);
-    let notes = taken.notes.join("\n");
-    assert!(notes.contains("1 blind or buried via(s)"), "{notes}");
-    assert!(notes.contains("Mechanical 3"), "{notes}");
+    let [note] = &taken.diagnostics[..] else {
+        panic!("one report expected: {:?}", taken.diagnostics);
+    };
+    assert_eq!(note.code, "altium.lib.layer-not-changed");
+    assert!(note.message.contains("Mechanical 3"), "{note:?}");
+    // The library has no inner layers.
+    assert_eq!(taken.item.vias.len(), 1);
+    let written = put_footprint(None, &taken.item, &LibraryOptions::default(), false).unwrap();
+    let codes: Vec<_> = written
+        .diagnostics
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
+    assert_eq!(codes, ["altium.lib.via-not-written"]);
+}
+
+/// AT-WR-7.6: all at once is each of them alone.
+#[test]
+fn all_items_come_out_in_one_read() {
+    let sample = |name: &str| std::fs::read(format!("tests/samples/{name}")).unwrap();
+    let board = sample("simple.PcbDoc");
+    let all = extract_footprints(&board).unwrap();
+    let parts = altium_tools::read_pcbdoc("", &board).unwrap().board;
+    let mut names: Vec<String> = Vec::new();
+    for part in parts.unwrap().components {
+        if !names.contains(&part.footprint) {
+            names.push(part.footprint);
+        }
+    }
+    assert_ne!(names, [""; 0]);
+    let found: Vec<_> = all.iter().map(|t| t.name.clone()).collect();
+    assert_eq!(found, names);
+    for taken in all {
+        let alone = extract_footprint(&board, Pick::Name(&taken.name), &PLAIN).unwrap();
+        assert_eq!(taken, alone);
+    }
+
+    let mut rows = placed(1, "Part", "U1", 0, false);
+    rows.extend(placed(11, "Other", "U2", 1, false));
+    rows.extend(placed(21, "Part", "U3", 1, false));
+    let sheet = schdoc(&rows);
+    let all = extract_symbols(&sheet, false).unwrap();
+    let found: Vec<_> = all
+        .iter()
+        .map(|t| (&t.name[..], &t.reference[..]))
+        .collect();
+    assert_eq!(found, [("Part", "U1"), ("Other", "U2")]);
+    for taken in all {
+        let alone = extract_symbol(&sheet, Pick::Name(&taken.name), &PLAIN).unwrap();
+        assert_eq!(taken, alone);
+    }
+    assert!(matches!(
+        extract_footprints(&sheet),
+        Err(LibraryError::WrongFile { .. })
+    ));
 }

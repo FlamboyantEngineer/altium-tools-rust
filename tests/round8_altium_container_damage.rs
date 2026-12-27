@@ -1,10 +1,12 @@
 //! Damaged containers: what is lost is named, and is never written again as good data.
 
+mod source;
+
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
+use altium_tools::library::{LibraryError, put_symbol};
 use altium_tools::read_any;
-use altium_tools::write::{UpdateError, add_symbol};
 use ecad_model::Design;
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -56,11 +58,10 @@ fn a_board_without_its_nets_says_so() {
         assert_eq!(found.len(), 1, "{link:x}: {:?}", design.diagnostics);
         assert!(found[0].contains("Nets6/Data"), "{found:?}");
         // In a project too, once.
-        let design = altium_tools::read_project_with(
-            "p.PrjPcb",
-            b"[Document1]\nDocumentPath=a.PcbDoc\n",
-            |_| Ok(bytes.clone()),
-        );
+        let design =
+            source::read_project("p.PrjPcb", b"[Document1]\nDocumentPath=a.PcbDoc\n", |_| {
+                Ok(bytes.clone())
+            });
         assert_eq!(damage(&design).len(), 1, "{:?}", design.diagnostics);
     }
 }
@@ -71,7 +72,7 @@ fn a_damaged_library_is_reported_and_not_added_to() {
     let whole = read_any("a.SchLib", &good).unwrap();
     let mut symbol = whole.symbols[0].clone();
     symbol.lib_id = "NEW".into();
-    assert!(add_symbol(&good, &symbol, false).is_ok());
+    assert!(put_symbol(Some(&good), &symbol, false).is_ok());
     let (start, at) = first_mini_link(&good, 1096);
     for link in [0xFFFF_FFFE, start] {
         let mut bytes = good.clone();
@@ -79,9 +80,9 @@ fn a_damaged_library_is_reported_and_not_added_to() {
         let design = read_any("a.SchLib", &bytes).unwrap();
         assert_eq!(design.symbols.len(), whole.symbols.len() - 1);
         assert_eq!(damage(&design).len(), 1, "{:?}", design.diagnostics);
-        let result = add_symbol(&bytes, &symbol, false).map(|w| w.bytes.len());
+        let result = put_symbol(Some(&bytes), &symbol, false).map(|w| w.bytes.len());
         assert!(
-            matches!(result, Err(UpdateError::NotLibrary(_))),
+            matches!(result, Err(LibraryError::WrongFile { .. })),
             "{result:?}"
         );
     }

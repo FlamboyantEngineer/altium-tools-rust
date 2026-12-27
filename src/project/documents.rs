@@ -2,9 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ecad_model::Design;
+use ecad_model::files::Loaded;
 
-use super::{MAX_SPELLINGS, document_path, parse, project_text};
+use super::{MAX_SPELLINGS, NetScope, ProjectFile, document_path, parse, project_text};
 use crate::FileKind;
 use crate::props::fold;
 
@@ -12,11 +12,14 @@ use crate::props::fold;
 /// project file. Output jobs, bills of materials and other documents that no reader here opens
 /// are in none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct ProjectDocuments {
-    /// The file of the board. Of several boards it is the first one that can be read.
+    /// The file of the board. Of several boards it is the one that [`BoardChoice`](super::BoardChoice) names, else
+    /// the first one that can be read.
     pub board: Option<String>,
-    /// The other boards of the project. They are no part of its design: open them on their own.
+    /// The other boards of the project, each a [`BoardChoice::Named`](super::BoardChoice::Named) of its own.
     pub other_boards: Vec<String>,
     /// Sheets and sheet templates.
     pub sheets: Vec<String>,
@@ -63,16 +66,20 @@ impl ProjectDocuments {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct OpenedProject {
-    /// Its design.
-    pub design: Design,
-    /// Its documents, by the paths the loader was asked for.
+    /// Its design, with the files that were read and those that are missing.
+    pub loaded: Loaded,
+    /// Its documents, by the paths the source was asked for.
     pub documents: ProjectDocuments,
+    /// The project file, with parameters such as a title and a revision.
+    pub project: ProjectFile,
+    /// How far names of nets reach, never [`NetScope::Automatic`]: it says what that came to. `None` when no sheet
+    /// was read.
+    pub net_scope: Option<NetScope>,
 }
 
 /// Tells which files the project in `bytes` is made of, without reading them.
 ///
-/// `find` gets each document's path from the project's folder, as the loader of
-/// [`open_project`](super::open_project) does, and returns the caller's own name of the file, or
+/// `find` gets each document's path from the project's folder and returns the caller's own name of the file, or
 /// `None` when it is not there. A project can list one file in several spellings; it counts once
 /// when `find` returns the same name for them.
 ///

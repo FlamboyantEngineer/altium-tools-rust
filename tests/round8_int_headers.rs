@@ -2,7 +2,9 @@
 
 use std::io::{Cursor, Read, Write};
 
-use altium_tools::{read_schlib, write};
+use altium_tools::library::{put_footprint, remove_symbol, update_symbol};
+use altium_tools::read_schlib;
+use altium_tools::write::{self, LibraryOptions};
 
 fn stream(bytes: &[u8], path: &str) -> Vec<u8> {
     let mut data = Vec::new();
@@ -54,18 +56,18 @@ fn what_is_behind_the_end_of_a_record_stays_out_of_force() {
     let before = read_schlib("", &bytes).unwrap().symbols;
     assert_eq!(before[1].lib_id, "B");
 
-    let same = write::update_symbol(&bytes, "B", &before[1]).unwrap();
+    let same = update_symbol(&bytes, "B", &before[1]).unwrap();
     assert_eq!(read_schlib("", &same.bytes).unwrap().symbols, before);
 
     let mut after = before[1].clone();
     after.lib_id = "C".into();
-    let renamed = write::update_symbol(&bytes, "B", &after).unwrap();
+    let renamed = update_symbol(&bytes, "B", &after).unwrap();
     assert_eq!(
         read_schlib("", &renamed.bytes).unwrap().symbols,
         [before[0].clone(), after]
     );
 
-    let fewer = write::remove_symbol(&bytes, "B").unwrap();
+    let fewer = remove_symbol(&bytes, "B").unwrap();
     assert_eq!(read_schlib("", &fewer).unwrap().symbols, before[..1]);
 }
 
@@ -76,7 +78,7 @@ fn an_extreme_weight_does_not_overflow() {
         let end = at + 1 + text[at + 1..].find('|').unwrap();
         format!("{}|Weight={}{}\0", &text[..at], i64::MIN, &text[end..])
     });
-    let fewer = write::remove_symbol(&bytes, "B").unwrap();
+    let fewer = remove_symbol(&bytes, "B").unwrap();
     assert_eq!(read_schlib("", &fewer).unwrap().symbols.len(), 1);
 }
 
@@ -90,7 +92,7 @@ fn an_extreme_layer_id_does_not_overflow() {
         assert!(text.contains(id));
         text.replace(id, &format!("|V9_CACHE_LAYER999_LAYERID={}{id}", i64::MIN)) + "\0"
     });
-    assert!(write::add_footprint(&bytes, &footprint, false).is_ok());
+    assert!(put_footprint(Some(&bytes), &footprint, &LibraryOptions::default(), false).is_ok());
 }
 
 /// Extreme owners and counts in a sheet whose fields change.

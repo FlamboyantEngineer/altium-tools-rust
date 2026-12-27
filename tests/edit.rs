@@ -7,12 +7,14 @@ use std::collections::BTreeSet;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
-use altium_tools::edit::{BoardFile, EditError, change_board, read_board};
-use ecad_edit::{Change, Options, Snapshot, Target, run};
+use altium_tools::edit::{
+    BoardBytes, BoardFile, EditError, Keep, change_board, change_fields_in_file, read_board,
+};
+use ecad_edit::{Change, Options, Snapshot, Target, ViaFinish, run};
 use ecad_model::Board;
-use ecad_model::board::{Component, ModelSource};
+use ecad_model::board::{Component, Ipc4761, ModelSource, ViaMask, ViaProtection};
 use ecad_model::geometry::{Contour, PathSegment, Point, Shape};
-use ecad_model::layer::{Layer, LayerSpan};
+use ecad_model::layer::{Layer, LayerSpan, Side};
 
 fn sample() -> Vec<u8> {
     std::fs::read("tests/samples/simple.PcbDoc").unwrap()
@@ -168,6 +170,7 @@ fn reroute(s: &Snapshot) -> Vec<Change> {
             drill: 300_000,
             span: LayerSpan::THROUGH,
             net: net.clone(),
+            finish: None,
         },
         Change::RemoveTrack {
             id: s.ids.tracks[index].clone().unwrap(),
@@ -260,7 +263,12 @@ fn copper_is_added_and_removed() {
     found.insert("/Tracks6/Header".to_owned());
     assert_eq!(found, expected);
     // The pour is not filled again.
-    assert!(changed.notes.iter().any(|n| n.contains("repour")));
+    assert!(
+        changed
+            .diagnostics
+            .iter()
+            .any(|n| n.message.contains("repour"))
+    );
 
     let same = change_board("simple.PcbDoc", &bytes, &[]).unwrap();
     assert!(changed_streams(&bytes, &same.bytes).is_empty());
@@ -350,8 +358,8 @@ fn a_file_is_changed_as_a_whole() {
     let report = report.unwrap();
     assert_eq!(report.applied.len(), 3, "{report:?}");
     assert_eq!(
-        report.changed_meanwhile.first().map(String::as_str),
-        Some("components")
+        report.changed_meanwhile.first(),
+        Some(&ecad_edit::Area::Components)
     );
     assert_eq!(std::fs::read(file.backup()).unwrap(), saved);
     let now = file.read().unwrap();
@@ -422,6 +430,7 @@ fn edits_in_a_row_keep_the_board_from_before_the_first() {
         drill: 300_000,
         span: LayerSpan::THROUGH,
         net: None,
+        finish: None,
     };
     // Each edit comes from a target of its own, as from the calls of an agent.
     let edit = |x: f64| {
@@ -481,6 +490,7 @@ fn changes_that_the_file_cannot_take_are_named() {
             to: Layer::Copper(1),
         },
         net: Some(board.nets[0].name.clone()),
+        finish: None,
     };
     let move_part = |index: usize, position: Point| Change::MoveComponent {
         id: start.ids.components[index].clone().unwrap(),
@@ -526,7 +536,7 @@ fn changes_that_the_file_cannot_take_are_named() {
     let mut expected = [first, second];
     expected.sort();
     assert_eq!(reasons, expected);
-    assert_eq!(report.changed_after, [""; 0]);
+    assert_eq!(report.changed_after, []);
     assert_eq!(report.board, Some(BoardFile::new(&path).read().unwrap()));
 }
 
@@ -545,7 +555,8 @@ fn another_save_is_left_alone() {
     fs::write(&staged, b"other save").unwrap();
     let error = file.apply("", &start, &reroute(&start)).unwrap_err();
     assert!(
-        matches!(&error, ecad_edit::ApplyError::Failed(e) if e.to_string().contains("board.PcbDoc.editing"))
+        matches!(&error, ecad_edit::ApplyError::Failed(e @ EditError::Busy { staging })
+            if *staging == staged && e.to_string().contains("board.PcbDoc.editing"))
     );
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(fs::read(staged).unwrap(), b"other save");
@@ -574,6 +585,7 @@ fn some_via() -> Change {
         drill: 300_000,
         span: LayerSpan::THROUGH,
         net: None,
+        finish: None,
     }
 }
 
@@ -863,6 +875,96 @@ fn via_on(name: &str) -> Change {
     via
 }
 
+/// A board whose list of via types has a filled and capped one.
+fn with_a_via_type() -> Vec<u8> {
+    let kind = net_record("|STRUCTURETYPE=12|FEATURESCOUNT=0|");
+    let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(sample())).unwrap();
+    cf.create_storage_all("/ViaStructureManager").unwrap();
+    for (name, data) in [("Header", &1_u32.to_le_bytes()[..]), ("Data", &kind)] {
+        let mut stream = cf
+            .create_stream(format!("/ViaStructureManager/{name}"))
+            .unwrap();
+        stream.write_all(data).unwrap();
+    }
+    cf.flush().unwrap();
+    cf.into_inner().into_inner()
+}
+
+/// AT-ED-2.2, AT-ED-2.9
+#[test]
+fn a_removed_via_comes_back_with_its_mask_lands_and_filling() {
+    let filled = ViaProtection::from_ipc4761(Ipc4761::VII, Side::Top);
+    let mut bytes = with_a_via_type();
+    // Older files have shorter records.
+    let old = blocks(&stream(&bytes, "Vias6"));
+    let mut short = Vec::new();
+    for record in &old {
+        short.push(3);
+        short.extend_from_slice(&74_u32.to_le_bytes());
+        short.extend_from_slice(&record[..74]);
+    }
+    let older = with_stream(&bytes, "Vias6", &short);
+    let finish = |mask, protection, layer_diameters| ViaFinish {
+        mask,
+        protection,
+        layer_diameters,
+    };
+    let open = |diameter| ViaMask::Open { diameter };
+    let plain = ViaProtection::default();
+    for finish in [
+        finish([open(700_000), ViaMask::Covered], plain, vec![]),
+        finish([ViaMask::Covered, open(900_000)], filled, vec![]),
+        finish(
+            [open(500_000); 2],
+            filled,
+            vec![(Layer::TOP_COPPER, 800_000), (Layer::BOTTOM_COPPER, 0)],
+        ),
+    ] {
+        for input in [&bytes, &older] {
+            let mut via = some_via();
+            if let Change::AddVia { finish: own, .. } = &mut via {
+                *own = Some(finish.clone());
+            }
+            let with = change_board("b.PcbDoc", input, &[via]).unwrap();
+            assert!(
+                !with
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code.contains("protection")),
+                "{:?}",
+                with.diagnostics
+            );
+            let first = read_board("b.PcbDoc", &with.bytes).unwrap();
+            let read = first.board.vias.last().unwrap();
+            assert_eq!(read.protection, finish.protection);
+            assert_near("mask", &read.mask, &finish.mask);
+            assert_near("lands", &read.layer_diameters, &finish.layer_diameters);
+
+            let gone = [Change::RemoveVia {
+                id: with.added[0].clone(),
+            }];
+            let without = change_board("b.PcbDoc", &with.bytes, &gone).unwrap();
+            let back = first.inverse(&gone, &[]).unwrap();
+            let again = change_board("b.PcbDoc", &without.bytes, &back).unwrap();
+            let again = read_board("b.PcbDoc", &again.bytes).unwrap();
+            assert_eq!(again.board.vias, first.board.vias);
+        }
+    }
+
+    // A filling that no type of the board has is told, and the via is there.
+    bytes = sample();
+    let mut via = some_via();
+    if let Change::AddVia { finish: own, .. } = &mut via {
+        *own = Some(finish([ViaMask::Covered; 2], filled, vec![]));
+    }
+    let out = change_board("b.PcbDoc", &bytes, &[via]).unwrap();
+    let codes: Vec<_> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(
+        codes.contains(&"altium.pcb.via-protection-not-written"),
+        "{codes:?}"
+    );
+}
+
 /// AT-ED-2.6. The two Unicode names both reduce to the name of a third, distinct net.
 #[test]
 fn new_copper_uses_the_net_index_of_the_unicode_name() {
@@ -928,7 +1030,7 @@ fn a_damaged_board_is_not_changed() {
             assert!(
                 matches!(&result, Err(EditError::Damaged(what)) if what == name),
                 "{name}: {:?}",
-                result.map(|c| c.notes)
+                result.map(|c| c.diagnostics)
             );
         }
     }
@@ -1020,6 +1122,30 @@ fn a_link_stays_one_and_other_files_stay() {
     std::fs::remove_file(link).unwrap();
 }
 
+/// Removes one via of each finish and puts it back.
+fn vias_come_back(name: &str, bytes: &[u8]) {
+    let start = read_board(name, bytes).unwrap();
+    let mut finishes = Vec::new();
+    let mut gone = Vec::new();
+    for (via, id) in start.board.vias.iter().zip(&start.ids.vias) {
+        let finish = (ViaFinish::of(via), via.diameter, via.drill);
+        if let Some(id) = id.clone().filter(|_| !finishes.contains(&finish)) {
+            finishes.push(finish);
+            gone.push(Change::RemoveVia { id });
+        }
+    }
+    let without = change_board(name, bytes, &gone).unwrap();
+    let back = start.inverse(&gone, &[]).unwrap();
+    let back = change_board(name, &without.bytes, &back).unwrap();
+    let back = read_board(name, &back.bytes).unwrap();
+    let sorted = |board: &Board| {
+        let mut vias = board.vias.clone();
+        vias.sort_by_key(|v| (v.position.x, v.position.y, v.drill));
+        vias
+    };
+    assert_items_near("vias", &sorted(&start.board), &sorted(&back.board));
+}
+
 /// Every board in the folder `ALTIUM_BOARDS`.
 #[test]
 #[ignore = "needs a folder with boards"]
@@ -1044,6 +1170,7 @@ fn boards() {
                 if copper {
                     change_copper(&name, &bytes);
                 }
+                vias_come_back(&name, &bytes);
                 println!(
                     "{name}: {moved} of {} parts moved, copper changed: {copper}, {:?}",
                     start.board.components.len(),
@@ -1167,4 +1294,95 @@ fn new_records_are_as_long_as_those_of_the_file() {
     let vias = blocks(&stream(&changed.bytes, "Vias6"));
     let via = vias.last().unwrap();
     assert!(via[75..].chunks(4).all(|land| land == &via[21..25]));
+}
+
+/// AT-ED-5.2: a file that may not be written is told by its kind of error, and stays.
+#[test]
+fn a_read_only_board_stays() {
+    use std::fs;
+
+    let dir = fixture::Fixture::new();
+    let path = dir.join("board.PcbDoc");
+    fs::write(&path, sample()).unwrap();
+    let writable = fs::metadata(&path).unwrap().permissions();
+    let mut locked = writable.clone();
+    locked.set_readonly(true);
+    fs::set_permissions(&path, locked).unwrap();
+    let mut file = BoardFile::new(&path);
+    let start = file.read().unwrap();
+    let error = file.apply("", &start, &reroute(&start)).unwrap_err();
+    fs::set_permissions(&path, writable).unwrap();
+    assert!(
+        matches!(&error, ecad_edit::ApplyError::Failed(EditError::ReadOnly(p)) if *p == path),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), sample());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+/// AT-ED-5.9
+#[test]
+fn a_folder_with_its_own_versions_gets_no_backups() {
+    let dir = fixture::Fixture::new();
+    let path = dir.join("board.PcbDoc");
+    std::fs::write(&path, sample()).unwrap();
+    let mut file = BoardFile::new(&path).keep(Keep::Nothing);
+    for _ in 0..2 {
+        let start = file.read().unwrap();
+        file.apply("", &start, &reroute(&start)).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+    assert_ne!(std::fs::read(&path).unwrap(), sample());
+}
+
+/// AT-ED-5.11: a burst on a board in memory leaves out what the file cannot take and makes the rest.
+#[test]
+fn a_board_in_memory_takes_a_burst() {
+    let mut board = BoardBytes::new("simple.PcbDoc", sample()).unwrap();
+    let start = board.read().unwrap();
+    assert_eq!(board.written(), None);
+    let via = |net: Option<&str>| Change::AddVia {
+        position: Point::from_mm(5.0, 5.0),
+        diameter: 600_000,
+        drill: 300_000,
+        span: LayerSpan::THROUGH,
+        net: net.map(str::to_owned),
+        finish: Some(ViaFinish {
+            protection: ViaProtection::from_ipc4761(Ipc4761::V, Side::Top),
+            ..ViaFinish::default()
+        }),
+    };
+    let changes = vec![via(None), via(Some("no such net"))];
+    let options = Options::default();
+    let report = run(&mut board, &start, changes, &options, |_, _| Vec::new()).unwrap();
+    assert_eq!(report.applied.len(), 1, "{report:?}");
+    assert_eq!(report.conflicts.len(), 1, "{report:?}");
+    let codes = report.diagnostics.iter().map(|d| d.code.as_str());
+    assert_eq!(
+        codes.collect::<Vec<_>>(),
+        [
+            "altium.pcb.via-protection-not-written",
+            "altium.pcb.pours-not-filled"
+        ]
+    );
+    let now = read_board("simple.PcbDoc", board.bytes()).unwrap();
+    assert_eq!(now.board.vias.len(), start.board.vias.len() + 1);
+    assert_eq!(board.written(), Some(now));
+    // A plan for the board as it was is refused.
+    let late = board.apply("", &start, &[via(None)]);
+    assert!(matches!(late, Err(ecad_edit::ApplyError::Changed)));
+}
+
+/// AT-ED-5.2: a host shows which file, and finds the cause.
+#[test]
+fn an_error_names_its_file_and_its_cause() {
+    let missing = PathBuf::from("tests/samples/none.PcbDoc");
+    let board = BoardFile::new(&missing).read().unwrap_err();
+    let fields = change_fields_in_file(&missing, &[], Keep::Nothing).unwrap_err();
+    for error in [board, fields] {
+        assert!(error.to_string().contains("none.PcbDoc"), "{error}");
+        let cause = std::error::Error::source(&error).unwrap();
+        let cause = cause.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(cause.kind(), std::io::ErrorKind::NotFound);
+    }
 }

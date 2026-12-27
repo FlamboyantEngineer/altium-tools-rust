@@ -23,11 +23,11 @@ library.
 
 | File | Read | Written | Not supported |
 | --- | --- | --- | --- |
-| Board `.PcbDoc` | Stack-up, outline and cut-outs, pads with per-layer shapes, tracks, arcs, vias, fills, regions, polygon pours, text, components, length rules, embedded STEP models and extruded bodies | No | Design rules except lengths; dimensions other than linear ones |
-| Footprints `.PcbLib` | As boards, one board for each footprint | Pads, lines, arcs, regions, keep-outs, STEP bodies; new files, and items added, changed or removed in a file | Writing texts and vias |
-| Schematic `.SchDoc`, `.SchDot` | Symbols with parts, pins, wires, buses, net labels, power ports, ports, sheet symbols, harnesses, text, images | No | |
-| Symbols `.SchLib` | As schematics, every part of a symbol | Parts, pins, shapes, texts, parameters, footprint name with pad map; new files, and items added, changed or removed in a file | Writing images and text frames |
-| Project `.PrjPcb` | Its sheets and board, parameters, variants, channels, net names across sheets | No | Integrated and database libraries |
+| Board `.PcbDoc` | Stack-up, outline and cut-outs, pads with per-layer shapes, tracks, arcs, vias, fills, regions, polygon pours, text, components, length rules, embedded STEP models and extruded bodies; the design rules for new copper | Parts, tracks, vias and the layer stack of an existing board, with the feature `edit` | Other design rules; dimensions other than linear ones |
+| Footprints `.PcbLib` | As boards, one board for each footprint | Pads, lines, arcs, regions, keep-outs, through vias, texts, STEP bodies; new files, and items added, changed or removed in a file | Writing blind vias |
+| Schematic `.SchDoc`, `.SchDot` | Symbols with parts, pins, wires, buses, net labels, power ports, ports, sheet symbols, harnesses, text, images | Fields of parts in an existing sheet, with the feature `edit` | |
+| Symbols `.SchLib` | As schematics, every part of a symbol | Parts, pins, shapes, texts, parameters, footprint names with pad map; new files, and items added, changed or removed in a file | Writing images and text frames |
+| Project `.PrjPcb` | Its sheets and board, parameters, variants, channels, net names across sheets | More documents in an existing file | Integrated and database libraries |
 
 Only the binary files of Altium Designer are read, not ASCII ones, except for schematic sheets
 saved as text. What a reader skips or a writer leaves out is listed in the diagnostics of the
@@ -52,17 +52,19 @@ ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
 
 | Feature | Default | Adds | Cost |
 | --- | --- | --- | --- |
+| `serde` | No | Serialization of the project types, `FileKind` and changed fields | `serde` |
 | `edit` | No | `edit`: moves parts and changes tracks and vias of a `.PcbDoc` in place, many at once; changes its layer stack; sets values and other fields of the parts in a `.SchDoc` | The crate `ecad-edit` of pcb-viewer-rust |
 
 To show the current date and time in the title blocks that print them, pass a `DocumentTime` to
-`read_any_at` or `read_project_with_time`; the other readers leave such fields as written. The
-library reads no clock itself.
+`read_any_with` in its `ReadOptions`, or to `read_project_from` in its `ProjectOptions`; without one
+such fields stay as written. The library reads no clock itself. The options also leave out 3D models
+and pictures, or bound what they unpack to.
 
 To serialize a design, enable the `serde` feature of `ecad-model`, which is on by default there.
 
 ## Use
 
-Read one file. The extension of the name chooses the reader:
+Read one file. The extension of the name chooses the reader, or else what is in the file:
 
 ```rust
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -91,10 +93,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`project::read_project_from` reads one from any source of files, such as an upload or an archive, and
+`project::open_project` also tells which document became what. Both can take another board than the first.
+
+`pcb::read_rules` gives the clearances, widths and via sizes that the design rules of a board ask for.
+
 Write a library, and add a symbol to an existing one:
 
 ```rust
-use altium_tools::write::{LibraryOptions, add_symbol, pcblib};
+use altium_tools::library::put_symbol;
+use altium_tools::write::{LibraryOptions, pcblib};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = std::fs::read("tests/samples/Simple.PcbLib")?;
@@ -105,17 +113,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let library = std::fs::read("tests/samples/simple.SchLib")?;
     let mut symbol = altium_tools::read_schlib("simple.SchLib", &library)?.symbols[0].clone();
     symbol.lib_id = "My symbol".into();
-    let changed = add_symbol(&library, &symbol, false)?;
+    let changed = put_symbol(Some(&library), &symbol, false)?;
     assert!(changed.bytes.len() > library.len());
     Ok(())
 }
 ```
 
-`write::update_symbol` and `write::update_footprint` change an item in place: pass a changed copy of
-what the reader gives, and only what differs is written, so its other settings stay.
-`write::remove_symbol` and `write::remove_footprint` take an item out. `library` has these for one item
-at a time: it lists the names, reads one item, and returns a changed item as the new library reads.
-`library::extract_symbol` and `library::extract_footprint` take a part out of a `.SchDoc` or `.PcbDoc` file as a
+`library` has a function for each thing to do with one item, for symbols and footprints alike: list, read, put,
+copy, update and remove. `update_symbol` and `update_footprint` change an item in place: pass a changed copy of
+what the reader gives, and only what differs is written, so its other settings stay. `copy_symbol` and
+`copy_footprint` move an item to another library with all that this crate does not read. For more than one item
+open a `SymbolLibrary` or `FootprintLibrary`, which have the same as methods.
+`extract_symbol` and `extract_footprint` take a part out of a `.SchDoc` or `.PcbDoc` file as a
 library item, also when the library it came from is lost.
 
 [examples/summary.rs](examples/summary.rs) prints what a file holds, and

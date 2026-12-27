@@ -2,6 +2,7 @@
 //! diagnostics.
 
 mod fixture;
+mod source;
 
 use std::io::{Cursor, Write};
 
@@ -93,6 +94,40 @@ fn only_the_selected_pcb_implementation_maps_pins_to_pads() {
     assert_eq!(device.pins[2].pad_numbers(), ["3"]);
 }
 
+/// AT-SCH-3.5
+#[test]
+fn a_part_names_the_other_footprints_it_can_have() {
+    let model = |name: &str, more: &str| {
+        format!("|RECORD=45|OWNERINDEX=2|MODELTYPE=PCBLIB|MODELNAME={name}{more}")
+    };
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=R",
+        "|RECORD=44|OWNERINDEX=1",
+        &model("R0603L", ""),
+        &model("R0603N", "|ISCURRENT=T"),
+        &model("R0603M", ""),
+        &model("R0603L", ""),
+        &model("*", ""),
+        "|RECORD=45|OWNERINDEX=2|MODELTYPE=SIM|MODELNAME=Spice",
+    ]);
+    assert_eq!(s.symbols[0].footprint.as_deref(), Some("R0603N"));
+    assert_eq!(s.symbols[0].alternate_footprints, ["R0603L", "R0603M"]);
+}
+
+/// AT-SCH-4.8
+#[test]
+fn a_pin_says_what_it_does() {
+    let s = sheet(&[
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=U",
+        "|RECORD=2|OWNERINDEX=1|DESIGNATOR=1|NAME=RST|DESCRIPTION=Active-low reset",
+        "|RECORD=2|OWNERINDEX=1|DESIGNATOR=2|NAME=IO",
+    ]);
+    let said: Vec<_> = s.symbols[0].pins.iter().map(|p| &*p.description).collect();
+    assert_eq!(said, ["Active-low reset", ""]);
+}
+
 #[test]
 fn only_parameters_owned_by_the_component_are_its_fields() {
     let s = sheet(&[
@@ -131,7 +166,7 @@ fn only_parameters_owned_by_the_component_are_its_fields() {
 
 /// Reads a project whose documents are the given synthetic sheets.
 fn project(manifest: &str, docs: &[(&str, Vec<u8>)]) -> Design {
-    altium_tools::read_project_with("Test.PrjPcb", manifest.as_bytes(), |rel| {
+    source::read_project("Test.PrjPcb", manifest.as_bytes(), |rel| {
         docs.iter()
             .find(|(name, _)| *name == rel)
             .map(|(_, bytes)| bytes.clone())
@@ -1068,8 +1103,7 @@ fn canonical_title_fields_and_displayed_text_resolve_the_same_project_expression
         date: "1/2/2026".into(),
         time: "3:00 PM".into(),
     };
-    let d =
-        altium_tools::read_project_with_time("Board.PrjPcb", manifest, &at, |_| Ok(doc.to_vec()));
+    let d = source::read_project_at("Board.PrjPcb", manifest, &at, |_| Ok(doc.to_vec()));
     let s = &d.schematic.as_ref().unwrap().sheets[0];
     for (i, (key, value)) in [
         ("title", "Driver - Main.SchDoc"),
@@ -1122,7 +1156,7 @@ fn component_expressions_resolve_once_across_fields_project_and_metadata() {
     assert_eq!(s.designator, "U1");
     assert_eq!(s.value, "Local-B");
     assert_eq!(s.fields[1].text.text, s.value);
-    for key in ["Comment", "LongName", "COMPONENTDESCRIPTION", "description"] {
+    for key in ["Comment", "LongName", "description"] {
         assert_eq!(s.properties[key], s.value);
     }
     assert_eq!(s.properties["datasheet"], "https://example.com/Local.pdf");
@@ -1162,7 +1196,7 @@ fn canonical_title_block_and_property_keys() {
     assert!(!tb.contains_key("date"));
     let props = &s.symbols[0].properties;
     assert_eq!(props["description"], "Bridge IC");
-    assert_eq!(props["COMPONENTDESCRIPTION"], "Bridge IC");
+    assert!(!props.contains_key("COMPONENTDESCRIPTION"));
     assert_eq!(props["datasheet"], "https://example.com/ds.pdf");
 }
 
@@ -1398,6 +1432,22 @@ fn binary_storage_records_of_a_text_document_hold_its_images() {
         "{:?}",
         d.diagnostics
     );
+    assert_eq!(d.diagnostics[1].items, ["C:\\other.png"]);
+    assert_eq!(d.diagnostics[1].count, Some(1));
+    // AT-LIM-1.7: without pictures none is missing, and a budget holds for all of them.
+    let read = |images, max_embedded| {
+        let options = altium_tools::ReadOptions {
+            images,
+            max_embedded,
+            ..altium_tools::ReadOptions::default()
+        };
+        let d = altium_tools::read_any_with("ascii.SchDoc", text.as_bytes(), &options).unwrap();
+        let sheets = d.schematic.unwrap().sheets;
+        (sheets[0].images.len(), d.diagnostics.len())
+    };
+    assert_eq!(read(false, 1 << 30), (0, 0));
+    assert_eq!(read(true, png.len()), (1, 2));
+    assert_eq!(read(true, png.len() - 1), (0, 2));
 }
 
 #[test]
@@ -1505,7 +1555,7 @@ fn a_unique_manifest_basename_can_place_a_sheet_in_a_subdirectory() {
     let sch = design.schematic.unwrap();
     assert_eq!(sch.sheets[0].file_name, "Top.SchDoc");
     let symbol = &sch.sheets[0].sheet_symbols[0];
-    assert_eq!(symbol.file_name, r"Lib\Child.SchDoc");
+    assert_eq!(symbol.file_name, "Lib/Child.SchDoc");
     assert_eq!(symbol.file_text.as_ref().unwrap().text, "Child.SchDoc");
     assert_eq!(sch.instances.len(), 2);
     assert_eq!(sch.instances[1].parent, Some(0));

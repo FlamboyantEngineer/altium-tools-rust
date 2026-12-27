@@ -1,6 +1,9 @@
-//! The files of Altium Designer, by their names.
+//! The files of Altium Designer, by their names and by what is in them.
 
-/// A kind of Altium file, known by the extension of its name.
+use crate::compound::Compound;
+
+/// A kind of Altium file, known by the extension of its name ([`FileKind::of`]) or by what is in it
+/// ([`FileKind::of_bytes`]).
 ///
 /// ```
 /// use altium_tools::FileKind;
@@ -10,6 +13,8 @@
 /// assert_eq!(FileKind::FootprintLibrary.extension(), "PcbLib");
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 #[non_exhaustive]
 pub enum FileKind {
     /// `.PrjPcb`, a project.
@@ -49,6 +54,35 @@ impl FileKind {
         let (_, extension) = name.rsplit_once('.')?;
         let mut all = Self::ALL.into_iter();
         all.find(|kind| kind.extension().eq_ignore_ascii_case(extension))
+    }
+
+    /// The kind of a file by what is in it, for bytes without a name or with one that says nothing.
+    ///
+    /// A sheet template looks like a sheet and is told as one. A board saved as ASCII is a [`FileKind::Board`],
+    /// although it cannot be read. Signal harness files have no mark, so they are `None`.
+    ///
+    /// ```
+    /// use altium_tools::FileKind;
+    ///
+    /// let bytes = std::fs::read("tests/samples/simple.SchLib")?;
+    /// assert_eq!(FileKind::of_bytes(&bytes), Some(FileKind::SymbolLibrary));
+    /// assert_eq!(FileKind::of_bytes(b"some text"), None);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn of_bytes(bytes: &[u8]) -> Option<Self> {
+        if let Ok(cf) = Compound::open(bytes) {
+            return if cf.has("/Board6") {
+                Some(Self::Board)
+            } else if cf.has("/Library/Data") {
+                Some(Self::FootprintLibrary)
+            } else {
+                crate::sch::kind_of_container(&cf)
+            };
+        }
+        if crate::is_ascii_document(bytes) {
+            return crate::sch::kind_of_text(bytes);
+        }
+        crate::project::kind_of_text(bytes)
     }
 
     /// The extension as Altium Designer writes it, without the dot.

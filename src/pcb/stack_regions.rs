@@ -181,7 +181,7 @@ fn height(stack: &Profile, reference: &Profile) -> Coord {
     stack.thickness / 2
 }
 
-impl PcbReader<'_> {
+impl PcbReader<'_, '_> {
     pub(super) fn read_stack_regions(&mut self, props: &Props, data: &[u8]) {
         for row in &mut self.source_stack {
             if let Some(layer) = row.entry.layer

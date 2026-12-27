@@ -2,11 +2,13 @@
 
 use std::io::{Cursor, Read as _, Write as _};
 
-use altium_tools::write::{
-    LibraryOptions, SymbolLibraryOptions, UpdateError, Written, add_footprint, add_symbol, pcblib,
-    remove_footprint, remove_symbol, schlib, update_footprint, update_symbol,
+use altium_tools::library::{
+    LibraryError, put_footprint, put_symbol, remove_footprint, remove_symbol, update_footprint,
+    update_symbol,
 };
+use altium_tools::write::{LibraryOptions, SymbolLibraryOptions, pcblib, schlib};
 use altium_tools::{read_pcblib, read_schlib};
+use ecad_model::Diagnostic;
 use ecad_model::board::{Board, Component, Drill, Pad, PadKind, PadShape};
 use ecad_model::geometry::{Color, Fill, Point, Shape, Size, Stroke};
 use ecad_model::layer::{Layer, LayerSpan};
@@ -17,11 +19,11 @@ const SYMBOLS: &[u8] = include_bytes!("samples/simple.SchLib");
 const MM: i64 = 1_000_000;
 const MIL: i64 = 25_400;
 
-fn messages(w: &Written) -> Vec<&str> {
-    w.diagnostics.iter().map(|d| &d.message[..]).collect()
+fn messages(w: &[Diagnostic]) -> Vec<&str> {
+    w.iter().map(|d| &d.message[..]).collect()
 }
 
-fn reports(w: &Written, wanted: &[&str]) {
+fn reports(w: &[Diagnostic], wanted: &[&str]) {
     let got = messages(w);
     assert_eq!(got.len(), wanted.len(), "{got:?}");
     for text in wanted {
@@ -118,13 +120,13 @@ fn a_surface_pad_becomes_a_plated_through_pad_and_back() {
         ..after.pads[0].clone()
     };
     let w = update_footprint(FOOTPRINTS, name, &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     let got = footprint(&w.bytes, name);
     assert_eq!(got.pads[0].kind, PadKind::ThroughHole);
     assert_eq!(got.pads[0].drill, after.pads[0].drill);
     assert_eq!(got.pads[1..], before.pads[1..]);
     let back = update_footprint(&w.bytes, name, &before).unwrap();
-    reports(&back, &[]);
+    reports(&back.diagnostics, &[]);
     assert_eq!(footprint(&back.bytes, name).pads, before.pads);
 }
 
@@ -135,11 +137,11 @@ fn margins_of_a_pad_with_the_default_mode_change() {
     let mut after = footprint(FOOTPRINTS, name);
     after.pads[0].mask_margin = Some(25_400);
     let w = update_footprint(FOOTPRINTS, name, &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert_eq!(footprint(&w.bytes, name).pads, after.pads);
     after.pads[0].paste_margin = Some(-50_800);
     let w = update_footprint(FOOTPRINTS, name, &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert_eq!(footprint(&w.bytes, name).pads, after.pads);
 }
 
@@ -218,7 +220,7 @@ fn a_surface_pad_with_an_offset_goes_where_it_should() {
             let mut after = before.clone();
             change(&mut after.pads[0]);
             let w = update_footprint(&library, "A", &after).unwrap();
-            reports(&w, &[]);
+            reports(&w.diagnostics, &[]);
             let (got, want) = (&footprint(&w.bytes, "A").pads[0], &after.pads[0]);
             let off = got.position - want.position;
             assert!(off.x.abs() + off.y.abs() < 6, "{i}: {:?}", got.position);
@@ -240,7 +242,7 @@ fn a_square_hole_stays_square_when_it_grows() {
     let mut after = footprint(&library, "A");
     after.pads[0].drill.as_mut().unwrap().diameter = 600_000;
     let w = update_footprint(&library, "A", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert_eq!(footprint(&w.bytes, "A").pads, after.pads);
     assert_eq!(shape(&w.bytes), 1);
     after.pads[0].drill.as_mut().unwrap().slot_length = Some(MM);
@@ -256,7 +258,7 @@ fn a_tented_pad_keeps_its_other_flags() {
     let mut after = footprint(&library, "A");
     after.pads[0].mask = [false, true];
     let w = update_footprint(&library, "A", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert_eq!(footprint(&w.bytes, "A").pads, after.pads);
     let data = stream(&w.bytes, "/A/Data");
     assert_eq!(data[pad_blocks(&data)[0] + 1], 0x28);
@@ -313,7 +315,7 @@ fn pads_read_back_as_asked() {
                     assert!(!before.pads[i].layer_overrides.is_empty(), "{name} {what}");
                     continue;
                 };
-                reports(&w, &[]);
+                reports(&w.diagnostics, &[]);
                 let got = footprint(&w.bytes, name);
                 assert_eq!(got.pads.len(), after.pads.len());
                 let (got, want) = (&got.pads[i], &after.pads[i]);
@@ -401,7 +403,7 @@ fn rectangles_that_change_places_stay_apart() {
             g.shape = new.shape.clone();
         }
         let w = update_symbol(&library, "A", &after).unwrap();
-        reports(&w, &[]);
+        reports(&w.diagnostics, &[]);
         assert_eq!(symbol(&w.bytes, "A").graphics, after.graphics);
     }
 }
@@ -429,7 +431,7 @@ fn a_shared_rectangle_of_two_parts_is_refused() {
     assert_eq!(after.other_units[0].graphics.len(), 1);
     after.graphics[0].shape = rect(4, 1).shape;
     let refused = update_symbol(&library, "A", &after);
-    assert!(matches!(refused, Err(UpdateError::Unsupported(_))));
+    assert!(matches!(refused, Err(LibraryError::Unsupported(_))));
 }
 
 /// AT-WR-5.5: only what is written can be rounded.
@@ -440,7 +442,7 @@ fn a_colour_change_does_not_round_a_pin() {
     let i = after.pins.iter().position(odd).unwrap();
     after.pins[i].color = Some(Color::rgb(1, 2, 3));
     let w = update_symbol(SYMBOLS, "Position", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert_eq!(symbol(&w.bytes, "Position").pins, after.pins);
 }
 
@@ -451,11 +453,11 @@ fn pins_that_do_not_fit_are_reported() {
     let mut after = symbol(&library, "A");
     after.pins[0].position.y = 40_000 * 254_000;
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &["1 pin(s) moved to 8.3 m"]);
+    reports(&w.diagnostics, &["1 pin(s) moved to 8.3 m"]);
     let mut after = symbol(&library, "A");
     after.pins[0].direction = 45.0;
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &["1 angle(s) between quarter turns"]);
+    reports(&w.diagnostics, &["1 angle(s) between quarter turns"]);
 }
 
 // ---------------------------------------------------------------- names and texts
@@ -468,12 +470,12 @@ fn a_colon_stays_in_the_name_of_a_symbol_without_a_designator() {
     let library = with_stream(&library, "/LM358X/Data", &record(text));
     let mut after = symbol(&library, "TI:LM358");
     let w = update_symbol(&library, "TI:LM358", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     symbol(&w.bytes, "TI:LM358");
     after.lib_id = "TI:LM324".into();
     after.footprint = Some("TI:SO14".into());
     let w = update_symbol(&library, "TI:LM358", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     let got = symbol(&w.bytes, "TI:LM324");
     assert_eq!(got.footprint.as_deref(), Some("TI:SO14"));
 
@@ -487,7 +489,7 @@ fn a_colon_stays_in_the_name_of_a_symbol_without_a_designator() {
     // What only this crate's reader makes is a proof too.
     let mut s = new_symbol("TI:LM358");
     s.properties.insert("DESIGNITEMID".into(), "X".into());
-    let w = add_symbol(&library, &s, false).unwrap();
+    let w = put_symbol(Some(&library), &s, false).unwrap();
     symbol(&w.bytes, "TI:LM358");
 }
 
@@ -503,8 +505,8 @@ fn a_symbol_without_a_name_in_its_record_is_found() {
     after.lib_id = "C".into();
     let w = update_symbol(&library, "A", &after).unwrap();
     symbol(&w.bytes, "C");
-    let taken = add_symbol(&library, &new_symbol("A"), false).unwrap_err();
-    assert_eq!(taken, UpdateError::Exists("A".into()));
+    let taken = put_symbol(Some(&library), &new_symbol("A"), false).unwrap_err();
+    assert_eq!(taken, LibraryError::Exists("A".into()));
     let left = remove_symbol(&library, "A").unwrap();
     assert_eq!(read_schlib("", &left).unwrap().symbols.len(), 1);
 }
@@ -516,11 +518,11 @@ fn a_new_name_that_changes_is_reported() {
     let mut after = symbol(&library, "A");
     after.lib_id = "a|b".into();
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &["in the name"]);
+    reports(&w.diagnostics, &["in the name"]);
     symbol(&w.bytes, "a b");
     after.lib_id = String::new();
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &["without a name"]);
+    reports(&w.diagnostics, &["without a name"]);
     symbol(&w.bytes, "Unnamed");
     let mut after = symbol(&library, "A");
     after.value = "1\n2".into();
@@ -528,7 +530,7 @@ fn a_new_name_that_changes_is_reported() {
     after.pins[0].hidden_net = Some("GND|x".into());
     let w = update_symbol(&library, "A", &after).unwrap();
     // The line break is lost, but the hidden net is an escaped Text property.
-    reports(&w, &["1 bar(s), line breaks"]);
+    reports(&w.diagnostics, &["1 bar(s), line breaks"]);
     let read = symbol(&w.bytes, "A");
     assert_eq!(read.value, "1 2");
     assert_eq!(read.pins[0].hidden_net.as_deref(), Some("GND|x"));
@@ -552,7 +554,7 @@ fn a_value_edit_keeps_the_link_to_its_parameter() {
             }
         }
         let w = update_symbol(&library, "A", &after).unwrap();
-        reports(&w, &[]);
+        reports(&w.diagnostics, &[]);
         assert_eq!(count(&w.bytes, "|Text==Part Number|Name=Comment|"), 1);
         assert_eq!(count(&w.bytes, "|Text==code|Name=Part Number|"), 1);
         assert_eq!(count(&w.bytes, "|Text=47k|Name=Code|"), 1);
@@ -634,12 +636,12 @@ fn parameters_that_differ_in_case_are_told_apart() {
     after.properties.insert("mpn".into(), "new".into());
     after.properties.insert("Mpn".into(), "third".into());
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert_eq!(symbol(&w.bytes, "A").properties, after.properties);
     let mut after = before.clone();
     after.properties.remove("mpn");
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert_eq!(symbol(&w.bytes, "A").properties, after.properties);
     // The reader's copy still reaches the parameter it came from.
     let mut after = before;
@@ -662,11 +664,11 @@ fn parameters_that_differ_in_case_are_told_apart() {
     let mut after = before;
     after.properties.insert("MPN".into(), "new".into());
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert_eq!(symbol(&w.bytes, "A").properties["MPN"], "new");
     after.properties.remove("MPN");
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert!(!symbol(&w.bytes, "A").properties.contains_key("MPN"));
 }
 
@@ -679,7 +681,10 @@ fn a_designator_without_a_record_is_reported() {
     let mut after = symbol(&library, "A");
     after.designator = "U?".into();
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &["designator change(s) that read back differently"]);
+    reports(
+        &w.diagnostics,
+        &["designator change(s) that read back differently"],
+    );
 }
 
 // ---------------------------------------------------------------- footprints of a symbol
@@ -722,11 +727,11 @@ fn one_of_two_footprints_goes_or_becomes_current() {
     after.footprint = None;
     let w = update_symbol(&library, "A", &after).unwrap();
     assert!(
-        messages(&w)
+        messages(&w.diagnostics)
             .iter()
             .any(|m| m.contains("1 removal(s) of the symbol's other footprints")),
         "{:?}",
-        messages(&w)
+        messages(&w.diagnostics)
     );
     assert_eq!(count(&w.bytes, "ModelName=FP1"), 0);
 
@@ -734,7 +739,7 @@ fn one_of_two_footprints_goes_or_becomes_current() {
     after.footprint = Some("FP2".into());
     after.pins[1].pad_numbers = vec!["8".into(), "9".into()];
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     let got = symbol(&w.bytes, "A");
     assert_eq!((&got.footprint, &got.pins), (&after.footprint, &after.pins));
     for name in ["ModelName=FP1", "ModelName=FP2", "IsCurrent=T"] {
@@ -742,7 +747,7 @@ fn one_of_two_footprints_goes_or_becomes_current() {
     }
     // And back, where the first one still has its map.
     let w = update_symbol(&w.bytes, "A", &before).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     let got = symbol(&w.bytes, "A");
     assert_eq!(
         (&got.footprint, &got.pins),
@@ -752,7 +757,7 @@ fn one_of_two_footprints_goes_or_becomes_current() {
     let mut after = before;
     after.footprint = Some("FP3".into());
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert_eq!(symbol(&w.bytes, "A").footprint, after.footprint);
     assert_eq!(count(&w.bytes, "ModelName=FP1"), 0);
 }
@@ -766,10 +771,13 @@ fn other_pads_of_a_second_pin_of_a_number_are_reported() {
     let library = new_symbols(&[s]);
     let mut after = symbol(&library, "A");
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     after.pins[1].pad_numbers = vec!["7".into(), "8".into()];
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &["1 pad map(s) of pins that share a number"]);
+    reports(
+        &w.diagnostics,
+        &["1 pad map(s) of pins that share a number"],
+    );
 }
 
 /// AT-WR-5.2: the work grows with the pins, not with their square.
@@ -794,8 +802,8 @@ fn the_map_of_a_large_part_changes_in_linear_time() {
     fewer.pins.retain(|_| keep.next().unwrap());
     let half = update_symbol(&library, "B", &fewer).unwrap();
     let elapsed = started.elapsed();
-    reports(&w, &[]);
-    reports(&half, &[]);
+    reports(&w.diagnostics, &[]);
+    reports(&half.diagnostics, &[]);
     assert_eq!(symbol(&w.bytes, "B").pins, after.pins);
     assert_eq!(symbol(&half.bytes, "B").pins, fewer.pins);
     // One change took over 100 s before in a debug build.
@@ -821,7 +829,7 @@ fn unicode_pairs_survive_symbol_and_header_edits() {
     ));
 
     // An edit to another symbol rewrites the header. Removal also renumbers both keys.
-    let added = add_symbol(&library, &new_symbol("C"), false).unwrap();
+    let added = put_symbol(Some(&library), &new_symbol("C"), false).unwrap();
     assert!(contains(&stream(&added.bytes, "/FileHeader"), header));
     let left = remove_symbol(&added.bytes, "A").unwrap();
     assert!(contains(
@@ -866,7 +874,7 @@ fn the_names_behind_the_header_follow() {
     // Both are spelled `?1` there.
     let mut library = library;
     for name in ["\u{3a9}1", "\u{3b1}1"] {
-        library = add_symbol(&library, &new_symbol(name), false)
+        library = put_symbol(Some(&library), &new_symbol(name), false)
             .unwrap()
             .bytes;
     }
@@ -885,21 +893,34 @@ fn a_library_with_a_cut_item_is_refused() {
     let data = stream(SYMBOLS, "/Position/Data");
     let cut = with_stream(SYMBOLS, "/Position/Data", &data[..data.len() - 5]);
     let other = symbol(SYMBOLS, "PinOverrides");
-    let refused = Err(UpdateError::NotLibrary("Altium symbol library (.SchLib)"));
-    let done = |r: Result<Written, UpdateError>| r.map(|w| w.bytes);
-    assert_eq!(done(update_symbol(&cut, "PinOverrides", &other)), refused);
-    assert_eq!(done(add_symbol(&cut, &other, true)), refused);
+    let refused = Err(LibraryError::WrongFile {
+        expected: "Altium symbol library (.SchLib)",
+    });
+    assert_eq!(
+        update_symbol(&cut, "PinOverrides", &other).map(|c| c.bytes),
+        refused
+    );
+    assert_eq!(
+        put_symbol(Some(&cut), &other, true).map(|c| c.bytes),
+        refused
+    );
     assert_eq!(remove_symbol(&cut, "PinOverrides"), refused);
 
     let data = stream(FOOTPRINTS, "/CAPC1608X09L/Data");
     let cut = &data[..data.len() - 5];
     let cut = with_stream(FOOTPRINTS, "/CAPC1608X09L/Data", cut);
     let other = footprint(FOOTPRINTS, "Four pads");
-    let refused = Err(UpdateError::NotLibrary(
-        "Altium footprint library (.PcbLib)",
-    ));
-    assert_eq!(done(update_footprint(&cut, "Four pads", &other)), refused);
-    assert_eq!(done(add_footprint(&cut, &other, true)), refused);
+    let refused = Err(LibraryError::WrongFile {
+        expected: "Altium footprint library (.PcbLib)",
+    });
+    assert_eq!(
+        update_footprint(&cut, "Four pads", &other).map(|c| c.bytes),
+        refused
+    );
+    assert_eq!(
+        put_footprint(Some(&cut), &other, &LibraryOptions::default(), true).map(|c| c.bytes),
+        refused
+    );
     assert_eq!(remove_footprint(&cut, "Four pads"), refused);
 
     // The name of a footprint is in its parameters. Without it the one below would go by its
@@ -907,7 +928,10 @@ fn a_library_with_a_cut_item_is_refused() {
     let data = stream(FOOTPRINTS, "/CAPC1608X09L/Parameters");
     let cut = &data[..data.len() - 5];
     let cut = with_stream(FOOTPRINTS, "/CAPC1608X09L/Parameters", cut);
-    assert_eq!(done(update_footprint(&cut, "Four pads", &other)), refused);
+    assert_eq!(
+        update_footprint(&cut, "Four pads", &other).map(|c| c.bytes),
+        refused
+    );
 }
 
 fn pin_side_entry(ordinal: u8, data: &[u8]) -> Vec<u8> {
@@ -945,7 +969,7 @@ fn a_wide_pin_number_counts_until_the_pin_is_renumbered() {
         assert_eq!(after.pins, expected.pins);
         after.pins[1].number = "42".into();
         let edited = update_symbol(&input, "A", &after).unwrap();
-        reports(&edited, &[]);
+        reports(&edited.diagnostics, &[]);
         assert_eq!(symbol(&edited.bytes, "A").pins, after.pins);
     }
 }
@@ -970,7 +994,7 @@ fn removing_a_pin_renumbers_opaque_pin_streams_without_rewriting_the_payload() {
         let mut after = symbol(&input, "A");
         after.pins.remove(0);
         let edited = update_symbol(&input, "A", &after).unwrap();
-        reports(&edited, &[]);
+        reports(&edited.diagnostics, &[]);
         let mut expected = header(1);
         expected.extend(pin_side_entry(0, b"kept"));
         assert_eq!(stream(&edited.bytes, &path), expected, "{name}");
@@ -995,7 +1019,7 @@ fn an_update_keeps_the_long_names_of_text_pins() {
     assert_eq!(after.pins[1].name, long);
     after.value = "new".into();
     let w = update_symbol(&library, "A", &after).unwrap();
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert_eq!(symbol(&w.bytes, "A").pins, after.pins);
     let data = String::from_utf8_lossy(&stream(&w.bytes, "/A/Data")).into_owned();
     assert!(data.contains("|AllPinCount=2"), "{data}");
@@ -1036,12 +1060,12 @@ fn a_renumbered_and_moved_pin_keeps_its_looks() {
         after.pins[0].number = "77".into();
         after.pins[0].position.x += 100 * MIL;
         let w = update_symbol(&library, "A", &after).unwrap();
-        reports(&w, &[]);
+        reports(&w.diagnostics, &[]);
         assert_eq!(symbol(&w.bytes, "A").pins, after.pins);
 
         let gone = after.pins.remove(0);
         let w = update_symbol(&library, "A", &after).unwrap();
-        reports(&w, &[]);
+        reports(&w.diagnostics, &[]);
         let left = symbol(&w.bytes, "A").pins;
         assert_eq!(left, after.pins, "without {}", gone.number);
     }
