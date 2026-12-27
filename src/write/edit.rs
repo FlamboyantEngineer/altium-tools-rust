@@ -1877,6 +1877,12 @@ fn near(a: Coord, b: Coord) -> bool {
     a.abs_diff(b) <= 5
 }
 
+/// Whether two directions of a slot are the same: it has no beginning, so half a turn is none.
+fn same_line(a: f64, b: f64) -> bool {
+    let apart = normalize_degrees(a - b) % 180.0;
+    apart.min(180.0 - apart) < 1e-6
+}
+
 /// Whether the pad `got` of the file is where `want` should be, and connects the same.
 fn same_place(got: &Pad, want: &Pad) -> bool {
     let holes = match (&got.drill, &want.drill) {
@@ -1886,6 +1892,7 @@ fn same_place(got: &Pad, want: &Pad) -> bool {
                 && near(g.offset.x, w.offset.x)
                 && near(g.offset.y, w.offset.y)
                 && near(g.slot_length.unwrap_or(0), w.slot_length.unwrap_or(0))
+                && (w.slot_length.is_none() || same_line(g.slot_rotation, w.slot_rotation))
         }
         _ => false,
     };

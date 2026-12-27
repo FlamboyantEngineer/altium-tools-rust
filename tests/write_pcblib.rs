@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use altium_tools::write::{LibraryOptions, pcblib};
 use ecad_model::board::{
-    Board, Component, Drill, Graphic, Model3d, ModelFormat, ModelSource, Pad, PadKind, PadShape,
+    Board, Component, Drill, Graphic, Hole, Model3d, ModelFormat, ModelSource, Pad, PadKind,
+    PadShape,
 };
 use ecad_model::geometry::{Point, Point3, Shape, Size, Stroke};
 use ecad_model::layer::{Layer, LayerSpan, Side};
@@ -184,6 +185,57 @@ fn native_pads_read_back_unchanged() {
         assert_eq!(a.drill, b.drill, "pad {number}");
         assert_eq!(a.mask_margin, b.mask_margin, "pad {number}");
     }
+}
+
+/// AT-WR-2.17: a hole without a pad is an unplated pad to Altium, and a slot goes any way.
+#[test]
+fn free_holes_and_turned_slots_read_back() {
+    let mut board = footprint();
+    board.pads.retain(|p| p.number == "3");
+    let drill = board.pads[0].drill.as_mut().unwrap();
+    drill.slot_rotation = 35.0;
+    let slot = Drill {
+        diameter: MM,
+        slot_length: Some(3 * MM),
+        slot_rotation: 60.0,
+        ..Drill::default()
+    };
+    let round = Drill {
+        slot_length: None,
+        ..slot
+    };
+    board.holes = [(slot, 4 * MM), (round, -4 * MM)]
+        .map(|(drill, x)| Hole {
+            position: Point::new(x, 0),
+            drill,
+            ..Hole::default()
+        })
+        .to_vec();
+    let written = pcblib(std::slice::from_ref(&board), &LibraryOptions::default());
+    assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+    let read = altium_tools::read_pcblib("t.PcbLib", &written.bytes).unwrap();
+    let pads = &read.footprints[0].pads;
+    assert_eq!(pads.len(), 3);
+    assert_eq!(pads[0].drill, board.pads[0].drill);
+    for (pad, hole) in pads[1..].iter().zip(&board.holes) {
+        assert_eq!(pad.kind, PadKind::NonPlated);
+        assert!(pad.copper_on(Layer::TOP_COPPER).is_none());
+        let got = pad.drill.unwrap().contour(pad.position, pad.rotation);
+        let (got, want) = (got.bbox(), hole.drill.contour(hole.position, 0.0).bbox());
+        for (a, b) in [(got.min, want.min), (got.max, want.max)] {
+            assert!(
+                (a.x - b.x).abs() < 10 && (a.y - b.y).abs() < 10,
+                "{a:?} {b:?}"
+            );
+        }
+    }
+    board.holes[0].drill.plated = true;
+    let written = pcblib(&[board], &LibraryOptions::default());
+    assert!(
+        written.diagnostics[0]
+            .message
+            .contains("1 hole(s) outside pads")
+    );
 }
 
 #[test]
