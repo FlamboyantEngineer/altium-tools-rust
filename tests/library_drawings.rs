@@ -1,9 +1,7 @@
 //! Drawings of symbols and footprints that change in place (AT-WR-5.13 to AT-WR-5.15).
 
-use altium_tools::write::{
-    LibraryOptions, SymbolLibraryOptions, UpdateError, pcblib, schlib, update_footprint,
-    update_symbol,
-};
+use altium_tools::library::{LibraryError, update_footprint, update_symbol};
+use altium_tools::write::{LibraryOptions, SymbolLibraryOptions, pcblib, schlib};
 use altium_tools::{read_pcblib, read_schlib};
 use ecad_model::board::{Board, Component, Graphic};
 use ecad_model::geometry::{Color, Contour, Fill, Point, Polygon, Shape, Stroke};
@@ -300,5 +298,5 @@ fn texts_of_a_footprint_do_not_change() {
     let mut b = all.into_iter().find(|b| !b.texts.is_empty()).unwrap();
     b.texts[0].text.position.x += 1_000_000;
     let refused = update_footprint(FOOTPRINTS, &b.components[0].footprint, &b);
-    assert!(matches!(refused, Err(UpdateError::Unsupported(_))));
+    assert!(matches!(refused, Err(LibraryError::Unsupported(_))));
 }

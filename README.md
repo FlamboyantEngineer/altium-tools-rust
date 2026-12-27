@@ -94,7 +94,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Write a library, and add a symbol to an existing one:
 
 ```rust
-use altium_tools::write::{LibraryOptions, add_symbol, pcblib};
+use altium_tools::library::put_symbol;
+use altium_tools::write::{LibraryOptions, pcblib};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = std::fs::read("tests/samples/Simple.PcbLib")?;
@@ -105,16 +106,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let library = std::fs::read("tests/samples/simple.SchLib")?;
     let mut symbol = altium_tools::read_schlib("simple.SchLib", &library)?.symbols[0].clone();
     symbol.lib_id = "My symbol".into();
-    let changed = add_symbol(&library, &symbol, false)?;
+    let changed = put_symbol(Some(&library), &symbol, false)?;
     assert!(changed.bytes.len() > library.len());
     Ok(())
 }
 ```
 
-`write::update_symbol` and `write::update_footprint` change an item in place: pass a changed copy of
-what the reader gives, and only what differs is written, so its other settings stay.
-`write::remove_symbol` and `write::remove_footprint` take an item out. `library` has these for one item
-at a time: it lists the names, reads one item, and returns a changed item as the new library reads.
+`library` has a function for each thing to do with one item, for symbols and footprints alike: list, read, put,
+copy, update and remove. `update_symbol` and `update_footprint` change an item in place: pass a changed copy of
+what the reader gives, and only what differs is written, so its other settings stay. `copy_symbol` and
+`copy_footprint` move an item to another library with all that this crate does not read. For more than one item
+open a `SymbolLibrary` or `FootprintLibrary`, which have the same as methods.
 `library::extract_symbol` and `library::extract_footprint` take a part out of a `.SchDoc` or `.PcbDoc` file as a
 library item, also when the library it came from is lost.
 

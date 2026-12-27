@@ -472,7 +472,7 @@ impl<'a> Compound<'a> {
                         if self.states.get(i) != Some(&State::Whole) {
                             return None;
                         }
-                        out.add(to, &e.name, e.meta, Some(self.read(i)?))?;
+                        out.add(to, &e.name, e.meta, Some(self.read(i)?.into()))?;
                     }
                     _ => {}
                 }

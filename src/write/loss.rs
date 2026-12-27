@@ -61,6 +61,10 @@ pub(super) const LAYER_ROLE: Loss = Loss {
     what: "assembly or courtyard role(s) of drawings (on a mechanical layer without one)",
     code: "altium.lib.layer-role-not-written",
 };
+pub(super) const LAYER_USED: Loss = Loss {
+    what: "layer name(s) and kind(s), of mechanical layers that are something else in this library, were",
+    code: "altium.lib.layer-approximated",
+};
 pub(super) const REGION_LAYER: Loss = Loss {
     what: "region(s) on layers Altium libraries have no slot for",
     code: "altium.lib.layer-not-written",

@@ -5,7 +5,7 @@ use altium_tools::library::{
     read_symbol, remove_footprint, remove_symbol, symbol_bytes, symbol_names, update_footprint,
     update_symbol,
 };
-use altium_tools::write::{LibraryOptions, add_footprint, add_symbol};
+use altium_tools::write::LibraryOptions;
 use altium_tools::{read_pcblib, read_schlib};
 use ecad_model::board::Board;
 use ecad_model::geometry::Point;
@@ -35,7 +35,7 @@ fn one_item_reads_as_in_the_whole_library() {
     let names: Vec<_> = all.iter().map(|s| s.lib_id.clone()).collect();
     assert_eq!(symbol_names(&library).unwrap(), names);
     for symbol in &all {
-        assert_eq!(read_symbol(&library, &symbol.lib_id).as_ref(), Ok(symbol));
+        assert_eq!(read_symbol(&library, &symbol.lib_id).unwrap().item, *symbol);
     }
 
     let library = sample("Simple.PcbLib");
@@ -46,7 +46,7 @@ fn one_item_reads_as_in_the_whole_library() {
         .collect();
     assert_eq!(footprint_names(&library).unwrap(), names);
     for (board, name) in all.iter().zip(&names) {
-        assert_eq!(read_footprint(&library, name).as_ref(), Ok(board));
+        assert_eq!(read_footprint(&library, name).unwrap().item, *board);
     }
 }
 
@@ -56,14 +56,14 @@ fn a_name_in_another_case_is_found_when_the_exact_one_is_not_there() {
     let library = sample("simple.SchLib");
     let mut twin = symbol(&library, "Multipart 1");
     assert_eq!(
-        read_symbol(&library, "MULTIPART 1").unwrap().lib_id,
+        read_symbol(&library, "MULTIPART 1").unwrap().item.lib_id,
         "Multipart 1"
     );
     twin.lib_id = "multipart 1".into();
     let replaced = put_symbol(Some(&library), &twin, true).unwrap();
     assert_eq!(replaced.item.lib_id, "multipart 1");
     let library = sample("Simple.PcbLib");
-    let found = read_footprint(&library, "capc1608x09l").unwrap();
+    let found = read_footprint(&library, "capc1608x09l").unwrap().item;
     assert_eq!(found.components[0].footprint, "CAPC1608X09L");
 }
 
@@ -91,7 +91,7 @@ fn a_changed_symbol_comes_back_as_the_library_reads() {
         assert_eq!(added.item, symbol(&added.bytes, "Another"));
         assert_eq!(
             added.bytes,
-            add_symbol(&library, &new, false).unwrap().bytes
+            put_symbol(Some(&library), &new, false).unwrap().bytes
         );
         let alone = put_symbol(None, &new, false).unwrap();
         assert_eq!(alone.item, symbol(&alone.bytes, "Another"));
@@ -121,7 +121,7 @@ fn a_changed_footprint_comes_back_as_the_library_reads() {
         new.components[0].footprint = "Another".into();
         let added = put_footprint(Some(&library), &new, &options, false).unwrap();
         assert_eq!(added.item, footprint(&added.bytes, "Another"));
-        let plain = add_footprint(&library, &new, false).unwrap();
+        let plain = put_footprint(Some(&library), &new, &LibraryOptions::default(), false).unwrap();
         assert_eq!(added.bytes, plain.bytes);
         assert_eq!(added.diagnostics, plain.diagnostics);
         let alone = put_footprint(None, &new, &options, false).unwrap();
@@ -139,7 +139,7 @@ fn errors_say_what_is_wrong() {
     assert_eq!(remove_symbol(&symbols, "None").unwrap_err(), missing);
     assert_eq!(remove_footprint(&footprints, "None").unwrap_err(), missing);
 
-    let is_no_library = |e: LibraryError| matches!(e, LibraryError::NotLibrary(_));
+    let is_no_library = |e: LibraryError| matches!(e, LibraryError::WrongFile { .. });
     for bytes in [&b"text"[..], &footprints] {
         assert!(is_no_library(symbol_names(bytes).unwrap_err()));
         assert!(is_no_library(read_symbol(bytes, "None").unwrap_err()));
@@ -148,7 +148,7 @@ fn errors_say_what_is_wrong() {
         assert!(is_no_library(footprint_names(bytes).unwrap_err()));
         assert!(is_no_library(read_footprint(bytes, "None").unwrap_err()));
     }
-    let chip = read_symbol(&symbols, "Multipart 1").unwrap();
+    let chip = read_symbol(&symbols, "Multipart 1").unwrap().item;
     assert_eq!(
         put_symbol(Some(&symbols), &chip, false).unwrap_err(),
         LibraryError::Exists("Multipart 1".into())
@@ -160,7 +160,7 @@ fn errors_say_what_is_wrong() {
 fn the_bytes_of_an_item_change_with_it_alone() {
     let library = sample("simple.SchLib");
     let names = symbol_names(&library).unwrap();
-    let mut symbol = read_symbol(&library, &names[0]).unwrap();
+    let mut symbol = read_symbol(&library, &names[0]).unwrap().item;
     symbol.value = "changed".into();
     let changed = update_symbol(&library, &names[0], &symbol).unwrap().bytes;
     for name in &names {
@@ -171,7 +171,7 @@ fn the_bytes_of_an_item_change_with_it_alone() {
 
     let library = sample("Simple.PcbLib");
     let names = footprint_names(&library).unwrap();
-    let mut board = read_footprint(&library, &names[0]).unwrap();
+    let mut board = read_footprint(&library, &names[0]).unwrap().item;
     board.components[0].height = Some(1_270_000);
     let changed = update_footprint(&library, &names[0], &board).unwrap().bytes;
     for name in &names {
@@ -192,6 +192,6 @@ fn the_bytes_of_an_item_change_with_it_alone() {
     assert_eq!(footprint_bytes(&library, "none"), missing);
     assert!(matches!(
         symbol_bytes(&library, "none"),
-        Err(LibraryError::NotLibrary(_))
+        Err(LibraryError::WrongFile { .. })
     ));
 }

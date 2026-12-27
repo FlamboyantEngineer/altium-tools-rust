@@ -334,7 +334,9 @@ fn texts_are_written_and_fields_are_no_loss() {
 /// AT-WR-2.9, AT-WR-5.3
 #[test]
 fn a_changed_model_name_is_reported_in_place_too() {
-    let mut chip = altium_tools::library::read_footprint(FOOTPRINTS, "CAPC1608X09L").unwrap();
+    let mut chip = altium_tools::library::read_footprint(FOOTPRINTS, "CAPC1608X09L")
+        .unwrap()
+        .item;
     chip.components[0].models = vec![step("корпус.step")];
     let new = put_footprint(None, &chip, &LibraryOptions::default(), false).unwrap();
     let changed = update_footprint(FOOTPRINTS, "CAPC1608X09L", &chip).unwrap();

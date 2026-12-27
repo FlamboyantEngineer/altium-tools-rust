@@ -75,7 +75,7 @@ fn one_kind<T: Copy>(
 fn name_of(options: &ExtractOptions<'_>, own: &str) -> Result<String, LibraryError> {
     let name = options.name.unwrap_or(own).trim();
     if name.is_empty() {
-        return Err(LibraryError::Unsupported("the item has no name".to_owned()));
+        return Err(LibraryError::NoName);
     }
     Ok(name.to_owned())
 }
@@ -111,7 +111,9 @@ pub fn extract_symbol(
     pick: Pick<'_>,
     options: &ExtractOptions<'_>,
 ) -> Result<Extracted<SchSymbol>, LibraryError> {
-    let unreadable = |_| LibraryError::NotLibrary("schematic document");
+    let unreadable = |_| LibraryError::WrongFile {
+        expected: "schematic document",
+    };
     let parts = PlacedParts::open(document).map_err(unreadable)?;
     let fits = |&i: &usize| match pick {
         Pick::Reference(reference) => parts.designator(i) == reference,
@@ -278,7 +280,9 @@ pub fn extract_footprint(
     pick: Pick<'_>,
     options: &ExtractOptions<'_>,
 ) -> Result<Extracted<Board>, LibraryError> {
-    let unreadable = || LibraryError::NotLibrary("board document");
+    let unreadable = || LibraryError::WrongFile {
+        expected: "board document",
+    };
     let cf = Compound::open(document).map_err(|_| unreadable())?;
     // As in a PcbLib, preserve component variables for the next placement.
     let read = crate::pcb::read_with_places("", &cf, None, None);

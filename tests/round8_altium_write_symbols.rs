@@ -2,16 +2,17 @@
 
 use altium_tools::read_schlib;
 use altium_tools::write::{SymbolLibraryOptions, Written, schlib};
+use ecad_model::Diagnostic;
 use ecad_model::geometry::{Color, Fill, Point, Shape, Stroke, Text, TextStyle};
 use ecad_model::schematic::{Field, FieldRole, Pin, SchGraphic, SchSymbol};
 
 const MM: i64 = 1_000_000;
 
-fn messages(w: &Written) -> Vec<&str> {
-    w.diagnostics.iter().map(|d| &d.message[..]).collect()
+fn messages(w: &[Diagnostic]) -> Vec<&str> {
+    w.iter().map(|d| &d.message[..]).collect()
 }
 
-fn reports(w: &Written, wanted: &[&str]) {
+fn reports(w: &[Diagnostic], wanted: &[&str]) {
     let got = messages(w);
     assert_eq!(got.len(), wanted.len(), "{got:?}");
     for text in wanted {
@@ -62,14 +63,14 @@ fn texts_that_change_are_reported() {
         ..Pin::default()
     }];
     let (w, read) = round_trip(s);
-    reports(&w, &["in the name", "1 bar(s), line breaks"]);
+    reports(&w.diagnostics, &["in the name", "1 bar(s), line breaks"]);
     assert_eq!((&read.lib_id[..], &read.value[..]), ("A B", "a|b c"));
     assert_eq!(read.properties["Note"], "x|y");
     // A pin's record has room for any character.
     let p = &read.pins[0];
     assert_eq!((&p.number[..], &p.name[..]), ("1|2", "a|b"));
     let (w, read) = round_trip(symbol(""));
-    reports(&w, &["without a name"]);
+    reports(&w.diagnostics, &["without a name"]);
     assert_eq!(read.lib_id, "Unnamed");
 }
 
@@ -89,7 +90,7 @@ fn fields_without_a_property_and_empty_ones_are_written() {
         s.properties.insert(key.into(), String::new());
     }
     let (w, read) = round_trip(s);
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     let names: Vec<_> = read.fields.iter().map(|f| &f.name[..]).collect();
     assert_eq!(names, ["Designator", "Comment", "Unset", "Extra"]);
     assert_eq!(read.properties["Extra"], "x");
@@ -100,7 +101,7 @@ fn fields_without_a_property_and_empty_ones_are_written() {
     s.fields = vec![field("Designator", FieldRole::Reference, "U?")];
     s.properties.insert("Tolerance".into(), String::new());
     let (w, read) = round_trip(s);
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert_eq!(read.properties["Tolerance"], "");
     let (_, again) = round_trip(read.clone());
     assert_eq!(again.properties, read.properties);
@@ -114,7 +115,7 @@ fn fields_without_a_property_and_empty_ones_are_written() {
     ];
     let (w, _) = round_trip(s);
     reports(
-        &w,
+        &w.diagnostics,
         &[
             "1 field(s) with the name of another",
             "1 field(s) with a name Altium",
@@ -144,7 +145,7 @@ fn angles_between_quarter_turns_are_reported() {
         },
     ];
     let (w, _) = round_trip(s);
-    reports(&w, &["2 angle(s) between quarter turns"]);
+    reports(&w.diagnostics, &["2 angle(s) between quarter turns"]);
 }
 
 fn drawing(shape: Shape, width: i64, fill: Fill) -> SchGraphic {
@@ -181,7 +182,7 @@ fn an_arc_without_a_sweep_is_a_dot() {
         (359.9999, 0.0004),
     ] {
         let (w, shape) = arc(start, sweep);
-        reports(&w, &[]);
+        reports(&w.diagnostics, &[]);
         let Some(Shape::Line { start: a, end: b }) = shape else {
             panic!("{start} {sweep}: {shape:?}");
         };
@@ -189,12 +190,12 @@ fn an_arc_without_a_sweep_is_a_dot() {
     }
     for sweep in [360.0, -360.0, 359.9999, 500.0] {
         let (w, shape) = arc(90.0, sweep);
-        reports(&w, &[]);
+        reports(&w.diagnostics, &[]);
         let full = matches!(shape, Some(Shape::Arc { sweep, .. }) if sweep > 359.999);
         assert!(full, "{sweep}: {shape:?}");
     }
     let (w, shape) = arc(f64::NAN, 90.0);
-    reports(&w, &["1 arc(s) with an angle"]);
+    reports(&w.diagnostics, &["1 arc(s) with an angle"]);
     assert_eq!(shape, None);
 }
 
@@ -217,7 +218,7 @@ fn a_shape_without_an_outline_gets_none() {
         drawing(circle, -1, Fill::Color(red)),
     ];
     let (w, read) = round_trip(s);
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     assert_eq!(read.graphics.len(), 1);
     let g = &read.graphics[0];
     assert_eq!((g.fill, g.stroke.color), (Fill::Color(red), Some(red)));
@@ -233,6 +234,6 @@ fn a_pin_too_far_out_is_reported() {
         ..Pin::default()
     }];
     let (w, read) = round_trip(s);
-    reports(&w, &["1 pin(s) moved to 8.3 m from the origin"]);
+    reports(&w.diagnostics, &["1 pin(s) moved to 8.3 m from the origin"]);
     assert_eq!(read.pins[0].position.y, 32_767 * 254_000);
 }

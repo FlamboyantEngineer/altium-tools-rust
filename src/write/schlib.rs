@@ -157,10 +157,22 @@ impl Record {
     }
 }
 
+/// A font of a library.
+#[derive(Clone, PartialEq)]
+pub(super) struct Font {
+    points: i64,
+    name: String,
+    /// Bold, italic, underlined and struck out, as in [`FONT_MARKS`].
+    marks: [bool; 4],
+    rotation: i64,
+}
+
+const FONT_MARKS: [&str; 4] = ["Bold", "Italic", "Underline", "StrikeOut"];
+
 /// The fonts of a library, which its texts name by number from 1.
+#[derive(Clone)]
 pub(super) struct Fonts {
-    /// Points, name, bold and italic.
-    fonts: Vec<(i64, String, bool, bool)>,
+    fonts: Vec<Font>,
     /// How many of them the library had before.
     before: usize,
 }
@@ -171,13 +183,12 @@ impl Fonts {
         // The count comes from the file; the header cannot list more than its keys.
         let count = header.int("FONTIDCOUNT").unwrap_or(0);
         let fonts: Vec<_> = (1..=count.clamp(0, header.len() as i64))
-            .map(|i| {
-                (
-                    header.int(&format!("SIZE{i}")).unwrap_or(DEFAULT_POINTS),
-                    header.str(&format!("FONTNAME{i}")).to_owned(),
-                    header.bool(&format!("BOLD{i}")),
-                    header.bool(&format!("ITALIC{i}")),
-                )
+            .map(|i| Font {
+                points: header.int(&format!("SIZE{i}")).unwrap_or(DEFAULT_POINTS),
+                name: header.str(&format!("FONTNAME{i}")).to_owned(),
+                marks: FONT_MARKS
+                    .map(|key| header.bool(&format!("{}{i}", key.to_ascii_uppercase()))),
+                rotation: header.int(&format!("ROTATION{i}")).unwrap_or(0),
             })
             .collect();
         let before = fonts.len();
@@ -189,14 +200,30 @@ impl Fonts {
     }
 
     fn number(&mut self, points: i64, name: &str, bold: bool, italic: bool) -> usize {
-        let same = |f: &(i64, String, bool, bool)| {
-            f.0 == points && f.1.eq_ignore_ascii_case(name) && (f.2, f.3) == (bold, italic)
+        self.number_of(&Font {
+            points,
+            name: name.to_owned(),
+            marks: [bold, italic, false, false],
+            rotation: 0,
+        })
+    }
+
+    /// The number of `font`, which the library gets when it does not have it.
+    pub fn number_of(&mut self, font: &Font) -> usize {
+        let same = |f: &Font| {
+            f.name.eq_ignore_ascii_case(&font.name)
+                && (f.points, f.marks, f.rotation) == (font.points, font.marks, font.rotation)
         };
         let at = self.fonts.iter().position(same);
         at.unwrap_or_else(|| {
-            self.fonts.push((points, name.to_owned(), bold, italic));
+            self.fonts.push(font.clone());
             self.fonts.len() - 1
         }) + 1
+    }
+
+    /// The font with this number.
+    pub fn get(&self, number: usize) -> Option<&Font> {
+        self.fonts.get(number.checked_sub(1)?)
     }
 
     /// The font for a text whose capitals are `height` tall. A text that names neither a font
@@ -220,18 +247,27 @@ impl Fonts {
         self.number(points, &clean(name), bold, italic)
     }
 
+    /// The same fonts, when the header has them all.
+    pub fn written(mut self) -> Self {
+        self.before = self.fonts.len();
+        self
+    }
+
     /// Adds the header's keys: the count, and the fonts the library did not have.
     fn write(&self, mut r: Record) -> Record {
         r = r.with("FontIdCount", self.fonts.len());
-        for (i, (points, name, bold, italic)) in self.fonts.iter().enumerate().skip(self.before) {
+        for (i, font) in self.fonts.iter().enumerate().skip(self.before) {
             let i = i + 1;
             r = r
-                .with(&format!("Size{i}"), points)
-                .with(&format!("FontName{i}"), name);
-            for (key, set) in [("Bold", bold), ("Italic", italic)] {
-                if *set {
+                .with(&format!("Size{i}"), font.points)
+                .with(&format!("FontName{i}"), &font.name);
+            for (key, set) in FONT_MARKS.iter().zip(font.marks) {
+                if set {
                     r = r.with(&format!("{key}{i}"), "T");
                 }
+            }
+            if font.rotation != 0 {
+                r = r.with(&format!("Rotation{i}"), font.rotation);
             }
         }
         r
@@ -1340,6 +1376,18 @@ pub(super) fn pin(p: &Pin, unit: u32) -> PinBytes {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn schlib(symbols: &[SchSymbol], options: &SymbolLibraryOptions) -> Written {
+    let (file, diagnostics) = schlib_file(symbols, options);
+    Written {
+        bytes: file.finish(),
+        diagnostics,
+    }
+}
+
+/// [`schlib`] before the file is laid out.
+pub(super) fn schlib_file(
+    symbols: &[SchSymbol],
+    options: &SymbolLibraryOptions,
+) -> (Writer, Vec<Diagnostic>) {
     let mut cf = Writer::new();
     let mut diagnostics = Vec::new();
     let mut taken = StorageNames::new(super::SCHLIB_ENTRIES);
@@ -1354,7 +1402,7 @@ pub fn schlib(symbols: &[SchSymbol], options: &SymbolLibraryOptions) -> Written 
         let storage = taken.give(&name);
         let c = Component::new(s, &name, &mut fonts);
         weight += c.records;
-        list = entry(list, i, s, &name);
+        list = Entry::of(s, &name).listed(list, i);
         diagnostics.extend(c.diagnostics);
         cf.add_stream(&format!("{storage}/Data"), c.data);
         for (stream, data) in c.side {
@@ -1390,21 +1438,35 @@ pub fn schlib(symbols: &[SchSymbol], options: &SymbolLibraryOptions) -> Written 
     if !keys.is_empty() {
         cf.add_stream("SectionKeys", section_keys(&keys));
     }
-    Written {
-        bytes: cf.finish(),
-        diagnostics,
-    }
+    (cf, diagnostics)
 }
 
-/// Adds symbol number `i`, called `name`, to a header's component list.
-fn entry(r: Record, i: usize, s: &SchSymbol, name: &str) -> Record {
-    let r = r.with(&format!("LibRef{i}"), name);
-    let r = match description(s) {
-        "" => r,
-        d => r.with(&format!("CompDescr{i}"), d),
-    };
-    let parts = s.other_units.iter().map(|u| u.unit).max().unwrap_or(1);
-    r.with(&format!("PartCount{i}"), parts.max(s.unit) + 1)
+/// What a library's header lists of a symbol.
+pub(super) struct Entry<'a> {
+    pub(super) name: &'a str,
+    pub(super) description: &'a str,
+    pub(super) parts: u32,
+}
+
+impl<'a> Entry<'a> {
+    pub(super) fn of(s: &'a SchSymbol, name: &'a str) -> Self {
+        let parts = s.other_units.iter().map(|u| u.unit).max().unwrap_or(1);
+        Self {
+            name,
+            description: description(s),
+            parts: parts.max(s.unit),
+        }
+    }
+
+    /// Adds it to a header's component list as number `i`.
+    fn listed(&self, r: Record, i: usize) -> Record {
+        let r = r.with(&format!("LibRef{i}"), self.name);
+        let r = match self.description {
+            "" => r,
+            d => r.with(&format!("CompDescr{i}"), d),
+        };
+        r.with(&format!("PartCount{i}"), self.parts + 1)
+    }
 }
 
 /// The `SectionKeys` stream: storage names of symbols whose own name cannot be one.
@@ -1421,17 +1483,17 @@ pub(super) fn section_keys(keys: &[(String, String)]) -> Vec<u8> {
     out
 }
 
-/// The library header `old` with `symbol` added to its component list as `name`, or in the
+/// The library header `old` with `entry` added to its component list, or in the
 /// place of the entry called `old_name`. `records` is how many records the library gained, and
 /// `fonts` its fonts with the new ones.
 pub(super) fn updated_header(
     old: &[u8],
-    symbol: &SchSymbol,
-    name: &str,
+    entry: &Entry<'_>,
     old_name: &str,
     records: i64,
     fonts: Option<&Fonts>,
 ) -> Option<Vec<u8>> {
+    let name = entry.name;
     let len = u32::from_le_bytes(old.get(..4)?.try_into().ok()?) as usize;
     let text = old.get(4..4 + len)?;
     let rest = &old[4 + len..];
@@ -1455,16 +1517,22 @@ pub(super) fn updated_header(
     };
     let count = usize::try_from(number("CompCount").unwrap_or(0)).ok()?;
     count.checked_add(1)?;
-    let parsed = Props::parse(text);
-    // The count comes from the file; the record cannot list more than its keys.
-    let listed = |i: &usize| parsed.str(&format!("LIBREF{i}"));
-    let mut places = 0..count.min(parsed.len());
-    // Names that differ only in case can stand side by side.
-    let place = places
-        .clone()
-        .find(|i| listed(i) == old_name)
-        .or_else(|| places.find(|i| same_name(listed(i), old_name)))
-        .unwrap_or(count);
+    // The names of a large library take long to parse. One of plain letters stands in its field as it is.
+    let is_listed = !old_name.is_ascii()
+        || props.iter().any(|(_, value, _)| {
+            let value = value.strip_prefix(b"=").unwrap_or(value);
+            value.eq_ignore_ascii_case(old_name.as_bytes())
+        });
+    let place = is_listed.then(|| {
+        let parsed = Props::parse(text);
+        // The count comes from the file; the record cannot list more than its keys.
+        let listed = |i: &usize| parsed.str(&format!("LIBREF{i}"));
+        let mut places = 0..count.min(parsed.len());
+        // Names that differ only in case can stand side by side.
+        let exact = places.clone().find(|i| listed(i) == old_name);
+        exact.or_else(|| places.find(|i| same_name(listed(i), old_name)))
+    });
+    let place = place.flatten().unwrap_or(count);
     // The keys rewritten below, in both spellings.
     let mut dropped = vec!["CompCount".to_owned(), "Weight".to_owned()];
     for key in ["LibRef", "CompDescr", "PartCount"] {
@@ -1498,7 +1566,7 @@ pub(super) fn updated_header(
     if let Some(fonts) = fonts {
         out = fonts.write(out);
     }
-    out = entry(out, place, symbol, name);
+    out = entry.listed(out, place);
     out.0.push(0);
     let mut bytes = Vec::new();
     block(&mut bytes, &out.0);

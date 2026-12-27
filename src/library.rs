@@ -1,8 +1,9 @@
-//! Single items of libraries: lists, reads, adds, changes and removes them.
+//! The items of libraries: lists, reads, adds, copies, changes and removes them.
 //!
-//! Every function takes the bytes of a `.SchLib` or `.PcbLib` file. Those that change it return the
-//! new bytes, with everything else in the library as it was, and the item as the new library reads,
-//! so there is no need to read the library again.
+//! The functions here take the bytes of a `.SchLib` or `.PcbLib` file and do one thing to one item. Those that
+//! change it return the new bytes, with everything else in the library as it was, and the item as the new
+//! library reads, so there is no need to read the library again. [`SymbolLibrary`] and
+//! [`FootprintLibrary`] do the same to an open library, for more than one item.
 //!
 //! | To | Symbols | Footprints |
 //! | --- | --- | --- |
@@ -10,18 +11,21 @@
 //! | Read one | [`read_symbol`] | [`read_footprint`] |
 //! | Tell whether one is still the same | [`symbol_bytes`] | [`footprint_bytes`] |
 //! | Add one, or write one anew | [`put_symbol`] | [`put_footprint`] |
+//! | Copy one from another library as it is | [`copy_symbol`] | [`copy_footprint`] |
 //! | Change or rename one in place | [`update_symbol`] | [`update_footprint`] |
 //! | Remove one | [`remove_symbol`] | [`remove_footprint`] |
 //! | Take one out of a design | [`extract_symbol`] | [`extract_footprint`] |
+//! | Take all out of a design | [`extract_symbols`] | [`extract_footprints`] |
 //!
-//! The functions for symbols have the names, order of arguments and errors of those in
-//! `kicad_tools::library`. [`crate::write`] tells what the files hold.
+//! The functions have the names, results and errors of those in `kicad_tools::library`.
+//! [`crate::write`] tells what the files hold. An item is found by its exact name first, and then by one
+//! that differs in case.
 //!
 //! ```
 //! use altium_tools::library::{put_symbol, read_symbol, remove_symbol, symbol_names, update_symbol};
 //!
 //! let library = std::fs::read("tests/samples/simple.SchLib")?;
-//! let mut symbol = read_symbol(&library, "Multipart 1")?;
+//! let mut symbol = read_symbol(&library, "Multipart 1")?.item;
 //! symbol.value = "LM358".into();
 //! let changed = update_symbol(&library, "Multipart 1", &symbol)?;
 //! assert_eq!(changed.item.value, "LM358");
@@ -39,11 +43,25 @@ use ecad_model::schematic::SchSymbol;
 
 use crate::compound::Compound;
 use crate::compound_writer::same_name;
-use crate::write::{self, FOOTPRINTS, LibraryOptions, SYMBOLS, SymbolLibraryOptions};
+use crate::write::{self, LibraryOptions, SymbolLibraryOptions};
 use crate::{pcb, sch};
 
 pub use crate::extract::{ExtractOptions, Extracted, Pick, extract_footprint, extract_symbol};
-pub use crate::write::{UpdateError as LibraryError, remove_footprint, remove_symbol};
+pub use crate::write::{FootprintLibrary, SymbolLibrary};
+
+pub(crate) const SYMBOLS: &str = "Altium symbol library (.SchLib)";
+pub(crate) const FOOTPRINTS: &str = "Altium footprint library (.PcbLib)";
+
+/// An item of a library, and what its reader reports.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Read<T> {
+    /// The item, as the reader of the whole library gives it.
+    pub item: T,
+    /// What could not be read of the item, and what is wrong with the file as a whole. Problems of the
+    /// other items are not among them.
+    pub diagnostics: Vec<Diagnostic>,
+}
 
 /// A library with one item added or changed.
 #[derive(Debug, Clone)]
@@ -57,68 +75,63 @@ pub struct Changed<T> {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Why an item of a library, or of a design, was not read, added or changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LibraryError {
+    /// The bytes are not a file of the expected kind, or a damaged one.
+    WrongFile {
+        /// What the file should be, such as `Altium symbol library (.SchLib)`.
+        expected: &'static str,
+    },
+    /// The item has no name, and a library needs one.
+    NoName,
+    /// The library already has an item of this name.
+    Exists(String),
+    /// The file has no item of this name.
+    Missing(String),
+    /// The change cannot be made without writing the item anew; holds the reason.
+    Unsupported(String),
+}
+
+impl std::fmt::Display for LibraryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongFile { expected } => write!(f, "the file is not a readable {expected}"),
+            Self::NoName => f.write_str("the item has no name"),
+            Self::Exists(name) => write!(f, "the library already has an item named {name}"),
+            Self::Missing(name) => write!(f, "the library has no item named {name}"),
+            Self::Unsupported(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for LibraryError {}
+
 /// The storage of the item `name`, by its storage and name. Names that differ only in case can stand
 /// side by side, so the exact one counts first.
-fn storage_of(items: &[(String, String)], name: &str) -> Option<String> {
+fn storage_of(items: &[(String, String)], name: &str) -> Result<String, LibraryError> {
     let exact = items.iter().find(|(_, own)| own == name);
-    let found = exact.or_else(|| items.iter().find(|(_, own)| same_name(own, name)))?;
-    Some(found.0.clone())
+    let found = exact.or_else(|| items.iter().find(|(_, own)| same_name(own, name)));
+    let found = found.map(|(storage, _)| storage.clone());
+    found.ok_or_else(|| LibraryError::Missing(name.to_owned()))
 }
 
-fn open<'a>(library: &'a [u8], what: &'static str) -> Result<Compound<'a>, LibraryError> {
-    Compound::open(library).map_err(|_| LibraryError::NotLibrary(what))
+/// Opens a library for reading alone, for which it can be damaged.
+fn open_symbols(library: &[u8]) -> Result<Compound<'_>, LibraryError> {
+    let wrong = LibraryError::WrongFile { expected: SYMBOLS };
+    let cf = Compound::open(library).map_err(|_| wrong)?;
+    write::expect_symbols(&cf)?;
+    Ok(cf)
 }
 
-/// No storage: reading it only tells whether the file is a library of the kind.
-const NONE: &str = "";
-
-/// The symbol in `storage`.
-fn symbol_in(cf: &Compound<'_>, storage: &str) -> Result<Option<SchSymbol>, LibraryError> {
-    let read = sch::read_symbols("", cf, Some(storage));
-    let read = read.map_err(|_| LibraryError::NotLibrary(SYMBOLS))?;
-    Ok(read.symbols.into_iter().next())
-}
-
-/// The footprint in `storage`.
-fn footprint_in(cf: &Compound<'_>, storage: &str) -> Result<Option<Board>, LibraryError> {
-    let read = pcb::read_footprints("", cf, Some(storage));
-    let read = read.map_err(|_| LibraryError::NotLibrary(FOOTPRINTS))?;
-    Ok(read.footprints.into_iter().next())
-}
-
-/// The record that each of the graphics of the footprint in `storage` comes from, by its place in the
-/// footprint's data.
-pub(crate) fn graphic_records(library: &[u8], storage: &str) -> Result<Vec<usize>, LibraryError> {
-    let cf = open(library, FOOTPRINTS)?;
-    let read = pcb::footprints_and_records("", &cf, Some(storage));
-    let read = read.map_err(|_| LibraryError::NotLibrary(FOOTPRINTS))?;
-    Ok(read.1)
-}
-
-/// The first symbol whose name `is` the one wanted.
-pub(crate) fn symbol(
-    library: &[u8],
-    is: impl Fn(&str) -> bool,
-) -> Result<Option<SchSymbol>, LibraryError> {
-    let cf = open(library, SYMBOLS)?;
-    let names = sch::symbol_names(&cf);
-    match names.iter().find(|(_, name)| is(name)) {
-        Some((storage, _)) => symbol_in(&cf, storage),
-        None => Ok(symbol_in(&cf, NONE)?.and(None)),
-    }
-}
-
-/// The first footprint whose name `is` the one wanted.
-pub(crate) fn footprint(
-    library: &[u8],
-    is: impl Fn(&str) -> bool,
-) -> Result<Option<Board>, LibraryError> {
-    let cf = open(library, FOOTPRINTS)?;
-    let names = pcb::footprint_names(&cf);
-    match names.iter().find(|(_, name)| is(name)) {
-        Some((storage, _)) => footprint_in(&cf, storage),
-        None => Ok(footprint_in(&cf, NONE)?.and(None)),
-    }
+fn open_footprints(library: &[u8]) -> Result<Compound<'_>, LibraryError> {
+    let wrong = LibraryError::WrongFile {
+        expected: FOOTPRINTS,
+    };
+    let cf = Compound::open(library).map_err(|_| wrong)?;
+    write::expect_footprints(&cf)?;
+    Ok(cf)
 }
 
 /// The names of the symbols in the `.SchLib` library `library`, in the order of
@@ -127,9 +140,7 @@ pub(crate) fn footprint(
 /// # Errors
 /// When `library` is not a symbol library.
 pub fn symbol_names(library: &[u8]) -> Result<Vec<String>, LibraryError> {
-    let cf = open(library, SYMBOLS)?;
-    symbol_in(&cf, NONE)?;
-    let names = sch::symbol_names(&cf).into_iter();
+    let names = sch::symbol_names(&open_symbols(library)?).into_iter();
     Ok(names.map(|(_, name)| name).collect())
 }
 
@@ -139,9 +150,7 @@ pub fn symbol_names(library: &[u8]) -> Result<Vec<String>, LibraryError> {
 /// # Errors
 /// When `library` is not a footprint library.
 pub fn footprint_names(library: &[u8]) -> Result<Vec<String>, LibraryError> {
-    let cf = open(library, FOOTPRINTS)?;
-    footprint_in(&cf, NONE)?;
-    let names = pcb::footprint_names(&cf).into_iter();
+    let names = pcb::footprint_names(&open_footprints(library)?).into_iter();
     Ok(names.map(|(_, name)| name).collect())
 }
 
@@ -150,13 +159,10 @@ pub fn footprint_names(library: &[u8]) -> Result<Vec<String>, LibraryError> {
 ///
 /// # Errors
 /// When `library` is not a symbol library or has no such symbol.
-pub fn read_symbol(library: &[u8], name: &str) -> Result<SchSymbol, LibraryError> {
-    let cf = open(library, SYMBOLS)?;
-    let symbol = match storage_of(&sch::symbol_names(&cf), name) {
-        Some(storage) => symbol_in(&cf, &storage)?,
-        None => symbol_in(&cf, NONE)?.and(None),
-    };
-    symbol.ok_or_else(|| LibraryError::Missing(name.to_owned()))
+pub fn read_symbol(library: &[u8], name: &str) -> Result<Read<SchSymbol>, LibraryError> {
+    let cf = open_symbols(library)?;
+    let storage = storage_of(&sch::symbol_names(&cf), name)?;
+    write::symbol_in(&cf, &storage)?.ok_or_else(|| LibraryError::Missing(name.to_owned()))
 }
 
 /// Reads the footprint `name` of the `.PcbLib` library `library` and no other. Without one of
@@ -164,13 +170,10 @@ pub fn read_symbol(library: &[u8], name: &str) -> Result<SchSymbol, LibraryError
 ///
 /// # Errors
 /// When `library` is not a footprint library or has no such footprint.
-pub fn read_footprint(library: &[u8], name: &str) -> Result<Board, LibraryError> {
-    let cf = open(library, FOOTPRINTS)?;
-    let footprint = match storage_of(&pcb::footprint_names(&cf), name) {
-        Some(storage) => footprint_in(&cf, &storage)?,
-        None => footprint_in(&cf, NONE)?.and(None),
-    };
-    footprint.ok_or_else(|| LibraryError::Missing(name.to_owned()))
+pub fn read_footprint(library: &[u8], name: &str) -> Result<Read<Board>, LibraryError> {
+    let cf = open_footprints(library)?;
+    let storage = storage_of(&pcb::footprint_names(&cf), name)?;
+    write::footprint_in(&cf, &storage)?.ok_or_else(|| LibraryError::Missing(name.to_owned()))
 }
 
 /// What the library keeps in `storage`: the path, the length and the contents of each stream.
@@ -193,10 +196,8 @@ fn stored(cf: &Compound<'_>, storage: &str) -> Vec<u8> {
 /// # Errors
 /// As [`read_symbol`].
 pub fn symbol_bytes(library: &[u8], name: &str) -> Result<Vec<u8>, LibraryError> {
-    let cf = open(library, SYMBOLS)?;
-    symbol_in(&cf, NONE)?;
-    let storage = storage_of(&sch::symbol_names(&cf), name);
-    let storage = storage.ok_or_else(|| LibraryError::Missing(name.to_owned()))?;
+    let cf = open_symbols(library)?;
+    let storage = storage_of(&sch::symbol_names(&cf), name)?;
     Ok(stored(&cf, &storage))
 }
 
@@ -206,44 +207,65 @@ pub fn symbol_bytes(library: &[u8], name: &str) -> Result<Vec<u8>, LibraryError>
 /// # Errors
 /// As [`read_footprint`].
 pub fn footprint_bytes(library: &[u8], name: &str) -> Result<Vec<u8>, LibraryError> {
-    let cf = open(library, FOOTPRINTS)?;
-    footprint_in(&cf, NONE)?;
-    let storage = storage_of(&pcb::footprint_names(&cf), name);
-    let storage = storage.ok_or_else(|| LibraryError::Missing(name.to_owned()))?;
+    let cf = open_footprints(library)?;
+    let storage = storage_of(&pcb::footprint_names(&cf), name)?;
     Ok(stored(&cf, &storage))
+}
+
+impl SymbolLibrary {
+    /// The library file, with its symbol `name`.
+    fn with(
+        self,
+        name: &str,
+        diagnostics: Vec<Diagnostic>,
+    ) -> Result<Changed<SchSymbol>, LibraryError> {
+        Ok(Changed {
+            item: self.read(name)?.item,
+            bytes: self.finish(),
+            diagnostics,
+        })
+    }
+}
+
+impl FootprintLibrary {
+    /// The library file, with its footprint `name`.
+    fn with(
+        self,
+        name: &str,
+        diagnostics: Vec<Diagnostic>,
+    ) -> Result<Changed<Board>, LibraryError> {
+        Ok(Changed {
+            item: self.read(name)?.item,
+            bytes: self.finish(),
+            diagnostics,
+        })
+    }
 }
 
 /// Adds `symbol` to the `.SchLib` library `library`, or to a new library when there is none. A
 /// symbol of the same name is replaced when `replace` is set.
 ///
 /// # Errors
-/// As [`write::add_symbol`].
+/// When `library` is not a symbol library, or the name is taken and `replace` is not set.
 pub fn put_symbol(
     library: Option<&[u8]>,
     symbol: &SchSymbol,
     replace: bool,
 ) -> Result<Changed<SchSymbol>, LibraryError> {
-    let written = match library {
-        Some(library) => write::add_symbol(library, symbol, replace)?,
-        None => write::schlib(
-            std::slice::from_ref(symbol),
-            &SymbolLibraryOptions::default(),
-        ),
+    let mut library = match library {
+        Some(library) => SymbolLibrary::open(library)?,
+        None => SymbolLibrary::new(&SymbolLibraryOptions::default()),
     };
-    let name = write::clean(write::symbol_name(symbol));
-    Ok(Changed {
-        item: read_symbol(&written.bytes, &name)?,
-        bytes: written.bytes,
-        diagnostics: written.diagnostics,
-    })
+    let diagnostics = library.put(symbol, replace)?;
+    library.with(&write::clean(write::symbol_name(symbol)), diagnostics)
 }
 
 /// Adds `footprint`, a board as [`write::pcblib`] takes, to the `.PcbLib` library `library`, or to a
 /// new library when there is none, which gets the name of its file from `options`. A footprint of
-/// the same name is replaced when `replace` is set.
+/// the same name is replaced when `replace` is set, with the 3D models only it used.
 ///
 /// # Errors
-/// As [`write::add_footprint`].
+/// When `library` is not a footprint library, or the name is taken and `replace` is not set.
 ///
 /// # Examples
 ///
@@ -252,7 +274,7 @@ pub fn put_symbol(
 /// use altium_tools::write::LibraryOptions;
 ///
 /// let library = std::fs::read("tests/samples/Simple.PcbLib")?;
-/// let chip = read_footprint(&library, "CAPC1608X09L")?;
+/// let chip = read_footprint(&library, "CAPC1608X09L")?.item;
 /// let options = LibraryOptions { file_name: "new.PcbLib".into() };
 /// let new = put_footprint(None, &chip, &options, false)?;
 /// assert_eq!(new.item.pads.len(), 2);
@@ -267,38 +289,121 @@ pub fn put_footprint(
     options: &LibraryOptions,
     replace: bool,
 ) -> Result<Changed<Board>, LibraryError> {
-    let written = match library {
-        Some(library) => write::add_footprint(library, footprint, replace)?,
-        None => write::pcblib(std::slice::from_ref(footprint), options),
+    let mut library = match library {
+        Some(library) => FootprintLibrary::open(library)?,
+        None => FootprintLibrary::new(options),
     };
-    let name = write::footprint_name(footprint, 0);
-    Ok(Changed {
-        item: read_footprint(&written.bytes, &name)?,
-        bytes: written.bytes,
-        diagnostics: written.diagnostics,
-    })
+    let diagnostics = library.put(footprint, replace)?;
+    library.with(&write::footprint_name(footprint, 0), diagnostics)
 }
 
-/// Changes the symbol `name` as [`write::update_symbol`] does, and gives it back.
+/// An item to copy, for [`copy_symbol`] and [`copy_footprint`].
+#[derive(Debug, Clone, Copy)]
+pub struct ItemCopy<'a> {
+    /// The library that has it.
+    pub from: &'a [u8],
+    /// Its name there.
+    pub name: &'a str,
+    /// The library to add it to, which may be the same. `None` for a new one.
+    pub into: Option<&'a [u8]>,
+    /// Its name in that library.
+    pub new_name: &'a str,
+}
+
+/// Copies a symbol as it is in its library, with what this crate does not read, as [`SymbolLibrary::copy`] does. A
+/// symbol of the new name is replaced when `replace` is set.
 ///
 /// # Errors
-/// As [`write::update_symbol`].
+/// When a file is not a symbol library, and as [`SymbolLibrary::copy`].
+pub fn copy_symbol(copy: &ItemCopy<'_>, replace: bool) -> Result<Changed<SchSymbol>, LibraryError> {
+    let from = SymbolLibrary::open(copy.from)?;
+    let mut into = match copy.into {
+        Some(library) => SymbolLibrary::open(library)?,
+        None => SymbolLibrary::new(&SymbolLibraryOptions::default()),
+    };
+    let diagnostics = into.copy(&from, copy.name, copy.new_name, replace)?;
+    into.with(write::clean(copy.new_name).trim(), diagnostics)
+}
+
+/// Copies a footprint as it is in its library, with what this crate does not read, as [`FootprintLibrary::copy`]
+/// does. A footprint of the new name is replaced when `replace` is set.
+///
+/// # Errors
+/// When a file is not a footprint library, and as [`FootprintLibrary::copy`].
+///
+/// # Examples
+///
+/// ```
+/// use altium_tools::library::{ItemCopy, copy_footprint};
+///
+/// let library = std::fs::read("tests/samples/Simple.PcbLib")?;
+/// let copy = ItemCopy {
+///     from: &library,
+///     name: "SQFP50P800X800X300_HS-33T300X300",
+///     into: None,
+///     new_name: "SQFP",
+/// };
+/// let copied = copy_footprint(&copy, false)?;
+/// assert_eq!(copied.item.vias.len(), 9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn copy_footprint(copy: &ItemCopy<'_>, replace: bool) -> Result<Changed<Board>, LibraryError> {
+    let from = FootprintLibrary::open(copy.from)?;
+    let mut into = match copy.into {
+        Some(library) => FootprintLibrary::open(library)?,
+        None => FootprintLibrary::new(&LibraryOptions::default()),
+    };
+    let diagnostics = into.copy(&from, copy.name, copy.new_name, replace)?;
+    into.with(write::clean(copy.new_name).trim(), diagnostics)
+}
+
+/// Changes the symbol `name` of the `.SchLib` library `library` as [`SymbolLibrary::update`] does, and gives it
+/// back.
+///
+/// # Errors
+/// When `library` is not a symbol library, and as [`SymbolLibrary::update`].
 pub fn update_symbol(
     library: &[u8],
     name: &str,
     after: &SchSymbol,
 ) -> Result<Changed<SchSymbol>, LibraryError> {
-    write::changed_symbol(library, name, after)
+    let mut library = SymbolLibrary::open(library)?;
+    let (name, diagnostics) = library.change(name, after)?;
+    library.with(&name, diagnostics)
 }
 
-/// Changes the footprint `name` as [`write::update_footprint`] does, and gives it back.
+/// Changes the footprint `name` of the `.PcbLib` library `library` as [`FootprintLibrary::update`] does, and
+/// gives it back.
 ///
 /// # Errors
-/// As [`write::update_footprint`].
+/// When `library` is not a footprint library, and as [`FootprintLibrary::update`].
 pub fn update_footprint(
     library: &[u8],
     name: &str,
     after: &Board,
 ) -> Result<Changed<Board>, LibraryError> {
-    write::changed_footprint(library, name, after)
+    let mut library = FootprintLibrary::open(library)?;
+    let (name, diagnostics) = library.change(name, after)?;
+    library.with(&name, diagnostics)
+}
+
+/// Removes the symbol `name` from the `.SchLib` library `library`.
+///
+/// # Errors
+/// When `library` is not a symbol library or has no such symbol.
+pub fn remove_symbol(library: &[u8], name: &str) -> Result<Vec<u8>, LibraryError> {
+    let mut library = SymbolLibrary::open(library)?;
+    library.remove(name)?;
+    Ok(library.finish())
+}
+
+/// Removes the footprint `name` from the `.PcbLib` library `library`, with the 3D models only it
+/// used.
+///
+/// # Errors
+/// When `library` is not a footprint library or has no such footprint.
+pub fn remove_footprint(library: &[u8], name: &str) -> Result<Vec<u8>, LibraryError> {
+    let mut library = FootprintLibrary::open(library)?;
+    library.remove(name)?;
+    Ok(library.finish())
 }

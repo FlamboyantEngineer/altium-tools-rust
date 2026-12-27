@@ -192,7 +192,7 @@ fn a_part_is_found_or_refused() {
         Err(LibraryError::Missing("U9".into()))
     );
     let not_a_sheet = extract_symbol(b"text", Pick::Reference("U1"), &PLAIN);
-    assert!(matches!(not_a_sheet, Err(LibraryError::NotLibrary(_))));
+    assert!(matches!(not_a_sheet, Err(LibraryError::WrongFile { .. })));
 }
 
 const MILS: i32 = 10_000;

@@ -1,7 +1,7 @@
 # Writing libraries
 
-Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add_symbol`,
-`update_footprint`, `update_symbol`, `remove_footprint`, `remove_symbol`, `symbol_name`. Boards are changed in place, see
+Entry points: `pcblib` and `schlib` in `altium_tools::write` for new libraries, and `altium_tools::library` for the
+items of one. Boards are changed in place, see
 [EDIT.md](EDIT.md). Sheets and projects cannot be written.
 
 ## AT-WR-1 Result
@@ -18,7 +18,7 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-1.3** Two names are the same when they are equal without regard to case, by the rule of the
   container (AT-CF-1.2).
   Items whose names differ only in case can still stand side by side in a library; then the one
-  with the exact name is the one meant.
+  with the exact name is the one meant. Every function finds an item by this rule.
 - **AT-WR-1.4** A storage name replaces `/`, `\`, `:`, `!` and control characters by `_`, is cut to 31
   UTF-16 units, and gets `~1`, `~2` and so on when it is taken or reserved. `SectionKeys` then
   links the item's name to it.
@@ -160,8 +160,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 
 ## AT-WR-4 Adding to a library
 
-- **AT-WR-4.1** `add_symbol` and `add_footprint` add one item, or replace the item of the same name when
-  `replace` is set. Else a used name is `UpdateError::Exists`.
+- **AT-WR-4.1** `put_symbol` and `put_footprint` add one item, or replace the item of the same name when
+  `replace` is set. Else a used name is `LibraryError::Exists`.
 - **AT-WR-4.2** All other items and unknown streams are copied byte for byte. The library's lists,
   counts, contents and models are brought up to date. A new footprint's assembly and courtyard go
   to the layers that have the role in the library. Only a role no layer has goes to its layer of
@@ -172,17 +172,17 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   untouched do not require a rebuild. Resolving a model ID collision changes the new table
   entry and its body reference only. The same text in a pad number or file name stays intact.
 - **AT-WR-4.4** A file that is no library of the kind, or damaged so that data would be lost, is
-  `UpdateError::NotLibrary`. So is every change of a library with an item whose records, or whose
+  `LibraryError::WrongFile`. So is every change of a library with an item whose records, or whose
   name, are cut. The input is never changed.
 - **AT-WR-4.5** `remove_symbol` and `remove_footprint` take out one item, with its places in the
-  library's lists and the 3D models only it used. An unknown name is `UpdateError::Missing`.
+  library's lists and the 3D models only it used. An unknown name is `LibraryError::Missing`.
 
 ## AT-WR-5 Changing an item in place
 
 - **AT-WR-5.1** `update_symbol` and `update_footprint` take the item's name and a changed copy of what the
   reader gives. Only the difference to the file is written. All other bytes of the item stay,
   with records and streams this library does not read. A new name renames the item; a name that
-  another item has is `UpdateError::Exists`.
+  another item has is `LibraryError::Exists`.
 - **AT-WR-5.2** Symbols take changes of the designator, value, properties, description, footprint, pad
   map, simulation model, the flags for BOM and board, drawings (AT-WR-5.13), and pins:
   place, length, name, number, type, decoration, colour, visibility and hidden net. Pins can be
@@ -203,7 +203,7 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   use the same mixed record order as pads. Invalid GUID framing or inconsistent indices for
   known primitive types stop structural edits. A cut link record, an out-of-range index or
   a mismatched count in a rewritten ID, via or expansion list also stops the edit.
-- **AT-WR-5.4** `UpdateError::Unsupported`, and nothing written: changes to texts, images, tracks,
+- **AT-WR-5.4** `LibraryError::Unsupported`, and nothing written: changes to texts, images, tracks,
   zones, vias and holes; parts added or removed; pins and drawings that several parts or display
   modes share; pads with a shape of their own or one per layer; items the file does not match.
 - **AT-WR-5.5** Reported, with the rest written: the place and look of a field, a
@@ -228,7 +228,7 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   reports that the next is current. The name of another makes that one current; any other name
   renames the current one.
 - **AT-WR-5.11** The changed item is read again and compared with what was asked. A name or pads that
-  differ without a report are `UpdateError::Unsupported`; other differences are reported.
+  differ without a report are `LibraryError::Unsupported`; other differences are reported.
 - **AT-WR-5.12** A record of properties ends at its first NUL (AT-CF-3.1). A record that is written again
   loses what the file has behind it, which no reader sees.
 
@@ -244,21 +244,32 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   their number follow. Rewriting `ExtendedPrimitiveInformation` after a removal uses the new
   index in the mixed `Data` stream, including for settings originally matched by type.
 
-## AT-WR-6 Single items
+## AT-WR-6 The items of a library
 
-`altium_tools::library` has the functions for one item of a library, for symbols with the shapes of
-`kicad_tools::library`. `LibraryError` is `UpdateError`.
+`altium_tools::library` has one function for each thing to do with one item, with the names, results and errors of
+those in `kicad_tools::library`.
 
 - **AT-WR-6.1** `symbol_names` and `footprint_names` list the names, `read_symbol` and `read_footprint` read
   one item, as `read_schlib` and `read_pcblib` give it without a file name. The other items are not
-  read. The exact name counts first, then one that differs in case.
+  read. The result has the diagnostics of the reader for this item and for the file as a whole, not those of its
+  neighbours.
 - **AT-WR-6.2** `put_symbol` and `put_footprint` add an item as in AT-WR-4, or make a new library when there
   is none.
-- **AT-WR-6.3** Those two, `update_symbol` and `update_footprint` (AT-WR-5) return `Changed`: the new bytes, the
-  diagnostics, and the item as the new library reads.
+- **AT-WR-6.3** Those two, the copies (AT-WR-6.5), `update_symbol` and `update_footprint` (AT-WR-5) return
+  `Changed`: the new bytes, the diagnostics, and the item as the new library reads.
 - **AT-WR-6.4** `symbol_bytes` and `footprint_bytes` give what the library keeps for one item, byte for byte: they
   change with the item, also where no reader sees it, and not with the others. The files of 3D models,
   which footprints share, are not among them.
+- **AT-WR-6.5** `copy_symbol` takes a symbol to another library, or to a new one, as it is stored, with all streams
+  and records that this crate does not read. Only this changes: its name in the record and the lists, and the
+  numbers of its fonts, also those of its pins, which are the other library's; fonts that library does not have are
+  added. Its images are added to the `Storage` stream. Another image of the same name there is `Unsupported`.
+- **AT-WR-6.6** `copy_footprint` does so for footprints. Its 3D models are added to the model table under AT-WR-4.3.
+  A mechanical layer it draws on that is plain and unused in the other library gets the name and kind it had. One
+  that is something else there keeps its number, and is reported (`altium.lib.layer-approximated`).
+- **AT-WR-6.7** `SymbolLibrary` and `FootprintLibrary` are open libraries with the same as methods, for many
+  items: the file is taken apart and laid out once. The result is that of one call after another. A method that fails
+  leaves the library as it was.
 
 ## AT-WR-7 Taking items out of a design
 

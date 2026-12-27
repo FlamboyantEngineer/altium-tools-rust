@@ -1,7 +1,6 @@
-//! Writes Altium libraries: footprints into a `.PcbLib` ([`pcblib`]) and symbols into a
-//! `.SchLib` ([`schlib`]), and adds one to a library that exists ([`add_footprint`],
-//! [`add_symbol`]). [`crate::library`] does the same to one item at a time and gives it back as
-//! the new library reads.
+//! Writes new Altium libraries: footprints into a `.PcbLib` ([`pcblib`]) and symbols into a
+//! `.SchLib` ([`schlib`]). [`crate::library`] adds, changes, copies and removes the items of a library
+//! that exists.
 //!
 //! Each [`Board`] given to [`pcblib`] is one footprint, laid out the way the KiCad and Altium
 //! readers produce footprints: one [`Component`](ecad_model::board::Component) at the origin
@@ -17,12 +16,13 @@
 //!   outlines as tracks and arcs, filled shapes as regions.
 //! - Keep-outs, drawn or as zones: tracks, arcs and regions with Altium's keep-out flag and
 //!   restrictions, never as copper.
-//! - Embedded STEP models as 3D bodies on mechanical 13 whose outline is the assembly outline
+//! - Vias through the board, and the texts of the footprint with their place, height and font.
+//! - Embedded STEP models as 3D bodies on the mechanical layer of the assembly drawing whose outline is the assembly outline
 //!   (or the box around the pads' positions).
 //!
 //! The designator and comment texts, and other texts that only repeat the designator, are not
-//! written (and not reported): Altium adds them from the component. Every other item kind that is left out is reported once per footprint in the
-//! returned diagnostics.
+//! written (and not reported): Altium adds them from the component. Every other item kind that is left out is
+//! reported once per footprint in the returned diagnostics.
 //!
 //! Altium lists footprints in Windows-1252. A name outside it is listed with `_` for the
 //! characters that do not fit, which is reported, and kept in full in the footprint's own
@@ -33,23 +33,26 @@
 //! (the `Simple.PcbLib` sample of the Apache-2.0 `altium` crate, see `tests/samples/NOTICE.md`).
 
 mod artwork;
+mod copy;
 mod edit;
 mod identity;
 mod loss;
 mod schlib;
+mod store;
 mod update;
 
 pub(crate) use artwork::via_record;
 #[cfg(feature = "edit")]
 pub(crate) use edit::Raw;
-pub(crate) use edit::{FOOTPRINTS, SYMBOLS, changed_footprint, changed_symbol};
-pub use edit::{remove_footprint, remove_symbol, update_footprint, update_symbol};
 use loss::{Loss, Losses};
 pub use schlib::{SymbolLibraryOptions, schlib};
-pub use update::{UpdateError, add_footprint, add_symbol, symbol_name};
+pub use store::{FootprintLibrary, SymbolLibrary};
+pub(crate) use store::{expect_footprints, expect_symbols, footprint_in, symbol_in};
+pub use update::symbol_name;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use ecad_model::Diagnostic;
 use ecad_model::board::{
@@ -88,15 +91,6 @@ pub struct Written {
     /// changed name has a code that ends in `name-changed` or `number-changed`; a moved pin has `altium.lib.pin-rounded`
     /// or `altium.lib.pin-out-of-range`.
     pub diagnostics: Vec<Diagnostic>,
-}
-
-impl<T> From<crate::library::Changed<T>> for Written {
-    fn from(changed: crate::library::Changed<T>) -> Self {
-        Self {
-            bytes: changed.bytes,
-            diagnostics: changed.diagnostics,
-        }
-    }
 }
 
 /// The farthest a coordinate of a footprint reaches, about 5.45 m: Altium's are signed 32-bit
@@ -611,8 +605,7 @@ struct Footprint<'a> {
     lost: Losses,
     /// The texts, for the stream that holds them in full.
     texts: Vec<String>,
-    /// Record and zlib stream of each embedded model.
-    models: Vec<(Vec<u8>, Vec<u8>)>,
+    models: Vec<Model>,
     /// Pad numbers that are cut or have characters that were replaced, and such model names.
     changed_pads: usize,
     changed_models: usize,
@@ -1217,7 +1210,7 @@ impl<'a> Footprint<'a> {
             ));
             record.push(0);
             let packed = miniz_oxide::deflate::compress_to_vec_zlib(data, 6);
-            self.models.push((record, packed));
+            self.models.push((record, Arc::new(packed)));
         }
     }
 
@@ -1562,6 +1555,9 @@ fn mech_role(n: u32, roles: Roles) -> (String, String) {
     )
 }
 
+/// Record and zlib stream of an embedded 3D model.
+type Model = (Vec<u8>, Arc<Vec<u8>>);
+
 /// One footprint as the streams and list entries a library holds for it.
 struct Parts {
     storage: String,
@@ -1575,8 +1571,7 @@ struct Parts {
     /// The line in the library's table of contents.
     contents: Vec<u8>,
     texts: Vec<String>,
-    /// Record and zlib stream of each embedded model.
-    models: Vec<(Vec<u8>, Vec<u8>)>,
+    models: Vec<Model>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -1767,11 +1762,7 @@ impl Parts {
             changes.push(format!("the library lists this footprint as {listed}"));
         }
         diagnostics.extend(name_changed(name, &changes));
-        let contents = to_windows_1252(&format!(
-            "Name={listed}|Pad Count={}|Height={}|Description={description}\r\n",
-            fp.pad_count,
-            mil(height).trim_end_matches("mil")
-        ));
+        let contents = contents_line(&listed, fp.pad_count as usize, height, &description);
         let mut parameters = vec![
             ("PATTERN".to_owned(), listed.clone()),
             ("HEIGHT".to_owned(), mil(height)),
@@ -1837,6 +1828,14 @@ impl Parts {
     }
 }
 
+/// A footprint's line in the library's table of contents.
+fn contents_line(listed: &str, pads: usize, height: Coord, description: &str) -> Vec<u8> {
+    to_windows_1252(&format!(
+        "Name={listed}|Pad Count={pads}|Height={}|Description={description}\r\n",
+        mil(height).trim_end_matches("mil")
+    ))
+}
+
 /// `FileHeader` stores each text length twice. Both counts exclude the Pascal length
 /// byte, unlike the blocks that list footprint names in Library/Data.
 /// The previous writer included one extra byte in both outer counts.
@@ -1877,6 +1876,15 @@ fn pcb_header(id: &[u8], extra: u32) -> Vec<u8> {
 ///
 /// [`Component::footprint`]: ecad_model::board::Component::footprint
 pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {
+    let (file, diagnostics) = pcblib_file(footprints, options);
+    Written {
+        bytes: file.finish(),
+        diagnostics,
+    }
+}
+
+/// [`pcblib`] before the file is laid out.
+fn pcblib_file(footprints: &[Board], options: &LibraryOptions) -> (Writer, Vec<Diagnostic>) {
     let mut cf = Writer::new();
     let mut diagnostics = Vec::new();
     let mut names = StorageNames::new(PCBLIB_ENTRIES);
@@ -1966,8 +1974,5 @@ pub fn pcblib(footprints: &[Board], options: &LibraryOptions) -> Written {
         }
         cf.add_stream("SectionKeys", sk);
     }
-    Written {
-        bytes: cf.finish(),
-        diagnostics,
-    }
+    (cf, diagnostics)
 }

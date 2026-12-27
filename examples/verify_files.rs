@@ -5,7 +5,11 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::Path;
 
-use altium_tools::{FileKind, library, project, read_any, write};
+use altium_tools::library::{
+    put_footprint, put_symbol, remove_footprint, remove_symbol, update_footprint, update_symbol,
+};
+use altium_tools::write::LibraryOptions;
+use altium_tools::{FileKind, library, project, read_any};
 use ecad_model::board::{Board, Component, Graphic};
 use ecad_model::geometry::{Point, Shape, Stroke};
 use ecad_model::layer::{Layer, Side};
@@ -73,7 +77,7 @@ impl Report {
         }
         if let Some(first) = design.footprints.first() {
             let name = &first.components[0].footprint;
-            let saved = write::update_footprint(&data, name, first)?;
+            let saved = update_footprint(&data, name, first)?;
             if read_any(&file, &saved.bytes)?.footprints != design.footprints {
                 return Err("unchanged footprint edit changed library content".into());
             }
@@ -82,7 +86,7 @@ impl Report {
             self.drawing_edits += 1;
         }
         if let Some(first) = design.symbols.first() {
-            let saved = write::update_symbol(&data, &first.lib_id, first)?;
+            let saved = update_symbol(&data, &first.lib_id, first)?;
             if read_any(&file, &saved.bytes)?.symbols != design.symbols {
                 return Err("unchanged symbol edit changed library content".into());
             }
@@ -101,12 +105,13 @@ impl Report {
                     footprint: name.clone(),
                     ..Component::default()
                 });
-                let inserted = write::add_footprint(&data, &part, false)?;
-                let added = library::read_footprint(&inserted.bytes, &name)?;
+                let inserted =
+                    put_footprint(Some(&data), &part, &LibraryOptions::default(), false)?;
+                let added = library::read_footprint(&inserted.bytes, &name)?.item;
                 if added.components[0].footprint != name {
                     return Err("added footprint changed name".into());
                 }
-                let removed = write::remove_footprint(&inserted.bytes, &name)?;
+                let removed = remove_footprint(&inserted.bytes, &name)?;
                 if read_any(&file, &removed)?.footprints != design.footprints {
                     return Err("adding and removing a footprint changed other footprints".into());
                 }
@@ -124,11 +129,11 @@ impl Report {
                     unit_count: 1,
                     ..SchSymbol::default()
                 };
-                let inserted = write::add_symbol(&data, &part, false)?;
-                if library::read_symbol(&inserted.bytes, &name)?.lib_id != name {
+                let inserted = put_symbol(Some(&data), &part, false)?;
+                if library::read_symbol(&inserted.bytes, &name)?.item.lib_id != name {
                     return Err("added symbol changed name".into());
                 }
-                let removed = write::remove_symbol(&inserted.bytes, &name)?;
+                let removed = remove_symbol(&inserted.bytes, &name)?;
                 if read_any(&file, &removed)?.symbols != design.symbols {
                     return Err("adding and removing a symbol changed other symbols".into());
                 }
@@ -166,12 +171,12 @@ fn drawing_round_trip(
         component: Some(0),
         net: None,
     });
-    let added = write::update_footprint(data, name, &edited)?;
-    let found = library::read_footprint(&added.bytes, name)?;
+    let added = update_footprint(data, name, &edited)?;
+    let found = library::read_footprint(&added.bytes, name)?.item;
     if found.graphics.len() != edited.graphics.len() {
         return Err("drawing count did not increase by one".into());
     }
-    let restored = write::update_footprint(&added.bytes, name, first)?;
+    let restored = update_footprint(&added.bytes, name, first)?;
     if read_any(file, &restored.bytes)?.footprints != footprints {
         return Err("adding and removing a drawing changed the library".into());
     }
