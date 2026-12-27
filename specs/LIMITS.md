@@ -119,7 +119,7 @@ messages are for people. `file`, `items`, `count` and `layer` say what a message
 
 - **AT-LIM-3.1** `<what>` of the codes that end in `-not-written`: `alternate-footprint`, `angle`, `attribute`,
   `component`, `do-not-populate`, `drawing`, `field-look`, `field`, `fill`, `footprint-removal`, `hole`, `image`,
-  `keepout`, `keepout-rule`, `layer`, `layer-role`, `line-ending`, `model-hidden`, `model`, `model-scale`, `net`,
+  `jumper`, `keepout`, `keepout-rule`, `layer`, `layer-role`, `line-ending`, `model-hidden`, `model`, `model-scale`, `net`,
   `opening`, `out-of-range`, `outline`, `pad-change`, `pad-map`, `pad`, `pin-look`, `placement`, `polygon-hole`,
   `region`, `text-box`, `text`, `via`, `via-protection`. Of those that end in `-approximated`: `angle`, `change`,
   `dash`, `layer`, `line-break`, `opacity`, `pad-layers`, `paste-margin`, `pin-type`, `separator`, `text`.

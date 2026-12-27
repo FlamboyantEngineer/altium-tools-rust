@@ -34,6 +34,9 @@ Entry points: `read_pcblib`, `read_any`. Writing is in [WRITING.md](WRITING.md).
   that differs from the inflated STEP bytes warns once per footprint. Both signed and
   unsigned decimal spellings are accepted. The embedded data stays available.
 
+- **AT-FPL-2.8** A footprint keeps the jumper groups of AT-PCB-8.10. Their wires are hidden
+  because a library footprint has no assigned nets.
+
 ## Known gaps
 
 - Integrated libraries (`.IntLib`) are not supported.

@@ -92,6 +92,9 @@ pub(crate) const TOP: (u8, u32) = (legacy::TOP, 0x0100_0001);
 pub(crate) const BOTTOM: (u8, u32) = (legacy::BOTTOM, 0x0100_FFFF);
 pub(crate) const MULTI: (u8, u32) = (legacy::MULTI_LAYER, 0x0103_000F);
 
+/// A nonzero signed number groups the pads of a jumper within a part.
+pub(crate) const PAD_JUMPER: std::ops::Range<usize> = 110..112;
+
 /// Altium uses this id in preference to the layer byte at the start of the pad.
 pub(crate) const PAD_LAYER_ID: std::ops::Range<usize> = 114..118;
 
@@ -561,6 +564,7 @@ fn read_library(
         r.read_primitives(&data[skip.min(data.len())..], Some(0), false);
         r.resolve_texts(file_name, None);
         r.resolve_barcodes(file_name, None);
+        r.jumpers();
         r.finish_through_bodies();
         // Once for the whole library.
         library.square_holes += std::mem::take(&mut r.square_holes);
@@ -2686,9 +2690,11 @@ impl<'d, 'f> PcbReader<'d, 'f> {
         }
         if through || copper.from.is_copper() {
             // Older, shorter records have no jumper number.
-            let byte = |at: usize| blocks[4].get(at).copied().unwrap_or(0);
-            let jumper = i16::from_le_bytes([byte(110), byte(111)]);
-            if let Some(component) = component.filter(|_| jumper != 0) {
+            if let Some(component) = component
+                && let Some(bytes) = blocks[4].get(PAD_JUMPER).and_then(<[u8]>::first_chunk)
+                && let jumper = i16::from_le_bytes(*bytes)
+                && jumper != 0
+            {
                 let pads = self.jumper_pads.entry((component, jumper)).or_default();
                 pads.push(self.board.pads.len());
             }

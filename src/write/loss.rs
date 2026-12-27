@@ -109,6 +109,10 @@ pub(super) const PAD_INNER: Loss = Loss {
     what: "pad(s) on inner layers",
     code: "altium.lib.pad-not-written",
 };
+pub(super) const JUMPER: Loss = Loss {
+    what: "jumper group(s) without distinct available pads or a free number",
+    code: "altium.lib.jumper-not-written",
+};
 pub(super) const PAD_SPAN: Loss = Loss {
     what: "through pad(s) with copper on some layers only (written on all)",
     code: "altium.lib.pad-layers-approximated",

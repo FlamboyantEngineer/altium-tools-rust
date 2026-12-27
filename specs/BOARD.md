@@ -149,7 +149,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_with`, and `pcb::read_rules` 
 - **AT-PCB-8.9** A pad on a layer that is not copper becomes filled graphics there. A mechanical layer above 16 comes
   from the V7 layer id.
 - **AT-PCB-8.10** Pads of one component with the same jumper number, other than 0, are a `Jumper`. Altium Designer draws its
-  wire as a curved line, and not when the net has `JUMPERSVISIBLE` off.
+  wire as a curved line, and not when the net has `JUMPERSVISIBLE` off. A pad needs both bytes
+  of the signed jumper number (offsets 110 and 111) to join a group.
 - **AT-PCB-8.11** `CustomMaskShapes` gives a pad paste or mask openings of their own shape and size, around the centre
   of its copper. Such an opening is a filled `Graphic` on the paste or mask layer with the part and net of the pad, and
   `paste` or `mask` is off on that side. One like the copper stays the pad's own, with the margin 0. A shape
