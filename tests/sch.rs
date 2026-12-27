@@ -1,5 +1,7 @@
 //! Checks the schematic readers against the sample files.
 
+mod source;
+
 use ecad_model::geometry::mil;
 use ecad_model::schematic::{LabelKind, LabelShape};
 
@@ -101,7 +103,7 @@ fn project_reads_the_same_from_memory() {
     let dir = std::path::Path::new("tests/samples");
     let bytes = std::fs::read(dir.join("simple-proj.PrjPcb")).unwrap();
     let mut asked = Vec::new();
-    let from_memory = altium_tools::read_project_with("simple-proj.PrjPcb", &bytes, |rel| {
+    let from_memory = source::read_project("simple-proj.PrjPcb", &bytes, |rel| {
         asked.push(rel.to_owned());
         std::fs::read(dir.join(rel)).map_err(|e| e.to_string())
     });

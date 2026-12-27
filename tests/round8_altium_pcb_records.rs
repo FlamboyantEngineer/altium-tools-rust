@@ -1,6 +1,8 @@
 //! Round 8 regressions of the board reader, built from synthetic documents: names outside
 //! Windows-1252, barcodes, 3D bodies, hatched pours, limits, layer names and board regions.
 
+mod source;
+
 use std::fmt::Write as _;
 use std::io::{Cursor, Write as _};
 
@@ -250,7 +252,7 @@ fn barcodes_resolve_project_parameters() {
     let props = blocks(&[TWO]);
     let file = compound(&[("Board6", &props), ("Texts6", &texts)]);
     let project = b"[Document1]\nDocumentPath=a.PcbDoc\n[Parameter1]\nName=Serial\nValue=A7\n";
-    let design = altium_tools::read_project_with("a.PrjPcb", project, |_| Ok(file.clone()));
+    let design = source::read_project("a.PrjPcb", project, |_| Ok(file.clone()));
     // Two characters, start and stop: five bars each.
     assert_eq!(design.board.unwrap().graphics.len(), 20);
 }
@@ -481,11 +483,16 @@ fn hatched_pours_are_poured_copper() {
     // The arc under its own pen is still copper without a length.
     assert_eq!(board.graphics.len(), 1);
     assert_eq!(board.graphics[0].net, Some(0));
+    // Reading measures nothing (AT-PCB-13.5).
+    assert!(board.lengths.is_empty());
+    let mut board = board;
+    board.update_lengths();
     assert_eq!(board.lengths.nets[0].unrouted.len(), 1);
 
     // A track of no polygon, and one of a polygon past the list, are routing.
     for polygon in [0xFFFF, 7] {
-        let board = hatched(&track(1, 0, polygon, ends), &[]);
+        let mut board = hatched(&track(1, 0, polygon, ends), &[]);
+        board.update_lengths();
         assert_eq!(board.tracks.len(), 1);
         assert_eq!(board.zones[0].fill.len(), 0);
         assert_eq!(board.lengths.nets[0].unrouted.len(), 0);

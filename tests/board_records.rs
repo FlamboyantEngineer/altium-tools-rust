@@ -1,5 +1,7 @@
 //! Binary record regressions for the board reader, built from synthetic documents.
 
+mod source;
+
 use std::io::{Cursor, Write as _};
 
 use ecad_model::Design;
@@ -679,6 +681,61 @@ fn instances_of_an_embedded_model_share_one_buffer() {
     let b = embedded(&board.components[1].models[0]);
     assert_eq!(&a[..], &b"Altium embedded model ".repeat(20)[..]);
     assert!(std::sync::Arc::ptr_eq(a, b));
+}
+
+/// AT-LIM-1.7
+#[test]
+fn a_caller_leaves_models_out_or_bounds_them() {
+    let mut models = Vec::new();
+    block(&mut models, b"|ID={M}|NAME=part.step|\0");
+    let mut footprint = Vec::new();
+    block(&mut footprint, b"A");
+    footprint.extend(step_body(0));
+    let library = compound(&[
+        ("Library/Models/Data", &models),
+        ("Library/Models/0", &ZMODEL),
+        ("A", &footprint),
+    ]);
+    let mut components = Vec::new();
+    block(&mut components, b"|X=0mil|Y=0mil|PATTERN=A|");
+    let document = compound(&[
+        ("Board6", b"\0\0\0\0"),
+        ("Models", &models),
+        ("Models/0", &ZMODEL),
+        ("Components6", &components),
+        ("ComponentBodies6", &step_body(0)),
+    ]);
+    let read = |models, max_embedded| {
+        let options = altium_tools::ReadOptions {
+            models,
+            max_embedded,
+            ..altium_tools::ReadOptions::default()
+        };
+        [("a.PcbLib", &library), ("a.PcbDoc", &document)].map(|(name, bytes)| {
+            let design = altium_tools::read_any_with(name, bytes, &options).unwrap();
+            let board = design.footprints.first().or(design.board.as_ref());
+            let model = board.unwrap().components[0].models[0].source.clone();
+            let limits = design.diagnostics.iter();
+            let limits = limits.filter(|d| d.code == "altium.pcb.size-limit").count();
+            (model, limits)
+        })
+    };
+    let named = ecad_model::board::ModelSource::Path {
+        path: "part.step".to_owned(),
+    };
+    let size = b"Altium embedded model ".len() * 20;
+    for (model, limits) in read(true, size) {
+        let ecad_model::board::ModelSource::Embedded { data, .. } = model else {
+            panic!("embedded model expected, got {model:?}")
+        };
+        assert_eq!((data.len(), limits), (size, 0));
+    }
+    for (model, limits) in read(true, size - 1) {
+        assert_eq!((model, limits), (named.clone(), 1));
+    }
+    for (model, limits) in read(false, size) {
+        assert_eq!((model, limits), (named.clone(), 0));
+    }
 }
 
 #[test]
@@ -2364,7 +2421,7 @@ fn project_uses_the_first_readable_board_without_importing_later_board_diagnosti
         [Document3]\nDocumentPath=Other.PcbDoc\n";
     let mut props = Vec::new();
     block(&mut props, b"|LAYER1NEXT=32|");
-    let design = altium_tools::read_project_with("Demo.PrjPcb", manifest, |name| match name {
+    let design = source::read_project("Demo.PrjPcb", manifest, |name| match name {
         "missing.PcbDoc" => Err("missing".to_owned()),
         "Boards/Main.PcbDoc" => Ok(compound(&[("Board6", &props)])),
         "Other.PcbDoc" => Ok(compound(&[("Board6", &props), ("Tracks6", &[255])])),
@@ -2406,7 +2463,7 @@ fn a_project_resolves_document_expressions_in_schematic_and_silk_text() {
     ]
     .concat();
     let board = compound(&[("Board6", &props), ("Texts6", &texts)]);
-    let d = altium_tools::read_project_with("Demo.PrjPcb", manifest.as_bytes(), |name| {
+    let d = source::read_project("Demo.PrjPcb", manifest.as_bytes(), |name| {
         Ok(if name.ends_with(".SchDoc") {
             sch.as_bytes().to_vec()
         } else {
@@ -2462,7 +2519,7 @@ fn indexed_channels_take_physical_order_from_their_placed_uid_paths() {
             ("Components6", &components),
             ("Texts6", &texts),
         ]);
-        let design = altium_tools::read_project_with("Demo.PrjPcb", manifest, |name| {
+        let design = source::read_project("Demo.PrjPcb", manifest, |name| {
             Ok(match name {
                 "Top.SchDoc" => top.to_vec(),
                 "Child.SchDoc" => child.to_vec(),
@@ -2820,4 +2877,390 @@ fn a_dimension_line_leaves_out_its_text() {
 
 fn mil_point(x: i64, y: i64) -> Point {
     Point::new(x * 25_400, y * 25_400)
+}
+
+/// The main block of a rectangular 20 by 10 mil pad turned by 90 degrees, at (100, 0) mil.
+fn pad_block(layer: u8, component: u16) -> [u8; 120] {
+    let mut main = [0u8; 120];
+    let mut put = |at: usize, bytes: &[u8]| main[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, &[layer]);
+    put(3, &0xFFFF_u16.to_le_bytes());
+    put(5, &0xFFFF_u16.to_le_bytes());
+    put(7, &component.to_le_bytes());
+    put(13, &1_000_000_i32.to_le_bytes());
+    for face in [21, 29, 37] {
+        put(face, &200_000_i32.to_le_bytes());
+        put(face + 4, &100_000_i32.to_le_bytes());
+    }
+    put(49, &[2; 3]);
+    put(52, &90_f64.to_le_bytes());
+    main
+}
+
+fn pad_record(main: &[u8]) -> Vec<u8> {
+    let mut out = vec![2];
+    for bytes in [&b"\x011"[..], &[], &[], &[], main, &[]] {
+        block(&mut out, bytes);
+    }
+    out
+}
+
+/// A pad whose paste, or else mask, opening has a shape of its own.
+fn custom_pad(layer: u8, value_at: usize, mode_at: usize) -> Vec<u8> {
+    let mut main = pad_block(layer, 0);
+    main[value_at..value_at + 4].copy_from_slice(&(-999_989_999_i32).to_le_bytes());
+    main[mode_at] = 2;
+    pad_record(&main)
+}
+
+/// AT-PCB-8.11
+#[test]
+fn pads_keep_paste_and_mask_openings_of_their_own_shape() {
+    const PASTE: (usize, usize) = (86, 101);
+    const MASK: (usize, usize) = (90, 102);
+    let mut components = Vec::new();
+    block(&mut components, b"|SOURCEDESIGNATOR=U1|");
+    let read = |pad: Vec<u8>, shapes: &str| {
+        let mut stream = Vec::new();
+        block(
+            &mut stream,
+            format!("|PRIMITIVEINDEX=1{shapes}\0").as_bytes(),
+        );
+        let pads = [pad_record(&pad_block(1, 0)), pad].concat();
+        let design = read_doc(
+            &[
+                ("Components6", &components),
+                ("Pads6", &pads),
+                ("CustomMaskShapes", &stream),
+            ],
+            "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+        );
+        let notes = design.diagnostics.iter();
+        let notes = notes.filter(|d| d.code == "altium.pcb.custom-mask-shape");
+        let notes: Vec<_> = notes.map(|d| d.count).collect();
+        (design.board.unwrap(), notes)
+    };
+    let bounds = |board: &Board, layer: Layer| {
+        let own = board.graphics.iter().filter(|g| g.layer == layer);
+        let own: Vec<_> = own.collect();
+        assert_eq!(own.len(), 1, "{:?}", board.graphics);
+        assert!(own[0].filled && own[0].component == Some(0));
+        let Shape::Polygon(polygon) = &own[0].shape else {
+            panic!("{:?}", own[0].shape)
+        };
+        polygon.outline.bbox()
+    };
+
+    // The sizes of a real board: 27.5591 by 11.811 mil, turned with the pad.
+    let paste = "|SPM0.LAYER=TOPPASTE|SPM0.SHAPE=ROUNDEDRECTANGLE|SPM0.XSIZE=275591\
+                 |SPM0.YSIZE=118110|SPM0.CRPCT=50";
+    let (board, notes) = read(custom_pad(1, PASTE.0, PASTE.1), paste);
+    assert_eq!(notes, []);
+    // The pad before it is as it was.
+    assert_eq!(board.pads[0].paste, [true, false]);
+    assert_eq!(board.pads[1].paste, [false; 2]);
+    assert_eq!(board.pads[1].paste_margin, None);
+    assert_eq!(board.pads[1].mask, [true, false]);
+    let opening = bounds(&board, Layer::SolderPaste(Side::Top));
+    assert_eq!((opening.width(), opening.height()), (300_000, 700_000));
+    assert_eq!(opening.center(), Point::new(100 * MIL, 0));
+
+    let mask = "|SPM0.LAYER=BOTTOMSOLDER|SPM0.SHAPE=ROUND|SPM0.XSIZE=300000|SPM0.YSIZE=200000";
+    let (board, notes) = read(custom_pad(32, MASK.0, MASK.1), mask);
+    assert_eq!(notes, []);
+    assert_eq!(
+        (board.pads[1].mask, board.pads[1].mask_margin),
+        ([false; 2], None)
+    );
+    assert_eq!(board.pads[1].paste, [false, true]);
+    let opening = bounds(&board, Layer::SolderMask(Side::Bottom));
+    assert_eq!((opening.width(), opening.height()), (20 * MIL, 30 * MIL));
+
+    // An opening like the copper is the plain one.
+    let same = "|SPM0.LAYER=TOPPASTE|SPM0.SHAPE=RECTANGLE|SPM0.XSIZE=200000|SPM0.YSIZE=100000";
+    let (board, notes) = read(custom_pad(1, PASTE.0, PASTE.1), same);
+    assert_eq!((board.graphics.len(), notes.len()), (0, 0));
+    assert_eq!(
+        (board.pads[1].paste, board.pads[1].paste_margin),
+        ([true, false], Some(0))
+    );
+
+    // What is not known keeps an opening like the copper, and is told.
+    for odd in [
+        "",
+        "|SPM0.LAYER=TOPPASTE|SPM0.SHAPE=STAR|SPM0.XSIZE=200000|SPM0.YSIZE=100000",
+        "|SPM0.LAYER=TOPPASTE|SPM0.SHAPE=ROUND|SPM0.XSIZE=9|SPM0.YSIZE=9|SPM0.HOLES=2",
+        "|SPM0.LAYER=TOPPASTE|SPM0.SHAPE=ROUND|SPM0.XSIZE=0|SPM0.YSIZE=9",
+    ] {
+        let (board, notes) = read(custom_pad(1, PASTE.0, PASTE.1), odd);
+        assert_eq!(notes, [Some(1)], "{odd}");
+        assert_eq!(board.graphics.len(), 0);
+        assert_eq!(
+            (board.pads[1].paste, board.pads[1].paste_margin),
+            ([true, false], Some(0))
+        );
+    }
+}
+
+/// AT-PCB-5.5
+#[test]
+fn a_board_holds_the_parameters_of_its_parts() {
+    let mut components = Vec::new();
+    block(&mut components, b"|UNIQUEID=FIRST|SOURCEDESIGNATOR=R1|");
+    block(
+        &mut components,
+        b"|UNIQUEID=ABCDEFGH|SOURCEDESIGNATOR=R2|SOURCEDESCRIPTION=Resistor|",
+    );
+    block(&mut components, b"|SOURCEDESIGNATOR=R3|");
+    let mut stream = Vec::new();
+    for record in [
+        // The id counts, not the number.
+        "|PRIMITIVEID=ABCDEFGH|ID=Component#0|VARIANTGUID=|COUNT=5",
+        "|NAME=Manufacturer Part Number 1|VALUE=RC0603FR-07|ISIMPORTED=TRUE",
+        "|NAME=Link|VALUE=https://example.com/?file{}a",
+        "|NAME=Tol?|VALUE=?|UNICODE__NAME=84,111,108,937|UNICODE__VALUE=177,49,37",
+        "|NAME=Description|VALUE=Other",
+        "|NAME=ID|VALUE=|ID=Component#0",
+        "|PRIMITIVEID=ABCDEFGH|ID=Component#1|APPURTENANCE=Footprint|VARIANTGUID=|COUNT=1",
+        "|NAME=Of the footprint|VALUE=1",
+        "|PRIMITIVEID=ABCDEFGH|ID=Component#1|VARIANTGUID={1}|COUNT=1",
+        "|NAME=Of a variant|VALUE=1",
+        "|PRIMITIVEID=GONE|ID=Component#0|VARIANTGUID=|COUNT=1",
+        "|NAME=Of another part|VALUE=1",
+        "|PRIMITIVEID=|ID=Component#2|COUNT=1",
+        "|NAME=Power|VALUE=1 W",
+    ] {
+        block(&mut stream, format!("{record}\0").as_bytes());
+    }
+    let board = read_board(&[
+        ("Components6", &components),
+        ("PrimitiveParameters", &stream),
+    ]);
+    let of = |i: usize| {
+        let properties = board.components[i].properties.iter();
+        let properties = properties.map(|(k, v)| (k.as_str(), v.as_str()));
+        properties.collect::<Vec<_>>()
+    };
+    assert_eq!(of(0), []);
+    assert_eq!(
+        of(1),
+        [
+            ("ID", ""),
+            ("Link", "https://example.com/?file=a"),
+            ("Manufacturer Part Number 1", "RC0603FR-07"),
+            ("Tol\u{3a9}", "\u{b1}1%"),
+            ("description", "Resistor"),
+            ("sourcedescription", "Resistor"),
+        ]
+    );
+    assert_eq!(of(2), [("Power", "1 W")]);
+}
+
+/// AT-PCB-5.6, AT-PCB-8.12
+#[test]
+fn parts_and_pads_have_the_ids_of_the_file() {
+    let mut components = Vec::new();
+    for id in ["AAAAAAAA", "TWICETWO", "TWICETWO", ""] {
+        block(&mut components, format!("|UNIQUEID={id}|").as_bytes());
+    }
+    let pads = pad_record(&pad_block(1, 0)).repeat(3);
+    let mut ids = Vec::new();
+    for (kind, index, id) in [
+        ("Pad", 0, "PADPADPA"),
+        ("Via", 1, "VIAVIAVI"),
+        ("Pad", 2, "TWO"),
+    ] {
+        let text = format!("|PRIMITIVEINDEX={index}|PRIMITIVEOBJECTID={kind}|UNIQUEID={id}");
+        block(&mut ids, text.as_bytes());
+    }
+    let board = read_board(&[
+        ("Components6", &components),
+        ("Pads6", &pads),
+        ("UniqueIDPrimitiveInformation", &ids),
+    ]);
+    let parts: Vec<_> = board.components.iter().map(|c| c.id.as_deref()).collect();
+    assert_eq!(parts, [Some("AAAAAAAA"), None, None, None]);
+    let pads: Vec<_> = board.pads.iter().map(|p| p.id.as_deref()).collect();
+    assert_eq!(pads, [Some("PADPADPA"), None, Some("TWO")]);
+}
+
+/// AT-PCB-8.9
+#[test]
+fn a_pad_on_a_high_mechanical_layer_is_drawn_there() {
+    let mut main = pad_block(72, 0xFFFF);
+    main[114..118].copy_from_slice(&0x0102_0014_u32.to_le_bytes());
+    let board = read_board(&[("Pads6", &pad_record(&main))]);
+    assert_eq!(board.graphics[0].layer, Layer::Mechanical(20));
+}
+
+/// AT-PCB-9.6
+#[test]
+fn the_plane_clearance_is_that_of_its_rule() {
+    let read = |rules: &[&str]| {
+        let rules: Vec<_> = rules
+            .iter()
+            .map(|r| rule(&format!("|RULEKIND=PlaneClearance{r}")))
+            .collect();
+        read_board(&[("Rules6", &rules.concat())]).plane_clearance
+    };
+    let all = "|SCOPE1EXPRESSION=All|SCOPE2EXPRESSION=All|ENABLED=TRUE";
+    let first = format!("{all}|PRIORITY=2|CLEARANCE=15mil");
+    let better = format!("{all}|PRIORITY=1|CLEARANCE=8mil");
+    let off = "|SCOPE1EXPRESSION=All|ENABLED=FALSE|PRIORITY=0|CLEARANCE=1mil";
+    let scoped = "|SCOPE1EXPRESSION=InNet('GND')|PRIORITY=0|CLEARANCE=2mil";
+    assert_eq!(read(&[&first, off, scoped]), Some(15 * MIL));
+    assert_eq!(read(&[&first, &better]), Some(8 * MIL));
+    assert_eq!(read(&[off, scoped]), None);
+}
+
+/// AT-PCB-13.1
+#[test]
+fn a_net_has_all_its_classes() {
+    let mut nets = Vec::new();
+    block(&mut nets, b"|NAME=VCC|");
+    block(&mut nets, b"|NAME=CLK|");
+    let mut classes = Vec::new();
+    for class in [
+        "|NAME=All Nets|KIND=0|SUPERCLASS=TRUE|M0=VCC|M1=CLK",
+        "|NAME=Digital|KIND=0|SUPERCLASS=FALSE|M0=VCC|M1=CLK|M2=VCC",
+        "|NAME=Power|KIND=0|SUPERCLASS=FALSE|M0=VCC",
+        "|NAME=Digital|KIND=0|SUPERCLASS=FALSE|M0=VCC",
+    ] {
+        block(&mut classes, class.as_bytes());
+    }
+    let board = read_board(&[("Nets6", &nets), ("Classes6", &classes)]);
+    let of = |i: usize| (board.nets[i].class.as_deref(), &board.nets[i].classes[..]);
+    assert_eq!(of(0).0, Some("Digital"));
+    assert_eq!(of(0).1, ["Digital", "Power"]);
+    assert_eq!(of(1), (Some("Digital"), &["Digital".to_owned()][..]));
+}
+
+/// AT-PCB-13.8, AT-PCB-13.9
+#[test]
+fn the_design_rules_are_read_on_their_own() {
+    let mut nets = Vec::new();
+    block(&mut nets, b"|NAME=VCC|");
+    let mut classes = Vec::new();
+    for name in ["Digital", "Power"] {
+        let class = format!("|NAME={name}|KIND=0|SUPERCLASS=FALSE|M0=VCC");
+        block(&mut classes, class.as_bytes());
+    }
+    let rules = [
+        rule("|RULEKIND=Clearance|NAME=Clearance|SCOPE1EXPRESSION=All|SCOPE2EXPRESSION=All|PRIORITY=2|GAP=6mil"),
+        rule("|RULEKIND=Clearance|NAME=Clearance_Room|SCOPE1EXPRESSION=WithinRoom('A')|PRIORITY=1|GAP=4mil"),
+        // The second class of the net counts too.
+        rule("|RULEKIND=Width|NAME=Width_Power|SCOPE1EXPRESSION=InNetClass('Power')|PREFEREDWIDTH=20mil"),
+    ]
+    .concat();
+    let bytes = compound(&[
+        ("Board6", b"\0\0\0\0"),
+        ("Nets6", &nets),
+        ("Classes6", &classes),
+        ("Rules6", &rules),
+    ]);
+    let (rules, notes) = altium_tools::pcb::read_rules(&bytes).unwrap();
+    assert_eq!(rules.default.clearance, 6 * MIL);
+    let board = altium_tools::read_pcbdoc("a.PcbDoc", &bytes)
+        .unwrap()
+        .board
+        .unwrap();
+    assert_eq!(rules.of(&board, Some(0)).track_width, 20 * MIL);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].code, "altium.pcb.rule-not-read");
+    assert_eq!(notes[0].items, ["Clearance_Room"]);
+    let sheet = std::fs::read("tests/samples/simple.SchDoc").unwrap();
+    let error = altium_tools::pcb::read_rules(&sheet).unwrap_err();
+    assert!(matches!(
+        error,
+        altium_tools::Error::MissingStream("Board6")
+    ));
+}
+
+/// AT-PCB-8.11, AT-WR-7.4: openings with a shape of their own go with the part into a library, the pad keeps none
+/// like its copper.
+#[test]
+fn openings_of_their_own_shape_go_into_a_library() {
+    let mut components = Vec::new();
+    block(&mut components, b"|SOURCEDESIGNATOR=U1|PATTERN=QFN|");
+    let mut shapes = Vec::new();
+    for (pad, layer) in [(0, "TOPPASTE"), (1, "TOPSOLDER")] {
+        let text = format!(
+            "|PRIMITIVEINDEX={pad}|SPM0.LAYER={layer}|SPM0.SHAPE=ROUND|SPM0.XSIZE=300000|SPM0.YSIZE=150000\0"
+        );
+        block(&mut shapes, text.as_bytes());
+    }
+    let pads = [custom_pad(1, 86, 101), custom_pad(1, 90, 102)].concat();
+    let mut props = Vec::new();
+    block(
+        &mut props,
+        b"|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let document = compound(&[
+        ("Components6", &components),
+        ("Pads6", &pads),
+        ("CustomMaskShapes", &shapes),
+        ("Board6", &props),
+    ]);
+    let taken = altium_tools::library::extract_footprints(&document).unwrap();
+    let taken = &taken[0].item;
+    let options = altium_tools::write::LibraryOptions::default();
+    let made = altium_tools::library::put_footprint(None, taken, &options, false);
+    let made = made.unwrap();
+    assert!(made.diagnostics.is_empty(), "{:?}", made.diagnostics);
+    let openings = |board: &Board| {
+        let pads: Vec<_> = board.pads.iter().map(|p| (p.paste, p.mask)).collect();
+        let sized = |layer| {
+            let own = board.graphics.iter().filter(|g| g.layer == layer);
+            let boxes = own.map(|g| g.shape.bbox());
+            boxes
+                .map(|b| [b.width(), b.height()].map(|v| v / 1000))
+                .collect::<Vec<_>>()
+        };
+        let sides = [Layer::SolderPaste(Side::Top), Layer::SolderMask(Side::Top)];
+        (pads, sides.map(sized))
+    };
+    let own = vec![[15 * MIL / 1000, 30 * MIL / 1000]];
+    let expected = (
+        vec![([false; 2], [true, false]), ([true, false], [false; 2])],
+        [own.clone(), own],
+    );
+    assert_eq!(openings(taken), expected);
+    assert_eq!(openings(&made.item), expected);
+}
+
+/// AT-PCB-3.15, AT-PCB-7.6
+#[test]
+fn a_board_says_which_layers_are_a_pair_and_whose_a_via_is() {
+    let mut components = Vec::new();
+    block(&mut components, b"|SOURCEDESIGNATOR=U1|");
+    let own = via(0, 2, false, false, None);
+    let mut part = own.clone();
+    // The component of a record is at byte 7 of its block.
+    part[5 + 7..5 + 9].copy_from_slice(&0_u16.to_le_bytes());
+    let mut free = own;
+    free[5 + 7..5 + 9].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    let design = read_doc(
+        &[
+            ("Components6", &components),
+            ("Vias6", &[part, free].concat()),
+        ],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535\
+         |V9_CACHE_LAYER0_LAYERID=16908291|V9_CACHE_LAYER0_NAME=A|V9_CACHE_LAYER0_MECHKIND=AssemblyTop\
+         |MECHPAIR0L1=MECHANICAL11|MECHPAIR0L2=MECHANICAL21|MECHPAIR1L1=MECHANICAL3|MECHPAIR1L2=MECHANICAL4\
+         |MECHPAIR2L1=MECHANICAL11|MECHPAIR2L2=MECHANICAL12\
+         |MECHPAIR3L1=MECHANICAL13|MECHPAIR3L2=MECHANICAL14\r\n",
+    );
+    let board = design.board.unwrap();
+    let parts: Vec<_> = board.vias.iter().map(|v| v.component).collect();
+    assert_eq!(parts, [Some(0), None]);
+    let assembly = Layer::Fabrication(Side::Top);
+    assert_eq!(
+        board.layer_pairs,
+        [
+            [Layer::Mechanical(11), Layer::Mechanical(21)],
+            [assembly, Layer::Mechanical(4)],
+            [Layer::Mechanical(13), Layer::Mechanical(14)],
+        ]
+    );
+    assert_eq!(board.flipped_layer(Layer::Mechanical(4)), assembly);
 }

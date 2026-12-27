@@ -4,10 +4,10 @@
 use std::io::{Cursor, Read as _};
 use std::sync::Arc;
 
+use altium_tools::library::{put_footprint, remove_footprint, update_footprint};
 use altium_tools::read_pcblib;
-use altium_tools::write::{
-    LibraryOptions, Written, add_footprint, pcblib, remove_footprint, update_footprint,
-};
+use altium_tools::write::{LibraryOptions, Written, pcblib};
+use ecad_model::Diagnostic;
 use ecad_model::board::{
     Board, Component, Drill, Graphic, Model3d, ModelFormat, ModelSource, Pad, PadKind, PadShape,
     Zone,
@@ -18,12 +18,12 @@ use ecad_model::layer::{Layer, LayerSpan, Side};
 const SAVED: &[u8] = include_bytes!("samples/Simple.PcbLib");
 const MM: i64 = 1_000_000;
 
-fn messages(w: &Written) -> Vec<&str> {
-    w.diagnostics.iter().map(|d| &d.message[..]).collect()
+fn messages(w: &[Diagnostic]) -> Vec<&str> {
+    w.iter().map(|d| &d.message[..]).collect()
 }
 
 /// The reports are exactly those that contain `wanted`, in any order.
-fn reports(w: &Written, wanted: &[&str]) {
+fn reports(w: &[Diagnostic], wanted: &[&str]) {
     let got = messages(w);
     assert_eq!(got.len(), wanted.len(), "{got:?}");
     for text in wanted {
@@ -98,6 +98,7 @@ fn drawing(layer: Layer, shape: Shape) -> Graphic {
         net: None,
         clear: false,
         keepout: None,
+        id: None,
     }
 }
 
@@ -212,7 +213,11 @@ fn a_pad_of_a_free_shape_adds_no_copper() {
                 }
                 let what = format!("{name} {rotation} {hole}");
                 let w = library(&[footprint("A", vec![p.clone()])]);
-                assert!(w.diagnostics.is_empty(), "{what}: {:?}", messages(&w));
+                assert!(
+                    w.diagnostics.is_empty(),
+                    "{what}: {:?}",
+                    messages(&w.diagnostics)
+                );
                 let back = read(&w.bytes, "A");
                 let land = p.placed_polygons(&p.copper_on(Layer::TOP_COPPER).unwrap(), 0);
                 let square = &back.pads[0];
@@ -251,14 +256,14 @@ fn a_shape_without_room_for_a_pad_is_reported() {
         ))],
     };
     let w = library(&[footprint("A", vec![p.clone()])]);
-    reports(&w, &["1 pad(s) of a shape too narrow"]);
+    reports(&w.diagnostics, &["1 pad(s) of a shape too narrow"]);
     let back = read(&w.bytes, "A");
     assert_eq!((back.pads.len(), back.zones.len()), (0, 0));
     p.shape = PadShape::Custom {
         polygons: Vec::new(),
     };
     let w = library(&[footprint("A", vec![p])]);
-    reports(&w, &["1 pad(s) of a shape too narrow"]);
+    reports(&w.diagnostics, &["1 pad(s) of a shape too narrow"]);
 }
 
 /// AT-WR-2.4: looking for a place does not take forever on a comb of many teeth.
@@ -305,7 +310,7 @@ fn openings_without_copper_keep_their_margins() {
         footprint("B", vec![ratio]),
         footprint("C", vec![closed]),
     ]);
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     let (mask, paste) = (Layer::SolderMask(Side::Top), Layer::SolderPaste(Side::Top));
     let a = read(&w.bytes, "A");
     assert_eq!(boxes(&a, mask), [(1_200_000, 1_200_000)]);
@@ -331,7 +336,7 @@ fn openings_that_altium_pads_lack_become_regions() {
         footprint("B", vec![far]),
         footprint("C", vec![free]),
     ]);
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     let top = |b: &Board| boxes(b, Layer::SolderPaste(Side::Top));
     let bottom = |b: &Board| boxes(b, Layer::SolderPaste(Side::Bottom));
     let a = read(&w.bytes, "A");
@@ -355,11 +360,11 @@ fn openings_that_altium_pads_lack_become_regions() {
     let mut after = read(&plain, "A");
     after.pads[0].paste = [true, false];
     let w = update_footprint(&plain, "A", &after).unwrap();
-    reports(&w, &["1 mask or paste opening(s)"]);
+    reports(&w.diagnostics, &["1 mask or paste opening(s)"]);
     let mut after = read(&plain, "A");
     after.pads[1].mask = [true, true];
     let w = update_footprint(&plain, "A", &after).unwrap();
-    reports(&w, &["1 mask or paste opening(s)"]);
+    reports(&w.diagnostics, &["1 mask or paste opening(s)"]);
 }
 
 /// AT-WR-2.7: Altium's equal angles are a full turn.
@@ -381,20 +386,20 @@ fn an_arc_without_a_sweep_is_a_dot_and_a_full_one_a_circle() {
     };
     for sweep in [0.0, -0.0] {
         let (w, shape) = arc(90.0, sweep);
-        reports(&w, &[]);
+        reports(&w.diagnostics, &[]);
         let end = Point::new(0, 5 * MM);
         let dot = Shape::Line { start: end, end };
         assert_eq!(shape, Some(dot), "{sweep}");
     }
     for sweep in [360.0, -360.0, 720.0] {
         let (w, shape) = arc(30.0, sweep);
-        reports(&w, &[]);
+        reports(&w.diagnostics, &[]);
         let circle = matches!(shape, Some(Shape::Circle { radius, .. }) if radius == 5 * MM);
         assert!(circle, "{sweep}: {shape:?}");
     }
     for (start, sweep) in [(f64::NAN, 90.0), (0.0, f64::INFINITY)] {
         let (w, shape) = arc(start, sweep);
-        reports(&w, &["1 angle(s) that are not numbers"]);
+        reports(&w.diagnostics, &["1 angle(s) that are not numbers"]);
         assert_eq!(shape, None);
     }
 }
@@ -410,15 +415,21 @@ fn a_courtyard_added_to_a_library_is_one() {
     };
     let new = with("NEW", courtyard);
     let old = library(&[footprint("OLD", vec![pad("1")])]).bytes;
-    let w = add_footprint(&old, &new, false).unwrap();
-    reports(&w, &[]);
+    let w = put_footprint(Some(&old), &new, &LibraryOptions::default(), false).unwrap();
+    reports(&w.diagnostics, &[]);
     assert_eq!(read(&w.bytes, "NEW").graphics[0].layer, courtyard);
     // Again, and one with another role.
     let more = with("MORE", Layer::Fabrication(Side::Bottom));
-    let w = add_footprint(&w.bytes, &more, false).unwrap();
-    reports(&w, &[]);
-    let w = add_footprint(&w.bytes, &with("LAST", courtyard), false).unwrap();
-    reports(&w, &[]);
+    let w = put_footprint(Some(&w.bytes), &more, &LibraryOptions::default(), false).unwrap();
+    reports(&w.diagnostics, &[]);
+    let w = put_footprint(
+        Some(&w.bytes),
+        &with("LAST", courtyard),
+        &LibraryOptions::default(),
+        false,
+    )
+    .unwrap();
+    reports(&w.diagnostics, &[]);
     for (name, layer) in [
         ("NEW", courtyard),
         ("LAST", courtyard),
@@ -429,8 +440,8 @@ fn a_courtyard_added_to_a_library_is_one() {
 
     // Another footprint draws on that layer already, which would become a courtyard.
     let taken = library(&[with("OLD", Layer::Mechanical(15))]).bytes;
-    let w = add_footprint(&taken, &new, false).unwrap();
-    reports(&w, &["1 assembly or courtyard role(s)"]);
+    let w = put_footprint(Some(&taken), &new, &LibraryOptions::default(), false).unwrap();
+    reports(&w.diagnostics, &["1 assembly or courtyard role(s)"]);
     assert_eq!(
         read(&w.bytes, "NEW").graphics[0].layer,
         Layer::Mechanical(15)
@@ -440,8 +451,14 @@ fn a_courtyard_added_to_a_library_is_one() {
         Layer::Mechanical(15)
     );
     // Unless it is the one that goes.
-    let w = add_footprint(&taken, &with("OLD", courtyard), true).unwrap();
-    reports(&w, &[]);
+    let w = put_footprint(
+        Some(&taken),
+        &with("OLD", courtyard),
+        &LibraryOptions::default(),
+        true,
+    )
+    .unwrap();
+    reports(&w.diagnostics, &[]);
     assert_eq!(read(&w.bytes, "OLD").graphics[0].layer, courtyard);
 
     // The library has its courtyard on another layer.
@@ -458,8 +475,8 @@ fn a_courtyard_added_to_a_library_is_one() {
             .unwrap();
         file.into_inner().into_inner()
     };
-    let w = add_footprint(&library_data, &new, false).unwrap();
-    reports(&w, &[]);
+    let w = put_footprint(Some(&library_data), &new, &LibraryOptions::default(), false).unwrap();
+    reports(&w.diagnostics, &[]);
     assert_eq!(read(&w.bytes, "NEW").graphics[0].layer, courtyard);
 }
 
@@ -471,7 +488,7 @@ fn drawings_on_a_layer_with_a_role_are_reported() {
         both.graphics.push(drawing(layer, line()));
     }
     let w = library(&[both]);
-    reports(&w, &["1 own layer(s) of drawings"]);
+    reports(&w.diagnostics, &["1 own layer(s) of drawings"]);
 
     // A courtyard drawn as an area only.
     let mut area = footprint("A", vec![pad("1")]);
@@ -485,9 +502,10 @@ fn drawings_on_a_layer_with_a_role_are_reported() {
         keepout: None,
         component: Some(0),
         name: None,
+        id: None,
     });
     let w = library(&[area]);
-    reports(&w, &[]);
+    reports(&w.diagnostics, &[]);
     let layer = read(&w.bytes, "A").graphics[0].layer;
     assert_eq!(layer, Layer::Courtyard(Side::Top));
 
@@ -495,13 +513,13 @@ fn drawings_on_a_layer_with_a_role_are_reported() {
     let mut b = footprint("NEW", vec![pad("1")]);
     b.graphics
         .push(drawing(Layer::Fabrication(Side::Top), line()));
-    let w = add_footprint(SAVED, &b, false).unwrap();
+    let w = put_footprint(Some(SAVED), &b, &LibraryOptions::default(), false).unwrap();
     let layer = read(&w.bytes, "NEW").graphics[0].layer;
     assert_eq!(
-        messages(&w).is_empty(),
+        messages(&w.diagnostics).is_empty(),
         layer == Layer::Fabrication(Side::Top),
         "{layer:?} {:?}",
-        messages(&w)
+        messages(&w.diagnostics)
     );
 }
 
@@ -532,30 +550,37 @@ fn no_two_footprints_have_one_name_in_the_lists() {
         let data = stream(bytes, "/Library/ComponentParamsTOC/Data");
         String::from_utf8_lossy(&data).matches("Name=").count()
     };
-    let check = |w: &Written, what: &str| {
-        assert_eq!(listed(&w.bytes), ["R_", "R_~1"], "{what}");
-        reports(w, &["lists this footprint as R_~1"]);
+    let check = |bytes: &[u8], diagnostics: &[Diagnostic], what: &str| {
+        assert_eq!(listed(bytes), ["R_", "R_~1"], "{what}");
+        reports(diagnostics, &["lists this footprint as R_~1"]);
         for name in [omega, plain] {
-            let left = remove_footprint(&w.bytes, name).unwrap();
+            let left = remove_footprint(bytes, name).unwrap();
             assert_eq!((listed(&left).len(), contents(&left)), (1, 1), "{what}");
             let other = if name == omega { plain } else { omega };
             read(&left, other);
             // It can come back.
-            let again = add_footprint(&left, &one(name), false).unwrap();
+            let again =
+                put_footprint(Some(&left), &one(name), &LibraryOptions::default(), false).unwrap();
             assert_eq!(listed(&again.bytes).len(), 2, "{what}");
         }
-        let kept = add_footprint(&w.bytes, &one(plain), true).unwrap();
+        let kept =
+            put_footprint(Some(bytes), &one(plain), &LibraryOptions::default(), true).unwrap();
         assert_eq!(listed(&kept.bytes), ["R_", "R_~1"], "{what}");
     };
-    check(&library(&[one(omega), one(plain)]), "omega first");
-    check(&library(&[one(plain), one(omega)]), "omega last");
+    let new = library(&[one(omega), one(plain)]);
+    check(&new.bytes, &new.diagnostics, "omega first");
+    let new = library(&[one(plain), one(omega)]);
+    check(&new.bytes, &new.diagnostics, "omega last");
     let lone = library(&[one(omega)]).bytes;
-    let added = add_footprint(&lone, &one(plain), false).unwrap();
-    check(&added, "added");
-    let other = add_footprint(&lone, &one("B"), false).unwrap().bytes;
+    let added = put_footprint(Some(&lone), &one(plain), &LibraryOptions::default(), false).unwrap();
+    check(&added.bytes, &added.diagnostics, "added");
+    let other = put_footprint(Some(&lone), &one("B"), &LibraryOptions::default(), false)
+        .unwrap()
+        .bytes;
     let mut b = read(&other, "B");
     b.components[0].footprint = plain.into();
-    check(&update_footprint(&other, "B", &b).unwrap(), "renamed");
+    let renamed = update_footprint(&other, "B", &b).unwrap();
+    check(&renamed.bytes, &renamed.diagnostics, "renamed");
 }
 
 /// AT-WR-2.1
@@ -577,7 +602,7 @@ fn characters_that_end_a_field_are_reported() {
     let properties = &mut b.components[0].properties;
     properties.insert("Description".into(), "one\ntwo".into());
     let w = library(&[b]);
-    reports(&w, &["in the name", "in the description"]);
+    reports(&w.diagnostics, &["in the name", "in the description"]);
     // A pad's number has no such character.
     assert_eq!(read(&w.bytes, "A B").pads[0].number, "A|1");
 
@@ -585,17 +610,17 @@ fn characters_that_end_a_field_are_reported() {
     let mut b = read(&old, "C");
     b.components[0].footprint = "D|E".into();
     let w = update_footprint(&old, "C", &b).unwrap();
-    reports(&w, &["in the name"]);
+    reports(&w.diagnostics, &["in the name"]);
     read(&w.bytes, "D E");
     b.components[0].footprint = String::new();
     let w = update_footprint(&old, "C", &b).unwrap();
-    reports(&w, &["keeps this one"]);
+    reports(&w.diagnostics, &["keeps this one"]);
     read(&w.bytes, "C");
     let mut b = read(&old, "C");
     let properties = &mut b.components[0].properties;
     properties.insert("Description".into(), "one|two".into());
     let w = update_footprint(&old, "C", &b).unwrap();
-    reports(&w, &["in the description"]);
+    reports(&w.diagnostics, &["in the description"]);
 }
 
 /// AT-WR-2.3
@@ -640,7 +665,10 @@ fn what_is_past_the_coordinates_is_left_out_and_reported() {
     (area.filled, area.stroke.width) = (true, 0);
     b.graphics.push(area);
     let w = library(&[b]);
-    reports(&w, &["4 item(s) more than 5.4 m from the origin"]);
+    reports(
+        &w.diagnostics,
+        &["4 item(s) more than 5.4 m from the origin"],
+    );
     let back = read(&w.bytes, "A");
     assert_eq!((back.pads.len(), back.graphics.len()), (1, 1));
 
@@ -655,7 +683,7 @@ fn a_pad_angle_that_is_no_number_is_reported() {
     let mut p = pad("1");
     p.rotation = f64::NAN;
     let w = library(&[footprint("A", vec![p])]);
-    reports(&w, &["1 angle(s) of pads"]);
+    reports(&w.diagnostics, &["1 angle(s) of pads"]);
     assert_eq!(read(&w.bytes, "A").pads[0].rotation, 0.0);
 }
 
@@ -672,8 +700,8 @@ fn a_model_without_an_extension_stays_a_step_model() {
         ..Model3d::from_path("")
     }];
     let w = library(&[b]);
-    reports(&w, &["1 model name(s) with .step added"]);
+    reports(&w.diagnostics, &["1 model name(s) with .step added"]);
     let back = read(&w.bytes, "A");
     assert_eq!(back.components[0].models[0].format, ModelFormat::Step);
-    reports(&library(&[back]), &[]);
+    reports(&library(&[back]).diagnostics, &[]);
 }

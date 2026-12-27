@@ -8,6 +8,7 @@
 //! tree (only the deepest, incomplete level is red).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const SECTOR: usize = 512;
 const MINI_SECTOR: usize = 64;
@@ -35,12 +36,14 @@ pub(crate) const META_LEN: usize = 36;
 /// Most UTF-16 code units in an entry's name.
 const MAX_NAME: usize = 31;
 
+#[derive(Clone)]
 struct Node {
     name: String,
     kind: u8,
     meta: [u8; META_LEN],
     children: Vec<usize>,
-    data: Vec<u8>,
+    /// Shared between copies of a writer, which can hold large models.
+    data: Arc<Vec<u8>>,
 }
 
 /// What the format compares names by: the length in UTF-16 code units, then the units in upper
@@ -63,7 +66,10 @@ pub(crate) fn name_key(name: &str) -> NameKey {
 /// Whether two names are the same without regard to case, by the rule of the container. Items
 /// are compared by it too, so that no two of them can want one storage.
 pub(crate) fn same_name(a: &str, b: &str) -> bool {
-    a == b || name_key(a) == name_key(b)
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    name_key(a) == name_key(b)
 }
 
 /// Hands out storage names that differ from each other and from the format's own entries.
@@ -114,7 +120,8 @@ impl StorageNames {
     }
 }
 
-/// Builds a compound file in memory.
+/// Builds a compound file in memory. A copy shares the bytes of the streams.
+#[derive(Clone)]
 pub(crate) struct Writer {
     /// The root first. Entries that were cleared stay, without a parent.
     nodes: Vec<Node>,
@@ -133,7 +140,7 @@ impl Writer {
                 kind: ROOT,
                 meta: [0; META_LEN],
                 children: Vec::new(),
-                data: Vec::new(),
+                data: Arc::default(),
             }],
             index: HashMap::new(),
         }
@@ -146,7 +153,7 @@ impl Writer {
         parent: usize,
         name: &str,
         meta: [u8; META_LEN],
-        data: Option<Vec<u8>>,
+        data: Option<Arc<Vec<u8>>>,
     ) -> Option<usize> {
         let name = cut_name(name, MAX_NAME);
         let id = self.nodes.len();
@@ -176,6 +183,11 @@ impl Writer {
         })
     }
 
+    /// Whether there is a storage or a stream at `path`.
+    pub(crate) fn has(&self, path: &str) -> bool {
+        self.find(path).is_some()
+    }
+
     /// A storage in the way of a new stream must keep all of its children.
     pub(crate) fn is_storage(&self, path: &str) -> bool {
         self.find(path)
@@ -186,6 +198,12 @@ impl Writer {
     pub(crate) fn stream(&self, path: &str) -> Option<&[u8]> {
         let node = &self.nodes[self.find(path)?];
         (node.kind == STREAM).then_some(node.data.as_slice())
+    }
+
+    /// The stream at `path`, shared with this writer.
+    pub(crate) fn shared(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+        let node = &self.nodes[self.find(path)?];
+        (node.kind == STREAM).then(|| Arc::clone(&node.data))
     }
 
     /// Names of the entries at the root.
@@ -201,7 +219,7 @@ impl Writer {
         let mut left: Vec<(usize, usize)> = own.map(|at| (at, Self::ROOT)).collect();
         while let Some((at, to)) = left.pop() {
             let node = &self.nodes[at];
-            let data = (node.kind == STREAM).then(|| node.data.clone());
+            let data = (node.kind == STREAM).then(|| Arc::clone(&node.data));
             if let Some(new) = out.add(to, &node.name, node.meta, data) {
                 left.extend(node.children.iter().map(|&c| (c, new)));
             }
@@ -210,13 +228,14 @@ impl Writer {
     }
 
     /// Adds the stream at `path`, which is new: two items must never share one.
-    pub(crate) fn add_stream(&mut self, path: &str, data: Vec<u8>) {
+    pub(crate) fn add_stream(&mut self, path: &str, data: impl Into<Arc<Vec<u8>>>) {
         debug_assert!(self.find(path).is_none(), "{path} is written twice");
         self.set_stream(path, data);
     }
 
     /// Adds the stream at `path`, or replaces it.
-    pub(crate) fn set_stream(&mut self, path: &str, data: Vec<u8>) {
+    pub(crate) fn set_stream(&mut self, path: &str, data: impl Into<Arc<Vec<u8>>>) {
+        let data = data.into();
         let mut at = Self::ROOT;
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {
@@ -226,7 +245,7 @@ impl Writer {
                 STREAM
             };
             let found = self.index.get(&(at, name_key(part))).copied();
-            let added = || (kind == STREAM).then(Vec::new);
+            let added = || (kind == STREAM).then(Arc::default);
             let Some(entry) = found.or_else(|| self.add(at, part, [0; META_LEN], added())) else {
                 return;
             };
@@ -238,6 +257,27 @@ impl Writer {
             }
         }
         self.nodes[at].data = data;
+    }
+
+    /// Puts everything in the root's storage `old` of `from` into the storage `new`, which loses what it had.
+    pub(crate) fn copy_storage(&mut self, from: &Self, old: &str, new: &str) {
+        let Some(source) = from.find(old) else { return };
+        self.clear_storage(new);
+        let there = self.find(new);
+        let Some(to) = there.or_else(|| self.add(Self::ROOT, new, from.nodes[source].meta, None))
+        else {
+            return;
+        };
+        let mut left = vec![(source, to)];
+        while let Some((at, to)) = left.pop() {
+            for &child in &from.nodes[at].children {
+                let node = &from.nodes[child];
+                let data = (node.kind == STREAM).then(|| Arc::clone(&node.data));
+                if let Some(copy) = self.add(to, &node.name, node.meta, data) {
+                    left.push((child, copy));
+                }
+            }
+        }
     }
 
     /// Removes everything in the storage at `path`, which itself stays.
@@ -275,11 +315,11 @@ impl Writer {
     }
 
     fn clear(&mut self, at: usize) {
-        self.nodes[at].data = Vec::new();
+        self.nodes[at].data = Arc::default();
         for c in std::mem::take(&mut self.nodes[at].children) {
             let key = name_key(&self.nodes[c].name);
             self.index.remove(&(at, key));
-            self.nodes[c].data = Vec::new();
+            self.nodes[c].data = Arc::default();
         }
     }
 

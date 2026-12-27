@@ -1,6 +1,10 @@
 //! Changing items of libraries that Altium saved: only what changes is written.
 
-use altium_tools::write::{self, UpdateError};
+use altium_tools::library::{
+    LibraryError, put_footprint, put_symbol, remove_footprint, remove_symbol, update_footprint,
+    update_symbol,
+};
+use altium_tools::write::LibraryOptions;
 use altium_tools::{read_pcblib, read_schlib};
 use ecad_model::board::{Board, Model3d, ModelFormat, ModelSource, PadShape};
 use ecad_model::geometry::{Point, Shape};
@@ -47,13 +51,13 @@ fn other_footprints_kept(new: &[u8], name: &str) {
 #[test]
 fn nothing_changes_without_a_change() {
     for s in symbols(SYMBOLS) {
-        let new = write::update_symbol(SYMBOLS, &s.lib_id, &s).unwrap();
+        let new = update_symbol(SYMBOLS, &s.lib_id, &s).unwrap();
         assert_eq!(symbols(&new.bytes), symbols(SYMBOLS), "{}", s.lib_id);
         assert!(new.diagnostics.is_empty(), "{:?}", new.diagnostics);
     }
     for b in footprints(FOOTPRINTS) {
         let name = &b.components[0].footprint;
-        let new = write::update_footprint(FOOTPRINTS, name, &b).unwrap();
+        let new = update_footprint(FOOTPRINTS, name, &b).unwrap();
         assert_eq!(footprints(&new.bytes), footprints(FOOTPRINTS), "{name}");
     }
 }
@@ -68,7 +72,7 @@ fn pins_change_and_keep_their_settings() {
     s.pins[1].electrical = PinElectrical::Input;
     s.pins[2].number = "33".into();
     s.pins[3].position.x += 2_540_000;
-    let new = write::update_symbol(SYMBOLS, name, &s).unwrap().bytes;
+    let new = update_symbol(SYMBOLS, name, &s).unwrap().bytes;
     assert_eq!(symbol(&new, name).pins, s.pins);
     others_kept(&new, name);
 
@@ -83,7 +87,7 @@ fn pins_change_and_keep_their_settings() {
         show_number: true,
         ..Pin::default()
     });
-    let new = write::update_symbol(SYMBOLS, name, &s).unwrap().bytes;
+    let new = update_symbol(SYMBOLS, name, &s).unwrap().bytes;
     let back = symbol(&new, name);
     assert_eq!(back.pins[..9], s.pins[..9]);
     assert_eq!((&back.pins[9].name[..], back.pins.len()), ("NEW", 10));
@@ -98,10 +102,10 @@ fn a_moved_pin_drops_its_old_fraction() {
     let i = s.pins.iter().position(odd).unwrap();
     s.pins[i].position = Point::from_mm(50.8, 50.8);
     s.pins[i].length = 2_540_000;
-    let new = write::update_symbol(SYMBOLS, name, &s).unwrap();
+    let new = update_symbol(SYMBOLS, name, &s).unwrap();
     assert_eq!(symbol(&new.bytes, name).pins, s.pins);
     s.pins[i].position.x += 1_000;
-    let new = write::update_symbol(SYMBOLS, name, &s).unwrap();
+    let new = update_symbol(SYMBOLS, name, &s).unwrap();
     assert_eq!(new.diagnostics[0].code, "altium.lib.pin-rounded");
 }
 
@@ -119,7 +123,7 @@ fn fields_body_and_name_change() {
         panic!("{:?}", s.graphics);
     };
     max.y += 2_540_000;
-    let new = write::update_symbol(SYMBOLS, name, &s).unwrap().bytes;
+    let new = update_symbol(SYMBOLS, name, &s).unwrap().bytes;
     let back = symbol(&new, &s.lib_id);
     assert_eq!(back.designator, "RN?");
     assert_eq!(back.value, "10k");
@@ -135,15 +139,15 @@ fn fields_body_and_name_change() {
     again.lib_id = "R".into();
     again.footprint = Some("Four pads".into());
     again.properties.remove("MPN");
-    let newer = write::update_symbol(&new, &s.lib_id, &again).unwrap().bytes;
+    let newer = update_symbol(&new, &s.lib_id, &again).unwrap().bytes;
     let back = symbol(&newer, "R");
     assert_eq!(back.footprint.as_deref(), Some("Four pads"));
     assert!(!back.properties.contains_key("MPN"));
 
     again.lib_id = "Position".into();
     assert_eq!(
-        write::update_symbol(&newer, "R", &again).unwrap_err(),
-        UpdateError::Exists("Position".into())
+        update_symbol(&newer, "R", &again).unwrap_err(),
+        LibraryError::Exists("Position".into())
     );
 }
 
@@ -161,22 +165,22 @@ fn a_simulation_model_is_added_and_replaced() {
         ..SimModel::default()
     };
     s.simulation = Some(model("FIRST"));
-    let one = write::update_symbol(SYMBOLS, name, &s).unwrap().bytes;
+    let one = update_symbol(SYMBOLS, name, &s).unwrap().bytes;
     let mut loaded = symbol(&one, name);
     loaded.pins[0].name = "changed".into();
-    assert!(write::update_symbol(&one, name, &loaded).is_ok());
+    assert!(update_symbol(&one, name, &loaded).is_ok());
     loaded.pins[0].number = "99".into();
     assert!(matches!(
-        write::update_symbol(&one, name, &loaded),
-        Err(UpdateError::Unsupported(why)) if why.contains("simulation mapping")
+        update_symbol(&one, name, &loaded),
+        Err(LibraryError::Unsupported(why)) if why.contains("simulation mapping")
     ));
     loaded.pins.remove(0);
     assert!(matches!(
-        write::update_symbol(&one, name, &loaded),
-        Err(UpdateError::Unsupported(why)) if why.contains("simulation mapping")
+        update_symbol(&one, name, &loaded),
+        Err(LibraryError::Unsupported(why)) if why.contains("simulation mapping")
     ));
     s.simulation = Some(model("OTHER"));
-    let two = write::update_symbol(&one, name, &s).unwrap().bytes;
+    let two = update_symbol(&one, name, &s).unwrap().bytes;
     assert_eq!(one.len(), two.len());
     let has = |lib: &[u8], text: &[u8]| lib.windows(text.len()).any(|w| w == text);
     assert!(has(&one, b"ModelName=FIRST") && !has(&two, b"ModelName=FIRST"));
@@ -188,14 +192,12 @@ fn shared_views_are_refused() {
     let mut s = symbol(SYMBOLS, "Multimode 1");
     s.pins[0].name = "X".into();
     assert!(matches!(
-        write::update_symbol(SYMBOLS, "Multimode 1", &s),
-        Err(UpdateError::Unsupported(_))
+        update_symbol(SYMBOLS, "Multimode 1", &s),
+        Err(LibraryError::Unsupported(_))
     ));
     let mut s = symbol(SYMBOLS, "Multipart 1");
     s.other_units[0].pins[0].name = "X".into();
-    let new = write::update_symbol(SYMBOLS, "Multipart 1", &s)
-        .unwrap()
-        .bytes;
+    let new = update_symbol(SYMBOLS, "Multipart 1", &s).unwrap().bytes;
     assert_eq!(symbol(&new, "Multipart 1").other_units, s.other_units);
 }
 
@@ -204,17 +206,17 @@ fn symbols_are_removed() {
     let mut lib = SYMBOLS.to_vec();
     let mut left = symbols(SYMBOLS);
     while let Some(s) = left.pop() {
-        lib = write::remove_symbol(&lib, &s.lib_id).unwrap();
+        lib = remove_symbol(&lib, &s.lib_id).unwrap();
         assert_eq!(symbols(&lib), left);
         if left.len() == 5 {
             // The library still takes new ones.
-            let added = write::add_symbol(&lib, &s, false).unwrap().bytes;
+            let added = put_symbol(Some(&lib), &s, false).unwrap().bytes;
             assert_eq!(symbols(&added).len(), 6);
         }
     }
     assert_eq!(
-        write::remove_symbol(&lib, "Position"),
-        Err(UpdateError::Missing("Position".into()))
+        remove_symbol(&lib, "Position"),
+        Err(LibraryError::Missing("Position".into()))
     );
 }
 
@@ -228,7 +230,7 @@ fn pads_change_in_place() {
     b.pads[3].shape = PadShape::RoundRect {
         corner_radius: 50_000,
     };
-    let new = write::update_footprint(FOOTPRINTS, name, &b).unwrap().bytes;
+    let new = update_footprint(FOOTPRINTS, name, &b).unwrap().bytes;
     let back = footprint(&new, name);
     assert_eq!(back.pads, b.pads);
     assert_eq!(back.graphics, b.graphics);
@@ -245,7 +247,7 @@ fn pads_change_in_place() {
     for key in ["Description", "description"] {
         b.components[0].properties.insert(key.into(), text.into());
     }
-    let new = write::update_footprint(FOOTPRINTS, name, &b).unwrap().bytes;
+    let new = update_footprint(FOOTPRINTS, name, &b).unwrap().bytes;
     let back = footprint(&new, "SQFP-32 with a name that is too long");
     assert_eq!(back.pads, b.pads);
     assert_eq!(back.components, b.components);
@@ -282,9 +284,7 @@ fn via_types_stay_with_their_via_when_a_pad_goes() {
     let mut changed = footprint(&library, name);
     let place = changed.pads.len() - 1;
     changed.pads.remove(place);
-    let new = write::update_footprint(&library, name, &changed)
-        .unwrap()
-        .bytes;
+    let new = update_footprint(&library, name, &changed).unwrap().bytes;
     let mut read = Vec::new();
     let mut written = open(&new);
     let mut stream = written.open_stream(path(&new)).unwrap();
@@ -305,16 +305,18 @@ fn the_model_is_replaced_and_leaves_with_its_footprint() {
         format: ModelFormat::Step,
         ..Model3d::from_path("")
     }];
-    let new = write::update_footprint(FOOTPRINTS, name, &b).unwrap().bytes;
+    let new = update_footprint(FOOTPRINTS, name, &b).unwrap().bytes;
     let back = footprint(&new, name);
     assert_eq!(back.components[0].models, b.components[0].models);
     assert_eq!(back.pads, b.pads);
     assert!(new.len() < FOOTPRINTS.len(), "the old model is gone");
     other_footprints_kept(&new, name);
 
-    let gone = write::remove_footprint(&new, name).unwrap();
+    let gone = remove_footprint(&new, name).unwrap();
     other_footprints_kept(&gone, name);
     assert_eq!(footprints(&gone).len(), footprints(FOOTPRINTS).len() - 1);
-    let same = write::add_footprint(&gone, &b, false).unwrap().bytes;
+    let same = put_footprint(Some(&gone), &b, &LibraryOptions::default(), false)
+        .unwrap()
+        .bytes;
     assert_eq!(footprint(&same, name).pads.len(), 2);
 }

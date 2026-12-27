@@ -1,11 +1,9 @@
 //! Writing symbol libraries, and adding to libraries that Altium saved.
 
+use altium_tools::library::{LibraryError, put_footprint, put_symbol};
 use altium_tools::pcb::read_pcblib;
 use altium_tools::sch::read_schlib;
-use altium_tools::write::{
-    self, LibraryOptions, SymbolLibraryOptions, UpdateError, add_footprint, add_symbol, pcblib,
-    schlib,
-};
+use altium_tools::write::{self, LibraryOptions, SymbolLibraryOptions, pcblib, schlib};
 use ecad_model::board::{Board, Component, Model3d, ModelFormat, ModelSource, Pad};
 use ecad_model::geometry::{Fill, Point, Shape, Size, Stroke};
 use ecad_model::schematic::{
@@ -193,7 +191,7 @@ fn adds_a_symbol_to_a_library_saved_by_altium() {
     let old = sample("simple.SchLib");
     let before = read_schlib("a", &old).unwrap();
     let new = symbol("NEW");
-    let written = add_symbol(&old, &new, false).unwrap();
+    let written = put_symbol(Some(&old), &new, false).unwrap();
     let after = read_schlib("a", &written.bytes).unwrap();
     assert_eq!(after.symbols.len(), before.symbols.len() + 1);
     for s in &before.symbols {
@@ -204,12 +202,12 @@ fn adds_a_symbol_to_a_library_saved_by_altium() {
         &new,
     );
     assert_eq!(
-        add_symbol(&written.bytes, &new, false).unwrap_err(),
-        UpdateError::Exists("NEW".into())
+        put_symbol(Some(&written.bytes), &new, false).unwrap_err(),
+        LibraryError::Exists("NEW".into())
     );
     let mut changed = new;
     changed.properties.insert("MPN".into(), "X-2".into());
-    let again = add_symbol(&written.bytes, &changed, true).unwrap();
+    let again = put_symbol(Some(&written.bytes), &changed, true).unwrap();
     let again = read_schlib("a", &again.bytes).unwrap();
     assert_eq!(again.symbols.len(), after.symbols.len());
     let read = again.symbols.iter().find(|s| s.lib_id == "NEW").unwrap();
@@ -271,16 +269,34 @@ fn adds_and_replaces_a_footprint_with_its_model() {
     let before = models(&old);
     assert!(before.iter().any(|(_, m)| !m.is_empty()));
     let long = "A footprint name longer than thirty-one characters";
-    let one = add_footprint(&old, &footprint(long, "first"), false).unwrap();
+    let one = put_footprint(
+        Some(&old),
+        &footprint(long, "first"),
+        &LibraryOptions::default(),
+        false,
+    )
+    .unwrap();
     let after = models(&one.bytes);
     assert_eq!(after.len(), before.len() + 1);
     for f in &before {
         assert!(after.contains(f), "{} changed", f.0);
     }
     assert!(after.contains(&(long.to_owned(), vec![b"first".to_vec()])));
-    let taken = add_footprint(&one.bytes, &footprint(long, "x"), false).unwrap_err();
-    assert_eq!(taken, UpdateError::Exists(long.into()));
-    let two = add_footprint(&one.bytes, &footprint(long, "second"), true).unwrap();
+    let taken = put_footprint(
+        Some(&one.bytes),
+        &footprint(long, "x"),
+        &LibraryOptions::default(),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(taken, LibraryError::Exists(long.into()));
+    let two = put_footprint(
+        Some(&one.bytes),
+        &footprint(long, "second"),
+        &LibraryOptions::default(),
+        true,
+    )
+    .unwrap();
     let again = models(&two.bytes);
     assert_eq!(again.len(), after.len());
     assert!(again.contains(&(long.to_owned(), vec![b"second".to_vec()])));
@@ -296,13 +312,18 @@ fn refuses_libraries_of_the_other_kind() {
     let sch = schlib(&[symbol("A")], &SymbolLibraryOptions::default()).bytes;
     let pcb = pcblib(&[footprint("F", "m")], &LibraryOptions::default()).bytes;
     assert!(matches!(
-        add_symbol(&pcb, &symbol("A"), false),
-        Err(UpdateError::NotLibrary(_))
+        put_symbol(Some(&pcb), &symbol("A"), false),
+        Err(LibraryError::WrongFile { .. })
     ));
     assert!(matches!(
-        add_footprint(&sch, &footprint("F", "m"), false),
-        Err(UpdateError::NotLibrary(_))
+        put_footprint(
+            Some(&sch),
+            &footprint("F", "m"),
+            &LibraryOptions::default(),
+            false
+        ),
+        Err(LibraryError::WrongFile { .. })
     ));
-    assert!(add_symbol(b"text", &symbol("A"), false).is_err());
+    assert!(put_symbol(Some(b"text"), &symbol("A"), false).is_err());
     assert_eq!(write::symbol_name(&symbol("Lib:A")), "A");
 }

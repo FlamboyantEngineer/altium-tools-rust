@@ -4,7 +4,7 @@
 mod fixture;
 
 use altium_tools::edit::{
-    EditError, FieldChange, FieldConflict, change_fields, change_fields_in_file,
+    EditError, FieldChange, FieldConflict, Keep, change_fields, change_fields_in_file,
 };
 use altium_tools::read_schdoc;
 use ecad_model::schematic::{SchSymbol, Sheet};
@@ -103,6 +103,69 @@ fn fields_change_and_all_else_stays() {
     let again = change_fields(&result.bytes, &[changes[1].clone(), changes[3].clone()]).unwrap();
     assert_eq!(again.already, [0, 1]);
     assert_eq!(again.bytes, result.bytes);
+}
+
+/// A sheet of `parts` parts with a designator, a comment and `parameters` parameters each.
+fn large_sheet(parts: usize, parameters: usize) -> Vec<u8> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    let mut data = Vec::new();
+    let mut put = |text: &str| {
+        data.extend_from_slice(&(text.len() as u32 + 1).to_le_bytes());
+        data.extend_from_slice(text.as_bytes());
+        data.push(0);
+    };
+    put("|HEADER=Protel for Windows - Schematic Capture Binary File Version 5.0|Weight=9");
+    put("|RECORD=31");
+    let mut records = 1;
+    for part in 0..parts {
+        put(&format!(
+            "|RECORD=1|LibReference=R|OwnerPartId=-1|CurrentPartId=1|PartCount=2|UniqueID=P{part:07}"
+        ));
+        let owner = format!("|OwnerIndex={records}|OwnerPartId=-1");
+        let mut own = format!("|RECORD=34{owner}|Text=R{part}|Name=Designator\n");
+        for i in 0..parameters {
+            let _ = writeln!(
+                own,
+                "|RECORD=41{owner}|Text=v{i}|Name=N{i}|UniqueID=V{part:03}{i:04}"
+            );
+        }
+        own.lines().for_each(&mut put);
+        records += parameters + 2;
+    }
+    let mut cf = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+    let mut stream = cf.create_stream("/FileHeader").unwrap();
+    stream.write_all(&data).unwrap();
+    drop(stream);
+    cf.into_inner().into_inner()
+}
+
+/// AT-ED-6.3: many changes of one sheet are each made on their own part, also one that a change before it added to.
+#[test]
+fn a_whole_sheet_changes_at_once() {
+    let bytes = large_sheet(1_000, 25);
+    let mut changes = Vec::new();
+    for i in 0..1_000 {
+        let part = if i % 2 == 0 {
+            format!("R{i}")
+        } else {
+            format!("P{i:07}")
+        };
+        changes.push(change(&part, "n3", Some("v3"), &format!("new {i}")));
+        changes.push(change(&part, "MPN", None, &format!("first {i}")));
+        changes.push(change(&part, "mpn", None, &format!("part {i}")));
+    }
+    let result = change_fields(&bytes, &changes).unwrap();
+    assert_eq!((result.changed.len(), result.added.len()), (3_000, 1_000));
+    let sheet = sheet(&result.bytes);
+    assert_eq!(sheet.symbols.len(), 1_000);
+    for i in [0, 1, 500, 999] {
+        let part = part(&sheet, &format!("R{i}"));
+        assert_eq!(part.properties["N3"], format!("new {i}"));
+        assert_eq!(part.properties["N4"], "v4");
+        assert_eq!(part.properties["MPN"], format!("part {i}"));
+    }
 }
 
 /// AT-ED-6.1: setting another property keeps the two empty fields of a Unicode pair.
@@ -237,14 +300,16 @@ fn the_file_before_is_kept() {
     let path = folder.join("a.SchDoc");
     std::fs::write(&path, sample()).unwrap();
     let nothing = [change("U?", "Value", Some("other"), "x")];
-    let nothing = change_fields_in_file(&path, &nothing).unwrap();
+    let nothing = change_fields_in_file(&path, &nothing, Keep::Beside).unwrap();
     assert_eq!(nothing.backup, None);
     assert!(!folder.join("a.SchDoc.bak").exists());
 
-    let result = change_fields_in_file(&path, &[change("U?", "Note", None, "x")]).unwrap();
+    let result =
+        change_fields_in_file(&path, &[change("U?", "Note", None, "x")], Keep::Beside).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), result.bytes);
     // The second change is made in the work of the first, and the backup is still the user's file.
-    let again = change_fields_in_file(&path, &[change("U?", "Note", None, "y")]).unwrap();
+    let again =
+        change_fields_in_file(&path, &[change("U?", "Note", None, "y")], Keep::Beside).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), again.bytes);
     let backup = folder.join("a.SchDoc.bak");
     assert_eq!(std::fs::read(&backup).unwrap(), sample());
@@ -301,4 +366,17 @@ fn sheets() {
             result.changed.len()
         );
     }
+}
+
+/// AT-ED-5.9, AT-ED-6.6: a folder with versions of its own gets no backups.
+#[test]
+fn a_sheet_changes_without_a_backup() {
+    let dir = fixture::Fixture::new();
+    let path = dir.join("a.SchDoc");
+    std::fs::write(&path, sample()).unwrap();
+    let changes = [change("U?", "Note", None, "x")];
+    let result = change_fields_in_file(&path, &changes, Keep::Nothing).unwrap();
+    assert_eq!(result.backup, None);
+    assert!(std::fs::read(&path).unwrap() == result.bytes);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 }

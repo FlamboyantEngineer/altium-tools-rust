@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read as _, Write as _};
 use std::time::Instant;
 
+use altium_tools::library::{
+    LibraryError, put_footprint, put_symbol, remove_footprint, update_footprint,
+};
 use altium_tools::pcb::read_pcblib;
 use altium_tools::sch::read_schlib;
-use altium_tools::write::{
-    LibraryOptions, SymbolLibraryOptions, UpdateError, Written, add_footprint, add_symbol, pcblib,
-    schlib, update_footprint,
-};
+use altium_tools::write::{LibraryOptions, SymbolLibraryOptions, Written, pcblib, schlib};
+use ecad_model::Diagnostic;
 use ecad_model::board::{
     Board, BoardText, Component, Drill, Graphic, Hole, Model3d, ModelFormat, ModelSource, Pad,
     PadKind, TextRole,
@@ -158,15 +159,21 @@ fn names_that_differ_in_non_ascii_case_do_not_overwrite_each_other() {
 
     let library = symbols(&["RÉS", "OTHER"]).bytes;
     assert_eq!(
-        add_symbol(&library, &symbol("rés"), false).unwrap_err(),
-        UpdateError::Exists("rés".into())
+        put_symbol(Some(&library), &symbol("rés"), false).unwrap_err(),
+        LibraryError::Exists("rés".into())
     );
-    let replaced = add_symbol(&library, &symbol("rés"), true).unwrap();
+    let replaced = put_symbol(Some(&library), &symbol("rés"), true).unwrap();
     assert_eq!(symbol_names(&replaced.bytes), ["OTHER", "rés"]);
     let library = footprints(&["RÉS", "OTHER"]).bytes;
     assert_eq!(
-        add_footprint(&library, &footprint("rés"), false).unwrap_err(),
-        UpdateError::Exists("rés".into())
+        put_footprint(
+            Some(&library),
+            &footprint("rés"),
+            &LibraryOptions::default(),
+            false
+        )
+        .unwrap_err(),
+        LibraryError::Exists("rés".into())
     );
 }
 
@@ -177,24 +184,42 @@ fn items_named_like_the_formats_own_entries_survive() {
         let names = footprint_names(&footprints(&[name, "Z"]).bytes);
         assert_eq!(names, [name, "Z"]);
         let old = sample("Simple.PcbLib");
-        let added = add_footprint(&old, &footprint(name), false).unwrap();
+        let added = put_footprint(
+            Some(&old),
+            &footprint(name),
+            &LibraryOptions::default(),
+            false,
+        )
+        .unwrap();
         let names = footprint_names(&added.bytes);
         assert_eq!(names.len(), footprint_names(&old).len() + 1, "{name}");
         assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
         let (streams, _) = contents(&added.bytes);
         assert!(streams.contains_key(&format!("/{name}~1/Data")), "{name}");
         assert_eq!(
-            add_footprint(&added.bytes, &footprint(name), false).unwrap_err(),
-            UpdateError::Exists(name.into())
+            put_footprint(
+                Some(&added.bytes),
+                &footprint(name),
+                &LibraryOptions::default(),
+                false
+            )
+            .unwrap_err(),
+            LibraryError::Exists(name.into())
         );
-        add_footprint(&added.bytes, &footprint(name), true).unwrap();
+        put_footprint(
+            Some(&added.bytes),
+            &footprint(name),
+            &LibraryOptions::default(),
+            true,
+        )
+        .unwrap();
     }
     for name in ["FileHeader", "Storage", "SectionKeys", ""] {
         let shown = if name.is_empty() { "Unnamed" } else { name };
         let names = symbol_names(&symbols(&[name, "Z"]).bytes);
         assert_eq!(names, [shown, "Z"]);
         let old = sample("simple.SchLib");
-        let added = add_symbol(&old, &symbol(name), false).unwrap();
+        let added = put_symbol(Some(&old), &symbol(name), false).unwrap();
         let names = symbol_names(&added.bytes);
         assert_eq!(names.len(), symbol_names(&old).len() + 1, "{name}");
         assert!(names.iter().any(|n| n == shown), "{name}: {names:?}");
@@ -229,7 +254,13 @@ fn footprint_names_outside_ascii_are_kept() {
     // Not in Windows-1252: listed under a plain name, and still different footprints.
     let mut library = written.bytes;
     for name in ["Ωx", "µx", "Яx", "電阻"] {
-        let added = add_footprint(&library, &footprint(name), false).unwrap();
+        let added = put_footprint(
+            Some(&library),
+            &footprint(name),
+            &LibraryOptions::default(),
+            false,
+        )
+        .unwrap();
         let codes: Vec<_> = added.diagnostics.iter().map(|d| d.code.as_str()).collect();
         let want: &[&str] = if name == "µx" {
             &[]
@@ -249,15 +280,33 @@ fn footprint_names_outside_ascii_are_kept() {
         &list[list.len() - 40..]
     );
     assert_eq!(
-        add_footprint(&library, &footprint("ωX"), false).unwrap_err(),
-        UpdateError::Exists("ωX".into())
+        put_footprint(
+            Some(&library),
+            &footprint("ωX"),
+            &LibraryOptions::default(),
+            false
+        )
+        .unwrap_err(),
+        LibraryError::Exists("ωX".into())
     );
-    let replaced = add_footprint(&library, &footprint("Ωx"), true).unwrap();
+    let replaced = put_footprint(
+        Some(&library),
+        &footprint("Ωx"),
+        &LibraryOptions::default(),
+        true,
+    )
+    .unwrap();
     assert_eq!(footprint_names(&replaced.bytes), all);
     let (replaced, _) = contents(&replaced.bytes);
     assert_eq!(&replaced["/Library/Data"], list);
     // A replacement with other capitals has its own spelling; the lists keep the old one.
-    let replaced = add_footprint(&library, &footprint("ΩX"), true).unwrap();
+    let replaced = put_footprint(
+        Some(&library),
+        &footprint("ΩX"),
+        &LibraryOptions::default(),
+        true,
+    )
+    .unwrap();
     assert_eq!(footprint_names(&replaced.bytes)[1..3], ["µx", "ΩX"]);
 }
 
@@ -271,10 +320,12 @@ fn distinct_unicode_names_that_encode_identically_keep_separate_list_entries() {
         assert!(list.ends_with(b"\x03\0\0\0\x02\xB5F\x05\0\0\0\x04\xB5F~1"));
         assert_eq!(footprint_names(&original), [micro, greek]);
 
-        let mut part = altium_tools::library::read_footprint(&original, second).unwrap();
+        let mut part = altium_tools::library::read_footprint(&original, second)
+            .unwrap()
+            .item;
         part.components[0].height = Some(2_540_000);
         let edited = update_footprint(&original, second, &part).unwrap();
-        let left = altium_tools::write::remove_footprint(&edited.bytes, first).unwrap();
+        let left = remove_footprint(&edited.bytes, first).unwrap();
         assert_eq!(footprint_names(&left), [second]);
         let toc = &contents(&left).0["/Library/ComponentParamsTOC/Data"];
         assert!(toc[4..].starts_with(b"Name=\xB5F~1|Pad Count=1|Height=100|"));
@@ -301,7 +352,13 @@ fn adding_leaves_other_section_keys_as_they_are() {
     .concat();
     let keys = [&1u32.to_le_bytes()[..], &pair].concat();
     let library = with_stream(&footprints(&["A"]).bytes, "/SectionKeys", &keys);
-    let added = add_footprint(&library, &footprint("Another/part"), false).unwrap();
+    let added = put_footprint(
+        Some(&library),
+        &footprint("Another/part"),
+        &LibraryOptions::default(),
+        false,
+    )
+    .unwrap();
     let (streams, _) = contents(&added.bytes);
     let new = [block(b"\x0CAnother/part"), block(b"\x0CAnother_part")].concat();
     let want = [&2u32.to_le_bytes()[..], &pair, &new].concat();
@@ -321,10 +378,12 @@ fn section_keys_recover_a_missing_pattern_and_keep_legacy_names_on_edit() {
         let library = with_stream(&nameless, "/SectionKeys", &keys);
         let want = ["A/B", "\u{3a9}/Z"];
         assert_eq!(footprint_names(&library), want);
-        let part = altium_tools::library::read_footprint(&library, "A/B").unwrap();
+        let part = altium_tools::library::read_footprint(&library, "A/B")
+            .unwrap()
+            .item;
         let kept = update_footprint(&library, "A/B", &part).unwrap();
         assert_eq!(footprint_names(&kept.bytes), want);
-        let removed = altium_tools::write::remove_footprint(&library, "A/B").unwrap();
+        let removed = remove_footprint(&library, "A/B").unwrap();
         let remaining = [&1u32.to_le_bytes()[..], &second].concat();
         assert_eq!(contents(&removed).0["/SectionKeys"], remaining);
         assert_eq!(footprint_names(&removed), &want[1..]);
@@ -343,8 +402,8 @@ fn a_cut_section_index_does_not_rename_a_footprint_or_lose_unread_pairs() {
     .concat();
     let library = with_stream(&nameless, "/SectionKeys", &keys);
     assert_eq!(footprint_names(&library), ["A"]);
-    let removed = altium_tools::write::remove_footprint(&library, "A");
-    assert!(matches!(removed, Err(UpdateError::NotLibrary(_))));
+    let removed = remove_footprint(&library, "A");
+    assert!(matches!(removed, Err(LibraryError::WrongFile { .. })));
 }
 
 #[test]
@@ -354,7 +413,9 @@ fn removing_the_last_pads_updates_counts_and_ids_even_when_no_pad_moves() {
     let header = "/Four pads/UniqueIDPrimitiveInformation/Header";
     let original = &saved_contents(&library).0[data];
     for keep in [3u32, 0] {
-        let mut part = altium_tools::library::read_footprint(&library, "Four pads").unwrap();
+        let mut part = altium_tools::library::read_footprint(&library, "Four pads")
+            .unwrap()
+            .item;
         part.pads.truncate(keep as usize);
         let updated = update_footprint(&library, "Four pads", &part).unwrap();
         let streams = contents(&updated.bytes).0;
@@ -370,7 +431,9 @@ fn removing_the_last_pads_updates_counts_and_ids_even_when_no_pad_moves() {
 fn a_partial_or_stale_identity_list_is_not_written_back() {
     let base = sample("Simple.PcbLib");
     let name = "Four pads";
-    let mut part = altium_tools::library::read_footprint(&base, name).unwrap();
+    let mut part = altium_tools::library::read_footprint(&base, name)
+        .unwrap()
+        .item;
     part.pads.pop();
     let path = "/Four pads/UniqueIDPrimitiveInformation/Data";
     let rows = &saved_contents(&base).0[path];
@@ -378,7 +441,7 @@ fn a_partial_or_stale_identity_list_is_not_written_back() {
         let broken = with_stream(&base, path, data);
         assert!(matches!(
             update_footprint(&broken, name, &part),
-            Err(UpdateError::Unsupported(_))
+            Err(LibraryError::Unsupported(_))
         ));
     }
 }
@@ -391,7 +454,9 @@ fn footprint_metadata_edits_keep_records_after_the_parameters() {
     let tail = block(b"|FUTURE=preserved\0");
     params.extend_from_slice(&tail);
     let library = with_stream(&base, path, &params);
-    let mut part = altium_tools::library::read_footprint(&library, "A").unwrap();
+    let mut part = altium_tools::library::read_footprint(&library, "A")
+        .unwrap()
+        .item;
     part.components[0].height = Some(MM);
     let updated = update_footprint(&library, "A", &part).unwrap();
     let written = &contents(&updated.bytes).0[path];
@@ -435,17 +500,29 @@ fn reusing_a_footprint_name_changes_only_the_new_model_id_fields() {
 
     // A rename keeps the original model and its ID. Adding another A will
     // generate this same ID for its first model, which needs a separate payload.
-    let mut renamed = altium_tools::library::read_footprint(&original, "A").unwrap();
+    let mut renamed = altium_tools::library::read_footprint(&original, "A")
+        .unwrap()
+        .item;
     renamed.components[0].footprint = "B".into();
     let library = update_footprint(&original, "A", &renamed).unwrap();
     let mut next = footprint("A");
     next.pads[0].number = format!("|MODELID={id}|");
     let new_model = model(format!("{id}.step"), b"ISO-10303-21; second");
     next.components[0].models.push(new_model.clone());
-    let added = add_footprint(&library.bytes, &next, false).unwrap();
+    let added = put_footprint(
+        Some(&library.bytes),
+        &next,
+        &LibraryOptions::default(),
+        false,
+    )
+    .unwrap();
 
-    let a = altium_tools::library::read_footprint(&added.bytes, "A").unwrap();
-    let b = altium_tools::library::read_footprint(&added.bytes, "B").unwrap();
+    let a = altium_tools::library::read_footprint(&added.bytes, "A")
+        .unwrap()
+        .item;
+    let b = altium_tools::library::read_footprint(&added.bytes, "B")
+        .unwrap()
+        .item;
     assert_eq!(a.pads[0].number, next.pads[0].number);
     assert_eq!(a.components[0].models, [new_model]);
     assert_eq!(b.components[0].models, [old_model]);
@@ -460,13 +537,15 @@ fn model_updates_keep_side_streams_and_compact_only_the_known_payloads() {
     let side = "/Library/Models/Other";
     let library = with_stream(&sample("Simple.PcbLib"), side, b"keep");
     let before = saved_contents(&library).0;
-    let mut part = altium_tools::library::read_footprint(&library, "CAPC1608X09L").unwrap();
+    let mut part = altium_tools::library::read_footprint(&library, "CAPC1608X09L")
+        .unwrap()
+        .item;
     part.components[0].footprint = "New".into();
-    let added = add_footprint(&library, &part, false).unwrap();
+    let added = put_footprint(Some(&library), &part, &LibraryOptions::default(), false).unwrap();
     let streams = contents(&added.bytes).0;
     assert_eq!(streams[side], b"keep");
     assert_eq!(streams["/Library/Models/Header"], 3u32.to_le_bytes());
-    let removed = altium_tools::write::remove_footprint(&added.bytes, "CAPC1608X09L").unwrap();
+    let removed = remove_footprint(&added.bytes, "CAPC1608X09L").unwrap();
     let streams = contents(&removed).0;
     assert_eq!(streams[side], b"keep");
     assert_eq!(streams["/Library/Models/0"], before["/Library/Models/1"]);
@@ -504,7 +583,9 @@ fn surviving_and_new_pads_keep_separate_identities() {
         identity_row(2, 2, 3),
     ];
     let base = with_guids(sample("Simple.PcbLib"), name, &original);
-    let mut part = altium_tools::library::read_footprint(&base, name).unwrap();
+    let mut part = altium_tools::library::read_footprint(&base, name)
+        .unwrap()
+        .item;
     let pad = part.pads.remove(1);
     let less = update_footprint(&base, name, &part).unwrap();
     let table = "/Four pads/PrimitiveGuids/Data";
@@ -541,11 +622,13 @@ fn a_damaged_guid_table_blocks_structural_changes() {
         vec![identity_row(2, 1, 1)],
     ] {
         let base = with_guids(footprints(&["A"]).bytes, "A", &rows);
-        let mut part = altium_tools::library::read_footprint(&base, "A").unwrap();
+        let mut part = altium_tools::library::read_footprint(&base, "A")
+            .unwrap()
+            .item;
         part.pads.clear();
         assert!(matches!(
             update_footprint(&base, "A", &part),
-            Err(UpdateError::Unsupported(_))
+            Err(LibraryError::Unsupported(_))
         ));
     }
 }
@@ -569,6 +652,7 @@ fn footprint_mask_settings_follow_the_region_after_a_drawing_is_removed() {
         keepout: None,
         component: Some(0),
         net: None,
+        id: None,
     };
     board.graphics.push(line.clone());
     board.graphics.push(Graphic {
@@ -604,7 +688,9 @@ fn footprint_mask_settings_follow_the_region_after_a_drawing_is_removed() {
     // One pad, then the silk track, then the first region at mixed index 2.
     for index in [2, 0] {
         let library = with_stream(&base, &path, &row(index));
-        let mut part = altium_tools::library::read_footprint(&library, "A").unwrap();
+        let mut part = altium_tools::library::read_footprint(&library, "A")
+            .unwrap()
+            .item;
         part.graphics.retain(|g| g.layer != silk);
         assert_eq!(part.graphics.len(), 2);
         assert_eq!(part.graphics[0].layer, Layer::SolderMask(Side::Top));
@@ -613,7 +699,9 @@ fn footprint_mask_settings_follow_the_region_after_a_drawing_is_removed() {
         let streams = contents(&updated.bytes).0;
         assert_eq!(streams[&path], row(1));
         assert_eq!(streams["/A/PrimitiveGuids/Data"], identity_row(89, 1, 6));
-        let got = altium_tools::library::read_footprint(&updated.bytes, "A").unwrap();
+        let got = altium_tools::library::read_footprint(&updated.bytes, "A")
+            .unwrap()
+            .item;
         assert_eq!(got.graphics, part.graphics);
     }
 }
@@ -622,7 +710,9 @@ fn footprint_mask_settings_follow_the_region_after_a_drawing_is_removed() {
 fn model_updates_refuse_a_rebuild_that_would_drop_data() {
     let empty = footprints(&["A"]).bytes;
     let native = sample("Simple.PcbLib");
-    let part = altium_tools::library::read_footprint(&native, "CAPC1608X09L").unwrap();
+    let part = altium_tools::library::read_footprint(&native, "CAPC1608X09L")
+        .unwrap()
+        .item;
     let data = "/Library/Models/Data";
     let header = "/Library/Models/Header";
     let row = block(b"EMBED=TRUE|ID=old\0");
@@ -640,9 +730,15 @@ fn model_updates_refuse_a_rebuild_that_would_drop_data() {
         with_stream(&empty, "/Library/Models/0", b"unindexed"),
         cf.into_inner().into_inner(),
     ] {
-        let rejected = add_footprint(&old, &part, false);
-        assert!(matches!(rejected, Err(UpdateError::NotLibrary(_))));
-        let added = add_footprint(&old, &footprint("B"), false).unwrap();
+        let rejected = put_footprint(Some(&old), &part, &LibraryOptions::default(), false);
+        assert!(matches!(rejected, Err(LibraryError::WrongFile { .. })));
+        let added = put_footprint(
+            Some(&old),
+            &footprint("B"),
+            &LibraryOptions::default(),
+            false,
+        )
+        .unwrap();
         let after = contents(&added.bytes).0;
         for (path, bytes) in saved_contents(&old).0 {
             if path.starts_with("/Library/Models/") {
@@ -657,7 +753,13 @@ fn updates_change_only_what_they_must() {
     let old_bytes = sample("Simple.PcbLib");
     let old = saved_contents(&old_bytes);
     let toc = "/Library/ComponentParamsTOC/Data";
-    let added = add_footprint(&old_bytes, &footprint("NEW"), false).unwrap();
+    let added = put_footprint(
+        Some(&old_bytes),
+        &footprint("NEW"),
+        &LibraryOptions::default(),
+        false,
+    )
+    .unwrap();
     let new = contents(&added.bytes);
     assert_kept(&old, &new, &["/Library/Data", toc]);
     assert_eq!(new.0.len(), old.0.len() + 4);
@@ -666,7 +768,13 @@ fn updates_change_only_what_they_must() {
     assert_eq!(list[4..].iter().position(|&b| b == 0), Some(list.len() - 5));
     let line = b"\r\nName=NEW|Pad Count=1|Height=0|Description=\r\n\0";
     assert!(list.ends_with(line), "{:?}", String::from_utf8_lossy(list));
-    let replaced = add_footprint(&added.bytes, &footprint("NEW"), true).unwrap();
+    let replaced = put_footprint(
+        Some(&added.bytes),
+        &footprint("NEW"),
+        &LibraryOptions::default(),
+        true,
+    )
+    .unwrap();
     assert_kept(&new, &contents(&replaced.bytes), &[]);
     let (fresh, _) = contents(&footprints(&["A"]).bytes);
     assert!(fresh[toc].ends_with(b"\r\n\0"));
@@ -676,11 +784,11 @@ fn updates_change_only_what_they_must() {
     let old = saved_contents(&old_bytes);
     let nil = "00000000-0000-0000-0000-000000000000";
     assert!(old.1.values().any(|class| class != nil), "{:?}", old.1);
-    let added = add_symbol(&old_bytes, &symbol("NEW"), false).unwrap();
+    let added = put_symbol(Some(&old_bytes), &symbol("NEW"), false).unwrap();
     let new = contents(&added.bytes);
     assert_kept(&old, &new, &["/FileHeader"]);
     assert_eq!(new.0.len(), old.0.len() + 1);
-    let slash = add_symbol(&added.bytes, &symbol("A/B"), false).unwrap();
+    let slash = put_symbol(Some(&added.bytes), &symbol("A/B"), false).unwrap();
     assert_kept(&new, &contents(&slash.bytes), &["/FileHeader"]);
 }
 
@@ -699,7 +807,13 @@ fn pcb_header_matches_altium_and_old_lengths_are_repaired_on_edit() {
     old[id - 5] += 1;
     let replace = |bytes: &[u8]| {
         let input = with_stream(&library, "/FileHeader", bytes);
-        let edited = add_footprint(&input, &footprint("A"), true).unwrap();
+        let edited = put_footprint(
+            Some(&input),
+            &footprint("A"),
+            &LibraryOptions::default(),
+            true,
+        )
+        .unwrap();
         contents(&edited.bytes).0.remove("/FileHeader").unwrap()
     };
     assert_eq!(replace(&old), *header);
@@ -768,12 +882,12 @@ fn pad_extensions_describe_the_bytes_written() {
     let short = with_stream(&original, "/A/Data", &data);
     assert!(matches!(
         update_footprint(&short, "A", &part),
-        Err(UpdateError::Unsupported(_))
+        Err(LibraryError::Unsupported(_))
     ));
     let changed = update_footprint(&bytes, "A", &part).unwrap();
     let new = pcblib(&[part], &LibraryOptions::default());
-    for output in [changed, new] {
-        let data = &contents(&output.bytes).0["/A/Data"];
+    for bytes in [changed.bytes, new.bytes] {
+        let data = &contents(&bytes).0["/A/Data"];
         let (geometry, stack) = pad_blocks(data);
         let g = &data[geometry];
         assert_eq!(g.len(), 202);
@@ -817,7 +931,8 @@ fn altium_pad_layers_agree_on_write_and_in_place_edits() {
             plated: kind == PadKind::ThroughHole,
             ..Drill::default()
         });
-        let replaced = add_footprint(&library, &board, true).unwrap();
+        let replaced =
+            put_footprint(Some(&library), &board, &LibraryOptions::default(), true).unwrap();
         check(&replaced.bytes, layer, id);
         library = update_footprint(&library, "A", &board).unwrap().bytes;
         check(&library, layer, id);
@@ -843,7 +958,7 @@ fn counts_in_a_damaged_library_do_not_size_the_work() {
     let library = symbols(&["A/B"]).bytes;
     let keys = block(b"|KeyCount=300000000|LibRef0=A/B|SectionKey0=A_B\0");
     let bad = with_stream(&library, "/SectionKeys", &keys);
-    let added = add_symbol(&bad, &symbol("C/D"), false).unwrap();
+    let added = put_symbol(Some(&bad), &symbol("C/D"), false).unwrap();
     let (streams, _) = contents(&added.bytes);
     assert_eq!(
         streams["/SectionKeys"],
@@ -856,7 +971,7 @@ fn counts_in_a_damaged_library_do_not_size_the_work() {
         let bad = header.replace("|CompCount=1|", &format!("|CompCount={count}|"));
         let bad = bad.replace("|Weight=", "|Weight=9223372036854775807|Was=");
         let bad = with_stream(&library, "/FileHeader", &block(bad.as_bytes()));
-        add_symbol(&bad, &symbol("C"), false).unwrap();
+        put_symbol(Some(&bad), &symbol("C"), false).unwrap();
     }
 
     let library = footprints(&["A"]).bytes;
@@ -867,8 +982,16 @@ fn counts_in_a_damaged_library_do_not_size_the_work() {
     for count in [u32::MAX, 2] {
         data[at..at + 4].copy_from_slice(&count.to_le_bytes());
         let bad = with_stream(&library, "/Library/Data", &data);
-        let added = add_footprint(&bad, &footprint("B"), false);
-        assert!(matches!(added, Err(UpdateError::NotLibrary(_))), "{count}");
+        let added = put_footprint(
+            Some(&bad),
+            &footprint("B"),
+            &LibraryOptions::default(),
+            false,
+        );
+        assert!(
+            matches!(added, Err(LibraryError::WrongFile { .. })),
+            "{count}"
+        );
     }
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }
@@ -881,14 +1004,14 @@ fn a_pin_off_the_sheet_stops_at_its_edge() {
     s.pins[0].direction = 180.0;
     let written = schlib(&[s], &SymbolLibraryOptions::default());
     let codes: Vec<_> = written.diagnostics.iter().map(|d| &d.code[..]).collect();
-    assert_eq!(codes, ["altium.lib.pin-rounded"]);
+    assert_eq!(codes, ["altium.lib.pin-out-of-range"]);
     let read = read_schlib("t.SchLib", &written.bytes).unwrap();
     let x = read.symbols[0].pins[0].position.x;
     assert!(x < -8_000 * MM, "{x}");
 }
 
-fn messages(written: &Written) -> Vec<&str> {
-    let messages = written.diagnostics.iter().map(|d| &d.message[..]);
+fn messages(written: &[Diagnostic]) -> Vec<&str> {
+    let messages = written.iter().map(|d| &d.message[..]);
     messages.collect()
 }
 
@@ -941,7 +1064,7 @@ fn symbols_saved_by_altium_keep_their_fields_and_texts() {
     let mut texts: Vec<_> = texts.iter().map(|f| &f.text.text[..]).collect();
     texts.sort_unstable();
     assert_eq!(texts, ["Fruit Module", "Test Text String"]);
-    let images: Vec<_> = messages(&written)
+    let images: Vec<_> = messages(&written.diagnostics)
         .into_iter()
         .filter(|m| !m.contains("pin(s) moved"))
         .collect();
@@ -962,7 +1085,9 @@ fn an_altium_symbol_keeps_the_colon_in_its_name() {
     );
     s.fields = vec![field("Designator", FieldRole::Reference, "U?", 0)];
     s.footprint = Some("SO:8".into());
-    let library = add_symbol(&symbols(&["A"]).bytes, &s, true).unwrap().bytes;
+    let library = put_symbol(Some(&symbols(&["A"]).bytes), &s, true)
+        .unwrap()
+        .bytes;
     let read = read_schlib("a", &library).unwrap();
     assert_eq!(symbol_names(&library), ["A", "LM358:A"]);
     let read = read.symbols.iter().find(|s| s.lib_id == "LM358:A").unwrap();
@@ -971,8 +1096,8 @@ fn an_altium_symbol_keeps_the_colon_in_its_name() {
     let again = schlib(std::slice::from_ref(read), &SymbolLibraryOptions::default());
     assert_eq!(symbol_names(&again.bytes), ["LM358:A"]);
     assert_eq!(
-        add_symbol(&library, read, false).unwrap_err(),
-        UpdateError::Exists("LM358:A".into())
+        put_symbol(Some(&library), read, false).unwrap_err(),
+        LibraryError::Exists("LM358:A".into())
     );
 }
 
@@ -995,7 +1120,6 @@ fn parameters_are_written_once_under_their_own_names() {
     s.designator = "*".into();
     s.value = "RES".into();
     s.properties = [
-        ("COMPONENTDESCRIPTION", "A part"),
         ("Comment", "RES"),
         ("ComponentLink1Description", "Datasheet"),
         ("ComponentLink1URL", "http://x"),
@@ -1008,7 +1132,11 @@ fn parameters_are_written_once_under_their_own_names() {
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .into();
     let (read, written) = read_one(s.clone());
-    assert!(messages(&written).is_empty(), "{:?}", messages(&written));
+    assert!(
+        messages(&written.diagnostics).is_empty(),
+        "{:?}",
+        messages(&written.diagnostics)
+    );
     assert_eq!(read.properties, s.properties);
     assert_eq!((&read.designator[..], &read.value[..]), ("*", "RES"));
     let place = |name: &str| {
@@ -1047,7 +1175,7 @@ fn parameters_are_written_once_under_their_own_names() {
     assert_eq!(names(&read), ["Designator", "Comment", "Datasheet"]);
     assert_eq!(read.value, "10k");
     assert_eq!(
-        messages(&written),
+        messages(&written.diagnostics),
         ["B: 1 field(s) with a name Altium reserves (Designator, Comment) not written"]
     );
 }
@@ -1073,7 +1201,7 @@ fn what_a_symbol_loses_is_reported_and_its_texts_are_written() {
     s.fields = vec![label, hidden];
     let written = schlib(&[s], &SymbolLibraryOptions::default());
     assert_eq!(
-        messages(&written),
+        messages(&written.diagnostics),
         [
             "PARTS: 1 line break(s) in texts not written",
             "PARTS: 1 placement(s) other than the origin (items stay where they are) not written",
@@ -1104,10 +1232,12 @@ fn symbols_of_one_name_are_all_reachable() {
     let names = ["R", "R~1", "R~2", "R~3"];
     assert_eq!(symbol_names(&written.bytes), names);
     assert_eq!(
-        messages(&written),
+        messages(&written.diagnostics),
         [
             "R: another symbol of this name is written as R~2",
-            "R: another symbol of this name is written as R~3"
+            "R: another symbol of this name is written as R~3",
+            "R: Device: before the name is left out, as the name of a library",
+            "R: Other: before the name is left out, as the name of a library"
         ]
     );
     assert!(
@@ -1122,14 +1252,14 @@ fn symbols_of_one_name_are_all_reachable() {
         assert!(header.contains(&format!("|LibRef{i}={name}|")), "{header}");
     }
     for name in names {
-        let taken = add_symbol(&written.bytes, &symbol(name), false).unwrap_err();
-        assert_eq!(taken, UpdateError::Exists(name.into()));
+        let taken = put_symbol(Some(&written.bytes), &symbol(name), false).unwrap_err();
+        assert_eq!(taken, LibraryError::Exists(name.into()));
     }
     // A bar ends a field in the lists, so it is written, and looked for, as a space.
     let library = symbols(&["A|B"]).bytes;
     assert_eq!(
-        add_symbol(&library, &symbol("A|B"), false).unwrap_err(),
-        UpdateError::Exists("A B".into())
+        put_symbol(Some(&library), &symbol("A|B"), false).unwrap_err(),
+        LibraryError::Exists("A B".into())
     );
 }
 
@@ -1155,12 +1285,12 @@ fn the_weight_counts_the_header_as_altium_does() {
     let old = sample("simple.SchLib");
     check(saved_contents(&old));
     check(contents(
-        &add_symbol(&old, &symbol("NEW"), false).unwrap().bytes,
+        &put_symbol(Some(&old), &symbol("NEW"), false).unwrap().bytes,
     ));
     let fresh = symbols(&["A", "B"]).bytes;
     check(contents(&fresh));
     check(contents(
-        &add_symbol(&fresh, &symbol("A"), true).unwrap().bytes,
+        &put_symbol(Some(&fresh), &symbol("A"), true).unwrap().bytes,
     ));
 }
 
@@ -1184,6 +1314,7 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
         net: None,
         clear: false,
         keepout: None,
+        id: None,
     });
     b.pads[0].size = Size::new(2 * MM, MM);
     b.pads[0].paste = [true, false];
@@ -1221,6 +1352,7 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
             component: Some(0),
             knockout: false,
             frame: None,
+            id: None,
         });
     }
     let written = pcblib(&[b], &LibraryOptions::default());
@@ -1231,7 +1363,6 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
         "component placement(s)",
         "different paste margin(s)",
         "hole(s) outside pads",
-        "text(s)",
     ];
     assert_eq!(messages.len(), left_out.len(), "{messages:?}");
     for (message, what) in messages.iter().zip(left_out) {
@@ -1247,20 +1378,33 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
     assert_eq!(read.zones[0].holes.len(), 1);
     assert_eq!(read.zones[0].holes[0].bbox(), square(MM).bbox());
     assert_eq!(read.pads[0].paste_margin, Some(-400_000));
+    // The designator and the value come from the part.
+    let texts: Vec<_> = read.texts.iter().map(|t| t.text.text.as_str()).collect();
+    assert_eq!(texts, ["T"]);
 }
 
+/// AT-WR-2.18, AT-WR-2.19: vias and texts that Altium saved are the same in a new library.
 #[test]
-fn the_texts_of_a_library_saved_by_altium_are_reported() {
+fn vias_and_texts_of_a_library_saved_by_altium_are_written() {
     let read = read_pcblib("a", &sample("Simple.PcbLib")).unwrap();
     let written = pcblib(&read.footprints, &LibraryOptions::default());
-    assert!(
-        written
-            .diagnostics
-            .iter()
-            .any(|d| d.message == "Strings on Layers: 13 text(s) not written"),
-        "{:?}",
-        written.diagnostics
-    );
+    assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+    let copy = read_pcblib("b", &written.bytes).unwrap();
+    let find = |all: &[Board], name: &str| -> Board {
+        let mut all = all.iter();
+        all.find(|b| b.components[0].footprint == name)
+            .unwrap()
+            .clone()
+    };
+    let name = "SQFP50P800X800X300_HS-33T300X300";
+    let (old, new) = (find(&read.footprints, name), find(&copy.footprints, name));
+    assert_eq!((old.vias.len(), &old.vias), (9, &new.vias));
+    let name = "Strings on Layers";
+    let (old, new) = (find(&read.footprints, name), find(&copy.footprints, name));
+    assert_eq!(old.texts.len(), 13);
+    for (old, new) in old.texts.iter().zip(&new.texts) {
+        assert_eq!(new, old);
+    }
 }
 
 #[test]
@@ -1273,13 +1417,19 @@ fn thousands_of_items_take_linear_time() {
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let started = Instant::now();
     let library = symbols(&names).bytes;
-    let added = add_symbol(&library, &symbol("NEW"), false).unwrap();
+    let added = put_symbol(Some(&library), &symbol("NEW"), false).unwrap();
     let elapsed = started.elapsed();
     assert_eq!(symbol_names(&added.bytes).len(), 4_001);
     assert!(elapsed.as_secs() < 10, "symbols: {elapsed:?}");
     let started = Instant::now();
     let library = footprints(&names).bytes;
-    let added = add_footprint(&library, &footprint("NEW"), false).unwrap();
+    let added = put_footprint(
+        Some(&library),
+        &footprint("NEW"),
+        &LibraryOptions::default(),
+        false,
+    )
+    .unwrap();
     let elapsed = started.elapsed();
     assert_eq!(footprint_names(&added.bytes).len(), 4_001);
     assert!(elapsed.as_secs() < 10, "footprints: {elapsed:?}");
@@ -1296,7 +1446,7 @@ fn a_text_that_shows_the_designator_is_no_loss() {
         b.texts = texts
             .iter()
             .map(|text| BoardText {
-                layer: Layer::Fabrication(Side::Top),
+                layer: Layer::Silkscreen(Side::Top),
                 text: Text {
                     text: (*text).to_owned(),
                     position: Point::ZERO,
@@ -1308,23 +1458,28 @@ fn a_text_that_shows_the_designator_is_no_loss() {
                 component: Some(0),
                 knockout: false,
                 frame: None,
+                id: None,
             })
             .collect();
         let new = pcblib(std::slice::from_ref(&b), &LibraryOptions::default());
-        let added = add_footprint(&library, &b, false).unwrap();
-        let messages = |w: &Written| -> Vec<String> {
-            let all = w.diagnostics.iter().map(|d| d.message.clone());
-            all.filter(|m| m.contains("text(s)")).collect()
+        let added = put_footprint(Some(&library), &b, &LibraryOptions::default(), false).unwrap();
+        assert!(new.diagnostics.is_empty(), "{:?}", new.diagnostics);
+        assert!(added.diagnostics.is_empty(), "{:?}", added.diagnostics);
+        let written = |bytes: &[u8]| -> Vec<String> {
+            let read = read_pcblib("", bytes).unwrap().footprints;
+            let mut read = read.iter();
+            let new = read.find(|b| b.components[0].footprint == "NEW").unwrap();
+            new.texts.iter().map(|t| t.text.text.clone()).collect()
         };
-        assert_eq!(messages(&new), messages(&added));
-        messages(&new)
+        assert_eq!(written(&new.bytes), written(&added.bytes));
+        written(&new.bytes)
     };
     assert_eq!(
         texts(&["REF**", "${REFERENCE}", "%R", ".Designator"]),
         [""; 0]
     );
     assert_eq!(
-        texts(&["${REFERENCE}", "Pin 1 here", "REF"]),
-        ["NEW: 2 text(s) not written"]
+        texts(&["${REFERENCE}", "Pin 1 here", "REF", "${VALUE}"]),
+        ["Pin 1 here", "REF", ".Comment"]
     );
 }

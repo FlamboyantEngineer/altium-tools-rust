@@ -50,6 +50,7 @@ fn line(layer: Layer, a: (i64, i64), b: (i64, i64)) -> Graphic {
         net: None,
         clear: false,
         keepout: None,
+        id: None,
     }
 }
 

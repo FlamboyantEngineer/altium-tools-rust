@@ -1,15 +1,19 @@
 //! Which files a project is made of, and which of them its design came from.
 
+mod fixture;
+mod source;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
 use altium_tools::project::{
-    OpenedProject, ProjectDocuments, ProjectOptions, open_project, open_project_files,
-    project_documents,
+    BoardChoice, NetScope, OpenedProject, ProjectDocuments, ProjectOptions, open_project,
+    project_documents, read_project_from,
 };
-use altium_tools::{DocumentTime, FileKind, read_any, read_project_with_time};
-use ecad_model::files::{SourceFiles, Tracked};
+use altium_tools::{DocumentTime, FileKind, ReadOptions, read_any};
+use ecad_model::files::Folder;
+use fixture::Fixture;
 
 fn sample(name: &str) -> Vec<u8> {
     std::fs::read(format!("tests/samples/{name}")).unwrap()
@@ -17,11 +21,14 @@ fn sample(name: &str) -> Vec<u8> {
 
 fn options() -> ProjectOptions {
     ProjectOptions {
-        time: DocumentTime {
-            date: "1/1/2026".into(),
-            time: "12:00:00 PM".into(),
+        read: ReadOptions {
+            time: DocumentTime {
+                date: "1/1/2026".into(),
+                time: "12:00:00 PM".into(),
+            },
+            ..ReadOptions::default()
         },
-        skip_board: false,
+        board: BoardChoice::First,
     }
 }
 
@@ -38,7 +45,7 @@ fn open(
     odd: impl Fn(&str) -> Option<Result<Vec<u8>, String>>,
 ) -> (OpenedProject, Vec<String>) {
     let mut loaded = Vec::new();
-    let opened = open_project("p.PrjPcb", &manifest(documents), options, |path| {
+    let opened = source::open("p.PrjPcb", &manifest(documents), options, |path| {
         loaded.push(path.to_owned());
         odd(path).unwrap_or_else(|| {
             Ok(match FileKind::of(path) {
@@ -51,7 +58,7 @@ fn open(
     (opened, loaded)
 }
 
-/// AT-PRJ-2.5, AT-PRJ-6.1
+/// AT-PRJ-2.5, AT-PRJ-7.1
 #[test]
 fn the_board_is_the_first_one_and_the_second_is_not_loaded() {
     let (opened, loaded) = open(
@@ -59,16 +66,32 @@ fn the_board_is_the_first_one_and_the_second_is_not_loaded() {
         &options(),
         |_| None,
     );
-    assert_eq!(opened.design.board.as_ref().unwrap().components.len(), 3);
+    assert_eq!(
+        opened
+            .loaded
+            .design
+            .board
+            .as_ref()
+            .unwrap()
+            .components
+            .len(),
+        3
+    );
     assert_eq!(opened.documents.board.as_deref(), Some("Boards/Z.PcbDoc"));
     assert_eq!(opened.documents.other_boards, ["A.PcbDoc"]);
     assert_eq!(loaded, ["Boards/Z.PcbDoc", "Top.SchDoc"]);
-    let codes: Vec<_> = opened.design.diagnostics.iter().map(|d| &*d.code).collect();
+    let codes: Vec<_> = opened
+        .loaded
+        .design
+        .diagnostics
+        .iter()
+        .map(|d| &*d.code)
+        .collect();
     assert!(codes.contains(&"altium.project.extra-board"), "{codes:?}");
     assert!(!codes.contains(&"altium.project.missing-document"));
 }
 
-/// AT-PRJ-6.1
+/// AT-PRJ-7.1
 #[test]
 fn a_board_that_does_not_read_gives_way_to_the_next() {
     let documents = ["Gone.PcbDoc", "Bad.PcbDoc", "Good.PcbDoc"];
@@ -77,16 +100,16 @@ fn a_board_that_does_not_read_gives_way_to_the_next() {
         "Bad.PcbDoc" => Some(Ok(b"not a board".to_vec())),
         _ => None,
     });
-    assert!(opened.design.board.is_some());
+    assert!(opened.loaded.design.board.is_some());
     assert_eq!(opened.documents.board.as_deref(), Some("Good.PcbDoc"));
     assert_eq!(opened.documents.missing, ["Gone.PcbDoc"]);
     assert_eq!(opened.documents.unreadable, ["Bad.PcbDoc"]);
     assert_eq!(opened.documents.other_boards, [""; 0]);
-    let source = &opened.design.source;
+    let source = &opened.loaded.design.source;
     assert_eq!(source.board_file.as_deref(), Some("Good.PcbDoc"));
 }
 
-/// AT-PRJ-6.1
+/// AT-PRJ-7.1
 #[test]
 fn every_document_is_told_by_its_use() {
     let documents = [
@@ -122,7 +145,7 @@ fn every_document_is_told_by_its_use() {
     assert_eq!(listed, opened.documents);
 }
 
-/// AT-PRJ-6.2
+/// AT-PRJ-7.2
 #[test]
 fn listed_files_have_the_names_of_the_caller() {
     // Windows finds both spellings, and both are one file.
@@ -145,11 +168,11 @@ fn listed_files_have_the_names_of_the_caller() {
     );
 }
 
-/// AT-PRJ-6.3
+/// AT-PRJ-7.3
 #[test]
 fn an_outline_loads_no_board() {
     let outline = ProjectOptions {
-        skip_board: true,
+        board: BoardChoice::None,
         ..options()
     };
     let (opened, loaded) = open(
@@ -158,76 +181,176 @@ fn an_outline_loads_no_board() {
         |_| None,
     );
     assert_eq!(loaded, ["Top.SchDoc"]);
-    assert!(opened.design.board.is_none());
+    assert!(opened.loaded.design.board.is_none());
     assert_eq!(opened.documents.board.as_deref(), Some("Main.PcbDoc"));
-    assert_eq!(opened.design.schematic.unwrap().sheets.len(), 1);
+    assert_eq!(opened.loaded.design.schematic.unwrap().sheets.len(), 1);
 }
 
-/// AT-PRJ-6.4
+/// AT-PRJ-7.4
 #[test]
-fn a_loader_lends_its_files() {
-    let files = [
-        ("Main.PcbDoc", Arc::new(sample("simple.PcbDoc"))),
-        ("Top.SchDoc", Arc::new(sample("simple.SchDoc"))),
-    ];
+fn a_source_can_lend_its_files() {
     let project = manifest(&["Main.PcbDoc", "Top.SchDoc"]);
-    let find = |path: &str| files.iter().find(|(name, _)| *name == path);
-    let lent = open_project("p.PrjPcb", &project, &options(), |path| {
-        let (_, bytes) = find(path).ok_or_else(|| "none".to_owned())?;
-        Ok(Arc::clone(bytes))
-    });
-    let copied = read_project_with_time("p.PrjPcb", &project, &options().time, |path| {
-        find(path)
-            .map(|(_, bytes)| bytes.to_vec())
-            .ok_or_else(|| "none".to_owned())
-    });
-    assert_eq!(lent.design, copied);
+    let named = |(name, bytes): (&str, Vec<u8>)| (name.to_owned(), bytes);
+    let files = [
+        ("p.PrjPcb", project),
+        ("Main.PcbDoc", sample("simple.PcbDoc")),
+        ("Top.SchDoc", sample("simple.SchDoc")),
+    ];
+    let mut lent = BTreeMap::from(
+        files
+            .map(named)
+            .map(|(name, bytes)| (name, Arc::new(bytes))),
+    );
+    let mut copied = |path: &str| Ok(lent.get(path).map(|bytes| bytes.to_vec()));
+    let copied = read_project_from("p.PrjPcb", &options(), &mut copied).unwrap();
+    let lent = read_project_from("p.PrjPcb", &options(), &mut lent).unwrap();
+    assert_eq!(lent, copied);
 }
 
-/// AT-PRJ-6.5
+/// AT-PRJ-7.5, AT-PRJ-7.6
 #[test]
 fn a_source_holds_the_files_by_their_whole_paths() {
     let project = manifest(&["Main.PcbDoc", "..\\Shared\\Top.SchDoc", "Gone.SchDoc"]);
-    let bytes = |name: &str| Arc::new(sample(name));
     for root in ["work/", "/work/", "C:/work/"] {
         let path = |rel: &str| format!("{root}{rel}");
-        let files = BTreeMap::from([
-            (path("amp/Main.PcbDoc"), bytes("simple.PcbDoc")),
-            (path("Shared/Top.SchDoc"), bytes("simple.SchDoc")),
-        ]);
-        let mut files = Tracked::new(files);
         let name = path("amp/p.PrjPcb");
-        let opened = open_project_files(&name, &project, &options(), &mut files);
+        let mut files = BTreeMap::from([
+            (name.clone(), project.clone()),
+            (path("amp/Main.PcbDoc"), sample("simple.PcbDoc")),
+            (path("Shared/Top.SchDoc"), sample("simple.SchDoc")),
+        ]);
+        let opened = open_project(&name, &options(), &mut files).unwrap();
         let documents = &opened.documents;
         assert_eq!(documents.board, Some(path("amp/Main.PcbDoc")));
-        assert_eq!(opened.design.source.board_file, documents.board);
-        assert_eq!(opened.design.source.file_name, "p.PrjPcb");
+        let design = &opened.loaded.design;
+        assert_eq!(design.source.board_file, documents.board);
+        assert_eq!(design.source.file_name, "p.PrjPcb");
         assert_eq!(documents.sheets, [path("Shared/Top.SchDoc")]);
+        let sheets = &design.schematic.as_ref().unwrap().sheets;
+        assert_eq!(sheets[0].file_name, documents.sheets[0]);
         assert_eq!(documents.missing, [path("amp/Gone.SchDoc")]);
-        let loaded = files.loaded(opened.design);
-        assert_eq!(
-            BTreeSet::from_iter(&loaded.read),
-            documents
-                .used()
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>()
-                .iter()
-                .collect()
-        );
-        assert_eq!(loaded.missing, documents.missing);
+        let mut read: BTreeSet<&str> = documents.used().collect();
+        read.insert(&name);
+        assert_eq!(opened.loaded.read, Vec::from_iter(read));
+        assert_eq!(opened.loaded.missing, documents.missing);
+        let missing = design.diagnostics.iter();
+        let missing: Vec<_> = missing
+            .filter(|d| d.code == "altium.project.missing-document")
+            .map(|d| d.file.as_deref())
+            .collect();
+        assert_eq!(missing, [Some(&*path("amp/Gone.SchDoc"))]);
     }
-    // What a file that cannot be read says is told.
-    let mut locked = |_: &str| -> io::Result<Option<Vec<u8>>> { Err(io::Error::other("in use")) };
-    let locked: &mut dyn SourceFiles = &mut locked;
-    let opened = open_project_files("p.PrjPcb", &manifest(&["A.PcbDoc"]), &options(), locked);
-    let notes: Vec<&str> = opened
-        .design
-        .diagnostics
-        .iter()
-        .map(|d| &*d.message)
-        .collect();
-    assert_eq!(notes, ["A.PcbDoc: in use"]);
-    assert_eq!(opened.design.source.board_file, None);
+}
+
+/// AT-PRJ-2.4, AT-PRJ-2.8
+#[test]
+fn a_file_that_cannot_be_read_says_why() {
+    let open = |locked: &'static str| {
+        let mut files = move |path: &str| -> io::Result<Option<Vec<u8>>> {
+            if path == locked {
+                return Err(io::Error::other("in use"));
+            }
+            Ok((path == "x/p.PrjPcb").then(|| manifest(&["A.PcbDoc"])))
+        };
+        open_project("x/p.PrjPcb", &options(), &mut files)
+    };
+    let opened = open("x/A.PcbDoc").unwrap();
+    let design = &opened.loaded.design;
+    let notes = design.diagnostics.iter();
+    let notes: Vec<_> = notes.map(|d| (d.file.as_deref(), &*d.message)).collect();
+    let expected = "The document cannot be loaded: in use";
+    assert_eq!(notes, [(Some("x/A.PcbDoc"), expected)]);
+    assert_eq!(design.source.board_file, None);
+    let error = open("x/p.PrjPcb").unwrap_err();
+    assert_eq!(error.to_string(), "cannot read x/p.PrjPcb: in use");
+    assert!(
+        std::error::Error::source(&error).is_some_and(<dyn std::error::Error>::is::<io::Error>)
+    );
+    // A path that leads nowhere names itself, on disk too.
+    let error = altium_tools::read_project("no/such/p.PrjPcb".as_ref()).unwrap_err();
+    assert!(error.to_string().contains("p.PrjPcb"), "{error}");
+}
+
+/// AT-PRJ-2.3, AT-PRJ-7.5
+#[test]
+fn a_folder_and_a_map_give_the_same_project() {
+    let folder = Fixture::new();
+    let project = manifest(&["Main.PcbDoc", "Sheets\\Top.SchDoc", "Gone.SchDoc"]);
+    std::fs::create_dir_all(folder.join("sheets")).unwrap();
+    std::fs::write(folder.join("p.PrjPcb"), &project).unwrap();
+    std::fs::write(folder.join("MAIN.pcbdoc"), sample("simple.PcbDoc")).unwrap();
+    std::fs::write(folder.join("sheets/Top.SchDoc"), sample("simple.SchDoc")).unwrap();
+    let mut on_disk = Folder::new(folder.to_path_buf()).ignoring_case();
+    let mut held = BTreeMap::from([
+        ("p.PrjPcb".to_owned(), project),
+        ("Main.PcbDoc".to_owned(), sample("simple.PcbDoc")),
+        ("Sheets/Top.SchDoc".to_owned(), sample("simple.SchDoc")),
+    ]);
+    let on_disk = read_project_from("p.PrjPcb", &options(), &mut on_disk).unwrap();
+    let held = read_project_from("p.PrjPcb", &options(), &mut held).unwrap();
+    assert_eq!(on_disk, held);
+    assert_eq!(held.missing, ["Gone.SchDoc"]);
+    let sheet = &held.design.schematic.as_ref().unwrap().sheets[0];
+    assert!(sheet.texts.iter().any(|t| t.text == "1/1/2026"));
+}
+
+/// AT-PRJ-2.5, AT-PRJ-7.3
+#[test]
+fn a_named_board_is_the_one_that_is_read() {
+    let documents = ["Boards\\Main.PcbDoc", "Boards\\Jig.PcbDoc", "Top.SchDoc"];
+    let choice = |name: &str| ProjectOptions {
+        board: BoardChoice::Named(name.to_owned()),
+        ..options()
+    };
+    for name in ["Boards/Jig.PcbDoc", "boards\\jig.pcbdoc"] {
+        let (opened, loaded) = open(&documents, &choice(name), |_| None);
+        assert_eq!(loaded, ["Boards/Jig.PcbDoc", "Top.SchDoc"]);
+        assert_eq!(opened.documents.board.as_deref(), Some("Boards/Jig.PcbDoc"));
+        assert_eq!(opened.documents.other_boards, ["Boards/Main.PcbDoc"]);
+        let design = &opened.loaded.design;
+        let board_file = design.source.board_file.as_deref();
+        assert_eq!(board_file, Some("Boards/Jig.PcbDoc"));
+        assert!(design.board.is_some());
+        // The caller knows of the other one.
+        let mut codes = design.diagnostics.iter().map(|d| &*d.code);
+        assert!(codes.all(|code| code != "altium.project.extra-board"));
+    }
+    let (opened, loaded) = open(&documents, &choice("Jig.PcbDoc"), |_| None);
+    assert_eq!(loaded, ["Top.SchDoc"]);
+    assert!(opened.loaded.design.board.is_none());
+    assert_eq!(opened.documents.board, None);
+    let mut notes = opened.loaded.design.diagnostics.iter();
+    let note = notes.find(|d| d.code == "altium.project.board-not-listed");
+    assert_eq!(note.unwrap().items, ["Jig.PcbDoc"]);
+}
+
+/// AT-PRJ-2.11
+#[test]
+fn a_note_names_the_document_it_is_about() {
+    let odd = |path: &str| {
+        let text = "|HEADER=Protel for Windows - Schematic Capture Ascii File Version 5.0\n\
+                    |RECORD=31\n|RECORD=3\n";
+        (path == "B.SchDoc").then(|| Ok(text.as_bytes().to_vec()))
+    };
+    let (opened, _) = open(&["A.SchDoc", "B.SchDoc"], &options(), odd);
+    let notes = opened.loaded.design.diagnostics.iter();
+    let notes = notes.filter(|d| d.code == "altium.sch.unsupported-record");
+    let notes: Vec<_> = notes.map(|d| (d.file.as_deref(), d.count)).collect();
+    assert_eq!(notes, [(Some("B.SchDoc"), Some(1))]);
+}
+
+/// AT-PRJ-3.1, AT-PRJ-7.7
+#[test]
+fn the_project_and_its_net_scope_are_told() {
+    let mut project = manifest(&["Top.SchDoc"]);
+    project.extend(b"[Parameter1]\nName=Rev\nValue=B\n");
+    let load = |_: &str| Ok(sample("simple.SchDoc"));
+    let opened = source::open("p.PrjPcb", &project, &options(), load);
+    assert_eq!(opened.project.parameters["Rev"], "B");
+    assert_eq!(opened.project.net_scope, NetScope::Automatic);
+    assert_eq!(opened.net_scope, Some(NetScope::Hierarchical));
+    let (board_only, _) = open(&["A.PcbDoc"], &options(), |_| None);
+    assert_eq!(board_only.net_scope, None);
 }
 
 /// AT-LIM-1.1
@@ -244,4 +367,46 @@ fn the_kind_of_a_file_is_in_its_name() {
     for other in ["PcbDoc", "x.PcbDoc/readme", "x.PcbDoc.bak", ""] {
         assert_eq!(FileKind::of(other), None, "{other}");
     }
+}
+
+/// AT-LIM-1.1, AT-LIM-1.5
+#[test]
+fn a_file_without_a_name_is_known_by_what_is_in_it() {
+    let kinds = [
+        ("simple.PcbDoc", FileKind::Board),
+        ("simple.SchDoc", FileKind::Sheet),
+        ("Simple.PcbLib", FileKind::FootprintLibrary),
+        ("simple.SchLib", FileKind::SymbolLibrary),
+        ("simple-proj.PrjPcb", FileKind::Project),
+    ];
+    for (file, kind) in kinds {
+        let bytes = sample(file);
+        assert_eq!(FileKind::of_bytes(&bytes), Some(kind), "{file}");
+        for name in ["upload", "Main.PcbDoc.~(12)"] {
+            assert_eq!(read_any(name, &bytes).is_ok(), kind.is_design(), "{file}");
+        }
+    }
+    let annotation = b"[DesignatorManager]\r\nUniqueID0=\\A\r\n";
+    assert_eq!(FileKind::of_bytes(annotation), Some(FileKind::Annotation));
+    for other in [&b""[..], b"[", b"solid cube", &[0; 600]] {
+        assert_eq!(FileKind::of_bytes(other), None);
+    }
+}
+
+/// AT-LIM-1.6
+#[test]
+fn a_document_saved_as_ascii_says_so() {
+    let ascii = |name: &str, text: &str| {
+        let result = read_any(name, text.as_bytes());
+        matches!(result, Err(altium_tools::Error::Ascii))
+    };
+    let board = "|RECORD=Board|FILENAME=C:\\Main.PcbDoc|KIND=Protel_Advanced_PCB\r\n";
+    assert!(ascii("Main.PcbDoc", board));
+    assert!(ascii("upload", board));
+    assert_eq!(FileKind::of_bytes(board.as_bytes()), Some(FileKind::Board));
+    let library =
+        "|HEADER=Protel for Windows - Schematic Library Editor Ascii File Version 5.0\r\n";
+    assert!(ascii("Parts.SchLib", library));
+    assert!(ascii("upload", library));
+    assert!(!ascii("Main.PcbDoc", "PCB"));
 }

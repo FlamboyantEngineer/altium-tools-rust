@@ -1,10 +1,11 @@
 //! What a written or changed library keeps, and that the rest is reported.
 
-use altium_tools::write::{
-    self, LibraryOptions, SymbolLibraryOptions, Written, add_footprint, add_symbol, pcblib, schlib,
-    update_footprint, update_symbol,
+use altium_tools::library::{
+    put_footprint, put_symbol, remove_footprint, update_footprint, update_symbol,
 };
+use altium_tools::write::{LibraryOptions, SymbolLibraryOptions, pcblib, schlib};
 use altium_tools::{read_pcblib, read_schlib};
+use ecad_model::Diagnostic;
 use ecad_model::board::{
     Board, Component, Graphic, KeepOut, Model3d, ModelFormat, ModelSource, Pad, PinLength, Track,
     ValueSource, Zone,
@@ -30,13 +31,13 @@ const ALL: KeepOut = KeepOut {
     ..KeepOut::ALL
 };
 
-fn messages(written: &Written) -> Vec<&str> {
-    let all = written.diagnostics.iter();
+fn messages(written: &[Diagnostic]) -> Vec<&str> {
+    let all = written.iter();
     all.map(|d| d.message.as_str()).collect()
 }
 
 #[track_caller]
-fn reports(written: &Written, wanted: &[&str]) {
+fn reports(written: &[Diagnostic], wanted: &[&str]) {
     let all = messages(written);
     assert_eq!(all.len(), wanted.len(), "{all:#?}");
     for what in wanted {
@@ -83,6 +84,7 @@ fn graphic(layer: Layer, shape: Shape, keepout: Option<KeepOut>) -> Graphic {
         net: None,
         clear: false,
         keepout,
+        id: None,
     }
 }
 
@@ -109,6 +111,7 @@ fn zone(layer: Layer, keepout: KeepOut) -> Zone {
         component: Some(0),
         name: None,
         holes: vec![square(MM)],
+        id: None,
     }
 }
 
@@ -149,9 +152,9 @@ fn keep_outs_are_keep_outs_and_never_copper() {
     b.graphics.push(filled);
 
     let new = pcblib(std::slice::from_ref(&b), &LibraryOptions::default());
-    reports(&new, &[]);
-    let added = add_footprint(FOOTPRINTS, &b, false).unwrap();
-    reports(&added, &[]);
+    reports(&new.diagnostics, &[]);
+    let added = put_footprint(Some(FOOTPRINTS), &b, &LibraryOptions::default(), false).unwrap();
+    reports(&added.diagnostics, &[]);
     for bytes in [&new.bytes, &added.bytes] {
         let read = read_one(bytes, "K");
         assert_eq!(read.tracks, [], "no copper");
@@ -179,7 +182,7 @@ fn keep_outs_are_keep_outs_and_never_copper() {
     b.zones = vec![zone(Layer::TOP_COPPER, footprints)];
     let new = pcblib(&[b], &LibraryOptions::default());
     reports(
-        &new,
+        &new.diagnostics,
         &[
             "2 restriction(s) of footprints",
             "1 keep-out(s) that restrict nothing",
@@ -198,7 +201,7 @@ fn footprints_of_one_name_are_all_reachable() {
         &LibraryOptions::default(),
     );
     reports(
-        &new,
+        &new.diagnostics,
         &["A: another footprint of this name is written as A~2"],
     );
     let read = read_pcblib("t", &new.bytes).unwrap();
@@ -214,10 +217,7 @@ fn footprints_of_one_name_are_all_reachable() {
 #[test]
 fn what_a_footprint_loses_is_reported() {
     let mut b = footprint("F");
-    b.nets.push(ecad_model::board::Net {
-        name: "GND".into(),
-        class: None,
-    });
+    b.nets.push(ecad_model::board::Net::new("GND"));
     b.pads[0].net = Some(0);
     let die = PinLength {
         length: 2_540_000,
@@ -232,6 +232,7 @@ fn what_a_footprint_loses_is_reported() {
         shape: line(0),
         net: Some(0),
         component: Some(0),
+        id: None,
     });
     let mut dashed = graphic(Layer::Silkscreen(Side::Top), line(0), None);
     dashed.stroke.dash = Dash::Dash;
@@ -250,7 +251,7 @@ fn what_a_footprint_loses_is_reported() {
     });
     let new = pcblib(&[b], &LibraryOptions::default());
     reports(
-        &new,
+        &new.diagnostics,
         &[
             "2 net name(s)",
             "1 dash style(s)",
@@ -275,7 +276,7 @@ fn what_a_footprint_loses_is_reported() {
         ..die
     });
     let new = update_footprint(FOOTPRINTS, name, &old).unwrap();
-    reports(&new, &[]);
+    reports(&new.diagnostics, &[]);
     assert_eq!(read_one(&new.bytes, name).pads, old.pads);
 }
 
@@ -340,11 +341,15 @@ fn symbol(name: &str) -> SchSymbol {
 /// The new symbol in a library of its own and in one that Altium saved.
 fn both(s: &SchSymbol, wanted: &[&str]) -> [(Vec<u8>, SchSymbol); 2] {
     let new = schlib(std::slice::from_ref(s), &SymbolLibraryOptions::default());
-    let added = add_symbol(SYMBOLS, s, false).unwrap();
-    [new, added].map(|w| {
-        reports(&w, wanted);
-        let read = read_symbol(&w.bytes, &s.lib_id);
-        (w.bytes, read)
+    let added = put_symbol(Some(SYMBOLS), s, false).unwrap();
+    let written = [
+        (new.bytes, new.diagnostics),
+        (added.bytes, added.diagnostics),
+    ];
+    written.map(|(bytes, diagnostics)| {
+        reports(&diagnostics, wanted);
+        let read = read_symbol(&bytes, &s.lib_id);
+        (bytes, read)
     })
 }
 
@@ -384,7 +389,7 @@ fn pins_keep_their_pads_nets_and_text_sizes() {
         extra.hidden_net = Some("AUX".into());
         after.pins.push(extra);
         let new = update_symbol(&bytes, "P", &after).unwrap();
-        reports(&new, &[]);
+        reports(&new.diagnostics, &[]);
         assert_eq!(read_symbol(&new.bytes, "P").pins, after.pins);
         assert_eq!(read_symbol(&new.bytes, "P").other_units, after.other_units);
         after.pins.remove(0);
@@ -394,7 +399,7 @@ fn pins_keep_their_pads_nets_and_text_sizes() {
         }
         after.other_units[0].pins[0].pad_numbers.clear();
         let new = update_symbol(&new.bytes, "P", &after).unwrap();
-        reports(&new, &[]);
+        reports(&new.diagnostics, &[]);
         assert_eq!(read_symbol(&new.bytes, "P").pins, after.pins);
         let gone = |text: &[u8]| !new.bytes.windows(text.len()).any(|w| w == text);
         assert!(gone(b"HiddenNetName") && gone(b"DesImp0=EP"));
@@ -418,7 +423,7 @@ fn a_map_reaches_a_symbol_that_gets_its_footprint_in_place() {
     s.footprint = Some("LIB:R0603".into());
     s.pins[0].pad_numbers = vec!["A".into(), "B".into()];
     let new = update_symbol(SYMBOLS, name, &s).unwrap();
-    reports(&new, &[]);
+    reports(&new.diagnostics, &[]);
     let read = read_symbol(&new.bytes, name);
     assert_eq!(read.pins, s.pins);
     // In an Altium library the colon is part of the name.
@@ -534,7 +539,7 @@ fn changes_a_symbol_cannot_take_in_place_are_not_silent() {
     s.fields[0].text.position.x += 2_540_000;
     let new = update_symbol(SYMBOLS, name, &s).unwrap();
     reports(
-        &new,
+        &new.diagnostics,
         &[
             "do not populate",
             "pin's text size",
@@ -579,6 +584,7 @@ fn changes_a_footprint_cannot_take_in_place_are_not_silent() {
         shape: line(0),
         net: None,
         component: Some(0),
+        id: None,
     });
     assert!(update_footprint(FOOTPRINTS, name, &b).is_err());
     let mut b = old.clone();
@@ -589,7 +595,7 @@ fn changes_a_footprint_cannot_take_in_place_are_not_silent() {
     b.components[0].value = "10n".into();
     b.pads[0].net = Some(0);
     let new = update_footprint(FOOTPRINTS, name, &b).unwrap();
-    reports(&new, &["1 net name(s)", "component change(s)"]);
+    reports(&new.diagnostics, &["1 net name(s)", "component change(s)"]);
 
     // Either key of the description counts.
     for key in ["Description", "description"] {
@@ -614,7 +620,9 @@ fn other_models_of_a_footprint_stay() {
     let name = "CAPC1608X09L";
     let mut b = read_one(FOOTPRINTS, name);
     b.components[0].models = vec![model("one.step"), model("two.step")];
-    let two = add_footprint(FOOTPRINTS, &b, true).unwrap().bytes;
+    let two = put_footprint(Some(FOOTPRINTS), &b, &LibraryOptions::default(), true)
+        .unwrap()
+        .bytes;
     // A body of another format, which could not be written again.
     let foreign = two
         .windows(8)
@@ -630,7 +638,7 @@ fn other_models_of_a_footprint_stay() {
     assert_ne!(b.components[0].models[0].format, ModelFormat::Step);
     b.components[0].models[1] = model("new.step");
     let new = update_footprint(&two, name, &b).unwrap();
-    reports(&new, &[]);
+    reports(&new.diagnostics, &[]);
     let read = read_one(&new.bytes, name);
     assert_eq!(read.components[0].models, b.components[0].models);
     b.components[0].models.remove(1);
@@ -649,12 +657,14 @@ fn names_that_differ_in_case_are_told_apart() {
     b.pads[0].number = "9".into();
     for bytes in [
         update_footprint(&library.bytes, "PART", &b).unwrap().bytes,
-        add_footprint(&library.bytes, &b, true).unwrap().bytes,
+        put_footprint(Some(&library.bytes), &b, &LibraryOptions::default(), true)
+            .unwrap()
+            .bytes,
     ] {
         assert_eq!(read_one(&bytes, "PART").pads[0].number, "9");
         assert_eq!(read_one(&bytes, "part").pads[0].number, "1");
     }
-    let left = write::remove_footprint(&library.bytes, "PART").unwrap();
+    let left = remove_footprint(&library.bytes, "PART").unwrap();
     read_one(&left, "part");
 
     let library = schlib(
@@ -663,7 +673,7 @@ fn names_that_differ_in_case_are_told_apart() {
     );
     let mut s = read_symbol(&library.bytes, "PART");
     s.value = "new".into();
-    let bytes = add_symbol(&library.bytes, &s, true).unwrap().bytes;
+    let bytes = put_symbol(Some(&library.bytes), &s, true).unwrap().bytes;
     assert_eq!(read_symbol(&bytes, "PART").value, "new");
     assert_eq!(read_symbol(&bytes, "part").value, "");
 }

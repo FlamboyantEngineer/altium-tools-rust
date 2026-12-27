@@ -1,6 +1,6 @@
 # Schematic sheets (`.SchDoc`, `.SchDot`)
 
-Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schematic` with one `Sheet`.
+Entry points: `read_schdoc`, `read_any`, `read_any_with`. The result is a `Schematic` with one `Sheet`.
 
 ## AT-SCH-1 Document
 
@@ -40,6 +40,7 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
   `exclude_from_bom`. Mechanical and graphical set `exclude_from_board`.
 - **AT-SCH-3.5** The footprint is the current `PCBLIB` model, else the first. Its pin map becomes
   `pad_numbers` where it differs from the pin number. A map row that lacks a pad is ignored whole.
+  The other `PCBLIB` models are `alternate_footprints`, in the order of the file.
 - **AT-SCH-3.6** Simulation and other models are not read.
 - **AT-SCH-3.7** Texts, text frames, notes and images inside a symbol are kept with it.
 
@@ -57,6 +58,7 @@ Entry points: `read_schdoc`, `read_any`, `read_any_at`. The result is a `Schemat
   a name with braces stays as written. Labels, ports and power ports keep Altium's spelling. A
   hidden power pin whose name changes this way keeps the written name in `hidden_net`.
 - **AT-SCH-4.7** The inside and outside symbols of a hidden pin are not drawn.
+- **AT-SCH-4.8** The description of a pin is its `description`.
 
 ## AT-SCH-5 Connections
 

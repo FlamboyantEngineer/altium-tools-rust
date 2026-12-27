@@ -1,34 +1,36 @@
 //! Altium projects (`.PrjPcb`): an INI file listing documents and assembly variants.
 //!
-//! [`read_project`] reads a project from disk with all its documents; [`read_project_with`] and
-//! [`read_project_with_time`] take the documents from any source, and so does [`open_project`],
-//! which also tells the files the design came from. [`project_documents`] tells which files a
+//! [`read_project`] reads a project from disk with all its documents, [`read_project_from`] takes them from any
+//! source, and [`open_project`] tells more about the project besides. [`project_documents`] tells which files a
 //! project is made of without reading them. [`parse_prjpcb`] and [`parse_prjpcb_bytes`] read the
 //! project file alone, into a [`ProjectFile`].
-//! [`open_project_files`] is [`open_project`] for the [`SourceFiles`] that all readers share.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use ecad_model::files::SourceFiles;
+use ecad_model::files::{Folder, Loaded, SourceFiles, Tracked};
 use ecad_model::geometry::{Point, Text, TextStyle};
 use ecad_model::schematic::{LabelKind, LabelShape, NetLabel, Schematic, Sheet, SheetSymbol};
 use ecad_model::{AlternatePart, Design, Diagnostic, SourceFormat, Variant};
 
 use crate::compound::Listed;
 use crate::props::fold;
-use crate::{Error, FileKind};
+use crate::{Error, FileKind, ReadOptions};
 
 mod documents;
+mod edit;
 mod harness;
 
 pub use documents::{OpenedProject, ProjectDocuments, project_documents};
+pub use edit::{ProjectEditError, add_documents, library_sources};
 
 /// A parsed `.PrjPcb`: its documents, variants and the design options the readers use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
 pub struct ProjectFile {
     /// Document paths as written (relative to the project, backslashes kept).
     pub documents: Vec<String>,
@@ -60,6 +62,8 @@ pub struct ProjectFile {
 /// The values are Altium's: 0 automatic, 1 flat, 2 hierarchical, 3 global and 4 strict
 /// hierarchical; anything else reads as automatic, Altium's default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum NetScope {
     /// Hierarchical when the design has sheet entries, else flat when it has ports, else
     /// global.
@@ -521,7 +525,7 @@ fn is_read(document: &str) -> bool {
 const MAX_SPELLINGS: usize = 4;
 
 /// Documents already loaded, by path.
-type Loaded = HashMap<String, Result<Vec<u8>, String>>;
+type Known = HashMap<String, Result<Vec<u8>, String>>;
 
 /// The files of a project, by their paths from its folder.
 struct Files<'a> {
@@ -558,49 +562,31 @@ impl Files<'_> {
     }
 }
 
-/// A loader of files as a source. It holds the last file, to lend it.
-struct Loader<L, B> {
-    load: L,
-    last: Option<B>,
-}
-
-impl<L, B> SourceFiles for Loader<L, B>
-where
-    L: FnMut(&str) -> Result<B, String>,
-    B: Deref<Target: AsRef<[u8]>>,
-{
-    fn read(&mut self, path: &str) -> io::Result<Option<Cow<'_, [u8]>>> {
-        let bytes = (self.load)(path).map_err(io::Error::other)?;
-        let bytes: &B = self.last.insert(bytes);
-        Ok(Some(Cow::Borrowed((**bytes).as_ref())))
-    }
-}
-
 /// The documents of `spellings` without the second spellings of one file. Two that differ in case
 /// only are one file when the second does not load or holds the same bytes, as it does on
 /// Windows. Only such documents are loaded here, and at most [`MAX_SPELLINGS`] of one name: a
 /// small project file must not have one document read any number of times.
 fn distinct_documents(
-    spellings: Vec<String>,
+    spellings: &[String],
     files: &mut Files<'_>,
-    wanted: impl Fn(&str) -> bool,
-) -> (Vec<String>, Loaded) {
+    wanted: impl Fn(&str, &str) -> bool,
+) -> (Vec<String>, Known) {
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
-    for document in &spellings {
+    for document in spellings {
         let path = document_path(document);
         groups.entry(fold(&path)).or_default().push(path);
     }
-    let mut loaded = Loaded::new();
+    let mut loaded = Known::new();
     let mut documents = Vec::new();
     for document in spellings {
-        let path = document_path(&document);
+        let path = document_path(document);
         let group = groups.get(&fold(&path)).map_or(&[][..], Vec::as_slice);
         if group.len() > 1 {
             let Some(at) = group.iter().take(MAX_SPELLINGS).position(|p| *p == path) else {
                 continue;
             };
             let first = at == 0;
-            if wanted(&document) {
+            if wanted(document, &files.path(&path)) {
                 let data = files.load(&path).map(Cow::into_owned);
                 let mut known = loaded.values();
                 let same = |other: &Result<Vec<u8>, String>| other.is_ok() && *other == data;
@@ -612,7 +598,7 @@ fn distinct_documents(
                 continue;
             }
         }
-        documents.push(document);
+        documents.push(document.clone());
     }
     (documents, loaded)
 }
@@ -698,8 +684,9 @@ fn pipe_fields(v: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Reads an Altium project: every schematic document into one schematic, the first PCB
-/// document as the board, and the project's variants.
+/// Reads an Altium project from disk: every schematic document into one schematic, the first PCB
+/// document as the board, and the project's variants. It is [`read_project_from`] with the files of a folder, found
+/// without regard to case, since projects come from Windows.
 ///
 /// # Errors
 ///
@@ -716,27 +703,172 @@ fn pipe_fields(v: &str) -> BTreeMap<String, String> {
 /// # Ok::<(), altium_tools::Error>(())
 /// ```
 pub fn read_project(path: &Path) -> Result<Design, Error> {
-    let bytes = std::fs::read(path).map_err(Error::Io)?;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    Ok(read_project_with(&name, &bytes, |rel| {
-        std::fs::read(document_file(dir, rel)).or_else(|e| {
-            // Projects come from Windows, where names differ from the files in case only.
-            // An absolute path is read as written: it does not live under `dir`.
-            (!is_absolute_document(rel))
-                .then(|| find_ignoring_case(dir, rel))
-                .flatten()
-                .ok_or(e)
-                .and_then(std::fs::read)
-                .map_err(|e| e.to_string())
-        })
-    }))
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let mut files = Folder::new(folder).ignoring_case();
+    match read_project_from(&name, &ProjectOptions::default(), &mut files) {
+        Ok(loaded) => Ok(loaded.design),
+        Err(Error::Io { error, .. }) => Err(Error::Io {
+            path: path.display().to_string(),
+            error,
+        }),
+        Err(other) => Err(other),
+    }
+}
+
+/// Reads an Altium project from any source of files, such as a folder, an archive or files held in memory, with the
+/// lists of the files that were read and of those that are missing.
+///
+/// `path` is that of the project file in `files`. Its documents are asked for, and named in the design and in its
+/// diagnostics, with the folder of the project before their own path: those of `designs/amp.PrjPcb` as
+/// `designs/Main.PcbDoc`, with `/` between folders. Libraries are not asked for, and neither are boards that are
+/// not read. [`open_project`] tells more about the project.
+///
+/// # Errors
+///
+/// [`Error::Io`] when the project file is not there or cannot be read. Documents that fail are reported as
+/// diagnostics.
+///
+/// # Examples
+///
+/// ```
+/// use altium_tools::project::{ProjectOptions, read_project_from};
+/// use std::collections::BTreeMap;
+///
+/// let project = b"[Document1]\nDocumentPath=Main.PcbDoc\n[Document2]\nDocumentPath=Top.SchDoc\n";
+/// let mut files = BTreeMap::from([
+///     ("designs/amp.PrjPcb".to_owned(), project.to_vec()),
+///     ("designs/Main.PcbDoc".to_owned(), std::fs::read("tests/samples/simple.PcbDoc")?),
+/// ]);
+/// let loaded = read_project_from("designs/amp.PrjPcb", &ProjectOptions::default(), &mut files)?;
+/// assert_eq!(loaded.design.source.board_file.as_deref(), Some("designs/Main.PcbDoc"));
+/// assert_eq!(loaded.read, ["designs/Main.PcbDoc", "designs/amp.PrjPcb"]);
+/// assert_eq!(loaded.missing, ["designs/Top.SchDoc"]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn read_project_from(
+    path: &str,
+    options: &ProjectOptions,
+    files: &mut dyn SourceFiles,
+) -> Result<Loaded, Error> {
+    open_project(path, options, files).map(|opened| opened.loaded)
+}
+
+/// Options for [`read_project_from`] and [`open_project`]. By default the first board is read, and all of each document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectOptions {
+    /// How much of each document is read, and the time that the documents print.
+    pub read: ReadOptions,
+    /// Which board of the project becomes the one of the design.
+    pub board: BoardChoice,
+}
+
+/// The board to read of a project that can list several, such as a panel and a test jig.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum BoardChoice {
+    /// The first one that can be read. The others are reported.
+    #[default]
+    First,
+    /// None, for the sheets alone or for a list of what a project holds: [`ProjectDocuments::board`] is the first one
+    /// listed. Parts of repeated sheets can have other names then, where only the board tells the order of the
+    /// channels.
+    None,
+    /// The one with this path, as [`ProjectDocuments`] lists it, with `/` or `\` and in any case. When the project
+    /// has no such board, that is reported and none is read.
+    Named(String),
+}
+
+/// [`read_project_from`] for a program that shows or checks projects: with the documents by their use, the parsed
+/// project file and the net scope that was used.
+///
+/// # Errors
+///
+/// As [`read_project_from`].
+///
+/// # Examples
+///
+/// ```
+/// use altium_tools::project::{BoardChoice, ProjectOptions, open_project};
+/// use std::collections::BTreeMap;
+///
+/// let project = b"[Document1]\nDocumentPath=Main.PcbDoc\n[Document2]\nDocumentPath=Jig.PcbDoc\n";
+/// let mut files = BTreeMap::from([
+///     ("demo.PrjPcb".to_owned(), project.to_vec()),
+///     ("Jig.PcbDoc".to_owned(), std::fs::read("tests/samples/simple.PcbDoc")?),
+/// ]);
+/// let options = ProjectOptions {
+///     board: BoardChoice::Named("Jig.PcbDoc".to_owned()),
+///     ..ProjectOptions::default()
+/// };
+/// let opened = open_project("demo.PrjPcb", &options, &mut files)?;
+/// assert_eq!(opened.loaded.design.board.unwrap().components.len(), 3);
+/// assert_eq!(opened.documents.board.as_deref(), Some("Jig.PcbDoc"));
+/// assert_eq!(opened.documents.other_boards, ["Main.PcbDoc"]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn open_project(
+    path: &str,
+    options: &ProjectOptions,
+    files: &mut dyn SourceFiles,
+) -> Result<OpenedProject, Error> {
+    let failed = |error| Error::Io {
+        path: path.to_owned(),
+        error,
+    };
+    let mut files = Tracked::new(files);
+    let parsed = match files.read(path).map_err(failed)? {
+        Some(bytes) => parse(&project_text(&bytes)),
+        None => return Err(failed(io::ErrorKind::NotFound.into())),
+    };
+    let name = file_part(path);
+    let folder = path[..path.len() - name.len()].replace('\\', "/");
+    let source = Files {
+        source: &mut files,
+        folder,
+    };
+    let (design, documents, net_scope) = open_with(name, &parsed, options, source);
+    Ok(OpenedProject {
+        loaded: files.loaded(design),
+        documents,
+        project: parsed.file,
+        net_scope,
+    })
+}
+
+/// What a text file of a project is, by its sections.
+pub(crate) fn kind_of_text(bytes: &[u8]) -> Option<FileKind> {
+    let wide = bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]);
+    let plain = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if !wide && !plain.trim_ascii_start().starts_with(b"[") {
+        return None;
+    }
+    let text = project_text(bytes);
+    if parse(&text).is_project {
+        return Some(FileKind::Project);
+    }
+    let manager = |line: &str| line.trim().eq_ignore_ascii_case("[DesignatorManager]");
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    lines.any(manager).then_some(FileKind::Annotation)
+}
+
+/// Where the chosen board is among the documents: `Err` when the project does not list it.
+fn chosen_board(
+    choice: &BoardChoice,
+    documents: &[String],
+    source: &Files<'_>,
+) -> Result<Option<usize>, ()> {
+    let BoardChoice::Named(wanted) = choice else {
+        return Ok(None);
+    };
+    let wanted = wanted.replace('\\', "/");
+    let boards = || {
+        let all = documents.iter().enumerate();
+        let boards = all.filter(|(_, d)| FileKind::of(d) == Some(FileKind::Board));
+        boards.map(|(i, d)| (i, source.path(&document_path(d))))
+    };
+    let exact = boards().find(|(_, path)| *path == wanted);
+    let found = exact.or_else(|| boards().find(|(_, path)| fold(path) == fold(&wanted)));
+    found.map(|(i, _)| Some(i)).ok_or(())
 }
 
 /// Whether a document path (after [`document_path`], `/` separators) is absolute: rooted
@@ -746,242 +878,98 @@ fn is_absolute_document(rel: &str) -> bool {
     rel.starts_with('/') || rel.as_bytes().get(1) == Some(&b':')
 }
 
-/// The file a project document path names: an absolute path as written (with Windows
-/// separators on Windows, so drive and UNC roots survive), else the path under `dir`.
-/// Rebuilding an absolute path from its `/`-separated parts would drop its root.
-fn document_file(dir: &Path, rel: &str) -> PathBuf {
-    if is_absolute_document(rel) {
-        if cfg!(windows) {
-            PathBuf::from(rel.replace('/', "\\"))
-        } else {
-            PathBuf::from(rel)
-        }
-    } else {
-        dir.join(rel.split('/').collect::<PathBuf>())
-    }
-}
-
-/// The file at `rel` (`/` separators) under `dir`, matching names without case. Of several
-/// matches the exact one comes first and then the order of the names; a folder without the file
-/// gives way to the next.
-fn find_ignoring_case(dir: &Path, rel: &str) -> Option<PathBuf> {
-    let mut dir = dir.to_path_buf();
-    let mut rest = rel;
-    let part = loop {
-        if rest.is_empty() {
-            return (!dir.is_dir()).then_some(dir);
-        }
-        let (part, tail) = rest.split_once('/').unwrap_or((rest, ""));
-        rest = tail;
-        match part {
-            "" | "." => {}
-            ".." => dir.push(part),
-            _ => break part,
-        }
-    };
-    let exact = dir.join(part);
-    if exact.exists()
-        && let Some(found) = find_ignoring_case(&exact, rest)
-    {
-        return Some(found);
-    }
-    let name = fold(part);
-    let mut matches: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .ok()?
-        .flatten()
-        .filter(|entry| {
-            let entry = entry.file_name();
-            entry.to_str().is_some_and(|n| n != part && fold(n) == name)
-        })
-        .map(|entry| entry.path())
-        .collect();
-    matches.sort();
-    matches
-        .iter()
-        .find_map(|path| find_ignoring_case(path, rest))
-}
-
-/// Reads an Altium project from any file source, such as files held in memory on the web.
-///
-/// `name` is the project file name and `bytes` its contents. `load` receives each document's
-/// path relative to the project folder, with `/` separators, and returns its bytes or a reason
-/// it cannot. Documents that fail are reported as diagnostics.
-///
-/// # Examples
-///
-/// ```
-/// let project = b"[Document1]\nDocumentPath=Sheets\\Main.SchDoc\n";
-/// let design = altium_tools::read_project_with("demo.PrjPcb", project, |path| {
-///     assert_eq!(path, "Sheets/Main.SchDoc");
-///     std::fs::read("tests/samples/simple.SchDoc").map_err(|e| e.to_string())
-/// });
-/// assert_eq!(design.schematic.unwrap().sheets[0].symbols.len(), 3);
-/// ```
-pub fn read_project_with(
-    name: &str,
-    bytes: &[u8],
-    load: impl FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Design {
-    read_project_with_time(name, bytes, &crate::DocumentTime::default(), load)
-}
-
-/// Like [`read_project_with`], using the same supplied date and time across
-/// schematic sheets and the board. Useful for reproducible design exports.
-pub fn read_project_with_time(
-    name: &str,
-    bytes: &[u8],
-    at: &crate::DocumentTime,
-    load: impl FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Design {
-    let options = ProjectOptions {
-        time: at.clone(),
-        skip_board: false,
-    };
-    open_project(name, bytes, &options, load).design
-}
-
-/// Options for [`open_project`]. By default the board is read, and texts that print the time stay
-/// as written.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProjectOptions {
-    /// The time that documents print.
-    pub time: crate::DocumentTime,
-    /// Reads the sheets alone, for a list of what a project holds: no board is loaded, and
-    /// [`ProjectDocuments::board`] is the first one listed. Parts of repeated sheets can have
-    /// other names then, where only the board tells the order of the channels.
-    pub skip_board: bool,
-}
-
-/// Reads an Altium project as [`read_project_with`] does, and tells which file each part of the
-/// design came from.
-///
-/// `load` can return anything that holds bytes, such as a `Vec<u8>` or an `Arc<Vec<u8>>`, so a
-/// caller that keeps its files does not copy them. It is not asked for documents that are not
-/// read: libraries, and the boards after the first one that could be read.
-///
-/// # Examples
-///
-/// ```
-/// use altium_tools::project::{ProjectOptions, open_project};
-/// use std::sync::Arc;
-///
-/// let project = b"[Document1]\nDocumentPath=Main.PcbDoc\n[Document2]\nDocumentPath=Jig.PcbDoc\n";
-/// let board = Arc::new(std::fs::read("tests/samples/simple.PcbDoc")?);
-/// let opened = open_project("demo.PrjPcb", project, &ProjectOptions::default(), |path| {
-///     assert_eq!(path, "Main.PcbDoc");
-///     Ok(Arc::clone(&board))
-/// });
-/// assert_eq!(opened.design.board.unwrap().components.len(), 3);
-/// assert_eq!(opened.documents.board.as_deref(), Some("Main.PcbDoc"));
-/// assert_eq!(opened.documents.other_boards, ["Jig.PcbDoc"]);
-/// # Ok::<(), std::io::Error>(())
-/// ```
-pub fn open_project<B: Deref<Target: AsRef<[u8]>>>(
-    name: &str,
-    bytes: &[u8],
-    options: &ProjectOptions,
-    load: impl FnMut(&str) -> Result<B, String>,
-) -> OpenedProject {
-    let mut source = Loader { load, last: None };
-    let files = Files {
-        source: &mut source,
-        folder: String::new(),
-    };
-    open_with(name, bytes, options, files)
-}
-
-/// [`open_project`] with the files of a [`SourceFiles`], which holds them by their paths and not by
-/// those from the project's folder: the documents of `designs/amp.PrjPcb` are asked for, and named in
-/// [`OpenedProject::documents`], as `designs/Main.PcbDoc`. The bytes of the project file are given
-/// apart, so that the caller tells when it is not there.
-///
-/// Put the source into an [`ecad_model::files::Tracked`] to learn every file that was asked for.
-///
-/// # Examples
-///
-/// ```
-/// use altium_tools::project::{ProjectOptions, open_project_files};
-/// use std::collections::BTreeMap;
-///
-/// let project = b"[Document1]\nDocumentPath=Main.PcbDoc\n".to_vec();
-/// let board = std::fs::read("tests/samples/simple.PcbDoc")?;
-/// let mut files = BTreeMap::from([("designs/Main.PcbDoc".to_owned(), board)]);
-/// let options = ProjectOptions::default();
-/// let opened = open_project_files("designs/amp.PrjPcb", &project, &options, &mut files);
-/// assert_eq!(opened.design.source.board_file.as_deref(), Some("designs/Main.PcbDoc"));
-/// # Ok::<(), std::io::Error>(())
-/// ```
-pub fn open_project_files(
-    path: &str,
-    bytes: &[u8],
-    options: &ProjectOptions,
-    source: &mut dyn SourceFiles,
-) -> OpenedProject {
-    let name = file_part(path);
-    let folder = path[..path.len() - name.len()].replace('\\', "/");
-    open_with(name, bytes, options, Files { source, folder })
-}
-
 fn open_with(
-    name: &str,
-    bytes: &[u8],
+    file_name: &str,
+    parsed: &Parsed,
     options: &ProjectOptions,
     mut source: Files<'_>,
-) -> OpenedProject {
-    let ProjectOptions {
-        time: at,
-        skip_board,
-    } = options;
+) -> (Design, ProjectDocuments, Option<NetScope>) {
     let Parsed {
         file: project,
         spellings,
         is_project,
-    } = parse(&project_text(bytes));
-    let params = crate::parameters::Parameters::new(&project.parameters, at);
+    } = parsed;
+    let params = crate::parameters::Parameters::new(&project.parameters, &options.read.time);
     let format = project
         .channel_designator_format
         .as_deref()
         .unwrap_or("$Component_$RoomName");
     let indexed = format.eq_ignore_ascii_case("$Component_$ChannelIndex");
     let mut source_paths = Vec::new();
-    let mut design = Design::new(SourceFormat::Altium, name);
-    design.variants = project.variants;
+    let mut design = Design::new(SourceFormat::Altium, file_name);
+    design.variants.clone_from(&project.variants);
     if !is_project {
-        design.diagnostics.push(Diagnostic::warning(
-            "altium.project.empty",
-            "The file has no section of a project; it may be another kind of file",
-        ));
+        design.diagnostics.push(
+            Diagnostic::warning(
+                "altium.project.empty",
+                "The file has no section of a project; it may be another kind of file",
+            )
+            .in_file(source.path(file_name)),
+        );
     }
-    let wanted = |document: &str| {
-        is_read(document) && !(*skip_board && FileKind::of(document) == Some(FileKind::Board))
+    let wanted = |document: &str, path: &str| {
+        let board = FileKind::of(document) == Some(FileKind::Board);
+        is_read(document)
+            && match &options.board {
+                BoardChoice::First => true,
+                BoardChoice::None => !board,
+                BoardChoice::Named(name) => !board || fold(path) == fold(&name.replace('\\', "/")),
+            }
     };
     let (documents, mut loaded) = distinct_documents(spellings, &mut source, wanted);
     let mut files = ProjectDocuments::default();
     let targets = SheetTargets::new(&documents);
     // Whether a sheet or board is missing here, so that parts can be too.
-    let mut incomplete = *skip_board;
+    let mut incomplete = options.board == BoardChoice::None;
+    let chosen = chosen_board(&options.board, &documents, &source);
+    if let (Err(()), BoardChoice::Named(name)) = (chosen, &options.board) {
+        incomplete = true;
+        design.diagnostics.push(
+            Diagnostic::warning(
+                "altium.project.board-not-listed",
+                format!("The project has no board {name}"),
+            )
+            .in_file(source.path(file_name))
+            .about(name),
+        );
+    }
+    let mut net_scope = None;
     let mut sheets = Vec::new();
     let mut facts: Vec<crate::sch::SheetFacts> = Vec::new();
     let mut physical_names = Vec::new();
     let mut harnesses = harness::Definitions::default();
     let mut missing_harness = false;
-    for doc in &documents {
+    for (index, doc) in documents.iter().enumerate() {
         let Some(kind) = FileKind::of(doc) else {
             continue;
         };
         let rel = document_path(doc);
         let path = source.path(&rel);
-        if !kind.is_read_in_project() || kind == FileKind::Board && *skip_board {
+        if !kind.is_read_in_project() {
             files.add(kind, path);
             continue;
         }
-        if kind == FileKind::Board && files.board.is_some() {
-            design.diagnostics.push(Diagnostic::info(
-                "altium.project.extra-board",
-                format!("{doc} is a second PCB document; only the first is read"),
-            ));
-            files.add(kind, path);
-            continue;
+        if kind == FileKind::Board {
+            match options.board {
+                BoardChoice::First if files.board.is_none() => {}
+                BoardChoice::First => {
+                    let text = "This is a second PCB document; only the first is read";
+                    design
+                        .diagnostics
+                        .push(Diagnostic::info("altium.project.extra-board", text).in_file(&path));
+                    files.add(kind, path);
+                    continue;
+                }
+                BoardChoice::None => {
+                    files.add(kind, path);
+                    continue;
+                }
+                BoardChoice::Named(_) if chosen == Ok(Some(index)) => {}
+                BoardChoice::Named(_) => {
+                    files.other_boards.push(path);
+                    continue;
+                }
+            }
         }
         let data = match loaded.remove(&rel) {
             Some(known) => known.map(Cow::Owned),
@@ -992,11 +980,14 @@ fn open_with(
             Err(e) => {
                 missing_harness |= kind == FileKind::Harness;
                 incomplete |= !matches!(kind, FileKind::Harness | FileKind::Annotation);
+                design.diagnostics.push(
+                    Diagnostic::warning(
+                        "altium.project.missing-document",
+                        format!("The document cannot be loaded: {e}"),
+                    )
+                    .in_file(&path),
+                );
                 files.missing.push(path);
-                design.diagnostics.push(Diagnostic::warning(
-                    "altium.project.missing-document",
-                    format!("{doc}: {e}"),
-                ));
                 continue;
             }
         };
@@ -1014,18 +1005,20 @@ fn open_with(
             }
             FileKind::Board => {
                 let paths = indexed.then_some(&mut source_paths);
-                crate::pcb::read_document(doc, data, &params, paths).map(|d| (d, None))
+                crate::pcb::read_document(doc, data, &params, &options.read, paths)
+                    .map(|d| (d, None))
             }
-            _ => crate::sch::read_project_schdoc(doc, data, &targets)
+            _ => crate::sch::read_project_schdoc(doc, data, &targets, &options.read)
                 .map(|(d, facts)| (d, Some(facts))),
         };
         match result {
-            Ok((mut d, mut known)) => {
+            Ok((d, mut known)) => {
                 if kind == FileKind::Board {
                     design.source.board_file = Some(path.clone());
                 }
+                let notes = d.diagnostics.into_iter().map(|note| note.in_file(&path));
+                design.diagnostics.extend(notes);
                 files.add(kind, path);
-                design.diagnostics.append(&mut d.diagnostics);
                 if let Some(s) = d.schematic {
                     for sheet in s.sheets {
                         sheets.push(sheet);
@@ -1037,11 +1030,14 @@ fn open_with(
             }
             Err(e) => {
                 incomplete = true;
+                design.diagnostics.push(
+                    Diagnostic::error(
+                        "altium.project.document",
+                        format!("The document cannot be read: {e}"),
+                    )
+                    .in_file(&path),
+                );
                 files.unreadable.push(path);
-                design.diagnostics.push(Diagnostic::error(
-                    "altium.project.document",
-                    format!("{doc}: {e}"),
-                ));
             }
         }
     }
@@ -1056,16 +1052,21 @@ fn open_with(
                 &mut copies,
                 &mut missing_sheets,
             ) {
-                design.diagnostics.push(repeat_limit(&sheet.name));
+                design.diagnostics.push(
+                    repeat_limit(&sheet.name)
+                        .in_file(source.path(&document_path(&sheet.file_name))),
+                );
             }
         }
         if !missing_sheets.is_empty() {
-            design.diagnostics.push(Diagnostic::warning(
+            design
+                .diagnostics
+                .push(missing_sheets.note(Diagnostic::warning(
                 "altium.project.missing-sheet",
                 format!(
                     "Sheet symbols name files that are not among the documents: {missing_sheets}"
                 ),
-            ));
+            )));
         }
         // Select the top sheet using the same path match as the hierarchy.
         let placed = placed_sheets(&sheets);
@@ -1099,7 +1100,10 @@ fn open_with(
         }
         for sheet in &mut sheets {
             if !expand_repeated_sheet_symbols(sheet, &mut copies) {
-                design.diagnostics.push(repeat_limit(&sheet.name));
+                design.diagnostics.push(
+                    repeat_limit(&sheet.name)
+                        .in_file(source.path(&document_path(&sheet.file_name))),
+                );
             }
         }
         let mut schematic = Schematic {
@@ -1109,19 +1113,20 @@ fn open_with(
             higher_level_names_win: Some(project.name_nets_hierarchically),
             ..Schematic::default()
         };
-        if let Err(message) = schematic.try_build_instances_by_path() {
-            design
-                .diagnostics
-                .push(Diagnostic::error("altium.sch.instance-limit", message));
+        if let Err(error) = schematic.try_build_instances_by_path() {
+            design.diagnostics.push(Diagnostic::error(
+                "altium.sch.instance-limit",
+                error.to_string(),
+            ));
         }
-        let scope = apply_net_scope(&mut schematic, &facts, project.net_scope);
+        net_scope = Some(apply_net_scope(&mut schematic, &facts, project.net_scope));
         if !missing_harness {
             let resolved = harnesses.resolve(&mut schematic);
             if resolved > 0 {
                 design.diagnostics.push(Diagnostic::info(
                     "altium.project.harness-type",
                     format!("Used declared child harness types for {resolved} sheet entries with unknown types"),
-                ));
+                ).times(crate::count(resolved)));
             }
         }
         let mut placements = HashMap::new();
@@ -1155,23 +1160,34 @@ fn open_with(
             ));
         }
         apply_annotations(&mut schematic, &physical_names);
-        design.diagnostics.push(Diagnostic::info(
-            "altium.project.net-scope",
-            format!(
-                "net identifier scope {:?}, used as {scope:?}",
-                project.net_scope
-            ),
-        ));
+        // The hierarchy is built: from here on a sheet has the name that its source knows it by.
+        let paths: HashMap<&str, String> = documents
+            .iter()
+            .map(|doc| (doc.as_str(), source.path(&document_path(doc))))
+            .collect();
+        for sheet in &mut schematic.sheets {
+            if let Some(path) = paths.get(sheet.file_name.as_str()) {
+                sheet.file_name.clone_from(path);
+            }
+            for symbol in &mut sheet.sheet_symbols {
+                if let Some(path) = paths.get(symbol.file_name.as_str())
+                    && *path != symbol.file_name
+                {
+                    // Without a caption the drawing shows the file name, which stays as it is written.
+                    let written = std::mem::replace(&mut symbol.file_name, path.clone());
+                    symbol
+                        .file_text
+                        .get_or_insert_with(|| caption_at(symbol.position, written));
+                }
+            }
+        }
         design.schematic = Some(schematic);
     }
     if !incomplete {
         design.diagnostics.extend(unknown_variant_parts(&design));
     }
     design.diagnostics.extend(params.limit());
-    OpenedProject {
-        design,
-        documents: files,
-    }
+    (design, files, net_scope)
 }
 
 /// Tells which parts of the variants no part of the design is: a variant changes only the parts
@@ -1202,10 +1218,10 @@ fn unknown_variant_parts(design: &Design) -> Option<Diagnostic> {
         }
     }
     (!unknown.is_empty()).then(|| {
-        Diagnostic::info(
+        unknown.note(Diagnostic::info(
             "altium.project.variant-part",
             format!("Variants change parts that the design does not have: {unknown}"),
-        )
+        ))
     })
 }
 
@@ -1789,44 +1805,9 @@ pub(crate) mod fixture;
 mod tests {
     use super::*;
 
-    /// AP6-2: an absolute document path keeps its root; a relative one stays under the
-    /// project folder.
+    /// AP6-2: the normalised form that reaches the source keeps the absolute spelling.
     #[test]
-    fn absolute_document_paths_are_read_as_written() {
-        let dir = Path::new("/proj/dir");
-        assert_eq!(
-            document_file(dir, "Sheets/Top.SchDoc"),
-            Path::new("/proj/dir/Sheets/Top.SchDoc")
-        );
-        assert_eq!(
-            document_file(dir, "../Top.SchDoc"),
-            dir.join("..").join("Top.SchDoc")
-        );
-        #[cfg(not(windows))]
-        {
-            assert_eq!(
-                document_file(dir, "/srv/shared/Top.SchDoc"),
-                Path::new("/srv/shared/Top.SchDoc")
-            );
-            assert_eq!(
-                document_file(dir, "//server/share/Top.SchDoc"),
-                Path::new("//server/share/Top.SchDoc")
-            );
-            assert_eq!(
-                document_file(dir, "C:/Users/a/Top.SchDoc"),
-                Path::new("C:/Users/a/Top.SchDoc")
-            );
-        }
-        #[cfg(windows)]
-        {
-            let drive = document_file(Path::new("D:\\proj"), "C:/Users/a/Top.SchDoc");
-            assert_eq!(drive, Path::new("C:\\Users\\a\\Top.SchDoc"));
-            assert!(drive.is_absolute(), "{drive:?}");
-            let unc = document_file(Path::new("D:\\proj"), "//server/share/Top.SchDoc");
-            assert_eq!(unc, Path::new("\\\\server\\share\\Top.SchDoc"));
-            assert!(unc.is_absolute(), "{unc:?}");
-        }
-        // The normalised form that reaches the loader keeps the absolute spelling.
+    fn absolute_document_paths_stay_absolute() {
         assert_eq!(
             document_path("C:\\Users\\a\\Top.SchDoc"),
             "C:/Users/a/Top.SchDoc"
@@ -2088,26 +2069,5 @@ mod tests {
         assert_eq!(resolve("\u{c9}tage.SchDoc"), Some(files[2].as_str()));
         // The last name of a list is not the whole of it.
         assert_eq!(resolve("Power.SchDoc;x/\u{e9}tage.SchDoc"), None);
-    }
-
-    #[test]
-    fn files_are_found_without_case_in_any_matching_folder() {
-        let root = fixture::Fixture::new();
-        for dir in ["Sheets", "sheets", "SHEETS"] {
-            std::fs::create_dir_all(root.join(dir)).unwrap();
-        }
-        std::fs::write(root.join("sheets/a.SCHDOC"), "x").unwrap();
-        std::fs::write(root.join("\u{c9}.SchDoc"), "x").unwrap();
-        let find = |rel: &str| find_ignoring_case(&root, rel).map(|p| std::fs::read(p).unwrap());
-        let found = [
-            find("Sheets/A.SchDoc"),
-            find("Sheets/../\u{e9}.schdoc"),
-            find("Sheets/B.SchDoc"),
-            find("sheets"),
-        ];
-        assert_eq!(
-            found,
-            [Some(b"x".to_vec()), Some(b"x".to_vec()), None, None]
-        );
     }
 }

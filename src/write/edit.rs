@@ -13,39 +13,28 @@ use ecad_model::board::{Board, Component as Part, Graphic, Pad, PadShape};
 use ecad_model::geometry::{Coord, Point, Shape, normalize_degrees};
 use ecad_model::schematic::{Field, Pin, SchGraphic, SchSymbol};
 
+use super::loss::{self, Loss, Losses};
 use super::schlib::{Component, Record};
-use super::update::{
-    UpdateError, blocks, find_footprint, give_roles, models, open_footprints, open_symbols,
-    pascal_text, symbol_items,
-};
+use super::store::{self, FootprintLibrary, Items, Stored, SymbolLibrary};
+use super::update::{blocks, give_roles, models, pascal_text};
 use super::{
     PACKAGE_DELAY, PACKAGE_LENGTH, PCBLIB_ENTRIES, Parts, Roles, SCHLIB_ENTRIES,
-    SEPARATORS_IN_NAME, TENT_BOTTOM, TENT_TOP, Written, block, clean, footprint_name, iu, kind,
-    mil, pascal, place, put32, schlib, unicode_twins,
+    SEPARATORS_IN_NAME, TENT_BOTTOM, TENT_TOP, block, clean, footprint_name, iu, kind, mil,
+    name_changed, pascal, place, put32, schlib, unicode_twins,
 };
 use crate::compound_writer::{StorageNames, Writer, same_name};
-use crate::library::{self, Changed};
+use crate::library::{FOOTPRINTS, LibraryError, SYMBOLS};
 use crate::props::{Props, fold, raw_records, to_windows_1252, windows_1252};
 use crate::sch::{self, rec};
 
-pub(crate) const SYMBOLS: &str = "Altium symbol library (.SchLib)";
-pub(crate) const FOOTPRINTS: &str = "Altium footprint library (.PcbLib)";
-
-fn unsupported<T>(why: impl Into<String>) -> Result<T, UpdateError> {
-    Err(UpdateError::Unsupported(why.into()))
+fn bad_footprints() -> LibraryError {
+    LibraryError::WrongFile {
+        expected: FOOTPRINTS,
+    }
 }
 
-/// One warning per kind of change that `name` did not take.
-fn not_changed<'a>(
-    name: &'a str,
-    lost: &'a BTreeMap<&'static str, usize>,
-) -> impl Iterator<Item = Diagnostic> + 'a {
-    lost.iter().map(move |(what, n)| {
-        Diagnostic::warning(
-            "altium.lib.not-written",
-            format!("{name}: {n} {what} not written"),
-        )
-    })
+fn unsupported<T>(why: impl Into<String>) -> Result<T, LibraryError> {
+    Err(LibraryError::Unsupported(why.into()))
 }
 
 /// The names a storage that is now `own` can take in `library`.
@@ -194,7 +183,7 @@ impl Raw {
         out
     }
 
-    fn props(&self) -> Props {
+    pub(super) fn props(&self) -> Props {
         if self.kind == 0 {
             Props::parse(&self.body)
         } else {
@@ -254,6 +243,8 @@ struct PinRecord {
 impl PinRecord {
     /// Where the edge marks and the owner are in `head`.
     const EDGES: Range<usize> = 8..12;
+    /// Where the description is in `head`, which it ends.
+    const DESCRIPTION: usize = 12;
 
     fn parse(b: &[u8]) -> Option<Self> {
         let described = usize::from(*b.get(12)?);
@@ -308,7 +299,7 @@ const PIN_STREAMS: [&str; 10] = [
 
 /// Renumbers the entries of a pin stream: `ordinal` gives an entry's new pin, or `None` when it
 /// goes, and `edit` its data. `None` when no entry is left.
-fn renumbered(
+pub(super) fn renumbered(
     data: &[u8],
     ordinal: impl Fn(usize) -> Option<usize>,
     edit: impl Fn(usize, &[u8]) -> Option<Vec<u8>>,
@@ -388,7 +379,7 @@ fn without(entry: &[u8], keys: &[&str]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn joined<'a>(records: impl IntoIterator<Item = &'a Raw>) -> Vec<u8> {
+pub(super) fn joined<'a>(records: impl IntoIterator<Item = &'a Raw>) -> Vec<u8> {
     let mut out = Vec::new();
     for r in records {
         put32(&mut out, r.body.len() as u32 | r.kind << 24);
@@ -397,18 +388,15 @@ fn joined<'a>(records: impl IntoIterator<Item = &'a Raw>) -> Vec<u8> {
     out
 }
 
-const FIELD_LOOK: &str = "change(s) to the place or look of a field";
-const PIN_LOOK: &str = "change(s) to a pin's text size, name place or decoration width";
-
 /// What was asked for and does not read back, though nothing above says why.
-const DIFFERENT: [&str; 7] = [
-    "pin change(s) that read back differently",
-    "rectangle change(s) that read back differently",
-    "designator change(s) that read back differently",
-    "value change(s) that read back differently",
-    "property change(s) that read back differently",
-    "footprint change(s) that read back differently",
-    "change(s) of the BOM and board flags that read back differently",
+const DIFFERENT: [Loss; 7] = [
+    loss::PINS_DIFFER,
+    loss::RECTANGLES_DIFFER,
+    loss::DESIGNATOR_DIFFERS,
+    loss::VALUE_DIFFERS,
+    loss::PROPERTIES_DIFFER,
+    loss::FOOTPRINT_DIFFERS,
+    loss::FLAGS_DIFFER,
 ];
 
 /// How far a length can be off that is written in hundred thousandths of 10 mil.
@@ -437,7 +425,7 @@ struct Symbol {
     /// Pins, by their old ordinal, and the long text of theirs that no longer holds.
     renamed: Vec<(usize, &'static str)>,
     /// What the file did not take, and how often.
-    lost: BTreeMap<&'static str, usize>,
+    lost: Losses,
     /// How many pins are not in place or have other texts, and how many were too far out.
     rounded: usize,
     far: usize,
@@ -468,7 +456,7 @@ impl Symbol {
             next_id: read,
             moved: Vec::new(),
             renamed: Vec::new(),
-            lost: BTreeMap::new(),
+            lost: Losses::default(),
             rounded: 0,
             far: 0,
         }
@@ -502,10 +490,8 @@ impl Symbol {
         joined(self.records.iter().map(|r| &r.raw))
     }
 
-    fn lose(&mut self, what: &'static str, n: usize) {
-        if n > 0 {
-            *self.lost.entry(what).or_default() += n;
-        }
+    fn lose(&mut self, what: Loss, n: usize) {
+        self.lost.add(what, n);
     }
 
     fn props(&self, at: usize) -> Props {
@@ -520,7 +506,7 @@ impl Symbol {
     /// Sets or removes a property of record `at`.
     fn set(&mut self, at: usize, key: &str, value: Option<&str>) {
         self.lose(
-            schlib::SEPARATORS,
+            loss::SEPARATORS,
             usize::from(value.is_some_and(|v| schlib::property_value(key, v) != v)),
         );
         self.records[at].raw.set(key, value);
@@ -558,7 +544,7 @@ impl Symbol {
 
     /// Adds a text record at `at`, which belongs to the record with the id `owner`.
     fn insert_text(&mut self, at: usize, record: Record, owner: Option<usize>) -> usize {
-        self.lose(schlib::SEPARATORS, record.1);
+        self.lose(loss::SEPARATORS, record.1);
         let mut body = record.0;
         body.push(0);
         self.insert(at, [(Raw::new(0, body), owner)])
@@ -636,7 +622,7 @@ impl Symbol {
         unit: u32,
         old: &[Pin],
         new: &[Pin],
-    ) -> Result<(), UpdateError> {
+    ) -> Result<(), LibraryError> {
         let changes = align(old, new, |p| &p.number, |p| p.position, &moved_pin);
         if changes.is_empty() {
             return Ok(());
@@ -679,7 +665,7 @@ impl Symbol {
                 (Some(i), Some(j)) => {
                     let at = places[i].0;
                     let (was, is) = (&old[i], &new[j]);
-                    let bad = || UpdateError::NotLibrary(SYMBOLS);
+                    let bad = || LibraryError::WrongFile { expected: SYMBOLS };
                     let mut o = PinRecord::parse(&self.records[at].raw.body).ok_or_else(bad)?;
                     let b = PinRecord::parse(&written(&old[i]).bytes).ok_or_else(bad)?;
                     let after = written(&new[j]);
@@ -693,7 +679,7 @@ impl Symbol {
                         o.kind[1] = a.kind[1];
                     }
                     let foreign = was.electrical != is.electrical && schlib::foreign_type(is);
-                    self.lose(schlib::PIN_TYPE, usize::from(foreign));
+                    self.lose(loss::PIN_TYPE, usize::from(foreign));
                     let look = |p: &Pin| {
                         (
                             p.name_offset,
@@ -702,7 +688,7 @@ impl Symbol {
                             p.decoration_width,
                         )
                     };
-                    self.lose(PIN_LOOK, usize::from(look(was) != look(is)));
+                    self.lose(loss::PIN_LOOK, usize::from(look(was) != look(is)));
                     // Only the flags that differ.
                     o.kind[2] ^= b.kind[2] ^ a.kind[2];
                     if b.color != a.color {
@@ -711,7 +697,7 @@ impl Symbol {
                     let ordinal = self.records[at].pin.unwrap_or_default();
                     let turned = (was.direction - is.direction).abs() > 0.0
                         && schlib::between_quarters(is.direction);
-                    self.lose(schlib::TURNED, usize::from(turned));
+                    self.lose(loss::TURNED, usize::from(turned));
                     // Only what is written can be off.
                     let mut off = false;
                     if was.position != is.position || was.length != is.length || b.place != a.place
@@ -720,6 +706,12 @@ impl Symbol {
                         self.moved.push(ordinal);
                         off |= !after.on_grid;
                         self.far += usize::from(!after.in_reach);
+                    }
+                    if was.description != is.description {
+                        o.head.truncate(PinRecord::DESCRIPTION);
+                        o.head.extend(pascal(&is.description));
+                        self.renamed.push((ordinal, "DESCRIPTION"));
+                        off |= !super::fits(&is.description);
                     }
                     if was.name != is.name {
                         o.name = a.name;
@@ -745,12 +737,12 @@ impl Symbol {
                     self.rounded += usize::from(!body.on_grid || !body.spelled);
                     self.far += usize::from(!body.in_reach);
                     let turned = schlib::between_quarters(is.direction);
-                    self.lose(schlib::TURNED, usize::from(turned));
+                    self.lose(loss::TURNED, usize::from(turned));
                     let mut none = schlib::Fonts::read(&Props::default());
                     let custom = schlib::pin_text(is, false, &mut none).is_some()
                         || is.decoration_width.is_some();
-                    self.lose(PIN_LOOK, usize::from(custom));
-                    self.lose(schlib::PIN_TYPE, usize::from(schlib::foreign_type(is)));
+                    self.lose(loss::PIN_LOOK, usize::from(custom));
+                    self.lose(loss::PIN_TYPE, usize::from(schlib::foreign_type(is)));
                     added.push((Raw::new(1, body.bytes), is.hidden_net.as_deref()));
                 }
                 (None, None) => {}
@@ -819,7 +811,7 @@ impl Symbol {
         alone: bool,
         old: &[SchGraphic],
         new: &[SchGraphic],
-    ) -> Result<(), UpdateError> {
+    ) -> Result<(), LibraryError> {
         if old == new {
             return Ok(());
         }
@@ -858,7 +850,7 @@ impl Symbol {
                 continue;
             }
             let Some(record) = schlib::graphic(a) else {
-                self.lose("drawing(s) without an outline or a fill", 1);
+                self.lose(loss::INVISIBLE, 1);
                 gone.extend(before);
                 continue;
             };
@@ -1086,17 +1078,14 @@ impl Symbol {
             let old = old.nth(*nth);
             *nth += 1;
             let Some(old) = old else {
-                self.lose(FIELD_LOOK, usize::from(f.text.visible));
+                self.lose(loss::FIELD_LOOK, usize::from(f.text.visible));
                 continue;
             };
             let mut same_text = f.clone();
             same_text.text.text.clone_from(&old.text.text);
-            self.lose(FIELD_LOOK, usize::from(same_text != *old));
+            self.lose(loss::FIELD_LOOK, usize::from(same_text != *old));
             let kept = f.text.text == old.text.text || value_of(after, f) != value_of(before, f);
-            self.lose(
-                "field text(s) that changed without their property",
-                usize::from(!kept),
-            );
+            self.lose(loss::FIELD_ALONE, usize::from(!kept));
         }
     }
 
@@ -1110,12 +1099,12 @@ impl Symbol {
             }
         }
         self.lose(
-            "\"do not populate\" mark(s)",
+            loss::UNPOPULATED,
             usize::from(before.do_not_populate != after.do_not_populate),
         );
         let placed = |s: &SchSymbol| (s.position, s.rotation, s.mirror_x, s.mirror_y);
         self.lose(
-            "placement(s) other than the origin",
+            loss::SYMBOL_MOVED,
             usize::from(placed(before) != placed(after)),
         );
     }
@@ -1145,17 +1134,14 @@ impl Symbol {
     fn change_map(&mut self, before: &SchSymbol, after: &SchSymbol, switched: bool) {
         let map = schlib::pin_map(after);
         if schlib::pads_of_pins(before).ne(schlib::pads_of_pins(after)) {
-            self.lose(
-                "pad map(s) of pins that share a number",
-                schlib::conflicting_maps(after, &map),
-            );
+            self.lose(loss::MAP_SHARED, schlib::conflicting_maps(after, &map));
         }
         if !switched && schlib::pin_map(before) == map {
             return;
         }
         let mapped = map.iter().any(|(pin, pads)| pads[..] != [*pin]);
         let Some(model) = self.footprint_model() else {
-            self.lose("pin to pad map(s) without a footprint", usize::from(mapped));
+            self.lose(loss::MAP_ALONE, usize::from(mapped));
             return;
         };
         let list = self.children(model, 46).first().copied();
@@ -1187,10 +1173,49 @@ impl Symbol {
             })
             .collect();
         self.insert(at + 1, rows);
-        self.lose(schlib::SEPARATORS, changed);
+        self.lose(loss::SEPARATORS, changed);
     }
 
-    /// Changes the footprint and the simulation model.
+    /// Removes the footprints other than the current one that `after` no longer has, and gives those that it has more.
+    /// `added` is a current one that the symbol will get.
+    fn change_other_footprints<'a>(
+        &mut self,
+        before: &SchSymbol,
+        after: &'a SchSymbol,
+        added: &'a str,
+    ) -> Vec<&'a str> {
+        if before.alternate_footprints == after.alternate_footprints {
+            return Vec::new();
+        }
+        let current = self.footprint_model();
+        let name = |s: &Self, i: usize| s.props(i).str("MODELNAME").to_owned();
+        let own = current.map_or_else(|| added.to_owned(), |i| name(self, i));
+        let mut wanted: Vec<&str> = if owns_colons(before) {
+            let all = after.alternate_footprints.iter().map(String::as_str);
+            all.collect()
+        } else {
+            schlib::other_footprints(after, "")
+        };
+        wanted.retain(|name| *name != own);
+        if own.is_empty() {
+            self.lose(loss::FOOTPRINTS_ALONE, wanted.len());
+            wanted.clear();
+        }
+        let models = self.models("PCBLIB").into_iter();
+        let others: Vec<_> = models
+            .filter(|i| Some(*i) != current)
+            .map(|i| (i, name(self, i)))
+            .collect();
+        let gone = others.iter().filter(|(_, name)| !wanted.contains(&&**name));
+        let gone: Vec<_> = gone.map(|(i, _)| *i).collect();
+        wanted.retain(|name| others.iter().all(|(_, there)| there != name));
+        if !gone.is_empty() {
+            self.remove(&gone);
+        }
+        wanted
+    }
+
+    /// Changes the footprints and the simulation model.
     fn change_models(&mut self, before: &SchSymbol, after: &SchSymbol) {
         let mut only = SchSymbol {
             lib_id: after.lib_id.clone(),
@@ -1213,12 +1238,12 @@ impl Symbol {
                 .copied()
                 .find(|&i| Some(i) != current && self.props(i).str("MODELNAME") == name);
             match (current, wanted) {
+                (Some(_), _) if name.is_empty() && after.alternate_footprints.is_empty() => {
+                    self.remove(&models);
+                }
                 (Some(i), _) if name.is_empty() => {
                     self.remove(&[i]);
-                    self.lose(
-                        "removal(s) of the symbol's other footprints (the next one is current)",
-                        models.len() - 1,
-                    );
+                    self.lose(loss::OTHER_FOOTPRINTS, models.len() - 1);
                 }
                 (Some(_), Some(wanted)) => {
                     for i in models {
@@ -1253,13 +1278,18 @@ impl Symbol {
             }
             only.simulation.clone_from(&after.simulation);
         }
-        if added.is_empty() && only.simulation.is_none() {
+        let others = self.change_other_footprints(before, after, added);
+        if added.is_empty() && others.is_empty() && only.simulation.is_none() {
             return;
+        }
+        if !others.is_empty() {
+            only.pins.clone_from(&after.pins);
+            only.other_units.clone_from(&after.other_units);
         }
         let count = self.records.len();
         let list = (0..count).find(|&i| self.records[i].raw.record == Some(44));
-        let (data, changed) = Component::models(&only, added, list, count);
-        self.lose(schlib::SEPARATORS, changed);
+        let (data, changed) = Component::models(&only, added, &others, list, count);
+        self.lose(loss::SEPARATORS, changed);
         let records: Vec<_> = raw_records(&data)
             .map(|(kind, body)| {
                 let raw = Raw::new(kind, body.to_vec());
@@ -1278,22 +1308,18 @@ impl Symbol {
     /// what differs unless it is counted already.
     fn compare(&mut self, before: &SchSymbol, after: &SchSymbol, got: &SchSymbol) {
         let [pins, body, designator, value, property, footprint, flags] = DIFFERENT;
-        let known = |keys: &[&str]| keys.iter().any(|k| self.lost.contains_key(k));
-        let texts = known(&[schlib::SEPARATORS]);
+        let known = |kinds: &[Loss]| self.lost.has(kinds);
+        let texts = known(&[loss::SEPARATORS]);
         // A text such as `=Value` follows another one.
         let follows = self.records.iter().any(|r| {
             matches!(r.raw.record, Some(34 | 41)) && r.raw.props().str("TEXT").starts_with('=')
         });
         let mut different = Vec::new();
 
-        let maps = known(&[
-            "pad map(s) of pins that share a number",
-            "pin to pad map(s) without a footprint",
-        ]) || texts
-            || got.footprint.is_none();
+        let maps = known(&[loss::MAP_SHARED, loss::MAP_ALONE]) || texts || got.footprint.is_none();
         let explained = self.rounded + self.far > 0
             || texts
-            || known(&[schlib::TURNED, schlib::PIN_TYPE, PIN_LOOK]);
+            || known(&[loss::TURNED, loss::PIN_TYPE, loss::PIN_LOOK]);
         let units = |s: &SchSymbol| -> Vec<Vec<Pin>> {
             let own = std::iter::once(&s.pins).chain(s.other_units.iter().map(|u| &u.pins));
             own.map(|pins| pins.iter().map(|p| schlib::as_read(p, !maps)).collect())
@@ -1363,6 +1389,15 @@ impl Symbol {
                 let bare = schlib::bare(after, &a);
                 none(got).is_some_and(|g| g == a || g == bare)
             });
+            let others = |s: &SchSymbol| -> Vec<String> {
+                let own = none(got).unwrap_or_default();
+                let names = schlib::other_footprints(s, &own).into_iter();
+                names.map(str::to_owned).collect()
+            };
+            let kept = kept
+                && (before.alternate_footprints == after.alternate_footprints
+                    || known(&[loss::FOOTPRINTS_ALONE])
+                    || others(after) == others(got));
             different.push((footprint, usize::from(!kept)));
         }
         let of = |s: &SchSymbol| (s.exclude_from_bom, s.exclude_from_board);
@@ -1389,40 +1424,72 @@ fn owns_colons(s: &SchSymbol) -> bool {
     s.lib_id.contains(':') || s.footprint.as_deref().is_some_and(|f| f.contains(':'))
 }
 
-/// The storage of the symbol called `name`.
-fn symbol_storage(streams: &Writer, name: &str) -> Option<String> {
-    let mut items = symbol_items(streams);
-    let found = items.find(|(_, own)| own == name)?;
-    Some(found.0.to_owned())
+impl SymbolLibrary {
+    /// Changes the symbol `name` into `after`, a changed copy of what the reader gives. Only what differs is
+    /// written; everything else in the library stays as it is. A new `lib_id` renames the symbol. Gives back the
+    /// changes that the file does not take, such as the place of a field.
+    ///
+    /// # Errors
+    /// When there is no such symbol, the new name is taken, or the change is to a text or an image, or
+    /// to pins and drawings that several parts or views of the symbol share.
+    pub fn update(
+        &mut self,
+        name: &str,
+        after: &SchSymbol,
+    ) -> Result<Vec<Diagnostic>, LibraryError> {
+        self.change(name, after).map(|(_, diagnostics)| diagnostics)
+    }
+
+    /// As [`Self::update`], with the name that the symbol has now.
+    pub(crate) fn change(
+        &mut self,
+        name: &str,
+        after: &SchSymbol,
+    ) -> Result<(String, Vec<Diagnostic>), LibraryError> {
+        let mut file = self.file.clone();
+        let item = self.items.get(name)?;
+        let old = item.storage.clone();
+        let (item, diagnostics) = changed_symbol(&mut file, &self.items, item, after)?;
+        let name = item.name.clone();
+        self.items.set(&old, item);
+        self.file = file;
+        Ok((name, diagnostics))
+    }
+
+    /// Removes the symbol `name`.
+    ///
+    /// # Errors
+    /// When there is no such symbol.
+    pub fn remove(&mut self, name: &str) -> Result<(), LibraryError> {
+        let bad = || LibraryError::WrongFile { expected: SYMBOLS };
+        let item = self.items.get(name)?;
+        let records = self.records(&item.storage);
+        let header = self.file.stream("FileHeader").ok_or_else(bad)?;
+        let header = schlib::shorter_header(header, &item.name, records).ok_or_else(bad)?;
+        self.file.set_stream("FileHeader", header);
+        self.file.remove(&item.storage);
+        set_symbol_keys(&mut self.file, &item.name, None);
+        self.items.remove(&item.storage);
+        Ok(())
+    }
 }
 
-/// Changes the symbol `name` of the `.SchLib` library `library` into `after`, a changed copy of
-/// what [`crate::read_schlib`] reads. Only what differs is written; everything else in the
-/// library is copied. A new `lib_id` renames the symbol. Changes the file does not take, such as
-/// the place of a field, are reported.
-///
-/// # Errors
-/// When there is no such symbol, the new name is taken, or the change is to a text or an image, or
-/// to pins and drawings that several parts or views of the symbol share.
-pub fn update_symbol(
-    library: &[u8],
-    name: &str,
+/// Changes the symbol `item` of `streams`. Gives its new storage and name, and the report.
+fn changed_symbol(
+    streams: &mut Writer,
+    items: &Items,
+    item: Stored,
     after: &SchSymbol,
-) -> Result<Written, UpdateError> {
-    changed_symbol(library, name, after).map(Written::from)
-}
-
-/// [`update_symbol`], with the symbol as the new library reads.
-pub(crate) fn changed_symbol(
-    library: &[u8],
-    name: &str,
-    after: &SchSymbol,
-) -> Result<Changed<SchSymbol>, UpdateError> {
-    let bad = || UpdateError::NotLibrary(SYMBOLS);
-    let missing = || UpdateError::Missing(name.to_owned());
-    let before = &library::symbol(library, |own| own == name)?.ok_or_else(missing)?;
-    let mut streams = open_symbols(library)?;
-    let mut storage = symbol_storage(&streams, name).ok_or_else(missing)?;
+) -> Result<(Stored, Vec<Diagnostic>), LibraryError> {
+    let bad = || LibraryError::WrongFile { expected: SYMBOLS };
+    let Stored {
+        mut storage, name, ..
+    } = item;
+    let name = name.as_str();
+    let read = store::read_stored_symbol(streams, &storage)?;
+    let before = &read
+        .ok_or_else(|| LibraryError::Missing(name.to_owned()))?
+        .item;
     // The name in the file is Altium's own, whatever it looks like.
     let given = if after.lib_id == name || owns_colons(before) {
         &after.lib_id
@@ -1552,62 +1619,55 @@ pub(crate) fn changed_symbol(
 
     let gained = symbol.records.len() as i64 - count as i64;
     let header = streams.stream("FileHeader").ok_or_else(bad)?.to_vec();
-    let described = SchSymbol {
-        properties: [(
-            "Description".to_owned(),
-            symbol.props(0).str("COMPONENTDESCRIPTION").to_owned(),
-        )]
-        .into(),
-        ..after.clone()
+    let component = symbol.props(0);
+    let entry = schlib::Entry {
+        description: component.str("COMPONENTDESCRIPTION"),
+        ..schlib::Entry::of(after, &new_name)
     };
     if new_name != name {
-        if symbol_items(&streams)
-            .any(|(at, own)| at != storage && own != name && same_name(&own, &new_name))
-        {
-            return Err(UpdateError::Exists(new_name));
+        let taken = |other: &Stored| {
+            other.storage != storage && other.name != name && same_name(&other.name, &new_name)
+        };
+        if items.iter().any(taken) {
+            return Err(LibraryError::Exists(new_name));
         }
-        let new = free_names(&streams, &storage, &SCHLIB_ENTRIES).give(&new_name);
+        let new = free_names(streams, &storage, &SCHLIB_ENTRIES).give(&new_name);
         streams.rename(&storage, &new);
         storage = new;
-        set_symbol_keys(&mut streams, name, Some((&new_name, &storage)));
+        set_symbol_keys(streams, name, Some((&new_name, &storage)));
     }
-    let header = schlib::updated_header(&header, &described, &new_name, name, gained, None)
-        .ok_or_else(bad)?;
+    let header = schlib::updated_header(&header, &entry, name, gained, None).ok_or_else(bad)?;
     streams.set_stream("FileHeader", header);
 
     // What the symbol reads as now has to be what was asked for.
-    let alone = streams.part(&["FileHeader", "Storage", &storage]);
-    let got = library::symbol(&alone.finish(), |_| true)?.ok_or_else(bad)?;
+    let read = store::read_stored_symbol(streams, &storage)?;
+    let got = read.ok_or_else(bad)?.item;
     if got.lib_id != new_name {
         return unsupported("the symbol cannot be renamed in place");
     }
     symbol.compare(before, after, &got);
 
-    let mut diagnostics: Vec<_> = not_changed(&new_name, &symbol.lost).collect();
-    diagnostics.extend(schlib::pin_note(&new_name, symbol.rounded, symbol.far));
+    let mut diagnostics: Vec<_> = symbol.lost.diagnostics(&new_name).collect();
+    diagnostics.extend(schlib::pin_notes(&new_name, symbol.rounded, symbol.far));
     if after.lib_id != name {
         diagnostics.extend(schlib::name_note(given, &new_name));
     }
-    Ok(Changed {
-        bytes: streams.finish(),
-        item: got,
-        diagnostics,
-    })
+    Ok((Stored::new(storage, new_name), diagnostics))
 }
 
 /// Rewrites a symbol library's list of names that are not their storage's: without `old`, and
 /// with the new name and storage when they differ.
-fn set_symbol_keys(streams: &mut Writer, old: &str, new: Option<(&str, &str)>) {
+pub(super) fn set_symbol_keys(streams: &mut Writer, old: &str, new: Option<(&str, &str)>) {
     let mut keys = Vec::new();
     if let Some(data) = streams.stream("SectionKeys") {
         let p = blocks(data).first().map(|b| Props::parse(b));
         let p = p.unwrap_or_default();
         // The count comes from the file; the record cannot list more than its keys.
         for i in 0..p.int("KEYCOUNT").unwrap_or(0).min(p.len() as i64) {
-            keys.push((
-                p.str(&format!("LIBREF{i}")).to_owned(),
-                p.str(&format!("SECTIONKEY{i}")).to_owned(),
-            ));
+            if let Some(name) = p.get(&format!("LIBREF{i}")) {
+                let storage = p.str(&format!("SECTIONKEY{i}"));
+                keys.push((name.to_owned(), storage.to_owned()));
+            }
         }
     }
     let count = keys.len();
@@ -1619,25 +1679,6 @@ fn set_symbol_keys(streams: &mut Writer, old: &str, new: Option<(&str, &str)>) {
     } else if count != keys.len() || long.is_some() {
         streams.set_stream("SectionKeys", schlib::section_keys(&keys));
     }
-}
-
-/// Removes the symbol `name` from the `.SchLib` library `library`.
-///
-/// # Errors
-/// When there is no such symbol.
-pub fn remove_symbol(library: &[u8], name: &str) -> Result<Vec<u8>, UpdateError> {
-    let bad = || UpdateError::NotLibrary(SYMBOLS);
-    let mut streams = open_symbols(library)?;
-    let storage = symbol_storage(&streams, name);
-    let storage = storage.ok_or_else(|| UpdateError::Missing(name.to_owned()))?;
-    let data = streams.stream(&format!("{storage}/Data")).ok_or_else(bad)?;
-    let records = raw_records(data).count() as i64;
-    let header = streams.stream("FileHeader").ok_or_else(bad)?;
-    let header = schlib::shorter_header(header, name, records).ok_or_else(bad)?;
-    streams.set_stream("FileHeader", header);
-    streams.remove(&storage);
-    set_symbol_keys(&mut streams, name, None);
-    Ok(streams.finish())
 }
 
 // ---------------------------------------------------------------- footprints
@@ -1685,8 +1726,21 @@ pub(super) fn primitives(data: &[u8]) -> Result<(Vec<u8>, Vec<Primitive>), Damag
     Ok((name, out))
 }
 
+/// A footprint's `Data` stream of these primitives.
+pub(super) fn primitive_data(name: &[u8], records: &[Primitive]) -> Vec<u8> {
+    let mut out = Vec::new();
+    block(&mut out, name);
+    for r in records {
+        out.push(r.kind);
+        for b in &r.blocks {
+            block(&mut out, b);
+        }
+    }
+    out
+}
+
 /// The one record of a pad drawn by one, and what it cannot hold.
-fn pad_record(board: &Board, pad: &Pad) -> Result<(Primitive, Vec<Diagnostic>), UpdateError> {
+fn pad_record(board: &Board, pad: &Pad) -> Result<(Primitive, Vec<Diagnostic>), LibraryError> {
     let plain = !matches!(
         pad.shape,
         PadShape::Custom { .. } | PadShape::Chamfered { .. } | PadShape::Trapezoid { .. }
@@ -1709,22 +1763,15 @@ fn pad_record(board: &Board, pad: &Pad) -> Result<(Primitive, Vec<Diagnostic>), 
             0,
             Roles::default(),
         );
-        let (_, records) =
-            primitives(&made.data).map_err(|_| UpdateError::NotLibrary(FOOTPRINTS))?;
+        let (_, records) = primitives(&made.data).map_err(|_| bad_footprints())?;
         let mut records = records.into_iter();
         if let Some(own) = records.next().filter(|r| r.kind == kind::PAD) {
             let mut notes = made.diagnostics;
             // A new library has regions for these.
             let openings = records.len();
-            if openings > 0 {
-                notes.push(Diagnostic::warning(
-                    "altium.lib.not-written",
-                    format!(
-                        "{name}: {openings} mask or paste opening(s) that Altium's pads cannot \
-                         have not written"
-                    ),
-                ));
-            }
+            let mut lost = Losses::default();
+            lost.add(loss::OPENINGS, openings);
+            notes.extend(lost.diagnostics(&name));
             return Ok((own, notes));
         }
     }
@@ -1792,7 +1839,7 @@ fn change_pad(
     b: &Primitive,
     a: &Primitive,
     pad: &Pad,
-) -> Result<(), UpdateError> {
+) -> Result<(), LibraryError> {
     if b.blocks[0] != a.blocks[0] {
         o.blocks[0].clone_from(&a.blocks[0]);
     }
@@ -2058,7 +2105,7 @@ fn drawing_records(
     records: &[Primitive],
     of_graphics: &[usize],
     gone: &[usize],
-) -> Result<Vec<usize>, UpdateError> {
+) -> Result<Vec<usize>, LibraryError> {
     let mut out: Vec<usize> = Vec::new();
     for &i in gone {
         let record = of_graphics.get(i).copied();
@@ -2151,6 +2198,34 @@ fn set_footprint_name(
     Some(())
 }
 
+/// Changes the `Parameters` of the footprint in `storage`, with the [`unicode_twins`] of what Windows-1252 cannot
+/// spell.
+pub(super) fn set_parameters(
+    streams: &mut Writer,
+    storage: &str,
+    params: &[(&str, String)],
+    twins: &[(&str, &str, &str)],
+) {
+    let path = format!("{storage}/Parameters");
+    let original = streams.stream(&path).unwrap_or_default();
+    let first = raw_records(original).next();
+    if !params.is_empty()
+        && let Some((kind, body)) = first
+    {
+        let mut r = Raw::new(kind, body.to_vec());
+        for (key, value) in params {
+            r.set(key, Some(value));
+            r.set(&format!("UNICODE__{key}"), None);
+        }
+        for (key, value) in unicode_twins(twins) {
+            r.set(&key, Some(&value));
+        }
+        let mut updated = joined(&[r]);
+        updated.extend_from_slice(&original[4 + body.len()..]);
+        streams.set_stream(&path, updated);
+    }
+}
+
 /// Changes the footprint's line of the table of contents, or removes it.
 fn set_contents(streams: &mut Writer, old: &str, new: Option<&[(&str, String)]>) {
     const PATH: &str = "Library/ComponentParamsTOC/Data";
@@ -2221,28 +2296,76 @@ fn body_model(body: &Primitive) -> String {
     props.unwrap_or_default().str("MODELID").to_owned()
 }
 
-/// Changes the footprint `name` of the `.PcbLib` library `library` into `after`, a changed copy
-/// of what [`crate::read_pcblib`] reads: its name, description, height, pads, graphics and embedded
-/// 3D models. Only what differs is written; everything else in the library is copied. New graphics
-/// come after the others, as [`crate::write::pcblib`] writes them: a polyline is one track for
-/// each side. Changes that a footprint does not hold, such as a designator, are reported.
-///
-/// # Errors
-/// When there is no such footprint, the new name is taken, or something else changed, such as
-/// its texts or the size of a pad with a shape of its own.
-pub fn update_footprint(library: &[u8], name: &str, after: &Board) -> Result<Written, UpdateError> {
-    changed_footprint(library, name, after).map(Written::from)
+impl FootprintLibrary {
+    /// Changes the footprint `name` into `after`, a changed copy of what the reader gives: its name, description,
+    /// height, pads, graphics and embedded 3D models. Only what differs is written; everything else in the
+    /// library stays as it is. New graphics come after the others, as [`super::pcblib`] writes them: a
+    /// polyline is one track for each side. Gives back the changes that a footprint does not hold, such as a
+    /// designator.
+    ///
+    /// # Errors
+    /// When there is no such footprint, the new name is taken, or something else changed, such as
+    /// its texts or the size of a pad with a shape of its own.
+    pub fn update(&mut self, name: &str, after: &Board) -> Result<Vec<Diagnostic>, LibraryError> {
+        self.change(name, after).map(|(_, diagnostics)| diagnostics)
+    }
+
+    /// As [`Self::update`], with the name that the footprint has now.
+    pub(crate) fn change(
+        &mut self,
+        name: &str,
+        after: &Board,
+    ) -> Result<(String, Vec<Diagnostic>), LibraryError> {
+        let mut file = self.file.clone();
+        let item = self.items.get(name)?;
+        let old = item.storage.clone();
+        let (item, diagnostics) = changed_footprint(&mut file, &self.items, item, after)?;
+        let name = item.name.clone();
+        self.items.set(&old, item);
+        self.file = file;
+        Ok((name, diagnostics))
+    }
+
+    /// Removes the footprint `name`, with the 3D models only it used.
+    ///
+    /// # Errors
+    /// When there is no such footprint, or the library's lists are damaged.
+    pub fn remove(&mut self, name: &str) -> Result<(), LibraryError> {
+        let Stored {
+            storage, listed, ..
+        } = self.items.get(name)?;
+        let mut file = self.file.clone();
+        // Nothing takes the place of its models.
+        let own = (storage.clone(), listed.clone());
+        let nothing = Board::default();
+        let mut parts = Parts::new(&nothing, name, own, 0, Roles::default());
+        models(&mut file, &storage, &mut parts.models, &mut parts.data)?;
+        file.remove(&storage);
+        set_footprint_name(&mut file, &storage, &listed, None).ok_or_else(bad_footprints)?;
+        set_contents(&mut file, &listed, None);
+        self.items.remove(&storage);
+        self.file = file;
+        Ok(())
+    }
 }
 
-/// [`update_footprint`], with the footprint as the new library reads.
-pub(crate) fn changed_footprint(
-    library: &[u8],
-    name: &str,
+/// Changes the footprint `item` of `streams`. Gives its new storage and names, and the report.
+fn changed_footprint(
+    streams: &mut Writer,
+    items: &Items,
+    item: Stored,
     after: &Board,
-) -> Result<Changed<Board>, UpdateError> {
-    let bad = || UpdateError::NotLibrary(FOOTPRINTS);
-    let missing = || UpdateError::Missing(name.to_owned());
-    let before = &library::footprint(library, |own| own == name)?.ok_or_else(missing)?;
+) -> Result<(Stored, Vec<Diagnostic>), LibraryError> {
+    let bad = bad_footprints;
+    let Stored {
+        mut storage,
+        mut listed,
+        name,
+    } = item;
+    let name = name.as_str();
+    let missing = || LibraryError::Missing(name.to_owned());
+    let read = store::read_stored_footprint(streams, &storage)?;
+    let before = &read.ok_or_else(missing)?.item;
     let (Some(old), Some(new)) = (before.components.first(), after.components.first()) else {
         return Err(missing());
     };
@@ -2252,8 +2375,6 @@ pub(crate) fn changed_footprint(
              change in place",
         );
     }
-    let mut streams = open_footprints(library)?;
-    let (mut storage, mut listed) = find_footprint(&streams, name).ok_or_else(missing)?;
     let data = streams.stream(&format!("{storage}/Data")).ok_or_else(bad)?;
     let (mut own_name, mut records) = primitives(data).map_err(|_| bad())?;
     let kinds: Vec<u8> = records.iter().map(|r| r.kind).collect();
@@ -2261,12 +2382,9 @@ pub(crate) fn changed_footprint(
     // For every record, the pad it should be, and whether something is reported about that.
     let mut asked: Vec<Option<(usize, bool)>> = vec![None; records.len()];
     let mut diagnostics = Vec::new();
-    let mut lost = BTreeMap::new();
+    let mut lost = Losses::default();
     if other_attributes(old, new) || before.components[1..] != after.components[1..] {
-        lost.insert(
-            "component change(s) other than name, description, height and models",
-            1,
-        );
+        lost.add(loss::ATTRIBUTES, 1);
     }
 
     let pads: Vec<usize> = (0..records.len())
@@ -2290,9 +2408,7 @@ pub(crate) fn changed_footprint(
                 let (a, mut notes) = pad_record(before, &after.pads[j])?;
                 notes.retain(|d| !known.contains(d));
                 if b == a && notes.is_empty() {
-                    *lost
-                        .entry("pad change(s) Altium has no place for")
-                        .or_default() += 1;
+                    lost.add(loss::PAD_NO_PLACE, 1);
                 }
                 asked[pads[i]] = Some((j, !notes.is_empty() || b == a));
                 diagnostics.extend(notes);
@@ -2319,12 +2435,12 @@ pub(crate) fn changed_footprint(
         None
     } else {
         let (gone, fresh) = drawings_changed(&before.graphics, &after.graphics);
-        let of_graphics = library::graphic_records(library, &storage)?;
+        let of_graphics = store::graphic_records(streams, &storage)?;
         let gone = drawing_records(&records, &of_graphics, &gone)?;
         removed.extend(&gone);
         // Its layers can need a role that no layer of the library has yet.
         let mut lists = streams.stream("Library/Data").ok_or_else(bad)?.to_vec();
-        let roles = give_roles(&mut lists, after, &streams, Some(&storage));
+        let roles = give_roles(&mut lists, after, streams, Some(&storage));
         streams.set_stream("Library/Data", lists);
         let only = Board {
             graphics: fresh.iter().map(|&g| g.clone()).collect(),
@@ -2345,6 +2461,7 @@ pub(crate) fn changed_footprint(
         Some((fresh.len(), added))
     };
 
+    let mut models_noted = false;
     if old.models != new.models {
         // The reader makes one model of each body, in order.
         let bodies: Vec<usize> = (0..records.len())
@@ -2363,19 +2480,17 @@ pub(crate) fn changed_footprint(
                 gone.push(body);
             }
         }
-        let only = Board {
-            pads: before.pads.clone(),
-            graphics: before.graphics.clone(),
-            components: vec![Part {
-                models: fresh,
-                ..new.clone()
-            }],
-            ..Board::default()
+        let part = Part {
+            models: fresh,
+            ..new.clone()
         };
+        let mut lists = streams.stream("Library/Data").ok_or_else(bad)?.to_vec();
+        // Bodies go beside the assembly drawing. This only reads which layer has that.
+        let roles = give_roles(&mut lists, &Board::default(), streams, Some(&storage));
         let own = (storage.clone(), listed.clone());
-        let mut made = Parts::new(&only, name, own, 0, Roles::default());
-        let notes = std::mem::take(&mut made.diagnostics).into_iter();
-        diagnostics.extend(notes.filter(|d| d.message.contains("3D model")));
+        let mut made = Parts::of_models(before, &part, name, own, roles);
+        models_noted = !made.diagnostics.is_empty();
+        diagnostics.append(&mut made.diagnostics);
         // The store loses what the removed bodies showed and no other body shows. This is
         // the footprint's data only until its records are written below.
         let unused = gone
@@ -2387,7 +2502,7 @@ pub(crate) fn changed_footprint(
         streams.set_stream(&format!("{storage}/Data"), unused);
         removed.extend(gone);
         // This can change the ids of the models, to be unique.
-        models(&mut streams, &mut made)?;
+        models(streams, &storage, &mut made.models, &mut made.data)?;
         let (_, made_records) = primitives(&made.data).map_err(|_| bad())?;
         for r in made_records.into_iter().filter(|r| r.kind == kind::BODY) {
             records.push(r);
@@ -2419,11 +2534,14 @@ pub(crate) fn changed_footprint(
     let old_listed = listed.clone();
     let mut new_storage = storage.clone();
     if new_name != name {
-        if find_footprint(&streams, new_name).is_some_and(|(s, _)| s != storage) {
-            return Err(UpdateError::Exists(new_name.clone()));
+        if items
+            .find(new_name)
+            .is_some_and(|other| other.storage != storage)
+        {
+            return Err(LibraryError::Exists(new_name.clone()));
         }
-        let mut names = free_names(&streams, &storage, &PCBLIB_ENTRIES);
-        let (_, mut others, _) = footprint_names(&streams).ok_or_else(bad)?;
+        let mut names = free_names(streams, &storage, &PCBLIB_ENTRIES);
+        let (_, mut others, _) = footprint_names(streams).ok_or_else(bad)?;
         if let Some(own) = others.iter().position(|n| *n == listed) {
             others.remove(own);
         }
@@ -2434,14 +2552,7 @@ pub(crate) fn changed_footprint(
         }
         own_name = pascal(&listed);
     }
-    let mut out = Vec::new();
-    block(&mut out, &own_name);
-    for r in &records {
-        out.push(r.kind);
-        for b in &r.blocks {
-            block(&mut out, b);
-        }
-    }
+    let out = primitive_data(&own_name, &records);
     // A removed suffix leaves the surviving indices unchanged, but changes the count.
     let untouched = order.iter().copied().eq((0..kinds.len()).map(Some));
     streams.set_stream(&format!("{storage}/Data"), out);
@@ -2454,9 +2565,7 @@ pub(crate) fn changed_footprint(
                 places[old] = Some(new as u32);
             }
         }
-        if super::identity::remap(&mut streams, &storage, &kinds, &places, &order, &records)
-            .is_none()
-        {
+        if super::identity::remap(streams, &storage, &kinds, &places, &order, &records).is_none() {
             return unsupported("the footprint's PrimitiveGuids table does not match its records");
         }
         let path = format!("{storage}/ViaStructures");
@@ -2513,10 +2622,7 @@ pub(crate) fn changed_footprint(
     let described = new_description(old, new);
     let text = clean(described.unwrap_or_default());
     if described.is_some_and(|d| d != text) {
-        lost.insert(
-            "character(s) that end a field, in the description, (spaces are)",
-            1,
-        );
+        lost.add(loss::DESCRIPTION, 1);
     }
     let plain = windows_1252(&to_windows_1252(&text));
     if described.is_some() {
@@ -2532,37 +2638,20 @@ pub(crate) fn changed_footprint(
     if before.pads.len() != after.pads.len() {
         contents.push(("Pad Count", after.pads.len().to_string()));
     }
-    let path = format!("{storage}/Parameters");
-    let original = streams.stream(&path).unwrap_or_default();
-    let first = raw_records(original).next();
-    if !params.is_empty()
-        && let Some((kind, body)) = first
-    {
-        let mut r = Raw::new(kind, body.to_vec());
-        for (key, value) in &params {
-            r.set(key, Some(value));
-            r.set(&format!("UNICODE__{key}"), None);
-        }
-        for (key, value) in unicode_twins(&twins) {
-            r.set(&key, Some(&value));
-        }
-        let mut updated = joined(&[r]);
-        updated.extend_from_slice(&original[4 + body.len()..]);
-        streams.set_stream(&path, updated);
-    }
+    set_parameters(streams, &storage, &params, &twins);
     if !contents.is_empty() {
-        set_contents(&mut streams, &old_listed, Some(&contents));
+        set_contents(streams, &old_listed, Some(&contents));
     }
     if new_name != name {
         streams.rename(&storage, &new_storage);
         let new = Some((listed.as_str(), new_storage.as_str()));
-        set_footprint_name(&mut streams, &storage, &old_listed, new).ok_or_else(bad)?;
+        set_footprint_name(streams, &storage, &old_listed, new).ok_or_else(bad)?;
         storage = new_storage;
     }
 
     // What the footprint reads as now has to be what was asked for.
-    let alone = streams.part(&["Library", "SectionKeys", &storage]);
-    let got = library::footprint(&alone.finish(), |_| true)?.ok_or_else(bad)?;
+    let read = store::read_stored_footprint(streams, &storage)?;
+    let got = read.ok_or_else(bad)?.item;
     let part = got.components.first().ok_or_else(bad)?;
     if part.footprint != *new_name {
         return unsupported("the footprint cannot be renamed in place");
@@ -2583,7 +2672,7 @@ pub(crate) fn changed_footprint(
             + (got.tracks.len() - before.tracks.len())
             + (got.zones.len() - before.zones.len());
         if fresh > 0 && added > 0 && read == 0 {
-            lost.insert("drawing(s) that do not read back", fresh);
+            lost.add(loss::DRAWINGS_GONE, fresh);
         }
     }
     let places = records.iter().zip(&asked);
@@ -2603,53 +2692,24 @@ pub(crate) fn changed_footprint(
             ));
         }
         if !noted && !same_look(got, want) {
-            *lost
-                .entry("pad change(s) that read back differently")
-                .or_default() += 1;
+            lost.add(loss::PADS_DIFFER, 1);
         }
     }
     if !near(part.height.unwrap_or(0), new.height.unwrap_or(0)) {
-        lost.insert("height change(s) that read back differently", 1);
+        lost.add(loss::HEIGHT_DIFFERS, 1);
     }
-    let reported = diagnostics.iter().any(|d| d.message.contains("3D model"));
-    if part.models.len() != new.models.len() && !reported {
-        lost.insert("3D model change(s) that read back differently", 1);
+    if part.models.len() != new.models.len() && !models_noted {
+        lost.add(loss::MODELS_DIFFER, 1);
     }
 
-    diagnostics.extend(not_changed(new_name, &lost));
-    if !name_notes.is_empty() {
-        diagnostics.push(Diagnostic::warning(
-            "altium.lib.name-changed",
-            format!("{new_name}: {}", name_notes.join("; ")),
-        ));
-    }
-    Ok(Changed {
-        bytes: streams.finish(),
-        item: got,
-        diagnostics,
-    })
-}
-
-/// Removes the footprint `name` from the `.PcbLib` library `library`, with the 3D models only it
-/// used.
-///
-/// # Errors
-/// When there is no such footprint.
-pub fn remove_footprint(library: &[u8], name: &str) -> Result<Vec<u8>, UpdateError> {
-    let mut streams = open_footprints(library)?;
-    let found = find_footprint(&streams, name);
-    let (storage, listed) = found.ok_or_else(|| UpdateError::Missing(name.to_owned()))?;
-    // Nothing takes the place of its models.
-    let own = (storage.clone(), listed.clone());
-    models(
-        &mut streams,
-        &mut Parts::new(&Board::default(), name, own, 0, Roles::default()),
-    )?;
-    streams.remove(&storage);
-    set_footprint_name(&mut streams, &storage, &listed, None)
-        .ok_or(UpdateError::NotLibrary(FOOTPRINTS))?;
-    set_contents(&mut streams, &listed, None);
-    Ok(streams.finish())
+    diagnostics.extend(lost.diagnostics(new_name));
+    diagnostics.extend(name_changed(new_name, &name_notes));
+    let item = Stored {
+        storage,
+        listed,
+        name: new_name.clone(),
+    };
+    Ok((item, diagnostics))
 }
 
 #[cfg(test)]
