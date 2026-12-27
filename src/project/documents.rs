@@ -56,8 +56,8 @@ impl ProjectDocuments {
             FileKind::Annotation => self.annotations.push(file),
             FileKind::Harness => self.harnesses.push(file),
             FileKind::FootprintLibrary | FileKind::SymbolLibrary => self.libraries.push(file),
-            // A project cannot be a document of another one.
-            FileKind::Project => {}
+            // A project cannot be a document of another one, nor of a library package.
+            FileKind::Project | FileKind::LibraryPackage => {}
         }
     }
 }

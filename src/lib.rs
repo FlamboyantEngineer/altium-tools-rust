@@ -10,7 +10,8 @@
 //! | `.PrjPcb` project | [`read_project`], [`read_project_from`] | `schematic`, `board`, `variants` | [`project::add_documents`] lists more documents |
 //!
 //! [`read_any`] chooses the reader of a single file by its extension, or by what is in it when the name has none
-//! that is known ([`FileKind`]). A project is more than its
+//! that is known ([`FileKind`]). [`find_designs`] finds the projects, documents and libraries of a folder or an
+//! upload, and [`open_design`] opens each with its reader. A project is more than its
 //! files: it resolves sheet hierarchy, channels, net naming and project parameters, so open the
 //! project when there is one.
 //!
@@ -54,6 +55,7 @@
 mod binary;
 mod compound;
 mod compound_writer;
+mod designs;
 #[cfg(feature = "edit")]
 pub mod desktop;
 #[cfg(feature = "edit")]
@@ -69,6 +71,7 @@ mod props;
 pub mod sch;
 pub mod write;
 
+pub use designs::{find_designs, open_design};
 pub use file_kind::FileKind;
 pub use pcb::{read_pcbdoc, read_pcblib};
 pub use project::{open_project, parse_prjpcb, project_documents, read_project, read_project_from};
@@ -198,11 +201,11 @@ pub fn read_any_with(
             sch::read_document(file_name, bytes, options)
         }
         Some(FileKind::SymbolLibrary) => sch::read_symbol_library(file_name, bytes, options),
-        Some(FileKind::Project | FileKind::Annotation | FileKind::Harness) => {
-            Err(Error::Unsupported)
-        }
         None if is_ascii_document(bytes) => Err(Error::Ascii),
-        None => Err(Error::Unsupported),
+        Some(
+            FileKind::Project | FileKind::LibraryPackage | FileKind::Annotation | FileKind::Harness,
+        )
+        | None => Err(Error::Unsupported),
     }
 }
 

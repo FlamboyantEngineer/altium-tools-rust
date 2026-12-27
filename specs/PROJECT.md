@@ -125,6 +125,18 @@ Entry points: `read_project` (from disk), `project::read_project_from` (from any
 - **AT-PRJ-7.7** `OpenedProject::project` is the parsed project file, with its parameters and the paths as
   written.
 
+## AT-PRJ-8 Finding designs
+
+- **AT-PRJ-8.1** `find_designs` looks through a list of paths and gives each design as an
+  `ecad_model::files::FoundDesign`, projects first, then in the order of the paths. It reads only project files.
+- **AT-PRJ-8.2** A project covers its first board, its sheets, and its annotation and harness files. A document that no
+  project covers stands for itself, and so do further boards of a project and all libraries.
+- **AT-PRJ-8.3** A document is found in another case than the project writes it, and with `..` in its path.
+- **AT-PRJ-8.4** Sheet templates, library packages and files of other programs are left out. A project that cannot be read is found
+  without documents.
+- **AT-PRJ-8.5** `open_design` opens what was found, with the reader for its file. It asks the source for the paths of the list, and the
+  design and its diagnostics have the same paths.
+
 ## Known gaps
 
 - Project groups, output jobs, constraints and the list of libraries are not read.

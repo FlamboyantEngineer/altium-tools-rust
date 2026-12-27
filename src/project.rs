@@ -874,7 +874,7 @@ fn chosen_board(
 /// Whether a document path (after [`document_path`], `/` separators) is absolute: rooted
 /// (`/srv/x`, `//server/share/x`) or on a drive (`C:/x`). Altium writes such paths for
 /// documents on another drive or share than the project.
-fn is_absolute_document(rel: &str) -> bool {
+pub(crate) fn is_absolute_document(rel: &str) -> bool {
     rel.starts_with('/') || rel.as_bytes().get(1) == Some(&b':')
 }
 
