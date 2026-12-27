@@ -1210,6 +1210,46 @@ fn component_placeholders_use_the_final_names_without_changing_literal_text() {
 }
 
 #[test]
+fn a_reusable_footprint_defers_labels_but_draws_the_resolved_barcode() {
+    use altium_tools::library::{ExtractOptions, Pick, extract_footprint};
+    let mut props = Vec::new();
+    block(
+        &mut props,
+        b"|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|",
+    );
+    let mut components = Vec::new();
+    block(
+        &mut components,
+        b"|SOURCEDESIGNATOR=R1|SOURCECOMMENT=10k|PATTERN=R0603|",
+    );
+    let label = "'.Designator' = '.Comment'";
+    let mut record = text(&TextRec::default(), label);
+    let mut barcode = barcode_text(".Designator", 1, false, 0);
+    for item in [&mut record, &mut barcode] {
+        item[5 + 7..5 + 9].copy_from_slice(&0_u16.to_le_bytes());
+    }
+    record.extend(barcode);
+    let data = compound(&[
+        ("Board6", &props),
+        ("Components6", &components),
+        ("Texts6", &record),
+    ]);
+    let board = altium_tools::read_pcbdoc("sample.PcbDoc", &data)
+        .unwrap()
+        .board
+        .unwrap();
+    assert_eq!(board.texts[0].text.text, "R1 = 10k");
+    let extracted =
+        extract_footprint(&data, Pick::Reference("R1"), &ExtractOptions::default()).unwrap();
+    assert_eq!(extracted.item.texts[0].text.text, label);
+    assert!(matches!(
+        board.graphics.first().map(|bar| &bar.shape),
+        Some(Shape::Polygon(_))
+    ));
+    assert_eq!(extracted.item.graphics, board.graphics);
+}
+
+#[test]
 fn component_metadata_accepts_unicode_scalars_and_utf16_pairs() {
     let mut components = Vec::new();
     block(&mut components, b"|SOURCEUNIQUEID=/parent/leaf|UNICODE__SOURCEDESIGNATOR=937,49|PATTERN=Legacy|UNICODE__PATTERN=55357,56481|UNICODE__SOURCEFOOTPRINTLIBRARY=128161|SOURCEDESCRIPTION=fallback|UNICODE__SOURCEDESCRIPTION=55357,65|");

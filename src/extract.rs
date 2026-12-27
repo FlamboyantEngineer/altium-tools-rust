@@ -1,7 +1,5 @@
 //! Takes single symbols and footprints out of sheets and boards.
 
-use std::collections::BTreeMap;
-
 use ecad_model::board::{
     Board, BoardText, Component, ComponentId, Drill, Graphic, ModelSource, Pad, PadCopper, PadKind,
     PadShape, Via, ViaMask, Zone,
@@ -14,7 +12,6 @@ use ecad_model::schematic::{Field, FieldRole, Pin, SchGraphic, SchSymbol};
 
 use crate::compound::Compound;
 use crate::library::LibraryError;
-use crate::parameters::Parameters;
 use crate::sch::PlacedParts;
 
 /// Which item of a design to take.
@@ -283,8 +280,8 @@ pub fn extract_footprint(
 ) -> Result<Extracted<Board>, LibraryError> {
     let unreadable = || LibraryError::NotLibrary("board document");
     let cf = Compound::open(document).map_err(|_| unreadable())?;
-    let params = Parameters::new(&BTreeMap::new(), &crate::DocumentTime::default());
-    let read = crate::pcb::read_with_places("", &cf, &params, None);
+    // As in a PcbLib, preserve component variables for the next placement.
+    let read = crate::pcb::read_with_places("", &cf, None, None);
     let (design, places) = read.map_err(|_| unreadable())?;
     let board = design.board.ok_or_else(unreadable)?;
     let fits = |c: &Component| match pick {

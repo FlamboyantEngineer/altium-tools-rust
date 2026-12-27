@@ -162,6 +162,19 @@ fn a_simulation_model_is_added_and_replaced() {
     };
     s.simulation = Some(model("FIRST"));
     let one = write::update_symbol(SYMBOLS, name, &s).unwrap().bytes;
+    let mut loaded = symbol(&one, name);
+    loaded.pins[0].name = "changed".into();
+    assert!(write::update_symbol(&one, name, &loaded).is_ok());
+    loaded.pins[0].number = "99".into();
+    assert!(matches!(
+        write::update_symbol(&one, name, &loaded),
+        Err(UpdateError::Unsupported(why)) if why.contains("simulation mapping")
+    ));
+    loaded.pins.remove(0);
+    assert!(matches!(
+        write::update_symbol(&one, name, &loaded),
+        Err(UpdateError::Unsupported(why)) if why.contains("simulation mapping")
+    ));
     s.simulation = Some(model("OTHER"));
     let two = write::update_symbol(&one, name, &s).unwrap().bytes;
     assert_eq!(one.len(), two.len());

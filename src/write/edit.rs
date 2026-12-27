@@ -1459,6 +1459,18 @@ pub(crate) fn changed_symbol(
     {
         return unsupported("parts cannot be added or removed in place");
     }
+    // The model reader leaves SIM connections in their native records. Keeping
+    // them across a renumber or removal could silently connect the wrong pin.
+    if after.simulation.is_none()
+        && !symbol.models("SIM").is_empty()
+        && old_units.iter().zip(&new_units).any(|(old, new)| {
+            old.1.len() > new.1.len() || old.1.iter().zip(new.1).any(|(a, b)| a.number != b.number)
+        })
+    {
+        return unsupported(
+            "supply a simulation mapping when removing or renumbering pins of a symbol with a SIM model",
+        );
+    }
     let drawn = |s: &SchSymbol| -> Vec<Field> {
         let texts = s.fields.iter().filter(|f| f.name.is_empty());
         texts.cloned().collect()

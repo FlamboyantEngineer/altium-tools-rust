@@ -169,6 +169,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   map, simulation model, the flags for BOM and board, drawings (AT-WR-5.13), and pins:
   place, length, name, number, type, decoration, colour, visibility and hidden net. Pins can be
   added and removed. `simulation` of `None` leaves the model in the file, since models are not read.
+  For a symbol with a SIM model, changing the order or numbers of existing pins or removing
+  them requires a replacement simulation mapping. Appending pins leaves existing numbers intact.
   An edit to the displayed value follows a `Comment` such as `=Part Number` through simple local
   references and changes the source text, keeping the references. The edit goes to `Comment`
   itself for a new expression, an empty value, an ambiguous or unresolved reference, a formula,
@@ -251,7 +253,9 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-7.3** A part is found by its designator on the sheet, its unique id or its library name. A designator that
   different items have is `Unsupported`, one that no item has `Missing`, another kind of file `NotLibrary`.
 - **AT-WR-7.4** `extract_footprint` gives a part of a board as a footprint at the origin, not turned, on the top side and
-  without nets, with its 3D models. Its description is the footprint's, not the part's.
+  without nets, with its 3D models. Its description is the footprint's. Component variables in plain
+  text keep their placeholders so the next placement can supply its own designator and comment.
+  Barcodes become fixed artwork with the values from the original placement.
 - **AT-WR-7.5** A part on the bottom is turned over with its layers. Mechanical layers change along the pairs of the
   board; those without a pair stay and are noted. Vias through the board become plated pads without a number,
   in either span order. Their land diameters follow the layers. Openings with different mask margins use the pad for its
