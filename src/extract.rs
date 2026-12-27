@@ -1,18 +1,17 @@
 //! Takes single symbols and footprints out of sheets and boards.
 
-use std::collections::BTreeMap;
-
 use ecad_model::board::{
-    Board, BoardText, Component, ComponentId, Drill, Graphic, ModelSource, Pad, PadKind, PadShape,
-    Via, ViaMask, Zone,
+    Board, BoardText, Component, ComponentId, Drill, Graphic, ModelSource, Pad, PadCopper, PadKind,
+    PadShape, Via, ViaMask, Zone,
 };
-use ecad_model::geometry::{Contour, HAlign, Point, Polygon, Size, normalize_degrees};
+use ecad_model::geometry::{
+    Contour, HAlign, Point, Polygon, Shape, Size, Stroke, normalize_degrees,
+};
 use ecad_model::layer::{Layer, LayerSpan, Side};
 use ecad_model::schematic::{Field, FieldRole, Pin, SchGraphic, SchSymbol};
 
 use crate::compound::Compound;
 use crate::library::LibraryError;
-use crate::parameters::Parameters;
 use crate::sch::PlacedParts;
 
 /// Which item of a design to take.
@@ -281,8 +280,8 @@ pub fn extract_footprint(
 ) -> Result<Extracted<Board>, LibraryError> {
     let unreadable = || LibraryError::NotLibrary("board document");
     let cf = Compound::open(document).map_err(|_| unreadable())?;
-    let params = Parameters::new(&BTreeMap::new(), &crate::DocumentTime::default());
-    let read = crate::pcb::read_with_places("", &cf, &params, None);
+    // As in a PcbLib, preserve component variables for the next placement.
+    let read = crate::pcb::read_with_places("", &cf, None, None);
     let (design, places) = read.map_err(|_| unreadable())?;
     let board = design.board.ok_or_else(unreadable)?;
     let fits = |c: &Component| match pick {
@@ -302,20 +301,31 @@ pub fn extract_footprint(
     let mut notes = Vec::new();
     let vias = board.vias.iter().zip(&places.via_parts);
     let vias = vias.filter(|(_, part)| **part == Some(index));
-    let vias: Vec<&Via> = vias.map(|(via, _)| via).collect();
     let mut item = home.footprint(&board, index, &name);
-    let as_pads: Vec<Pad> = vias.iter().filter_map(|v| home.via_as_pad(v)).collect();
-    if !as_pads.is_empty() {
+    let layers = board.copper_layers();
+    let before = item.pads.len();
+    let mut blind = 0;
+    let mut protected = 0;
+    for (via, _) in vias {
+        if let Some(pad) = home.via_as_pad(via, &layers, &mut item.graphics) {
+            item.pads.push(pad);
+            protected += usize::from(!via.protection.is_none());
+        } else {
+            blind += 1;
+        }
+    }
+    let converted = item.pads.len() - before;
+    if converted > 0 {
+        notes.push(format!("{converted} via(s) became pads without a number"));
+    }
+    if protected > 0 {
         notes.push(format!(
-            "{} via(s) became pads without a number",
-            as_pads.len()
+            "left out the protection of {protected} via(s) converted to pads"
         ));
     }
-    if as_pads.len() < vias.len() {
-        let blind = vias.len() - as_pads.len();
+    if blind > 0 {
         notes.push(format!("left out {blind} blind or buried via(s)"));
     }
-    item.pads.extend(as_pads);
     let single = home.unpaired(&item);
     if !single.is_empty() {
         notes.push(format!(
@@ -405,6 +415,7 @@ impl Home<'_> {
         let layers = item.graphics.iter().map(|g| g.layer);
         let layers = layers.chain(item.tracks.iter().map(|t| t.layer));
         let layers = layers.chain(item.zones.iter().map(|z| z.layer));
+        let layers = layers.chain(item.texts.iter().map(|t| t.layer));
         let mut single: Vec<u8> = layers
             .filter_map(|layer| match layer {
                 Layer::Mechanical(n) => Some(n),
@@ -431,9 +442,8 @@ impl Home<'_> {
     /// The items of the component `index` as a footprint of this name.
     fn footprint(&self, board: &Board, index: ComponentId, name: &str) -> Board {
         let is_own = |component: Option<ComponentId>| component == Some(index);
-        let shape = |shape: &ecad_model::geometry::Shape| {
-            shape.mapped(|p| self.point(p), -self.part.rotation, self.is_over())
-        };
+        let shape =
+            |shape: &Shape| shape.mapped(|p| self.point(p), -self.part.rotation, self.is_over());
         let mut out = Board {
             thickness: board.thickness,
             layers: board.layers.clone(),
@@ -548,34 +558,72 @@ impl Home<'_> {
     }
 
     /// A via through the whole board as a plated pad with the same mask openings.
-    fn via_as_pad(&self, via: &Via) -> Option<Pad> {
-        if via.span != LayerSpan::THROUGH {
-            return None;
-        }
-        let mut mask = via.mask.map(|m| matches!(m, ViaMask::Open { .. }));
-        let margins = via.mask.iter().filter_map(|m| match m {
-            ViaMask::Open { diameter } => Some((diameter - via.diameter) / 2),
-            ViaMask::Covered => None,
-        });
-        if self.is_over() {
-            mask.reverse();
-        }
-        Some(Pad {
+    fn via_as_pad(&self, via: &Via, layers: &[Layer], graphics: &mut Vec<Graphic>) -> Option<Pad> {
+        // The two endpoints may be written in either order.
+        let top = via.diameter_on(self.layer(Layer::TOP_COPPER))?;
+        via.diameter_on(self.layer(Layer::BOTTOM_COPPER))?;
+        let mut pad = Pad {
             component: Some(0),
             kind: PadKind::ThroughHole,
             position: self.point(via.position),
             shape: PadShape::Circle,
-            size: Size::new(via.diameter, via.diameter),
+            size: Size::new(top, top),
             copper: Some(LayerSpan::THROUGH),
-            mask,
-            mask_margin: margins.min(),
             drill: Some(Drill {
                 diameter: via.drill,
                 plated: true,
                 ..Drill::default()
             }),
             ..Pad::default()
-        })
+        };
+        if !via.layer_diameters.is_empty() {
+            for &layer in layers {
+                let diameter = via.diameter_on(self.layer(layer))?;
+                if diameter != top {
+                    let face = PadCopper {
+                        shape: PadShape::Circle,
+                        size: Size::new(diameter, diameter),
+                        offset: Point::ZERO,
+                    };
+                    pad.layer_overrides.push((layer, face));
+                }
+            }
+        }
+        let mut openings = via.mask;
+        if self.is_over() {
+            openings.reverse();
+        }
+        for side in [Side::Top, Side::Bottom] {
+            let ViaMask::Open { diameter } = openings[side as usize] else {
+                continue;
+            };
+            let land = pad.mask_geometry(side).size.width;
+            let margin = (diameter - land) / 2;
+            // Pads share one mask margin. A different opening on the other side
+            // needs a mask region of its own, just like a stencil-only aperture.
+            if pad.mask_margin.is_none_or(|m| m == margin) {
+                pad.mask_margin = Some(margin);
+                pad.mask[side as usize] = true;
+            } else {
+                graphics.push(Graphic {
+                    layer: Layer::SolderMask(side),
+                    shape: Shape::Circle {
+                        center: pad.position,
+                        radius: diameter / 2,
+                    },
+                    stroke: Stroke {
+                        width: -1,
+                        ..Stroke::default()
+                    },
+                    filled: true,
+                    component: Some(0),
+                    net: None,
+                    clear: false,
+                    keepout: None,
+                });
+            }
+        }
+        Some(pad)
     }
 }
 

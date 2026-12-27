@@ -123,7 +123,7 @@ fn read(file_name: &str, cf: &Compound<'_>) -> Result<(Snapshot, Places), Error>
         time: String::new(),
     };
     let params = crate::parameters::Parameters::new(&BTreeMap::new(), &time);
-    let (design, mut places) = crate::pcb::read_with_places(file_name, cf, &params, None)?;
+    let (design, mut places) = crate::pcb::read_with_places(file_name, cf, Some(&params), None)?;
     let data = |name: &str| cf.stream(&format!("/{name}/Data")).unwrap_or_default();
     // These hold absolute places too and are not moved with their part.
     let mut anchored = BTreeSet::new();

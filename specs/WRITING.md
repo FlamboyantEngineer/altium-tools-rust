@@ -35,7 +35,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   its longer side. The legacy layer byte and the V7 layer id agree on top, bottom or
   multi-layer for both new pads and changes to the layer or drill. When package data extends the
   geometry block to 202 bytes, the extension length at byte 172 becomes 26. Shape edits set the
-  enable byte at 531 with the per-layer shapes and corner radii.
+  enable byte at 531 with the per-layer shapes and corner radii. A round through pad with a different
+  concentric diameter on the bottom alone uses the top, middle and bottom mode.
 - **AT-WR-2.4** Chamfered, trapezoid and custom pads become a square pad inside the copper, of half the
   shorter side at most, plus regions of the exact shape on copper, mask and paste. The square is
   moved where the middle of the shape has no copper, by the hole offset for pads with a hole. Its
@@ -63,7 +64,7 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   Arcs become straight pieces within 1 µm. One with an offset, rotation or scale of its own is left out and
   reported.
 - **AT-WR-2.10** Left out and reported (`altium.lib.not-written`): items on other layers, pads on inner
-  layers, shapes per layer (the top shape is written), ellipses, vias, plain texts, holes outside
+  layers, shapes per layer except AT-WR-2.3 (the top shape is written), ellipses, vias, plain texts, holes outside
   pads that are plated or end inside the board, holes of pads without copper, board outlines and
   cut-outs, models that are neither embedded STEP nor extruded,
   model scale, a hidden model (written as shown), dash styles (written solid), drawings that clear
@@ -168,6 +169,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   map, simulation model, the flags for BOM and board, drawings (AT-WR-5.13), and pins:
   place, length, name, number, type, decoration, colour, visibility and hidden net. Pins can be
   added and removed. `simulation` of `None` leaves the model in the file, since models are not read.
+  For a symbol with a SIM model, changing the order or numbers of existing pins or removing
+  them requires a replacement simulation mapping. Appending pins leaves existing numbers intact.
   An edit to the displayed value follows a `Comment` such as `=Part Number` through simple local
   references and changes the source text, keeping the references. The edit goes to `Comment`
   itself for a new expression, an empty value, an ambiguous or unresolved reference, a formula,
@@ -250,10 +253,14 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-7.3** A part is found by its designator on the sheet, its unique id or its library name. A designator that
   different items have is `Unsupported`, one that no item has `Missing`, another kind of file `NotLibrary`.
 - **AT-WR-7.4** `extract_footprint` gives a part of a board as a footprint at the origin, not turned, on the top side and
-  without nets, with its 3D models. Its description is the footprint's, not the part's.
+  without nets, with its 3D models. Its description is the footprint's. Component variables in plain
+  text keep their placeholders so the next placement can supply its own designator and comment.
+  Barcodes become fixed artwork with the values from the original placement.
 - **AT-WR-7.5** A part on the bottom is turned over with its layers. Mechanical layers change along the pairs of the
   board; those without a pair stay and are noted. Vias through the board become plated pads without a number,
-  with the same mask openings. Blind and buried ones are left out and noted.
+  in either span order. Their land diameters follow the layers. Openings with different mask margins use the pad for its
+  front and a mask drawing for its back. Via protection cannot go on a pad and is noted. Blind and buried vias are left out
+  and noted. AT-WR-2.10 applies when writing pads with different faces to a library.
 
 ## AT-DESKTOP-1 Desktop script generation
 

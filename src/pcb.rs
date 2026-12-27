@@ -142,7 +142,7 @@ pub(crate) fn read_document(
     source_paths: Option<&mut Vec<String>>,
 ) -> Result<Design, Error> {
     let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
-    read_with_places(file_name, &cf, params, source_paths).map(|(design, _)| design)
+    read_with_places(file_name, &cf, Some(params), source_paths).map(|(design, _)| design)
 }
 
 /// Where a board's items are in its file, each list beside the one of the same name in [`Board`].
@@ -183,7 +183,7 @@ pub(crate) struct StackPlace {
 pub(crate) fn read_with_places(
     file_name: &str,
     cf: &Compound<'_>,
-    params: &crate::parameters::Parameters,
+    params: Option<&crate::parameters::Parameters>,
     mut source_paths: Option<&mut Vec<String>>,
 ) -> Result<(Design, Places), Error> {
     let board_props = cf
@@ -266,7 +266,12 @@ pub(crate) fn read_with_places(
     } else {
         r.read_primitives(&bodies, None, true);
     }
-    r.resolve_texts(file_name, Some(params));
+    r.resolve_texts(file_name, params);
+    // Extraction can defer plain labels, but a barcode becomes fixed artwork here.
+    let fallback = (params.is_none() && !r.barcodes.is_empty()).then(|| {
+        crate::parameters::Parameters::new(&BTreeMap::new(), &crate::DocumentTime::default())
+    });
+    r.resolve_barcodes(file_name, params.or(fallback.as_ref()));
     r.read_stack_regions(&board_props, &read("BoardRegions"));
     // A rigid-flex document may acquire its first usable perimeter from
     // BoardRegions. Unsplit planes inherit that final routed outline.
@@ -493,6 +498,7 @@ pub(crate) fn footprints_and_records(
         // Library footprints store region and body vertices as plain coordinate pairs.
         r.read_primitives(&data[skip.min(data.len())..], Some(0), false);
         r.resolve_texts(file_name, None);
+        r.resolve_barcodes(file_name, None);
         r.finish_through_bodies();
         // Once for the whole library.
         library.square_holes += std::mem::take(&mut r.square_holes);
@@ -2654,8 +2660,7 @@ impl<'d> PcbReader<'d> {
         }
     }
 
-    /// Resolves the special strings of the texts, then those of the barcodes, and draws the
-    /// barcodes.
+    /// Resolves the special strings in ordinary texts.
     fn resolve_texts(&mut self, file: &str, params: Option<&crate::parameters::Parameters>) {
         // Many texts can print one long name: weigh the results group by group.
         let mut texts = std::mem::take(&mut self.board.texts).into_iter();
@@ -2665,6 +2670,9 @@ impl<'d> PcbReader<'d> {
             resolved.extend(self.resolve_group(group, file, params));
         }
         self.board.texts = resolved;
+    }
+
+    fn resolve_barcodes(&mut self, file: &str, params: Option<&crate::parameters::Parameters>) {
         for mut barcode in std::mem::take(&mut self.barcodes) {
             barcode.texts = self.resolve_group(barcode.texts, file, params);
             let drawn = barcode.texts.iter().filter(|t| self.barcode(&barcode, t));

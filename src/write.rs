@@ -911,9 +911,24 @@ impl Footprint<'_> {
         if through && copper != LayerSpan::THROUGH {
             self.skip("through pad(s) with copper on some layers only (written on all)");
         }
-        if !pad.layer_overrides.is_empty() {
-            self.skip("pad(s) with a different shape per layer (top shape written)");
-        }
+        // Top-middle-bottom mode records a different round land on the back
+        // without changing the inner lands or the common hole.
+        let bottom = match pad.layer_overrides.as_slice() {
+            [] => None,
+            [(Layer::BOTTOM_COPPER, face)]
+                if through
+                    && copper == LayerSpan::THROUGH
+                    && pad.shape == PadShape::Circle
+                    && face.shape == PadShape::Circle
+                    && face.offset == Point::ZERO =>
+            {
+                Some(face.size.width.max(face.size.height))
+            }
+            _ => {
+                self.skip("pad(s) with a different shape per layer (top shape written)");
+                None
+            }
+        };
         let face = PadCopper {
             shape: pad.shape.clone(),
             size: pad.size,
@@ -974,10 +989,12 @@ impl Footprint<'_> {
         let mut set = |at: usize, v: i32| g[at..at + 4].copy_from_slice(&v.to_le_bytes());
         set(13, iu(at.x));
         set(17, iu(at.y));
-        for face in [21, 29, 37] {
+        for face in [21, 29] {
             set(face, iu(size.width));
             set(face + 4, iu(size.height));
         }
+        set(37, iu(bottom.unwrap_or(size.width)));
+        set(41, iu(bottom.unwrap_or(size.height)));
         set(45, drill.map_or(0, |d| iu(d.diameter)));
         let (paste_x, paste_y) = pad.paste_margins(&face);
         let has_paste = through || {
@@ -1011,7 +1028,7 @@ impl Footprint<'_> {
         g[49..52].fill(code);
         g[52..60].copy_from_slice(&normalize_degrees(pad.rotation).to_le_bytes());
         g[60] = u8::from(pad.kind != PadKind::NonPlated);
-        g[62] = 0;
+        g[62] = u8::from(bottom.is_some());
         g[101] = paste_mode;
         g[102] = mask_mode;
         let id = guid(&format!("{}/pad/{index}", self.name));
