@@ -108,6 +108,11 @@ items of one. Boards are changed in place, see
   property of the footprint, or is empty, is a field and no loss; other hidden texts are left out and
   reported. A stroke text on a filled background is written without the background, reported.
 
+- **AT-WR-2.20** Each jumper group gets a distinct positive pad jumper number in input order.
+  Pads must be distinct, written as pads and available to the group. A group with fewer than
+  two pads, a repeated, missing or already assigned pad, or no positive number left after 32767
+  groups is omitted in full and reported. Wire visibility belongs to the board net.
+
 ## AT-WR-3 Symbol libraries
 
 - **AT-WR-3.1** The name is `lib_id`. A library prefix (`Device:R`) up to the first colon is removed; that is
@@ -207,6 +212,8 @@ items of one. Boards are changed in place, see
 - **AT-WR-5.4** `LibraryError::Unsupported`, and nothing written: changes to texts, images, tracks,
   zones, vias and holes; parts added or removed; pins and drawings that several parts or display
   modes share; pads with a shape of their own or one per layer; items the file does not match.
+  A footprint change that would read back different jumper groups is also refused. The check
+  follows the pads when their order in the edited footprint differs from the file.
 - **AT-WR-5.5** Reported, with the rest written: the place and look of a field, a
   field's text without its property, a pin's text sizes, name offset and decoration width, "do not
   populate", the placement, other component attributes of a footprint, and what a pad cannot hold.

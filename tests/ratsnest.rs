@@ -2,6 +2,8 @@
 
 use std::io::{Cursor, Write as _};
 
+use altium_tools::library::{LibraryError, update_footprint};
+use altium_tools::write::{LibraryOptions, pcblib};
 use ecad_model::board::{Board, Jumper};
 use ecad_model::geometry::Color;
 use ecad_model::ratsnest::Ratsnest;
@@ -105,4 +107,91 @@ fn pads_of_one_part_with_one_jumper_number_are_joined_by_a_wire() {
     assert_eq!(board.jumpers, [jumper(false)]);
     let hidden = Ratsnest::of(&board);
     assert_eq!((hidden.open, hidden.jumpers), (lines.open, vec![]));
+}
+
+fn jumper_footprint() -> Board {
+    let pads = [
+        pad(NONE, 0, 0, 7, 112),
+        // A low byte alone cannot identify the group.
+        pad(NONE, 0, 100, 7, 111),
+        pad(NONE, 0, 200, 263, 120),
+        pad(NONE, 0, 300, 7, 120),
+        pad(NONE, 0, 400, 263, 120),
+        pad(NONE, 0, 500, 0, 120),
+        pad(NONE, 0, 600, 0, 120),
+    ];
+    let mut footprint = read(&[], &pads).footprint_of(0).unwrap();
+    footprint.components[0].footprint = "JP".into();
+    footprint
+}
+
+fn group(pads: &[usize]) -> Jumper {
+    Jumper {
+        pads: pads.to_vec(),
+        drawn: false,
+    }
+}
+
+#[test]
+fn a_library_keeps_distinct_jumper_groups_without_a_net() {
+    let footprint = jumper_footprint();
+    assert_eq!(footprint.jumpers, [group(&[0, 3]), group(&[2, 4])]);
+    let written = pcblib(std::slice::from_ref(&footprint), &LibraryOptions::default());
+    assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+    let mut library = altium_tools::read_pcblib("jp.PcbLib", &written.bytes).unwrap();
+    let mut item = library.footprints.pop().unwrap();
+    assert_eq!(item.jumpers, footprint.jumpers);
+    item.pads[0].number = "A".into();
+    let changed = update_footprint(&written.bytes, "JP", &item).unwrap();
+    assert_eq!(changed.item.jumpers, footprint.jumpers);
+    item.jumpers.clear();
+    assert!(matches!(
+        update_footprint(&changed.bytes, "JP", &item),
+        Err(LibraryError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn a_jumper_follows_its_pads_when_the_input_order_changes() {
+    let written = pcblib(&[jumper_footprint()], &LibraryOptions::default());
+    let mut library = altium_tools::read_pcblib("jp.PcbLib", &written.bytes).unwrap();
+    let mut item = library.footprints.pop().unwrap();
+    item.pads.swap(1, 3);
+    // Keeping [0, 3] would connect the first pad to a different pad.
+    assert!(matches!(
+        update_footprint(&written.bytes, "JP", &item),
+        Err(LibraryError::Unsupported(_))
+    ));
+    item.jumpers[0].pads = vec![0, 1];
+    let changed = update_footprint(&written.bytes, "JP", &item).unwrap();
+    assert_eq!(changed.item.jumpers[0].pads, [0, 3]);
+    assert_eq!(changed.item.pads[3], item.pads[1]);
+}
+
+#[test]
+fn an_unwritable_group_never_claims_a_pad_or_splits_another_group() {
+    let mut footprint = jumper_footprint();
+    footprint.pads[6].copper = None;
+    footprint.jumpers.extend([
+        group(&[1, 3]),
+        group(&[1, 5, 6]),
+        group(&[1, 1]),
+        group(&[5]),
+        group(&[1, usize::MAX]),
+        group(&[1, 5]),
+    ]);
+    let written = pcblib(&[footprint], &LibraryOptions::default());
+    let warning = written
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "altium.lib.jumper-not-written")
+        .unwrap();
+    assert_eq!(warning.count, Some(5));
+    let library = altium_tools::read_pcblib("jp.PcbLib", &written.bytes).unwrap();
+    let item = &library.footprints[0];
+    assert_eq!(item.pads.len(), 6);
+    assert_eq!(
+        item.jumpers,
+        [group(&[0, 3]), group(&[2, 4]), group(&[1, 5])]
+    );
 }
