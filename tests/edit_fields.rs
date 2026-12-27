@@ -4,7 +4,7 @@
 mod fixture;
 
 use altium_tools::edit::{
-    EditError, FieldChange, FieldConflict, change_fields, change_fields_in_file,
+    EditError, FieldChange, FieldConflict, Keep, change_fields, change_fields_in_file,
 };
 use altium_tools::read_schdoc;
 use ecad_model::schematic::{SchSymbol, Sheet};
@@ -300,14 +300,16 @@ fn the_file_before_is_kept() {
     let path = folder.join("a.SchDoc");
     std::fs::write(&path, sample()).unwrap();
     let nothing = [change("U?", "Value", Some("other"), "x")];
-    let nothing = change_fields_in_file(&path, &nothing).unwrap();
+    let nothing = change_fields_in_file(&path, &nothing, Keep::Beside).unwrap();
     assert_eq!(nothing.backup, None);
     assert!(!folder.join("a.SchDoc.bak").exists());
 
-    let result = change_fields_in_file(&path, &[change("U?", "Note", None, "x")]).unwrap();
+    let result =
+        change_fields_in_file(&path, &[change("U?", "Note", None, "x")], Keep::Beside).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), result.bytes);
     // The second change is made in the work of the first, and the backup is still the user's file.
-    let again = change_fields_in_file(&path, &[change("U?", "Note", None, "y")]).unwrap();
+    let again =
+        change_fields_in_file(&path, &[change("U?", "Note", None, "y")], Keep::Beside).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), again.bytes);
     let backup = folder.join("a.SchDoc.bak");
     assert_eq!(std::fs::read(&backup).unwrap(), sample());
@@ -364,4 +366,17 @@ fn sheets() {
             result.changed.len()
         );
     }
+}
+
+/// AT-ED-5.9, AT-ED-6.6: a folder with versions of its own gets no backups.
+#[test]
+fn a_sheet_changes_without_a_backup() {
+    let dir = fixture::Fixture::new();
+    let path = dir.join("a.SchDoc");
+    std::fs::write(&path, sample()).unwrap();
+    let changes = [change("U?", "Note", None, "x")];
+    let result = change_fields_in_file(&path, &changes, Keep::Nothing).unwrap();
+    assert_eq!(result.backup, None);
+    assert!(std::fs::read(&path).unwrap() == result.bytes);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 }

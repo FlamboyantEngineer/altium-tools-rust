@@ -2,7 +2,7 @@
 //!
 //! [`change_board`] turns the bytes of a `.PcbDoc` file into those of the changed board. Every
 //! record that no change is about stays as it is, byte for byte, including what this crate does not read.
-//! [`BoardFile`] does the same to a file on disk, as an [`ecad_edit::Target`]:
+//! [`BoardBytes`] and, for a file on disk, [`BoardFile`] do the same as an [`ecad_edit::Target`]:
 //!
 //! ```no_run
 //! use altium_tools::edit::BoardFile;
@@ -36,14 +36,17 @@ mod rules;
 mod stack;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 
 use ecad_edit::{BoardIds, Change, ItemId, Snapshot};
+use ecad_model::Diagnostic;
 use ecad_model::board::Board;
 use ecad_model::geometry::{Point, Shape, normalize_degrees};
 
+pub use backup::{Keep, backup_of, replace_file};
 pub use fields::{FieldChange, FieldConflict, FieldsChanged, change_fields};
-pub use file::{BoardFile, change_fields_in_file};
-pub use stack::{StackupChanged, change_stackup};
+pub use file::{BoardBytes, BoardFile, change_fields_in_file};
+pub use stack::{STACKUP, StackupChanged, change_stackup, stackup_support};
 
 use crate::Error;
 use crate::compound::Compound;
@@ -53,10 +56,11 @@ use crate::write::{arc_record, mil, track_record};
 use motion::Motion;
 use records::{Kind, set_property, split, split_properties, without};
 
-/// Why a board was not changed.
+/// Why a board or a sheet was not changed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum EditError {
-    /// The board cannot be read.
+    /// It cannot be read.
     Read(Error),
     /// The file cannot be read or written.
     Io(std::io::Error),
@@ -64,6 +68,15 @@ pub enum EditError {
     Damaged(String),
     /// The change cannot be made in a file; holds the reason.
     Unsupported(String),
+    /// This file is no longer what the change was made from: read it again.
+    Changed(PathBuf),
+    /// This file may not be written.
+    ReadOnly(PathBuf),
+    /// Another edit of the file is at work, or one was interrupted.
+    Busy {
+        /// The folder that says so. After an interrupted edit it can be deleted.
+        staging: PathBuf,
+    },
 }
 
 impl std::fmt::Display for EditError {
@@ -71,8 +84,18 @@ impl std::fmt::Display for EditError {
         match self {
             Self::Read(e) => e.fmt(f),
             Self::Io(e) => e.fmt(f),
-            Self::Damaged(what) => write!(f, "{what} of the board is damaged"),
+            Self::Damaged(what) => write!(f, "{what} is damaged"),
             Self::Unsupported(why) => f.write_str(why),
+            Self::Changed(path) => {
+                write!(f, "{} changed meanwhile: read it again", path.display())
+            }
+            Self::ReadOnly(path) => write!(f, "{} is read-only", path.display()),
+            Self::Busy { staging } => write!(
+                f,
+                "{} exists: another edit is at work, or one was interrupted. In that case delete it; the file and its \
+                 backups are beside it",
+                staging.display()
+            ),
         }
     }
 }
@@ -82,8 +105,18 @@ impl std::error::Error for EditError {
         match self {
             Self::Read(e) => Some(e),
             Self::Io(e) => Some(e),
-            Self::Damaged(_) | Self::Unsupported(_) => None,
+            Self::Damaged(_)
+            | Self::Unsupported(_)
+            | Self::Changed(_)
+            | Self::ReadOnly(_)
+            | Self::Busy { .. } => None,
         }
+    }
+}
+
+impl From<std::io::Error> for EditError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
     }
 }
 
@@ -92,7 +125,7 @@ fn unsupported(why: impl Into<String>) -> EditError {
 }
 
 /// A changed board.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Changed {
     /// The bytes of the file.
@@ -100,7 +133,7 @@ pub struct Changed {
     /// The ids of the new tracks and vias, in the order of the changes that add them.
     pub added: Vec<ItemId>,
     /// What to do or to know when the file is opened in Altium Designer.
-    pub notes: Vec<String>,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Reads a board for changing it: with ids of what can be changed, and with its rules.
@@ -305,16 +338,14 @@ const PRIMITIVES: [(&str, bool); 10] = [
 ///
 /// # Errors
 /// When the file is damaged or a change cannot be made; the error names the parts and places of those
-/// that cannot. All changes are made, or none.
+/// that cannot. All changes are made, or none. The result is read back, and has to be the board that was planned.
 pub fn change_board(
     file_name: &str,
     bytes: &[u8],
     changes: &[Change],
 ) -> Result<Changed, EditError> {
-    let cf = open(bytes)?;
-    let (snapshot, places) = read(file_name, &cf).map_err(EditError::Read)?;
-    unbroken(&cf)?;
-    change(&cf, &snapshot, &places, changes).map(|(changed, _)| changed)
+    let board = BoardBytes::new(file_name, bytes.to_vec())?;
+    board.with(changes).map(|(_, changed)| changed)
 }
 
 fn open(bytes: &[u8]) -> Result<Compound<'_>, EditError> {
@@ -411,25 +442,30 @@ fn change(
         edit.append(kind.stream(), &records);
     }
 
-    let mut notes = Vec::new();
+    let mut diagnostics = Vec::new();
     if !changes.is_empty() {
         let pours = snapshot.board.zones.iter().any(|z| z.keepout.is_none());
         if pours {
-            notes.push("Polygon pours are as before: repour them in Altium Designer.".to_owned());
+            diagnostics.push(Diagnostic::warning(
+                "altium.pcb.pours-not-filled",
+                "Polygon pours are as before: repour them in Altium Designer.",
+            ));
         }
     }
     let (_, unread) = rules::read(&edit.get("Rules6"), &classes(&snapshot.board));
     if !unread.is_empty() && !changes.is_empty() {
-        notes.push(format!(
+        let text = format!(
             "These design rules were not looked at: {}. Run Altium's rule check.",
             unread.join(", ")
-        ));
+        );
+        let note = Diagnostic::warning("altium.pcb.rules-not-read", text);
+        diagnostics.push(unread.into_iter().fold(note, Diagnostic::about));
     }
     let bytes = edit.finish()?;
     let changed = Changed {
         bytes,
         added,
-        notes,
+        diagnostics,
     };
     Ok((changed, planned))
 }

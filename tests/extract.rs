@@ -163,7 +163,7 @@ fn the_comment_and_parameters_stay_out_unless_wanted() {
     let [note] = &notes[..] else {
         panic!("one report expected: {notes:?}");
     };
-    assert_eq!(note.code, "altium.extract.field-left-out");
+    assert_eq!(note.code, "altium.lib.fields-not-extracted");
     assert_eq!(
         note.message,
         "left out the part's comment and parameters: Comment, Value"
@@ -450,7 +450,7 @@ fn what_cannot_change_sides_or_go_to_a_library_is_reported() {
     let [note] = &taken.diagnostics[..] else {
         panic!("one report expected: {:?}", taken.diagnostics);
     };
-    assert_eq!(note.code, "altium.extract.layer-not-changed");
+    assert_eq!(note.code, "altium.lib.layer-not-changed");
     assert!(note.message.contains("Mechanical 3"), "{note:?}");
     // The library has no inner layers.
     assert_eq!(taken.item.vias.len(), 1);

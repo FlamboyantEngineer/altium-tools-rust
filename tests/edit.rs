@@ -7,7 +7,9 @@ use std::collections::BTreeSet;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
-use altium_tools::edit::{BoardFile, EditError, change_board, read_board};
+use altium_tools::edit::{
+    BoardBytes, BoardFile, EditError, Keep, change_board, read_board, replace_file,
+};
 use ecad_edit::{Change, Options, Snapshot, Target, run};
 use ecad_model::Board;
 use ecad_model::board::{Component, ModelSource};
@@ -260,7 +262,12 @@ fn copper_is_added_and_removed() {
     found.insert("/Tracks6/Header".to_owned());
     assert_eq!(found, expected);
     // The pour is not filled again.
-    assert!(changed.notes.iter().any(|n| n.contains("repour")));
+    assert!(
+        changed
+            .diagnostics
+            .iter()
+            .any(|n| n.message.contains("repour"))
+    );
 
     let same = change_board("simple.PcbDoc", &bytes, &[]).unwrap();
     assert!(changed_streams(&bytes, &same.bytes).is_empty());
@@ -545,7 +552,8 @@ fn another_save_is_left_alone() {
     fs::write(&staged, b"other save").unwrap();
     let error = file.apply("", &start, &reroute(&start)).unwrap_err();
     assert!(
-        matches!(&error, ecad_edit::ApplyError::Failed(e) if e.to_string().contains("board.PcbDoc.editing"))
+        matches!(&error, ecad_edit::ApplyError::Failed(e @ EditError::Busy { staging })
+            if *staging == staged && e.to_string().contains("board.PcbDoc.editing"))
     );
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(fs::read(staged).unwrap(), b"other save");
@@ -928,7 +936,7 @@ fn a_damaged_board_is_not_changed() {
             assert!(
                 matches!(&result, Err(EditError::Damaged(what)) if what == name),
                 "{name}: {:?}",
-                result.map(|c| c.notes)
+                result.map(|c| c.diagnostics)
             );
         }
     }
@@ -1167,4 +1175,89 @@ fn new_records_are_as_long_as_those_of_the_file() {
     let vias = blocks(&stream(&changed.bytes, "Vias6"));
     let via = vias.last().unwrap();
     assert!(via[75..].chunks(4).all(|land| land == &via[21..25]));
+}
+
+/// AT-ED-5.2: a file that may not be written is told by its kind of error, and stays.
+#[test]
+fn a_read_only_board_stays() {
+    use std::fs;
+
+    let dir = fixture::Fixture::new();
+    let path = dir.join("board.PcbDoc");
+    fs::write(&path, sample()).unwrap();
+    let writable = fs::metadata(&path).unwrap().permissions();
+    let mut locked = writable.clone();
+    locked.set_readonly(true);
+    fs::set_permissions(&path, locked).unwrap();
+    let mut file = BoardFile::new(&path);
+    let start = file.read().unwrap();
+    let error = file.apply("", &start, &reroute(&start)).unwrap_err();
+    fs::set_permissions(&path, writable).unwrap();
+    assert!(
+        matches!(&error, ecad_edit::ApplyError::Failed(EditError::ReadOnly(p)) if *p == path),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), sample());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+/// AT-ED-5.9
+#[test]
+fn a_folder_with_its_own_versions_gets_no_backups() {
+    let dir = fixture::Fixture::new();
+    let path = dir.join("board.PcbDoc");
+    std::fs::write(&path, sample()).unwrap();
+    let mut file = BoardFile::new(&path).keep(Keep::Nothing);
+    for _ in 0..2 {
+        let start = file.read().unwrap();
+        file.apply("", &start, &reroute(&start)).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+    assert_ne!(std::fs::read(&path).unwrap(), sample());
+}
+
+/// AT-ED-5.10: any file can be replaced in the same way.
+#[test]
+fn a_file_of_another_kind_is_replaced_safely() {
+    use std::fs;
+
+    let dir = fixture::Fixture::new();
+    let path = dir.join("notes.txt");
+    fs::write(&path, b"old").unwrap();
+    let kept = replace_file(&path, b"old", b"new", Keep::Beside).unwrap();
+    assert_eq!(kept, Some(dir.join("notes.txt.bak")));
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    assert_eq!(fs::read(dir.join("notes.txt.bak")).unwrap(), b"old");
+    for keep in [Keep::Beside, Keep::Nothing] {
+        let late = replace_file(&path, b"old", b"newer", keep);
+        assert!(matches!(late, Err(EditError::Changed(p)) if p == path));
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+}
+
+/// AT-ED-5.11: a burst on a board in memory leaves out what the file cannot take and makes the rest.
+#[test]
+fn a_board_in_memory_takes_a_burst() {
+    let mut board = BoardBytes::new("simple.PcbDoc", sample()).unwrap();
+    let start = board.read().unwrap();
+    assert_eq!(board.written(), None);
+    let via = |net: Option<&str>| Change::AddVia {
+        position: Point::from_mm(5.0, 5.0),
+        diameter: 600_000,
+        drill: 300_000,
+        span: LayerSpan::THROUGH,
+        net: net.map(str::to_owned),
+    };
+    let changes = vec![via(None), via(Some("no such net"))];
+    let options = Options::default();
+    let report = run(&mut board, &start, changes, &options, |_, _| Vec::new()).unwrap();
+    assert_eq!(report.applied.len(), 1, "{report:?}");
+    assert_eq!(report.conflicts.len(), 1, "{report:?}");
+    let now = read_board("simple.PcbDoc", board.bytes()).unwrap();
+    assert_eq!(now.board.vias.len(), start.board.vias.len() + 1);
+    assert_eq!(board.written(), Some(now));
+    // A plan for the board as it was is refused.
+    let late = board.apply("", &start, &[via(None)]);
+    assert!(matches!(late, Err(ecad_edit::ApplyError::Changed)));
 }

@@ -46,7 +46,7 @@ pub struct Extracted<T> {
     /// The item, as [`put_symbol`](crate::library::put_symbol) and
     /// [`put_footprint`](crate::library::put_footprint) take it.
     pub item: T,
-    /// What the user should know: what was left out or changed (`altium.extract.*`), and what the reader of the
+    /// What the user should know: what was left out or changed (`altium.lib.*`), and what the reader of the
     /// sheet reports of the part.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -226,7 +226,7 @@ fn clear_symbol(symbol: &mut SchSymbol, keep_fields: bool) -> Vec<(&'static str,
                 "left out the part's comment and parameters: {}{more}",
                 left_out.join(", ")
             );
-            notes.push(("altium.extract.field-left-out", text));
+            notes.push(("altium.lib.fields-not-extracted", text));
         }
     }
     let pictures = symbol.images.len() + symbol.text_boxes.len();
@@ -234,7 +234,7 @@ fn clear_symbol(symbol: &mut SchSymbol, keep_fields: bool) -> Vec<(&'static str,
         symbol.images.clear();
         symbol.text_boxes.clear();
         let text = format!("left out {pictures} image(s) or text frame(s)");
-        notes.push(("altium.extract.image-left-out", text));
+        notes.push(("altium.lib.image-not-extracted", text));
     }
     notes
 }
@@ -403,7 +403,7 @@ impl OpenBoard {
                 "the part is on the bottom, and drawings stay on layers that have no pair: {}",
                 single.join(", ")
             );
-            let note = Diagnostic::warning("altium.extract.layer-not-changed", text);
+            let note = Diagnostic::warning("altium.lib.layer-not-changed", text);
             diagnostics.push(note.about(&name));
         }
         Extracted {

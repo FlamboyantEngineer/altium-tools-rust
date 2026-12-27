@@ -4,10 +4,13 @@
 //! versions 8 and up, a chain of copper layers for the oldest ones, and the document of the Layer Stack Manager. All of
 //! them that a file has are changed alike.
 
-use ecad_model::Board;
 use ecad_model::geometry::{Color, Coord};
 use ecad_model::layer::{Layer, StackEntry, StackMaterial};
-use ecad_model::stackup::{DielectricKind, StackLayer, Stackup, SurfaceFinish};
+use ecad_model::stackup::{
+    DielectricKind, FinishSupport, LayerField, Lost, StackLayer, Stackup, StackupSupport,
+    SurfaceFinish,
+};
+use ecad_model::{Board, Diagnostic};
 
 use super::{Edit, EditError, damaged, open, read, split_properties, unsupported};
 use crate::pcb::StackPlace;
@@ -18,13 +21,115 @@ use crate::props::{parse_length, to_windows_1252, windows_1252};
 use crate::write::{guid, mil};
 
 /// A board file with another layer stack.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct StackupChanged {
     /// The bytes of the file.
     pub bytes: Vec<u8>,
+    /// The stack as the file reads now.
+    pub stack: Stackup,
+    /// The figures of materials that were given and are not in the file.
+    pub lost: Vec<Lost>,
     /// What the file has no place for, and what to do in Altium Designer.
-    pub notes: Vec<String>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+const NOT_WRITTEN: &str = "altium.pcb.stackup-not-written";
+
+const COPPER: &[LayerField] = &[
+    LayerField::Name,
+    LayerField::Thickness,
+    LayerField::Substance,
+    LayerField::Manufacturer,
+    LayerField::Description,
+    LayerField::Construction,
+    LayerField::Process,
+    LayerField::ResinPercent,
+    LayerField::FrequencyHz,
+    LayerField::GlassTransitionC,
+];
+const DIELECTRIC_LAYER: &[LayerField] = &[
+    LayerField::Name,
+    LayerField::Thickness,
+    LayerField::Substance,
+    LayerField::DielectricConstant,
+    LayerField::LossTangent,
+    LayerField::Kind,
+    LayerField::Manufacturer,
+    LayerField::Description,
+    LayerField::Construction,
+    LayerField::Process,
+    LayerField::ResinPercent,
+    LayerField::FrequencyHz,
+    LayerField::GlassTransitionC,
+];
+const MASK: &[LayerField] = &[
+    LayerField::Name,
+    LayerField::Thickness,
+    LayerField::Substance,
+    LayerField::DielectricConstant,
+    LayerField::LossTangent,
+    LayerField::Manufacturer,
+    LayerField::Description,
+    LayerField::Construction,
+    LayerField::Process,
+    LayerField::ResinPercent,
+    LayerField::FrequencyHz,
+    LayerField::GlassTransitionC,
+];
+/// The rows alone.
+const DIELECTRIC_ROW: &[LayerField] = &[
+    LayerField::Name,
+    LayerField::Thickness,
+    LayerField::Substance,
+    LayerField::DielectricConstant,
+    LayerField::LossTangent,
+    LayerField::Kind,
+];
+const COATING_ROW: &[LayerField] = &[
+    LayerField::Name,
+    LayerField::Thickness,
+    LayerField::Substance,
+    LayerField::DielectricConstant,
+    LayerField::LossTangent,
+];
+
+/// What a `.PcbDoc` file of a current Altium Designer stores of a stack. [`change_stackup`] writes nothing else. Files that
+/// were last saved by an old one store less: see [`stackup_support`].
+pub const STACKUP: StackupSupport = StackupSupport {
+    most_copper: 32,
+    movable: &[StackMaterial::Copper, StackMaterial::Dielectric],
+    copper: COPPER,
+    dielectric: DIELECTRIC_LAYER,
+    mask: MASK,
+    print: COATING_ROW,
+    finish: FinishSupport::Sides,
+    hole_plating: true,
+    other_plating: false,
+    build: false,
+};
+
+/// What the `.PcbDoc` file in `bytes` can store of a stack: [`STACKUP`], or less when it has no document of the Layer
+/// Stack Manager.
+///
+/// # Errors
+/// When the file cannot be read or its board is damaged.
+pub fn stackup_support(bytes: &[u8]) -> Result<StackupSupport, EditError> {
+    let cf = open(bytes)?;
+    let data = cf.stream("/Board6/Data").unwrap_or_default();
+    let records = split_properties(&data).ok_or_else(|| damaged("Board6"))?;
+    let (_, record) = records.first().ok_or_else(|| damaged("Board6"))?;
+    if Fields::new(record).get(stack_document::KEY).is_some() {
+        return Ok(STACKUP);
+    }
+    Ok(StackupSupport {
+        copper: &[LayerField::Name, LayerField::Thickness],
+        dielectric: DIELECTRIC_ROW,
+        mask: COATING_ROW,
+        finish: FinishSupport::Nothing,
+        hole_plating: false,
+        ..STACKUP
+    })
 }
 
 /// The bottom layer in the chain of the oldest files.
@@ -541,7 +646,7 @@ struct Change<'a> {
     new: &'a Stackup,
     places: &'a [Option<StackPlace>],
     fields: Fields,
-    notes: Vec<String>,
+    diagnostics: Vec<Diagnostic>,
     /// Layers are added, removed or moved.
     structure: bool,
 }
@@ -964,11 +1069,11 @@ impl<'a> Change<'a> {
                 .collect()
         };
         if document.has_profiles() && of(self.old) != of(self.new) {
-            self.notes.push(
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.pcb.profiles-not-calculated",
                 "The impedance profiles still have the track widths for the stack as it was: calculate them again in the \
-                 Layer Stack Manager."
-                    .to_owned(),
-            );
+                 Layer Stack Manager.",
+            ));
         }
         Ok(())
     }
@@ -1139,10 +1244,12 @@ impl<'a> Change<'a> {
             lost.push("the material of copper");
         }
         if !lost.is_empty() {
-            self.notes.push(format!(
+            let text = format!(
                 "This file is from an Altium version that does not store {}: not written. Save the board with a current one first.",
                 lost.join(", ")
-            ));
+            );
+            self.diagnostics
+                .push(Diagnostic::warning(NOT_WRITTEN, text));
         }
     }
 
@@ -1184,20 +1291,25 @@ impl<'a> Change<'a> {
             }
         }
         if !lost.is_empty() {
-            self.notes.push(format!(
+            let text = format!(
                 "Not written, because Altium's stack has no place for it: {}.",
                 lost.join("; ")
-            ));
+            );
+            self.diagnostics
+                .push(Diagnostic::warning(NOT_WRITTEN, text));
         }
         let (a, b) = (&self.old.plating, &self.new.plating);
         if (a.cap, a.edge, a.fill) != (b.cap, b.edge, b.fill) || self.old.build != self.new.build {
             let text = "Not written, because an Altium board does not store it: plating of caps and edges, the fill of holes, \
                         impedance control, edge connectors and edge plating.";
-            self.notes.push(text.to_owned());
+            self.diagnostics
+                .push(Diagnostic::warning(NOT_WRITTEN, text));
         }
         if self.old.via_spans != self.new.via_spans {
-            self.notes
-                .push("Via types are changed in the Layer Stack Manager.".to_owned());
+            self.diagnostics.push(Diagnostic::warning(
+                "altium.pcb.via-spans-not-written",
+                "Via types are changed in the Layer Stack Manager.",
+            ));
         }
     }
 }
@@ -1366,7 +1478,9 @@ pub fn change_stackup(
     let old = snapshot.board.stack();
     let mut new = new.clone();
     new.renumber();
-    if let Err(why) = new.check_change(&old) {
+    let mut why = new.check_change(&old).err().unwrap_or_default();
+    why.extend(STACKUP.issues(&new));
+    if !why.is_empty() {
         let why: Vec<String> = why.into_iter().map(|issue| issue.text).collect();
         return Err(unsupported(why.join(". ")));
     }
@@ -1395,7 +1509,7 @@ pub fn change_stackup(
         new: &new,
         places: &places.stack,
         fields,
-        notes: Vec::new(),
+        diagnostics: Vec::new(),
         structure,
     };
     let planned = change.plan()?;
@@ -1416,7 +1530,7 @@ pub fn change_stackup(
     }
     change.change_chain(&planned);
     change.note_losses();
-    let mut notes = std::mem::take(&mut change.notes);
+    let mut diagnostics = std::mem::take(&mut change.diagnostics);
     let names = |s: &Stackup| -> Vec<Option<String>> {
         let copper = s
             .layers
@@ -1428,22 +1542,30 @@ pub fn change_stackup(
             .collect()
     };
     if !structure && names(&old) != names(&new) {
-        notes.push(
-            "Design rules that name a renamed layer keep the old name: look at them.".to_owned(),
-        );
+        diagnostics.push(Diagnostic::warning(
+            "altium.pcb.rules-keep-layer-name",
+            "Design rules that name a renamed layer keep the old name: look at them.",
+        ));
     }
     let pours = snapshot.board.zones.iter().any(|z| z.keepout.is_none());
     if structure && pours {
-        notes.push("Copper layers changed: repour the polygons in Altium Designer.".to_owned());
+        diagnostics.push(Diagnostic::warning(
+            "altium.pcb.pours-not-filled",
+            "Copper layers changed: repour the polygons in Altium Designer.",
+        ));
     }
 
     let described = change.fields.get(stack_document::KEY).is_some();
     let changed = change.fields.bytes();
     if changed == record {
-        notes.extend(unwritten(&old, &new, described));
+        let lost = new.lost_in(&old);
+        diagnostics.extend(unwritten(&old, &new, described));
+        diagnostics.extend(undescribed(&lost, &new, described));
         return Ok(StackupChanged {
             bytes: bytes.to_vec(),
-            notes,
+            stack: old,
+            lost,
+            diagnostics,
         });
     }
     let record = changed;
@@ -1457,9 +1579,16 @@ pub fn change_stackup(
     out.extend_from_slice(data.get(4 + records[0].1.len()..).unwrap_or_default());
     edit.set("Board6", out, 0);
     let bytes = edit.finish()?;
-    let got = verify(file_name, &bytes, &new, &snapshot.board)?;
-    notes.extend(unwritten(&got, &new, described));
-    Ok(StackupChanged { bytes, notes })
+    let stack = verify(file_name, &bytes, &new, &snapshot.board)?;
+    let lost = new.lost_in(&stack);
+    diagnostics.extend(unwritten(&stack, &new, described));
+    diagnostics.extend(undescribed(&lost, &new, described));
+    Ok(StackupChanged {
+        bytes,
+        stack,
+        lost,
+        diagnostics,
+    })
 }
 
 /// Refuses new names and materials with what separates the fields of a record: the rest would be read as other fields.
@@ -1491,7 +1620,7 @@ fn check_texts(old: &Stackup, new: &Stackup) -> Result<(), EditError> {
 
 /// Notes what is still as it was in the file although it should have changed. The Layer Stack Manager has no layer
 /// that is neither core nor prepreg, for one. `described` says that the file has its document.
-fn unwritten(got: &Stackup, new: &Stackup, described: bool) -> Option<String> {
+fn unwritten(got: &Stackup, new: &Stackup, described: bool) -> Option<Diagnostic> {
     let mut lost = Vec::new();
     for (a, b) in got.layers.iter().zip(&new.layers) {
         let (a, b) = (&a.entry, &b.entry);
@@ -1503,6 +1632,10 @@ fn unwritten(got: &Stackup, new: &Stackup, described: bool) -> Option<String> {
             (
                 "material",
                 material && a.substance.trim() != b.substance.trim(),
+            ),
+            (
+                "dielectric constant",
+                a.dielectric_constant != b.dielectric_constant,
             ),
             ("loss tangent", tangent(a) != tangent(b)),
         ] {
@@ -1517,10 +1650,33 @@ fn unwritten(got: &Stackup, new: &Stackup, described: bool) -> Option<String> {
         lost.push("plating of holes".to_owned());
     }
     (!lost.is_empty()).then(|| {
-        format!(
+        let text = format!(
             "Not changed, because the file has to say something here: {}. Look at them in the Layer Stack Manager.",
             lost.join("; ")
-        )
+        );
+        Diagnostic::warning("altium.pcb.stackup-not-changed", text)
+    })
+}
+
+/// Tells which layers lost figures that the document could have: it does not list every coating. Without a document
+/// there is a note already.
+fn undescribed(lost: &[Lost], new: &Stackup, described: bool) -> Option<Diagnostic> {
+    let layers = lost.iter().filter(|lost| {
+        let p = &lost.properties;
+        let texts = [&p.manufacturer, &p.description, &p.construction, &p.process];
+        let figures = [p.resin_percent, p.frequency_hz, p.glass_transition_c];
+        texts.iter().any(|t| t.is_some()) || figures.iter().any(Option::is_some)
+    });
+    let names: Vec<&str> = layers
+        .filter_map(|lost| new.layers.get(lost.layer))
+        .map(|l| l.entry.name.as_str())
+        .collect();
+    (described && !names.is_empty()).then(|| {
+        let text = format!(
+            "Not written, because the document of the Layer Stack Manager does not have these layers: the further properties of {}.",
+            names.join(", ")
+        );
+        Diagnostic::warning(NOT_WRITTEN, text)
     })
 }
 
@@ -1536,7 +1692,9 @@ fn verify(file_name: &str, bytes: &[u8], new: &Stackup, old: &Board) -> Result<S
             (a.thickness - b.thickness).abs() <= 3
                 && a.material == b.material
                 && a.name == b.name
-                && a.dielectric_constant == b.dielectric_constant
+                // Copper has none in the file.
+                && (a.dielectric_constant == b.dielectric_constant
+                    || b.material == StackMaterial::Copper)
                 && (b.layer.is_none() || a.layer == b.layer)
         });
     let count = |b: &Board| {

@@ -9,6 +9,17 @@ use std::sync::{Mutex, PoisonError};
 
 use super::EditError;
 
+/// What to leave beside a file that is changed on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Keep {
+    /// The file as the user left it, with `.bak` after its name, or `.2.bak` and so on when there is another backup.
+    /// Several edits in a row have one, from before the first of them.
+    #[default]
+    Beside,
+    /// Nothing, for a folder with versions of its own.
+    Nothing,
+}
+
 /// What this program wrote to a file.
 struct Wrote {
     content: u64,
@@ -111,8 +122,9 @@ impl Backup {
     }
 }
 
-/// Where the file at `path` is, or will be with the next edit, as the user left it.
-pub(super) fn backup(path: &Path) -> PathBuf {
+/// Where the file at `path` is, or will be with the next edit that keeps it, as the user left it. This looks at the
+/// files on disk.
+pub fn backup_of(path: &Path) -> PathBuf {
     let path = &real(path);
     match fs::read(path) {
         Ok(bytes) => Backup::of(path, &bytes).path,
@@ -135,32 +147,45 @@ fn write_through(
     file.sync_all()
 }
 
-/// Puts `new` in the place of `old`, and keeps the version of the user beside it. Gives where that
-/// is, or `None` when the file is no longer `old`.
-pub(super) fn replace(path: &Path, old: &[u8], new: &[u8]) -> Result<Option<PathBuf>, EditError> {
+/// Puts `new` in the place of `old` in the file at `path`, which can be of any kind. Gives where the version of the user
+/// is with [`Keep::Beside`].
+///
+/// The new file is on the disk before it takes the name in one step, and a link stays one. While it works there is a
+/// folder with `.editing` after the name, so that two edits do not meet.
+///
+/// # Errors
+/// [`EditError::Changed`] when the file is no longer `old`, [`EditError::ReadOnly`], [`EditError::Busy`], or when the
+/// file cannot be read or written. The file is as before then.
+pub fn replace_file(
+    path: &Path,
+    old: &[u8],
+    new: &[u8],
+    keep: Keep,
+) -> Result<Option<PathBuf>, EditError> {
     let path = &real(path);
     let permissions = fs::metadata(path).map_err(EditError::Io)?.permissions();
     if permissions.readonly() {
-        let why = format!("{} is read-only", path.display());
-        return Err(EditError::Unsupported(why));
+        return Err(EditError::ReadOnly(path.clone()));
     }
     // Own the staging directory exclusively so two edits cannot share scratch files.
     let stage = beside(path, "editing");
     fs::create_dir(&stage).map_err(|e| {
-        if e.kind() != io::ErrorKind::AlreadyExists {
-            return EditError::Io(e);
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            let staging = stage.clone();
+            EditError::Busy { staging }
+        } else {
+            EditError::Io(e)
         }
-        EditError::Unsupported(format!(
-            "{} exists: another edit is at work, or one was interrupted. In that case delete it; the board and its \
-             backups are beside it",
-            stage.display()
-        ))
     })?;
     let written = stage.join("document");
-    let swap = || {
+    let swap = || -> Result<Option<PathBuf>, EditError> {
         write_through(&written, new, Some(permissions))?;
         // Someone may have saved while this was at work.
         if fs::read(path)? != old {
+            return Err(EditError::Changed(path.clone()));
+        }
+        if keep == Keep::Nothing {
+            fs::rename(&written, path)?;
             return Ok(None);
         }
         let backup = Backup::of(path, old);
@@ -172,7 +197,7 @@ pub(super) fn replace(path: &Path, old: &[u8], new: &[u8]) -> Result<Option<Path
             if !backup.kept {
                 fs::remove_file(&backup.path)?;
             }
-            return Err(error);
+            return Err(error.into());
         }
         let wrote = Wrote {
             content: content(new),
@@ -187,5 +212,5 @@ pub(super) fn replace(path: &Path, old: &[u8], new: &[u8]) -> Result<Option<Path
     let _ = fs::remove_file(&written);
     let _ = fs::remove_file(stage.join("original"));
     let _ = fs::remove_dir(&stage);
-    done.map_err(EditError::Io)
+    done
 }

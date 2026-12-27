@@ -26,7 +26,7 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   A part also stays fixed when a dimension or coordinate points at one of its pads, tracks, arcs or vias.
 - **AT-ED-1.6** A place more than 5.4 m from the file's origin is an error, since Altium's coordinates end there. So is an arc
   that ends where it starts, which Altium takes for a full circle.
-- **AT-ED-1.7** `BoardFile` tells beforehand which changes the file cannot take (`Target::unsupported`), with the
+- **AT-ED-1.7** `BoardBytes` and `BoardFile` tell beforehand which changes the file cannot take (`Target::unsupported`), with the
   designator of the part or the net and place of the copper, and the reason. `ecad_edit::run` leaves them out and makes the
   rest. An error for such changes names the first five of them in the same words.
 
@@ -66,7 +66,8 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **AT-ED-4.1** Clearance, width, via size, hole to hole and board outline clearance come from the enabled rules for all nets, or for
   one `InNetClass('…')`, in any case; `All Nets` is all of them. Hole to hole and board outline distances are only read for
   all nets. The lowest `PRIORITY` wins. Without a rule the defaults of `ecad-edit` count.
-- **AT-ED-4.2** Such rules with other scopes or for a class that no net has, and clearances by kind of object, are not read. `Changed::notes` names them.
+- **AT-ED-4.2** Such rules with other scopes or for a class that no net has, and clearances by kind of object, are not read. A diagnostic of
+  `Changed` (`altium.pcb.rules-not-read`) names them.
 
 ## AT-ED-5 Files
 
@@ -75,9 +76,10 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **AT-ED-5.2** The new file is read back before it takes the place of the old one in one step. Parts, pads and new
   copper have to be where they were planned, and new copper has the planned sizes, layers and nets. The old file stays
   beside it (AT-ED-5.7). Editing through a symbolic link changes the target and preserves the link. No unrelated file is overwritten. An existing `<name>.editing`
-  blocks the edit, and the error names it: another edit is at work, or one was interrupted. If a lock prevents replacement, the board and any existing backup stay unchanged.
+  blocks the edit, and the error names it: another edit is at work, or one was interrupted. The kind of error tells a file that changed, is
+  read-only or is being edited from a change that the format cannot take. If a lock prevents replacement, the board and any existing backup stay unchanged.
   A failed first edit leaves no backup.
-- **AT-ED-5.3** Pours are not filled again. A note says so when the board has any.
+- **AT-ED-5.3** Pours are not filled again. A diagnostic (`altium.pcb.pours-not-filled`) says so when the board has any.
 - **AT-ED-5.4** Changes in Altium Designer that are not saved are not seen, and Altium has to load the file again.
 - **AT-ED-5.5** Texts that print the time or the date are read as written, such as `.Print_Time`, so that the clock is no change.
 - **AT-ED-5.6** `BoardFile` keeps the board it read or wrote last and does not read it again while the file has the same
@@ -91,6 +93,11 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **AT-ED-5.8** The new file is on the disk before it gets its name, and the backup is the old file itself under a second
   name, or a copy that is on the disk where the file system has no second names. A power cut leaves the old or the new
   board, and the backup.
+
+- **AT-ED-5.9** With `Keep::Nothing` there is no backup, for a folder that has versions of its own. All else is the same.
+- **AT-ED-5.10** `replace_file` does the same for a file of any kind, with the bytes that it should have and the new ones.
+- **AT-ED-5.11** `BoardBytes` is a target for a board in memory. It refuses, leaves out and reads back as `BoardFile` does,
+  and changes no file. `change_board` reads its result back too.
 
 ## AT-ED-6 Fields of schematic parts
 
@@ -107,7 +114,7 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **6.5** Designators, locked parameters, parts that share their designator without being units of one, texts with line
   breaks, field names containing `|` and sheets saved as text are not changed. Pipes inside a
   field value are escaped in both spellings.
-- **6.6** The file before is kept as in AT-ED-5.7, with the same protection as AT-ED-5.2.
+- **6.6** The file before is kept as in AT-ED-5.7 or not as in AT-ED-5.9, with the same protection as AT-ED-5.2.
   When it was saved between reading and writing, the changes are made
   again on the new one.
 
@@ -131,11 +138,16 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   is not the same from both sides is no longer marked as symmetric.
 - **AT-ED-7.5** Refused, with the reason: copper with items on it or that a drill pair, via span or impedance profile
   uses is removed; other kinds of layers are added or coatings removed; layers change places; layers of a board with several
-  substacks or from before the version 8 rows are added or removed; new names and materials with `|`, a NUL or a line end; and
+  substacks or from before the version 8 rows are added or removed; more than 32 copper layers; new names and materials with `|`, a NUL or a line end; and
   what `Stackup::check_change` refuses. Nothing is changed then.
-- **AT-ED-7.6** Notes say what is not written since the file has no place for it, that impedance profiles keep their old
+- **AT-ED-7.6** Diagnostics say what is not written since the file has no place for it, that impedance profiles keep their old
   widths, that polygons have to be repoured, and that rules which name a renamed layer keep the old name. They also name what
   still reads back as it was: a dielectric in the document is always core or prepreg, and the plating of holes is not cleared.
+  `StackupChanged::stack` is the stack as the file reads now, and `lost` has the figures of materials that are not in it.
 - **AT-ED-7.7** The result is read back and compared before it is given. On disk, AT-ED-5.7 and AT-ED-5.8 hold, and a file
   whose stack is no longer the expected one is refused.
+- **AT-ED-7.9** `STACKUP` says what a file with the document of the Layer Stack Manager can store, by the material of the
+  layer, and `stackup_support` what a given file can: without the document only names, thicknesses, and the material,
+  permittivity, loss tangent and kind of what is not copper. A file reads back with that and without the rest. A layer that the
+  document does not list, as it can be with coatings, keeps no further properties; a diagnostic names it.
 - **AT-ED-7.8** KiCad 11's Altium importer opened the changed files with the planned layers. Altium Designer has not been tried.
