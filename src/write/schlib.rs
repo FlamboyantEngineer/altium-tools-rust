@@ -1007,7 +1007,7 @@ fn placed(r: Record, t: &Text, fonts: &mut Fonts) -> Record {
         .with("FontID", font)
 }
 
-fn color(c: Color) -> u32 {
+pub(super) fn color(c: Color) -> u32 {
     u32::from(c.b) << 16 | u32::from(c.g) << 8 | u32::from(c.r)
 }
 

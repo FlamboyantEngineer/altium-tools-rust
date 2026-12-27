@@ -55,6 +55,7 @@ mod compound;
 mod compound_writer;
 #[cfg(feature = "edit")]
 pub mod edit;
+mod extract;
 mod file_kind;
 pub mod library;
 mod parameters;
