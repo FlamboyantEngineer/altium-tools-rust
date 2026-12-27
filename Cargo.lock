@@ -48,6 +48,7 @@ name = "ecad-edit"
 version = "0.1.0"
 dependencies = [
  "ecad-model",
+ "serde",
 ]
 
 [[package]]
