@@ -1735,6 +1735,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             };
             for outline in &self.board.outlines {
                 self.board.zones.push(Zone {
+                    settings: None,
                     layer,
                     net: Some(net),
                     outline: outline.clone(),
@@ -1815,6 +1816,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             .unwrap_or(0);
         if let Some(layer) = layer {
             self.board.zones.push(Zone {
+                settings: None,
                 layer,
                 net,
                 outline,
@@ -3229,6 +3231,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             return;
         };
         self.board.zones.push(Zone {
+            settings: None,
             layer: keepout_layer(placement),
             net: None,
             outline: polygon.outline,
@@ -3330,6 +3333,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             // there that is no split-plane piece is stored like a fill: void artwork.
             if layer.is_copper() && !self.board.negative_planes.contains(&layer) {
                 self.board.zones.push(Zone {
+                    settings: None,
                     layer,
                     net: head.net,
                     outline: poly.outline.clone(),

@@ -26,7 +26,9 @@ fn streams(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
             .unwrap()
             .read_to_end(&mut data)
             .unwrap();
-        (entry.path().to_string_lossy().into_owned(), data)
+        // Windows joins the names with a backslash.
+        let path = entry.path().to_string_lossy().replace('\\', "/");
+        (path, data)
     };
     paths.into_iter().map(read).collect()
 }

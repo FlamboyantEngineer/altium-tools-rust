@@ -102,6 +102,7 @@ fn square(half: i64) -> Contour {
 
 fn zone(layer: Layer, keepout: KeepOut) -> Zone {
     Zone {
+        settings: None,
         layer,
         net: None,
         outline: square(2 * MM),
