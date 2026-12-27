@@ -77,7 +77,7 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **AT-ED-5.2** The new file is read back before it takes the place of the old one in one step. Parts, pads and new
   copper have to be where they were planned, and new copper has the planned sizes, layers, nets, lands and mask openings. The old file stays
   beside it (AT-ED-5.7). Editing through a symbolic link changes the target and preserves the link. No unrelated file is overwritten. An existing `<name>.editing`
-  blocks the edit, and the error names it: another edit is at work, or one was interrupted. The kind of error tells a file that changed, is
+  blocks the edit, and the error names it: another edit is at work, or one was interrupted. Errors of the disk name the file and give their cause. The kind of error tells a file that changed, is
   read-only or is being edited from a change that the format cannot take. If a lock prevents replacement, the board and any existing backup stay unchanged.
   A failed first edit leaves no backup.
 - **AT-ED-5.3** Pours are not filled again. A diagnostic (`altium.pcb.pours-not-filled`) says so when the board has any.

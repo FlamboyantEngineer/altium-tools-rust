@@ -3176,7 +3176,7 @@ fn the_design_rules_are_read_on_their_own() {
     ));
 }
 
-/// AT-PCB-8.11, AT-WR-6.2: openings with a shape of their own go with the part into a library, the pad keeps none
+/// AT-PCB-8.11, AT-WR-7.4: openings with a shape of their own go with the part into a library, the pad keeps none
 /// like its copper.
 #[test]
 fn openings_of_their_own_shape_go_into_a_library() {

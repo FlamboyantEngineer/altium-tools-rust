@@ -61,8 +61,13 @@ use records::{Kind, set_property, split, split_properties, without};
 pub enum EditError {
     /// It cannot be read.
     Read(Error),
-    /// The file cannot be read or written.
-    Io(std::io::Error),
+    /// A file cannot be read or written.
+    Io {
+        /// The file that was to be read or changed.
+        path: PathBuf,
+        /// Why.
+        error: std::io::Error,
+    },
     /// A part of the file is damaged, so that it cannot be written again without loss; holds which.
     Damaged(String),
     /// The change cannot be made in a file; holds the reason.
@@ -82,7 +87,9 @@ impl std::fmt::Display for EditError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Read(e) => e.fmt(f),
-            Self::Io(e) => e.fmt(f),
+            Self::Io { path, error } => {
+                write!(f, "cannot read or write {}: {error}", path.display())
+            }
             Self::Damaged(what) => write!(f, "{what} is damaged"),
             Self::Unsupported(why) => f.write_str(why),
             Self::Changed(path) => {
@@ -103,7 +110,7 @@ impl std::error::Error for EditError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Read(e) => Some(e),
-            Self::Io(e) => Some(e),
+            Self::Io { error, .. } => Some(error),
             Self::Damaged(_)
             | Self::Unsupported(_)
             | Self::Changed(_)
@@ -113,9 +120,13 @@ impl std::error::Error for EditError {
     }
 }
 
-impl From<std::io::Error> for EditError {
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
+impl EditError {
+    /// The error of working on the file at `path`.
+    fn io(path: &std::path::Path) -> impl Fn(std::io::Error) -> Self + '_ {
+        |error| Self::Io {
+            path: path.to_owned(),
+            error,
+        }
     }
 }
 

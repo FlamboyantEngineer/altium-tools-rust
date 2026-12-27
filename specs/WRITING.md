@@ -272,6 +272,7 @@ those in `kicad_tools::library`.
 - **AT-WR-6.7** `SymbolLibrary` and `FootprintLibrary` are open libraries with the same as methods, for many
   items: the file is taken apart and laid out once. The result is that of one call after another. A method that fails
   leaves the library as it was.
+- **AT-WR-6.8** A file saved as ASCII is `LibraryError::Ascii`, for these functions and those of AT-WR-7.
 
 ## AT-WR-7 Taking items out of a design
 

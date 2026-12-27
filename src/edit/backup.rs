@@ -163,7 +163,8 @@ pub fn replace_file(
     keep: Keep,
 ) -> Result<Option<PathBuf>, EditError> {
     let path = &real(path);
-    let permissions = fs::metadata(path).map_err(EditError::Io)?.permissions();
+    let io = EditError::io(path);
+    let permissions = fs::metadata(path).map_err(&io)?.permissions();
     if permissions.readonly() {
         return Err(EditError::ReadOnly(path.clone()));
     }
@@ -174,30 +175,30 @@ pub fn replace_file(
             let staging = stage.clone();
             EditError::Busy { staging }
         } else {
-            EditError::Io(e)
+            io(e)
         }
     })?;
     let written = stage.join("document");
     let swap = || -> Result<Option<PathBuf>, EditError> {
-        write_through(&written, new, Some(permissions))?;
+        write_through(&written, new, Some(permissions)).map_err(&io)?;
         // Someone may have saved while this was at work.
-        if fs::read(path)? != old {
+        if fs::read(path).map_err(&io)? != old {
             return Err(EditError::Changed(path.clone()));
         }
         if keep == Keep::Nothing {
-            fs::rename(&written, path)?;
+            fs::rename(&written, path).map_err(&io)?;
             return Ok(None);
         }
         let backup = Backup::of(path, old);
         if !backup.kept {
-            backup.keep(path, old, &stage)?;
+            backup.keep(path, old, &stage).map_err(&io)?;
         }
         // Windows can allow a read but refuse replacement while an editor has the file open.
         if let Err(error) = fs::rename(&written, path) {
             if !backup.kept {
-                fs::remove_file(&backup.path)?;
+                fs::remove_file(&backup.path).map_err(&io)?;
             }
-            return Err(error.into());
+            return Err(io(error));
         }
         let wrote = Wrote {
             content: content(new),

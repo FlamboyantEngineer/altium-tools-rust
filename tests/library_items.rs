@@ -195,3 +195,19 @@ fn the_bytes_of_an_item_change_with_it_alone() {
         Err(LibraryError::WrongFile { .. })
     ));
 }
+
+/// AT-WR-6.8
+#[test]
+fn a_library_saved_as_ascii_says_so() {
+    let ascii = b"|RECORD=Board|KIND=Protel_Advanced_PCB_Library|";
+    let names = footprint_names(ascii).map(|n| n.len());
+    let part = altium_tools::library::extract_footprints(ascii).map(|n| n.len());
+    for (result, expected) in [
+        (names, "Altium footprint library (.PcbLib)"),
+        (part, "board document"),
+    ] {
+        assert_eq!(result, Err(LibraryError::Ascii { expected }));
+    }
+    let text = LibraryError::Ascii { expected: "board" }.to_string();
+    assert!(text.contains("ASCII") && text.contains("binary"), "{text}");
+}

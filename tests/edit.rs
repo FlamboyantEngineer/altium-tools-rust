@@ -8,7 +8,8 @@ use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
 use altium_tools::edit::{
-    BoardBytes, BoardFile, EditError, Keep, change_board, read_board, replace_file,
+    BoardBytes, BoardFile, EditError, Keep, change_board, change_fields_in_file, read_board,
+    replace_file,
 };
 use ecad_edit::{Change, Options, Snapshot, Target, ViaFinish, run};
 use ecad_model::Board;
@@ -1355,4 +1356,19 @@ fn a_board_in_memory_takes_a_burst() {
     // A plan for the board as it was is refused.
     let late = board.apply("", &start, &[via(None)]);
     assert!(matches!(late, Err(ecad_edit::ApplyError::Changed)));
+}
+
+/// AT-ED-5.2: a host shows which file, and finds the cause.
+#[test]
+fn an_error_names_its_file_and_its_cause() {
+    let missing = PathBuf::from("tests/samples/none.PcbDoc");
+    let board = BoardFile::new(&missing).read().unwrap_err();
+    let fields = change_fields_in_file(&missing, &[], Keep::Nothing).unwrap_err();
+    let replaced = replace_file(&missing, b"", b"", Keep::Nothing).unwrap_err();
+    for error in [board, fields, replaced] {
+        assert!(error.to_string().contains("none.PcbDoc"), "{error}");
+        let cause = std::error::Error::source(&error).unwrap();
+        let cause = cause.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(cause.kind(), std::io::ErrorKind::NotFound);
+    }
 }

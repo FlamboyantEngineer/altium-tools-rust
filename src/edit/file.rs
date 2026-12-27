@@ -242,7 +242,7 @@ impl BoardFile {
 
     /// The board that is in the file now.
     fn current(&mut self) -> Result<BoardBytes, EditError> {
-        let bytes = fs::read(&self.path)?;
+        let bytes = fs::read(&self.path).map_err(EditError::io(&self.path))?;
         if let Some(known) = self.known.as_ref().filter(|k| k.bytes() == bytes) {
             return Ok(known.clone());
         }
@@ -399,7 +399,7 @@ pub fn change_fields_in_file(
     keep: Keep,
 ) -> Result<FieldsChanged, EditError> {
     for _ in 0..TRIES {
-        let bytes = fs::read(path)?;
+        let bytes = fs::read(path).map_err(EditError::io(path))?;
         let mut result = change_fields(&bytes, changes)?;
         if !result.changed.is_empty() {
             result.backup = match replace_file(path, &bytes, &result.bytes, keep) {
