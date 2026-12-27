@@ -175,6 +175,11 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_with`, and `pcb::read_rules` 
 - **AT-PCB-9.6** `Board::plane_clearance` is `CLEARANCE` of the enabled `PlaneClearance` rule for `All` with the lowest
   priority number. Rules for some nets only are not looked at.
 
+- **AT-PCB-9.7** `settings` of a polygon on copper has what its record states: `REMOVEDEAD` removes islands, else in a solid pour
+  `REMOVEISLANDSBYAREA` removes those below `AREATHRESHOLD`, else they stay. `NECKWIDTHTHRESHOLD` of a solid pour with
+  `REMOVENECKS` is the least width. The clearance and the way pads are joined are `None`: they are rules of the board, not of the polygon. A
+  split plane has no settings.
+
 ## AT-PCB-10 Keep-outs
 
 - **AT-PCB-10.1** Items marked as keep-out, and all items on the Keep-Out layer, are keep-outs.
