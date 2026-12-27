@@ -2994,7 +2994,7 @@ fn pads_keep_paste_and_mask_openings_of_their_own_shape() {
     ] {
         let (board, notes) = read(custom_pad(1, PASTE.0, PASTE.1), odd);
         assert_eq!(notes, [Some(1)], "{odd}");
-        assert!(board.graphics.is_empty());
+        assert_eq!(board.graphics.len(), 0);
         assert_eq!(
             (board.pads[1].paste, board.pads[1].paste_margin),
             ([true, false], Some(0))

@@ -4,8 +4,8 @@
 use std::error::Error;
 use std::path::Path;
 
-use altium_tools::{DocumentTime, ReadOptions};
 use altium_tools::write::{LibraryOptions, pcblib};
+use altium_tools::{DocumentTime, ReadOptions};
 use ecad_model::board::Board;
 use ecad_model::layer::{Layer, Side};
 use ecad_model::schematic::{SchSymbol, Sheet};
@@ -78,21 +78,19 @@ fn find(footprints: &[Board]) -> Result<&Board, &'static str> {
 
 fn footprint(board: &Board) -> String {
     let side = Side::Top;
-    render_board(
-        board,
-        &PcbOptions {
-            layers: Some(vec![
-                Layer::TOP_COPPER,
-                Layer::Silkscreen(side),
-                Layer::Fabrication(side),
-                Layer::Courtyard(side),
-                Layer::Mechanical(13),
-                Layer::Mechanical(15),
-            ]),
-            margin: 500_000,
-            ..PcbOptions::default()
-        },
-    )
+    let mut options = PcbOptions {
+        layers: Some(vec![
+            Layer::TOP_COPPER,
+            Layer::Silkscreen(side),
+            Layer::Fabrication(side),
+            Layer::Courtyard(side),
+            Layer::Mechanical(13),
+            Layer::Mechanical(15),
+        ]),
+        ..PcbOptions::default()
+    };
+    options.board.margin = 500_000.0;
+    render_board(board, &options)
 }
 
 /// A library symbol alone on an empty sheet.
