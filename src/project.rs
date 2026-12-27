@@ -1112,7 +1112,7 @@ fn open_with(
         if let Err(message) = schematic.try_build_instances_by_path() {
             design
                 .diagnostics
-                .push(Diagnostic::error("altium.sch.instance-limit", message));
+                .push(Diagnostic::error("altium.sch.instance-limit", message.to_string()));
         }
         let scope = apply_net_scope(&mut schematic, &facts, project.net_scope);
         if !missing_harness {

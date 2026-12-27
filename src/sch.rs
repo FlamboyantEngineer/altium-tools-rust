@@ -366,7 +366,7 @@ fn read_sheet_document(
     if let Err(message) = schematic.try_build_instances() {
         design
             .diagnostics
-            .push(Diagnostic::error("altium.sch.instance-limit", message));
+            .push(Diagnostic::error("altium.sch.instance-limit", message.to_string()));
     }
     design.schematic = Some(schematic);
     Ok((design, facts))
@@ -2264,6 +2264,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let source_name = p.str("NAME");
         let name = overbars(source_name);
         Pin {
+            description: String::new(),
             number: p.str("DESIGNATOR").to_owned(),
             pad_numbers: Vec::new(),
             position,

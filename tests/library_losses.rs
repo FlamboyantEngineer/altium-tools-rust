@@ -214,10 +214,7 @@ fn footprints_of_one_name_are_all_reachable() {
 #[test]
 fn what_a_footprint_loses_is_reported() {
     let mut b = footprint("F");
-    b.nets.push(ecad_model::board::Net {
-        name: "GND".into(),
-        class: None,
-    });
+    b.nets.push(ecad_model::board::Net::new("GND"));
     b.pads[0].net = Some(0);
     let die = PinLength {
         length: 2_540_000,

@@ -2462,6 +2462,7 @@ impl<'d> PcbReader<'d> {
             paste[i] = !through && opening(paste_margin);
         }
         let pad = Pad {
+            id: None,
             component,
             number,
             kind,
