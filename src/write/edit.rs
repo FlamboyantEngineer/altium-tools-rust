@@ -18,9 +18,9 @@ use super::schlib::{Component, Record};
 use super::store::{self, FootprintLibrary, Items, Stored, SymbolLibrary};
 use super::update::{blocks, give_roles, models, pascal_text};
 use super::{
-    PACKAGE_DELAY, PACKAGE_LENGTH, PCBLIB_ENTRIES, Parts, Roles, SCHLIB_ENTRIES,
-    SEPARATORS_IN_NAME, TENT_BOTTOM, TENT_TOP, block, clean, footprint_name, iu, kind, mil,
-    name_changed, pascal, place, put32, schlib, unicode_twins,
+    Layers, PACKAGE_DELAY, PACKAGE_LENGTH, PCBLIB_ENTRIES, Parts, SCHLIB_ENTRIES,
+    SEPARATORS_IN_NAME, TENT_BOTTOM, TENT_TOP, block, clean, footprint_name, iu, joins_all, kind,
+    mil, name_changed, net_tie_kind, pascal, place, put32, schlib, unicode_twins,
 };
 use crate::compound_writer::{StorageNames, Writer, same_name};
 use crate::library::{FOOTPRINTS, LibraryError, SYMBOLS};
@@ -1772,7 +1772,7 @@ fn pad_record(board: &Board, pad: &Pad) -> Result<(Primitive, Vec<Diagnostic>), 
             &name,
             (name.clone(), name.clone()),
             0,
-            Roles::default(),
+            Layers::default(),
         );
         let (_, records) = primitives(&made.data).map_err(|_| bad_footprints())?;
         let mut records = records.into_iter();
@@ -2227,6 +2227,11 @@ pub(super) fn set_parameters(
         for (key, value) in params {
             r.set(key, Some(value));
             r.set(&format!("UNICODE__{key}"), None);
+            if *key == "COMPONENTKIND" {
+                // Kinds of newer versions, which readers prefer.
+                r.set("COMPONENTKINDVERSION2", None);
+                r.set("COMPONENTKINDVERSION3", None);
+            }
         }
         for (key, value) in unicode_twins(twins) {
             r.set(&key, Some(&value));
@@ -2290,6 +2295,7 @@ fn other_attributes(before: &Part, after: &Part) -> bool {
     let mut same = after.clone();
     same.footprint.clone_from(&before.footprint);
     same.height = before.height;
+    same.net_ties.clone_from(&before.net_ties);
     same.models.clone_from(&before.models);
     for key in DESCRIPTIONS {
         same.properties.remove(key);
@@ -2349,7 +2355,7 @@ impl FootprintLibrary {
         // Nothing takes the place of its models.
         let own = (storage.clone(), listed.clone());
         let nothing = Board::default();
-        let mut parts = Parts::new(&nothing, name, own, 0, Roles::default());
+        let mut parts = Parts::new(&nothing, name, own, 0, Layers::default());
         models(&mut file, &storage, &mut parts.models, &mut parts.data)?;
         file.remove(&storage);
         set_footprint_name(&mut file, &storage, &listed, None).ok_or_else(bad_footprints)?;
@@ -2682,6 +2688,13 @@ fn changed_footprint(
         let height = mil(new.height.unwrap_or(0));
         contents.push(("Height", height.trim_end_matches("mil").to_owned()));
         params.push(("HEIGHT", height));
+    }
+    if old.net_ties != new.net_ties {
+        // A footprint that is no net tie any more is a standard one.
+        params.push(("COMPONENTKIND", net_tie_kind(new).unwrap_or(0).to_string()));
+        if !joins_all(new, &after.pads) {
+            lost.add(loss::NET_TIES, 1);
+        }
     }
     if before.pads.len() != after.pads.len() {
         contents.push(("Pad Count", after.pads.len().to_string()));

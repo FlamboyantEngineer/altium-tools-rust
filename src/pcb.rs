@@ -5,7 +5,7 @@
 //! `Tracks6`, `Arcs6`, `Vias6`, `Texts6`, `Fills6`, `ShapeBasedRegions6`, `ComponentBodies6`) hold
 //! binary records. Lengths are stored in units of 1/10 000 mil.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use ecad_model::board::{
@@ -324,6 +324,7 @@ fn read_items(
     // BoardRegions. Unsplit planes inherit that final routed outline.
     r.plane_nets(&board_props, &interner);
     r.jumpers();
+    r.net_ties();
     r.finish_through_bodies();
     r.dimensions(&read("Dimensions6"));
     // Streams with geometry that is not read yet: report what is lost.
@@ -508,6 +509,7 @@ fn read_library(
     let mut library = PcbReader::new(&library_props, &mut library_diagnostics);
     library.origin = Point::ZERO;
     library.limits = Limits::new(options);
+    add_mid_layers(&mut library.legacy_copper);
     for (name, pattern) in footprint_names(cf) {
         if only.is_some_and(|only| only != name) {
             continue;
@@ -553,6 +555,7 @@ fn read_library(
                     ]
                 })
                 .collect(),
+            exclude_from_bom: component_kind(&params) == Some(NET_TIE_WITHOUT_BOM),
             ..Component::default()
         });
         r.component_visibility
@@ -566,6 +569,9 @@ fn read_library(
         r.resolve_barcodes(file_name, None);
         r.jumpers();
         r.finish_through_bodies();
+        r.net_ties();
+        let layers = inner_layers(&r.board).saturating_add(2);
+        r.board.copper_layer_count = r.board.copper_layer_count.max(layers);
         // Once for the whole library.
         library.square_holes += std::mem::take(&mut r.square_holes);
         library.limits = std::mem::take(&mut r.limits);
@@ -1107,10 +1113,68 @@ struct Barcode {
     inverted: bool,
 }
 
-/// Only these two component flags are needed after reading `Components6`.
+/// The kinds of a component that is a net tie, with and without a line in the bill of materials.
+pub(crate) const NET_TIE: i64 = 3;
+pub(crate) const NET_TIE_WITHOUT_BOM: i64 = 4;
+
+/// The kind of a component. Newer versions keep kinds that older ones do not know under keys of their own.
+pub(crate) fn component_kind(p: &Props) -> Option<i64> {
+    p.int("COMPONENTKINDVERSION3")
+        .or_else(|| p.int("COMPONENTKINDVERSION2"))
+        .or_else(|| p.int("COMPONENTKIND"))
+}
+
+/// The number of the lowest inner copper layer that pads or drawings of a footprint are on, 0 without one.
+pub(crate) fn inner_layers(board: &Board) -> u8 {
+    let pads = board.pads.iter().filter_map(|p| p.copper).map(|c| c.from);
+    let layers = pads
+        .chain(board.graphics.iter().map(|g| g.layer))
+        .chain(board.tracks.iter().map(|t| t.layer))
+        .chain(board.zones.iter().map(|z| z.layer))
+        .chain(board.texts.iter().map(|t| t.layer));
+    let inner = layers.filter_map(|layer| match layer {
+        Layer::Copper(n @ 1..=MID_LAYERS) => Some(n),
+        _ => None,
+    });
+    inner.max().unwrap_or(0)
+}
+
+/// Mid-Layer 1 to 30.
+pub(crate) const MID_LAYERS: u8 = 30;
+
+/// Adds the mid layers that the stack of a library does not list: a footprint can draw on each of them, for the
+/// boards that have it.
+fn add_mid_layers(copper: &mut HashMap<u8, Layer>) {
+    for n in 1..=MID_LAYERS {
+        let taken = copper.values().any(|&layer| layer == Layer::Copper(n));
+        if !taken {
+            copper.entry(legacy::TOP + n).or_insert(Layer::Copper(n));
+        }
+    }
+}
+
+/// The layer bytes of the inner copper layers in a library with the setup record `p`, from the first on. An internal
+/// plane has none, since what is drawn there is no copper.
+pub(crate) fn library_mid_layers(p: &Props) -> [Option<u8>; MID_LAYERS as usize] {
+    let mut unused = Vec::new();
+    let mut copper = PcbReader::new(p, &mut unused).legacy_copper;
+    add_mid_layers(&mut copper);
+    let mut out = [None; MID_LAYERS as usize];
+    for (byte, layer) in copper {
+        if let Layer::Copper(n @ 1..=MID_LAYERS) = layer
+            && (legacy::TOP + 1..legacy::BOTTOM).contains(&byte)
+        {
+            out[usize::from(n) - 1] = Some(byte);
+        }
+    }
+    out
+}
+
+/// What is needed of a component after reading `Components6`.
 struct ComponentVisibility {
     designator: bool,
     comment: bool,
+    net_tie: bool,
 }
 
 impl ComponentVisibility {
@@ -1118,6 +1182,7 @@ impl ComponentVisibility {
         Self {
             designator: !p.has("NAMEON") || p.bool("NAMEON"),
             comment: p.bool("COMMENTON"),
+            net_tie: component_kind(p).is_some_and(|k| [NET_TIE, NET_TIE_WITHOUT_BOM].contains(&k)),
         }
     }
 }
@@ -1202,7 +1267,7 @@ struct PcbReader<'d, 'f> {
     /// board thickness: (component, model index).
     through_bodies: Vec<(ComponentId, usize)>,
     /// Primitives skipped because their layer has no model layer: kind → (count, layer ids).
-    dropped: BTreeMap<&'static str, (usize, std::collections::BTreeSet<u32>)>,
+    dropped: BTreeMap<&'static str, (usize, BTreeSet<u32>)>,
     /// Input with geometry the reader does not model: description → count.
     unsupported: BTreeMap<&'static str, usize>,
     /// Totals that keep small files from asking for huge output.
@@ -1824,6 +1889,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             properties,
             height: p.length("HEIGHT").filter(|&h| h > 0),
             uid: component_uid(p),
+            exclude_from_bom: component_kind(p) == Some(NET_TIE_WITHOUT_BOM),
             id: Some(p.str("UNIQUEID").trim())
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned),
@@ -2421,6 +2487,22 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                 let net = pads.first().and_then(|&i| self.board.pads.get(i)?.net);
                 let drawn = net.is_some_and(|net| !self.hidden_jumpers.contains(&net));
                 self.board.jumpers.push(Jumper { pads, drawn });
+            }
+        }
+    }
+
+    /// A net tie joins all its pads: Altium does not name them.
+    fn net_ties(&mut self) {
+        for (index, component) in self.board.components.iter_mut().enumerate() {
+            if self
+                .component_visibility
+                .get(index)
+                .is_some_and(|c| c.net_tie)
+            {
+                let pads = self.board.pads.iter();
+                let own = pads.filter(|p| p.component == Some(index) && !p.number.is_empty());
+                let numbers: BTreeSet<_> = own.map(|p| p.number.clone()).collect();
+                component.net_ties = vec![numbers.into_iter().collect()];
             }
         }
     }

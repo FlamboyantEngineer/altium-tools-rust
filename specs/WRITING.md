@@ -54,7 +54,7 @@ items of one. Boards are changed in place, see
 - **AT-WR-2.6** A pad without a mask margin gets the rule mode with 4 mil. One without a paste margin
   gets the rule mode with 0. Different paste margins for width and height become the smaller one,
   reported.
-- **AT-WR-2.7** Graphics and tracks are written on both outer copper layers, silkscreen, paste, mask,
+- **AT-WR-2.7** Graphics and tracks are written on all copper layers, where the first inner layer is Mid-Layer 1, silkscreen, paste, mask,
   assembly (mechanical 13 and 14), courtyard (15 and 16) and mechanical 1 to 16. Outlines are tracks
   and arcs, filled shapes regions, Béziers 16 straight pieces. An arc without a sweep is a dot, and
   one of 360° or more a circle, since equal angles are a full turn to Altium.
@@ -70,10 +70,10 @@ items of one. Boards are changed in place, see
 - **AT-WR-2.16** An extruded model is a 3D body with its outline, lower and upper height, colour and opacity.
   Arcs become straight pieces within 1 µm. One with an offset, rotation or scale of its own is left out and
   reported.
-- **AT-WR-2.10** Left out or approximated, and reported: items on other layers, pads on inner
-  layers, shapes per layer except AT-WR-2.3 (the top shape is written), ellipses, holes outside
-  pads that are plated or end inside the board, holes of pads without copper, board outlines and
-  cut-outs, models that are neither embedded STEP nor extruded,
+- **AT-WR-2.10** Left out or approximated, and reported: items on other layers, copper past
+  Mid-Layer 30 or on an internal plane of the library, shapes per layer except AT-WR-2.3 (the top shape is written), ellipses, holes outside
+  pads that are plated or end inside the board, holes of pads without copper, board outlines,
+  models that are neither embedded STEP nor extruded,
   model scale, a hidden model (written as shown), dash styles (written solid), drawings that clear
   what is under them, net names, the names and models of components after the first, a component
   that is not at the origin, items more than 5.4 m from the origin (Altium's coordinates end
@@ -83,8 +83,9 @@ items of one. Boards are changed in place, see
 - **AT-WR-2.11** Designator and comment texts are left out and not reported, since Altium adds them. So
   is a plain text that only shows the designator: one that equals it, `${REFERENCE}`, `%R` or
   `.Designator`.
-- **AT-WR-2.12** A new library has a two-layer stack: copper 1.4 mil, FR-4 12.6 mil, solder mask
-  0.4 mil. Mechanical 13 to 16 have their assembly or courtyard role when a footprint uses it. A
+- **AT-WR-2.12** A new library has a stack of two copper layers, and of the mid layers down to the lowest one a footprint
+  uses: copper 1.4 mil, FR-4 12.6 mil between two of them, solder mask 0.4 mil. The stack of a library that is there
+  stays as it is. Mechanical 13 to 16 have their assembly or courtyard role when a footprint uses it. A
   drawing on the mechanical layer that holds such a role joins it, reported.
 - **AT-WR-2.13** A keep-out never becomes copper. Drawings and zones with `keepout`, and all drawings
   on the Keep-Out layer, are tracks, arcs and regions with Altium's keep-out mark and the
@@ -102,16 +103,19 @@ items of one. Boards are changed in place, see
 
 - **AT-WR-2.18** A via through the board is a via record with its land, also per copper layer, its hole and
   its mask: tented, or open with a margin around the land. Blind and buried vias are left out and reported, since
-  a library has two copper layers. So is the protection of a via (filling, capping, plugging, covering).
+  a library has no pairs of layers to drill between. So is the protection of a via (filling, capping, plugging, covering).
 - **AT-WR-2.19** A plain text is a text record with its place, angle, height, line width, justification,
   mirroring, and its stroke or TrueType font. `${VALUE}` and `%V` become `.Comment`. A hidden text that repeats a
   property of the footprint, or is empty, is a field and no loss; other hidden texts are left out and
   reported. A stroke text on a filled background is written without the background, reported.
-
 - **AT-WR-2.20** Each jumper group gets a distinct positive pad jumper number in input order.
   Pads must be distinct, written as pads and available to the group. A group with fewer than
   two pads, a repeated, missing or already assigned pad, or no positive number left after 32767
   groups is omitted in full and reported. Wire visibility belongs to the board net.
+- **AT-WR-2.21** A cut-out of the board is a region through the board with `ISBOARDCUTOUT`. A drawing of the board's edge is
+  then not reported, nor beside an outline, which is.
+- **AT-WR-2.22** A part with `net_ties` has the component kind net tie: `COMPONENTKIND=3`, or 4 when the bill of materials
+  leaves it out. Altium's net tie joins all pads of the part; groups that do not are reported.
 
 ## AT-WR-3 Symbol libraries
 

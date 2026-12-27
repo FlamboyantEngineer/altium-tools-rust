@@ -468,9 +468,10 @@ fn footprint_metadata_edits_keep_records_after_the_parameters() {
 fn the_table_of_contents_counts_only_pad_records_written() {
     let mut board = footprint("A");
     let mut inner = board.pads[0].clone();
+    // Altium has 30 middle layers.
     inner.copper = Some(LayerSpan {
-        from: Layer::Copper(1),
-        to: Layer::Copper(1),
+        from: Layer::Copper(31),
+        to: Layer::Copper(31),
     });
     board.pads.push(inner);
     let written = pcblib(&[board], &LibraryOptions::default());

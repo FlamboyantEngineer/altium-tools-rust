@@ -452,7 +452,7 @@ fn what_cannot_change_sides_or_go_to_a_library_is_reported() {
     };
     assert_eq!(note.code, "altium.lib.layer-not-changed");
     assert!(note.message.contains("Mechanical 3"), "{note:?}");
-    // The library has no inner layers.
+    // The library has no pairs of layers to drill between.
     assert_eq!(taken.item.vias.len(), 1);
     let written = put_footprint(None, &taken.item, &LibraryOptions::default(), false).unwrap();
     let codes: Vec<_> = written
