@@ -33,6 +33,10 @@ Entry points: `read_pcblib`, `read_any`. Writing is in [WRITING.md](WRITING.md).
   keeps the legacy pad geometry available for re-export. A nonzero model or body checksum
   that differs from the inflated STEP bytes warns once per footprint. Both signed and
   unsigned decimal spellings are accepted. The embedded data stays available.
+- **AT-FPL-2.8** Copper on a mid layer that the stack of the library does not list is on the inner copper layer of that
+  number: a footprint can be made for boards with more layers. The board then has as many copper layers as it needs.
+- **AT-FPL-2.9** The component kinds net tie (3) and net tie without a bill of materials (4) give one group of
+  `net_ties` with the numbers of all pads. Kind 4 also sets `exclude_from_bom`. This is so for the parts of a board too.
 
 ## Known gaps
 

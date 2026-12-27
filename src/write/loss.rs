@@ -105,8 +105,12 @@ pub(super) const PAD_HOLE: Loss = Loss {
     what: "hole(s) of pads without copper or on one side",
     code: "altium.lib.hole-not-written",
 };
+pub(super) const NET_TIES: Loss = Loss {
+    what: "group(s) of pads in a net tie (it joins all pads)",
+    code: "altium.lib.net-tie-approximated",
+};
 pub(super) const PAD_INNER: Loss = Loss {
-    what: "pad(s) on inner layers",
+    what: "pad(s) on inner layers that are planes or no layers in this library",
     code: "altium.lib.pad-not-written",
 };
 pub(super) const PAD_SPAN: Loss = Loss {
@@ -170,7 +174,7 @@ pub(super) const COMPONENTS: Loss = Loss {
     code: "altium.lib.component-not-written",
 };
 pub(super) const OUTLINES: Loss = Loss {
-    what: "board outline(s) or cut-out(s)",
+    what: "board outline(s)",
     code: "altium.lib.outline-not-written",
 };
 pub(super) const SEPARATORS: Loss = Loss {

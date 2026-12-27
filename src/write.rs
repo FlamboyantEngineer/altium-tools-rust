@@ -67,7 +67,10 @@ use ecad_model::geometry::{
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
 use crate::compound_writer::{StorageNames, Writer};
-use crate::pcb::{BOTTOM, MULTI, PAD_LAYER_ID, TOP, model_checksum};
+use crate::pcb::{
+    BOTTOM, MID_LAYERS, MULTI, NET_TIE, NET_TIE_WITHOUT_BOM, PAD_LAYER_ID, TOP, inner_layers,
+    model_checksum,
+};
 use crate::props::{to_windows_1252, windows_1252, windows_1252_byte};
 
 /// Root entries of a `.PcbLib` that are not footprints.
@@ -251,21 +254,40 @@ const ROLES: [(Layer, u8, &str, &str); 4] = [
     ),
 ];
 
-/// The mechanical layer of a library that has each role of [`ROLES`], when one has.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Roles([Option<u8>; 4]);
+/// What the layers of a library are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Layers {
+    /// The mechanical layer that has each role of [`ROLES`], when one has.
+    roles: [Option<u8>; 4],
+    /// The layer byte of each inner copper layer, from the first on.
+    inner: [Option<u8>; MID_LAYERS as usize],
+}
 
-impl Roles {
-    /// The roles a new library needs for `footprints`.
+impl Default for Layers {
+    fn default() -> Self {
+        Self {
+            roles: [None; 4],
+            // Mid-Layer 1 comes after the top layer.
+            inner: std::array::from_fn(|i| u8::try_from(i + 2).ok()),
+        }
+    }
+}
+
+impl Layers {
+    /// The layers a new library needs for `footprints`.
     fn of(footprints: &[Board]) -> Self {
-        Self(ROLES.map(|(layer, n, ..)| footprints.iter().any(|b| draws_on(b, layer)).then_some(n)))
+        let drawn = |layer| footprints.iter().any(|b| draws_on(b, layer));
+        Self {
+            roles: ROLES.map(|(layer, n, ..)| drawn(layer).then_some(n)),
+            ..Self::default()
+        }
     }
 
     /// The mechanical layer for drawings on `layer`: the one with its role, else the one it has
     /// in a new library.
     fn layer(self, layer: Layer) -> Option<u8> {
         let i = ROLES.iter().position(|(l, ..)| *l == layer)?;
-        Some(self.0[i].unwrap_or(ROLES[i].1))
+        Some(self.roles[i].unwrap_or(ROLES[i].1))
     }
 }
 
@@ -285,11 +307,13 @@ fn plain_texts(board: &Board) -> impl Iterator<Item = &BoardText> {
     texts.filter(move |t| t.role == TextRole::Plain && !is_designator(&t.text.text, designator))
 }
 
+/// The V7 id of the signal layer before the top one.
+const SIGNAL: u32 = 0x0100_0000;
 /// The V7 id of mechanical layer 0.
 const MECHANICAL: u32 = 0x0102_0000;
 
 /// Layer ids of one model layer: the legacy byte and the V7 id.
-fn layer_ids(layer: Layer, roles: Roles) -> Option<(u8, u32)> {
+fn layer_ids(layer: Layer, layers: Layers) -> Option<(u8, u32)> {
     let mech = |n: u8| (56 + n, MECHANICAL + u32::from(n));
     Some(match layer {
         Layer::TOP_COPPER => TOP,
@@ -302,7 +326,12 @@ fn layer_ids(layer: Layer, roles: Roles) -> Option<(u8, u32)> {
         Layer::SolderMask(Side::Bottom) => (38, 0x0103_000B),
         Layer::KeepOut => (56, 0x0103_000D),
         Layer::Mechanical(n @ 1..=16) => mech(n),
-        _ => mech(roles.layer(layer)?),
+        Layer::Copper(n) => {
+            let at = usize::from(n).checked_sub(1)?;
+            let byte = layers.inner.get(at).copied().flatten()?;
+            (byte, SIGNAL + u32::from(byte))
+        }
+        _ => mech(layers.layer(layer)?),
     })
 }
 
@@ -310,6 +339,7 @@ fn layer_ids(layer: Layer, roles: Roles) -> Option<(u8, u32)> {
 fn layer_name(legacy: u8) -> String {
     match legacy {
         1 => "TOP".to_owned(),
+        2..=31 => format!("MID{}", legacy - 1),
         32 => "BOTTOM".to_owned(),
         33 => "TOPOVERLAY".to_owned(),
         34 => "BOTTOMOVERLAY".to_owned(),
@@ -318,6 +348,7 @@ fn layer_name(legacy: u8) -> String {
         37 => "TOPSOLDER".to_owned(),
         38 => "BOTTOMSOLDER".to_owned(),
         56 => "KEEPOUT".to_owned(),
+        74 => "MULTILAYER".to_owned(),
         n => format!("MECHANICAL{}", n.saturating_sub(56)),
     }
 }
@@ -615,11 +646,11 @@ struct Footprint<'a> {
     extended: usize,
     name: &'a str,
     /// The library's assembly and courtyard layers.
-    roles: Roles,
+    layers: Layers,
 }
 
 impl<'a> Footprint<'a> {
-    fn new(board: &'a Board, name: &'a str, roles: Roles) -> Self {
+    fn new(board: &'a Board, name: &'a str, layers: Layers) -> Self {
         Self {
             board,
             data: Vec::new(),
@@ -632,7 +663,7 @@ impl<'a> Footprint<'a> {
             changed_models: 0,
             extended: 0,
             name,
-            roles,
+            layers,
         }
     }
 
@@ -670,7 +701,7 @@ impl<'a> Footprint<'a> {
     }
 
     fn on(&self, layer: Layer, keepout: Option<u8>) -> Option<On> {
-        let (layer, id) = layer_ids(layer, self.roles)?;
+        let (layer, id) = layer_ids(layer, self.layers)?;
         Some(On { layer, id, keepout })
     }
 
@@ -688,12 +719,12 @@ impl<'a> Footprint<'a> {
     /// Counts a drawing that the library's mechanical layers mix with others.
     fn layer_kept(&mut self, layer: Layer) {
         match layer {
-            Layer::Mechanical(n) if self.roles.0.contains(&Some(n)) => {
+            Layer::Mechanical(n) if self.layers.roles.contains(&Some(n)) => {
                 self.skip(loss::LAYER_SHARED);
             }
             _ => {
                 let role = ROLES.iter().position(|(l, ..)| *l == layer);
-                if role.is_some_and(|i| self.roles.0[i].is_none()) {
+                if role.is_some_and(|i| self.layers.roles[i].is_none()) {
                     self.skip(loss::LAYER_ROLE);
                 }
             }
@@ -747,10 +778,25 @@ impl<'a> Footprint<'a> {
 
     /// A filled region.
     fn region(&mut self, layer: Layer, polygon: &Polygon, keepout: Option<u8>) {
-        let Some(on) = self.on(layer, keepout) else {
-            self.skip(loss::REGION_LAYER);
-            return;
+        match self.on(layer, keepout) {
+            Some(on) => self.region_on(on, polygon, false),
+            None => self.skip(loss::REGION_LAYER),
+        }
+    }
+
+    /// An opening in the board.
+    fn cutout(&mut self, outline: &Contour) {
+        let (layer, id) = MULTI;
+        let through = On {
+            layer,
+            id,
+            keepout: None,
         };
+        self.region_on(through, &Polygon::simple(outline.clone()), true);
+    }
+
+    fn region_on(&mut self, on: On, polygon: &Polygon, cutout: bool) {
+        let keepout = on.keepout;
         let Ok(holes) = u16::try_from(polygon.holes.len()) else {
             self.skip(loss::REGION_HOLES);
             return;
@@ -777,6 +823,9 @@ impl<'a> Footprint<'a> {
             ("CAVITYHEIGHT", "0mil".to_owned()),
         ];
         props.extend(keepout.map(|bits| ("KEEPOUTRESTRICTIONS", bits.to_string())));
+        if cutout {
+            props.push(("ISBOARDCUTOUT", "TRUE".to_owned()));
+        }
         props_block(&mut r, &props, false);
         for ring in &rings {
             vertices(&mut r, ring);
@@ -957,10 +1006,13 @@ impl<'a> Footprint<'a> {
             BOTTOM
         } else if copper.from == Layer::TOP_COPPER {
             TOP
+        } else if let Some(on) = self.on(copper.from, None) {
+            (on.layer, on.id)
         } else {
             self.skip(loss::PAD_INNER);
             return;
         };
+        let inner = !through && copper.from.side().is_none();
         if through && copper != LayerSpan::THROUGH {
             self.skip(loss::PAD_SPAN);
         }
@@ -1050,10 +1102,7 @@ impl<'a> Footprint<'a> {
         set(41, iu(bottom.unwrap_or(size.height)));
         set(45, drill.map_or(0, |d| iu(d.diameter)));
         let (paste_x, paste_y) = pad.paste_margins(&face);
-        let has_paste = through || {
-            let bottom = copper.from == Layer::BOTTOM_COPPER;
-            pad.has_paste(if bottom { Side::Bottom } else { Side::Top })
-        };
+        let has_paste = through || copper.from.side().is_some_and(|side| pad.has_paste(side));
         // A margin that leaves no opening, the pad's own if it has one.
         let hidden_paste = pad
             .paste_margin
@@ -1136,6 +1185,11 @@ impl<'a> Footprint<'a> {
         self.count += 1;
         self.pad_count += 1;
 
+        if custom && inner {
+            for p in pad.placed_polygons(&face, 0) {
+                self.region(copper.from, &p, None);
+            }
+        }
         for side in [Side::Top, Side::Bottom] {
             let lands = copper.contains(foil(side));
             if custom && lands {
@@ -1336,7 +1390,7 @@ impl<'a> Footprint<'a> {
             1.0
         };
         // Altium keeps the bodies beside the assembly drawing.
-        let layer = layer_ids(Layer::Fabrication(Side::Top), self.roles).map_or(69, |(n, _)| n);
+        let layer = layer_ids(Layer::Fabrication(Side::Top), self.layers).map_or(69, |(n, _)| n);
         let mut props = vec![
             ("V7_LAYER", layer_name(layer)),
             ("NAME", " ".to_owned()),
@@ -1438,81 +1492,63 @@ fn library_props(file_name: &str) -> Vec<(&'static str, String)> {
 }
 
 /// `V9_STACK_LAYER<n>_*` and `V9_CACHE_LAYER<n>_*` keys, which are built at run time.
-/// `roles` says which of mechanical 13 to 16 carry assembly and courtyard drawings; the others
-/// stay plain mechanical layers.
-fn layer_keys(roles: Roles) -> String {
+/// `layers` says which of mechanical 13 to 16 carry assembly and courtyard drawings; the others
+/// stay plain mechanical layers. `inner` counts the copper layers between the outer ones.
+fn layer_keys(layers: Layers, inner: u8) -> String {
     struct L {
-        name: &'static str,
+        name: String,
         id: u32,
         extra: &'static str,
     }
+    let row = |name: &str, id: u32, extra: &'static str| L {
+        name: name.to_owned(),
+        id,
+        extra,
+    };
+    let core = "|DIELTYPE=0|DIELCONST=4.800|DIELHEIGHT=12.6mil|DIELMATERIAL=FR-4";
     let mask = "|DIELTYPE=3|DIELCONST=3.500|DIELHEIGHT=0.4mil|DIELMATERIAL=Solder Resist|COVERLAY_EXPANSION=0mil";
-    let stack = [
-        L {
-            name: "Top Paste",
-            id: 0x0103_0008,
-            extra: "",
-        },
-        L {
-            name: "Top Overlay",
-            id: 0x0103_0006,
-            extra: "",
-        },
-        L {
-            name: "Top Solder",
-            id: 0x0103_000A,
-            extra: mask,
-        },
-        L {
-            name: "Top Layer",
-            id: TOP.1,
-            extra: "|COPTHICK=1.4mil|COMPONENTPLACEMENT=1",
-        },
-        L {
-            name: "Dielectric 1",
-            id: 0x0104_0001,
-            extra: "|DIELTYPE=0|DIELCONST=4.800|DIELHEIGHT=12.6mil|DIELMATERIAL=FR-4",
-        },
-        L {
-            name: "Bottom Layer",
-            id: BOTTOM.1,
-            extra: "|COPTHICK=1.4mil|COMPONENTPLACEMENT=2",
-        },
-        L {
-            name: "Bottom Solder",
-            id: 0x0103_000B,
-            extra: mask,
-        },
-        L {
-            name: "Bottom Overlay",
-            id: 0x0103_0007,
-            extra: "",
-        },
-        L {
-            name: "Bottom Paste",
-            id: 0x0103_0009,
-            extra: "",
-        },
+    let mut stack = vec![
+        row("Top Paste", 0x0103_0008, ""),
+        row("Top Overlay", 0x0103_0006, ""),
+        row("Top Solder", 0x0103_000A, mask),
+        row("Top Layer", TOP.1, "|COPTHICK=1.4mil|COMPONENTPLACEMENT=1"),
+        row("Dielectric 1", 0x0104_0001, core),
     ];
+    for n in 1..=u32::from(inner) {
+        let name = format!("Mid-Layer {n}");
+        stack.push(row(&name, TOP.1 + n, "|COPTHICK=1.4mil"));
+        let name = format!("Dielectric {}", n + 1);
+        stack.push(row(&name, 0x0104_0001 + n, core));
+    }
+    stack.extend([
+        row(
+            "Bottom Layer",
+            BOTTOM.1,
+            "|COPTHICK=1.4mil|COMPONENTPLACEMENT=2",
+        ),
+        row("Bottom Solder", 0x0103_000B, mask),
+        row("Bottom Overlay", 0x0103_0007, ""),
+        row("Bottom Paste", 0x0103_0009, ""),
+    ]);
     let mut s = String::new();
     for (i, l) in stack.iter().enumerate() {
         let extra = l.extra.replace('|', &format!("|V9_STACK_LAYER{i}_"));
         let _ = write!(
             s,
             "|V9_STACK_LAYER{i}_ID={}|V9_STACK_LAYER{i}_NAME={}|V9_STACK_LAYER{i}_LAYERID={}|V9_STACK_LAYER{i}_USEDBYPRIMS=TRUE{extra}",
-            guid(l.name),
+            guid(&l.name),
             l.name,
             l.id
         );
     }
     let mut cache: Vec<(String, u32, String)> = stack
         .iter()
-        .map(|l| (l.name.to_owned(), l.id, l.extra.to_owned()))
+        .map(|l| (l.name.clone(), l.id, l.extra.to_owned()))
         .collect();
     cache.push(("Multi-Layer".to_owned(), MULTI.1, String::new()));
     cache.push(("Keep-Out Layer".to_owned(), 0x0103_000D, String::new()));
     for n in 1..=16u32 {
-        let (name, kind) = mech_role(n, roles);
+        let (name, kind) = mech_role(n, layers);
         let enabled = if n >= 13 { "TRUE" } else { "FALSE" };
         cache.push((
             name,
@@ -1528,19 +1564,33 @@ fn layer_keys(roles: Roles) -> String {
             guid(&format!("cache {name} {id}"))
         );
     }
-    // The legacy two-layer chain and mechanical pairs.
-    s.push_str(
-        "|LAYER1NAME=Top Layer|LAYER1PREV=0|LAYER1NEXT=32|LAYER1MECHENABLED=FALSE|LAYER1COPTHICK=1.4mil\
-         |LAYER1DIELTYPE=0|LAYER1DIELCONST=4.800|LAYER1DIELHEIGHT=12.6mil|LAYER1DIELMATERIAL=FR-4\
-         |LAYER32NAME=Bottom Layer|LAYER32PREV=1|LAYER32NEXT=0|LAYER32MECHENABLED=FALSE|LAYER32COPTHICK=1.4mil\
-         |MECHPAIR0L1=MECHANICAL13|MECHPAIR0L2=MECHANICAL14|MECHPAIR1L1=MECHANICAL15|MECHPAIR1L2=MECHANICAL16",
+    // The legacy chain of copper layers and mechanical pairs.
+    let bottom = u32::from(BOTTOM.0);
+    let last = 1 + u32::from(inner);
+    for n in 1..=last {
+        let name = match n {
+            1 => "Top Layer".to_owned(),
+            _ => format!("Mid-Layer {}", n - 1),
+        };
+        let next = if n == last { bottom } else { n + 1 };
+        let _ = write!(
+            s,
+            "|LAYER{n}NAME={name}|LAYER{n}PREV={}|LAYER{n}NEXT={next}|LAYER{n}MECHENABLED=FALSE|LAYER{n}COPTHICK=1.4mil\
+             |LAYER{n}DIELTYPE=0|LAYER{n}DIELCONST=4.800|LAYER{n}DIELHEIGHT=12.6mil|LAYER{n}DIELMATERIAL=FR-4",
+            n - 1
+        );
+    }
+    let _ = write!(
+        s,
+        "|LAYER32NAME=Bottom Layer|LAYER32PREV={last}|LAYER32NEXT=0|LAYER32MECHENABLED=FALSE|LAYER32COPTHICK=1.4mil\
+         |MECHPAIR0L1=MECHANICAL13|MECHPAIR0L2=MECHANICAL14|MECHPAIR1L1=MECHANICAL15|MECHPAIR1L2=MECHANICAL16"
     );
     for n in 1..=16 {
         let _ = write!(
             s,
             "|LAYER{}NAME={}|LAYER{}MECHENABLED={}",
             56 + n,
-            mech_role(n, roles).0,
+            mech_role(n, layers).0,
             56 + n,
             if n >= 13 { "TRUE" } else { "FALSE" }
         );
@@ -1549,8 +1599,11 @@ fn layer_keys(roles: Roles) -> String {
 }
 
 /// The name and `MECHKIND` of mechanical layer `n`.
-fn mech_role(n: u32, roles: Roles) -> (String, String) {
-    let role = roles.0.iter().position(|r| r.map(u32::from) == Some(n));
+fn mech_role(n: u32, layers: Layers) -> (String, String) {
+    let role = layers
+        .roles
+        .iter()
+        .position(|r| r.map(u32::from) == Some(n));
     role.map_or_else(
         || (format!("Mechanical {n}"), String::new()),
         |i| (ROLES[i].3.to_owned(), format!("|MECHKIND={}", ROLES[i].2)),
@@ -1668,10 +1721,10 @@ impl Parts {
         name: &str,
         (storage, listed): (String, String),
         first_model: usize,
-        roles: Roles,
+        layers: Layers,
     ) -> Self {
         let component = board.components.first();
-        let mut fp = Footprint::new(board, name, roles);
+        let mut fp = Footprint::new(board, name, layers);
         block(&mut fp.data, &pascal(&listed));
         for (i, pad) in board.pads.iter().enumerate() {
             fp.pad(pad, i);
@@ -1680,8 +1733,15 @@ impl Parts {
         for (i, pad) in holes.iter().enumerate() {
             fp.pad(pad, board.pads.len() + i);
         }
+        for cutout in &board.cutouts {
+            fp.cutout(cutout);
+        }
+        // The edge that the outlines and the openings describe is drawn once.
+        let edge = !(board.outlines.is_empty() && board.cutouts.is_empty());
         for g in &board.graphics {
-            fp.graphic(g);
+            if !(edge && g.layer == Layer::BoardOutline) {
+                fp.graphic(g);
+            }
         }
         for t in &board.tracks {
             fp.graphic(&Graphic {
@@ -1736,7 +1796,7 @@ impl Parts {
             (loss::HOLES, board.holes.len() - holes.len()),
             (loss::NETS, nets.flatten().count()),
             (loss::COMPONENTS, board.components.len().saturating_sub(1)),
-            (loss::OUTLINES, board.outlines.len() + board.cutouts.len()),
+            (loss::OUTLINES, board.outlines.len()),
         ] {
             fp.lost.add(what, n);
         }
@@ -1756,6 +1816,10 @@ impl Parts {
         if description != described {
             fp.skip(loss::DESCRIPTION);
         }
+        let kind = component.and_then(net_tie_kind);
+        if component.is_some_and(|c| !joins_all(c, &board.pads)) {
+            fp.skip(loss::NET_TIES);
+        }
         let mut diagnostics = fp.diagnostics();
         let mut changes = Vec::new();
         if given_name(board).is_some_and(|given| clean(given) != given) {
@@ -1773,6 +1837,7 @@ impl Parts {
             ("ITEMGUID".to_owned(), String::new()),
             ("REVISIONGUID".to_owned(), String::new()),
         ];
+        parameters.extend(kind.map(|kind| ("COMPONENTKIND".to_owned(), kind.to_string())));
         parameters.extend(unicode_twins(&[
             ("PATTERN", &listed, name),
             ("DESCRIPTION", &description, &description),
@@ -1799,9 +1864,9 @@ impl Parts {
         part: &Component,
         name: &str,
         (storage, listed): (String, String),
-        roles: Roles,
+        layers: Layers,
     ) -> Self {
-        let mut fp = Footprint::new(board, name, roles);
+        let mut fp = Footprint::new(board, name, layers);
         block(&mut fp.data, &pascal(&listed));
         fp.part_models(part, 0);
         Self {
@@ -1828,6 +1893,26 @@ impl Parts {
         ] {
             cf.add_stream(&format!("{storage}/{stream}"), data);
         }
+    }
+}
+
+/// The kind of a component whose pads the copper joins. Others have none here.
+fn net_tie_kind(part: &Component) -> Option<i64> {
+    (!part.net_ties.is_empty()).then_some(if part.exclude_from_bom {
+        NET_TIE_WITHOUT_BOM
+    } else {
+        NET_TIE
+    })
+}
+
+/// Whether a net tie of `part` joins all `pads`, which is what Altium's do. One without a net tie is fine too.
+fn joins_all(part: &Component, pads: &[Pad]) -> bool {
+    let numbers = pads.iter().map(|p| p.number.as_str());
+    let numbers: HashSet<&str> = numbers.filter(|n| !n.is_empty()).collect();
+    match part.net_ties.as_slice() {
+        [] => true,
+        [group] => group.iter().map(String::as_str).collect::<HashSet<_>>() == numbers,
+        _ => false,
     }
 }
 
@@ -1911,13 +1996,14 @@ fn pcblib_file(footprints: &[Board], options: &LibraryOptions) -> (Writer, Vec<D
             }
         }
     }
-    let roles = Roles::of(footprints);
+    let layers = Layers::of(footprints);
+    let inner = footprints.iter().map(inner_layers).max().unwrap_or(0);
     for ((board, name), place) in footprints
         .iter()
         .zip(wanted)
         .zip(places.into_iter().flatten())
     {
-        let mut parts = Parts::new(board, &name, place, models.len(), roles);
+        let mut parts = Parts::new(board, &name, place, models.len(), layers);
         parts.store(&mut cf);
         if parts.storage != parts.listed {
             section_keys.push((parts.listed.clone(), parts.storage));
@@ -1936,7 +2022,7 @@ fn pcblib_file(footprints: &[Board], options: &LibraryOptions) -> (Writer, Vec<D
     for (k, v) in library_props(&options.file_name) {
         let _ = write!(text, "|{k}={v}");
     }
-    text.push_str(&layer_keys(roles));
+    text.push_str(&layer_keys(layers, inner));
     let mut bytes = to_windows_1252(&text);
     bytes.push(0);
     block(&mut data, &bytes);

@@ -10,7 +10,7 @@ use ecad_model::schematic::SchSymbol;
 use super::edit::{Raw, primitive_data, primitives, set_symbol_keys};
 use super::store::{self, FootprintLibrary, Stored, SymbolLibrary};
 use super::{
-    MECHANICAL, Model, PCBLIB_ENTRIES, Parts, ROLES, Roles, SCHLIB_ENTRIES, block, draws_on,
+    Layers, MECHANICAL, Model, PCBLIB_ENTRIES, Parts, ROLES, SCHLIB_ENTRIES, block, draws_on,
     footprint_name, pascal, place, schlib,
 };
 use crate::binary::Cursor;
@@ -282,35 +282,36 @@ pub(super) fn give_roles(
     footprint: &Board,
     library: &Writer,
     own: Option<&str>,
-) -> Roles {
-    let mut roles = Roles::default();
+) -> Layers {
+    let mut out = Layers::default();
     let Some(setup) = blocks(data).first().map(|b| b.to_vec()) else {
-        return roles;
+        return out;
     };
     let props = Props::parse(&setup);
+    out.inner = crate::pcb::library_mid_layers(&props);
     let layers = mechanical_rows(&props);
     let kind = |row: &str| props.str(&format!("{row}MECHKIND"));
     let mut record = Raw::new(0, setup.clone());
     for (i, (layer, n, role, name)) in ROLES.into_iter().enumerate() {
-        roles.0[i] = layers
+        out.roles[i] = layers
             .iter()
             .find(|(_, row)| kind(row) == role)
             .map(|(n, _)| *n);
         let free = |row: &str| kind(row).is_empty() && !draws_byte(library, own, 56 + n);
-        if roles.0[i].is_none()
+        if out.roles[i].is_none()
             && draws_on(footprint, layer)
             && !draws_on(footprint, ecad_model::layer::Layer::Mechanical(n))
             && let Some((_, row)) = layers.iter().find(|(m, _)| *m == n)
             && free(row)
         {
             give_layer(&mut record, &props, (n, row), name, role);
-            roles.0[i] = Some(n);
+            out.roles[i] = Some(n);
         }
     }
     if record.body != setup && Props::parse(&record.body).len() >= props.len() {
         set_setup(data, &setup, &record.body);
     }
-    roles
+    out
 }
 
 /// Puts another setup record in the place of the one at the start of `data`.
