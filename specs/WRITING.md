@@ -255,6 +255,14 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   board; those without a pair stay and are noted. Vias through the board become plated pads without a number,
   with the same mask openings. Blind and buried ones are left out and noted.
 
+## AT-DESKTOP-1 Desktop script generation
+
+- **1.1** The edit feature can generate a DelphiScript unit for a single absolute project,
+  schematic, board or library path. It quotes data, rejects unsupported file types and
+  control characters and restricts the command line to the named unit and procedure.
+  Close and reopen first save the selected design, including open project document edits.
+  The host requires the script's success reply and never assumes launch means success.
+
 ## Known gaps
 
 - `update_footprint` refuses a footprint with a text that holds the special string for the file's
