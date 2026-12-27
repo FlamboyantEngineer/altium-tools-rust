@@ -1109,10 +1109,11 @@ fn open_with(
             higher_level_names_win: Some(project.name_nets_hierarchically),
             ..Schematic::default()
         };
-        if let Err(message) = schematic.try_build_instances_by_path() {
-            design
-                .diagnostics
-                .push(Diagnostic::error("altium.sch.instance-limit", message));
+        if let Err(error) = schematic.try_build_instances_by_path() {
+            design.diagnostics.push(Diagnostic::error(
+                "altium.sch.instance-limit",
+                error.to_string(),
+            ));
         }
         let scope = apply_net_scope(&mut schematic, &facts, project.net_scope);
         if !missing_harness {

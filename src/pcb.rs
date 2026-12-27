@@ -2479,6 +2479,7 @@ impl<'d> PcbReader<'d> {
             drill,
             net,
             die: pin_package(blocks[4]),
+            id: None,
         };
         if through || copper.from.is_copper() {
             // Older, shorter records have no jumper number.

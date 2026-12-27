@@ -363,10 +363,11 @@ fn read_sheet_document(
         higher_level_names_win: Some(false),
         ..Schematic::default()
     };
-    if let Err(message) = schematic.try_build_instances() {
-        design
-            .diagnostics
-            .push(Diagnostic::error("altium.sch.instance-limit", message));
+    if let Err(error) = schematic.try_build_instances() {
+        design.diagnostics.push(Diagnostic::error(
+            "altium.sch.instance-limit",
+            error.to_string(),
+        ));
     }
     design.schematic = Some(schematic);
     Ok((design, facts))
@@ -2299,6 +2300,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             // From the `PinSymbolLineWidth` side stream (AS6); absent: the pin's line.
             decoration_width: p.has("SYMBOL_LINEWIDTH").then(|| symbol_line_width(p)),
             stack: None,
+            description: String::new(),
         }
     }
 
