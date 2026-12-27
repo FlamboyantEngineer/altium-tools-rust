@@ -3,7 +3,7 @@
 //! that exists.
 //!
 //! Each [`Board`] given to [`pcblib`] is one footprint, laid out the way the KiCad and Altium
-//! readers produce footprints: one [`Component`](ecad_model::board::Component) at the origin
+//! readers produce footprints: one [`Component`] at the origin
 //! that owns every pad and graphic. What is written:
 //!
 //! - Pads: round, rectangular, octagonal and rounded-rectangle pads natively. Chamfered,
@@ -41,6 +41,7 @@ mod schlib;
 mod store;
 mod update;
 
+#[cfg(feature = "edit")]
 pub(crate) use artwork::via_record;
 #[cfg(feature = "edit")]
 pub(crate) use edit::Raw;

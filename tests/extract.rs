@@ -476,7 +476,7 @@ fn all_items_come_out_in_one_read() {
             names.push(part.footprint);
         }
     }
-    assert!(!names.is_empty());
+    assert_ne!(names, [""; 0]);
     let found: Vec<_> = all.iter().map(|t| t.name.clone()).collect();
     assert_eq!(found, names);
     for taken in all {
