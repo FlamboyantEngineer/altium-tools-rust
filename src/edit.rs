@@ -49,7 +49,7 @@ use crate::Error;
 use crate::compound::Compound;
 use crate::pcb::Places;
 use crate::props::{Props, records as properties};
-use crate::write::{arc_record, iu, mil, track_record};
+use crate::write::{arc_record, mil, track_record};
 use motion::Motion;
 use records::{Kind, set_property, split, split_properties, without};
 
@@ -481,35 +481,6 @@ fn copper(
     Ok((kind, record))
 }
 
-/// A tented via with the same land on all layers, as saved by Altium Designer; places, sizes, layers and net are
-/// overwritten.
-const VIA: &str = concat!(
-    "4a6c00ffffffffffffffffffff00000000000000000000000000000000",
-    "0120",
-    "00a08601000400a0860100400d0300400d030000000000000000000000000000000000020000000000000000",
-);
-/// What follows the 32 lands by layer.
-const VIA_TAIL: &str = concat!(
-    "0f000301000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-    "00000000002a00000000452c4187be495344ba7c27bb448f2b1ce0cd2c96514be54bbe5b32b41ddc97c5ffffff7f",
-    "ffffff7f00000000001e00000009000000000000000000000001",
-);
-
-fn via(at: Point, diameter: i64, drill: i64, layers: [u8; 2], net: u16) -> Vec<u8> {
-    let mut out = crate::write::hex(VIA);
-    out[records::NET..records::NET + 2].copy_from_slice(&net.to_le_bytes());
-    for (i, value) in [at.x, at.y, diameter, drill].into_iter().enumerate() {
-        let place = records::PLACE + 4 * i;
-        out[place..place + 4].copy_from_slice(&iu(value).to_le_bytes());
-    }
-    out[29..31].copy_from_slice(&layers);
-    for _ in 0..32 {
-        out.extend_from_slice(&iu(diameter).to_le_bytes());
-    }
-    out.extend(crate::write::hex(VIA_TAIL));
-    out
-}
-
 /// The streams of a board that changed.
 struct Edit<'a> {
     cf: &'a Compound<'a>,
@@ -638,6 +609,7 @@ impl Edit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::write::via_record;
 
     /// AT-ED-2.1: a via of Altium Designer with the same values has the same bytes.
     #[test]
@@ -651,7 +623,7 @@ mod tests {
             let [x, y, diameter, drill] =
                 [13, 17, 21, 25].map(|at| (f64::from(int(at)) * 2.54).round() as i64);
             let net = u16::from_le_bytes([theirs[3], theirs[4]]);
-            let ours = via(
+            let ours = via_record(
                 Point::new(x, y),
                 diameter,
                 drill,

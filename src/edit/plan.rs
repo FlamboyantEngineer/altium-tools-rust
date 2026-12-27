@@ -9,9 +9,10 @@ use ecad_model::geometry::Point;
 use ecad_model::layer::{Layer, LayerSpan};
 
 use super::records::{self, Kind};
-use super::{EditError, copper, in_range, part_places, unsupported, via};
+use super::{EditError, copper, in_range, part_places, unsupported};
 use crate::compound::Compound;
 use crate::pcb::{Places, pcb_records};
+use crate::write::via_record;
 
 /// The changes that cannot be made, by their places in the list, and why.
 pub(super) type Refused = Vec<(usize, String)>;
@@ -156,7 +157,8 @@ impl<'a> Planner<'a> {
                 let place = *position + origin;
                 in_range([place])?;
                 let layers = [self.layer(span.from)?, self.layer(span.to)?];
-                let record = via(place, *diameter, *drill, layers, self.net(net.as_deref())?);
+                let record =
+                    via_record(place, *diameter, *drill, layers, self.net(net.as_deref())?);
                 Ok(Some((Kind::Via, record)))
             }
             Change::RemoveTrack { id } | Change::RemoveVia { id } => {

@@ -6,7 +6,13 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 
 ## AT-WR-1 Result
 
-- **AT-WR-1.1** Writing never fails. `Written::diagnostics` lists what was left out or changed.
+- **AT-WR-1.1** Writing never fails. `Written::diagnostics` lists what was left out or changed: one warning
+  for each kind of loss and item, with the item's name in `items` and the number in `count`. The code tells
+  the kind and the effect: `altium.lib.<kind>-not-written` when something is missing from the file, such as
+  `altium.lib.pad-not-written`, and `altium.lib.<kind>-approximated` when something near it is written, such as
+  a solid line for a dashed one. "Reported" below means such a warning. Changed names have
+  `altium.lib.name-changed`, `altium.lib.model-name-changed` and `altium.lib.pad-number-changed`; moved pins
+  have `altium.lib.pin-rounded` and `altium.lib.pin-out-of-range`.
 - **AT-WR-1.2** Equal input gives equal bytes. Ids come from names; the date of a new footprint library
   is the fixed `2026-01-01`.
 - **AT-WR-1.3** Two names are the same when they are equal without regard to case, by the rule of the
@@ -56,15 +62,16 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   regions become straight pieces within 1 µm.
 - **AT-WR-2.9** Embedded STEP models are written as 3D bodies with offset, rotation and opacity. The
   body outline is the box around the top assembly drawing, else around the pad positions. A model
-  name without a STEP extension gets `.step`, reported, since the extension tells the format.
+  name without a STEP extension gets `.step`, reported, since the extension tells the format. The body is
+  on the mechanical layer that has the top assembly role in the library, else on mechanical 13.
   Altium verifies the uncompressed bytes against a 32-bit sum with weights 1, 1, 2, 3, ...
   The model table stores it as signed decimal and the body as unsigned decimal. The signed
   table offset `DZ` is in 1/10,000 mil and agrees with the body's `MODEL.3D.DZ`.
 - **AT-WR-2.16** An extruded model is a 3D body with its outline, lower and upper height, colour and opacity.
   Arcs become straight pieces within 1 µm. One with an offset, rotation or scale of its own is left out and
   reported.
-- **AT-WR-2.10** Left out and reported (`altium.lib.not-written`): items on other layers, pads on inner
-  layers, shapes per layer except AT-WR-2.3 (the top shape is written), ellipses, vias, plain texts, holes outside
+- **AT-WR-2.10** Left out or approximated, and reported: items on other layers, pads on inner
+  layers, shapes per layer except AT-WR-2.3 (the top shape is written), ellipses, holes outside
   pads that are plated or end inside the board, holes of pads without copper, board outlines and
   cut-outs, models that are neither embedded STEP nor extruded,
   model scale, a hidden model (written as shown), dash styles (written solid), drawings that clear
@@ -93,9 +100,18 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-2.17** Holes and slots without a pad (`Board::holes`) become unplated pads of the size of the
   hole, open to the mask. A slot of a pad keeps its angle, whatever it is.
 
+- **AT-WR-2.18** A via through the board is a via record with its land, also per copper layer, its hole and
+  its mask: tented, or open with a margin around the land. Blind and buried vias are left out and reported, since
+  a library has two copper layers. So is the protection of a via (filling, capping, plugging, covering).
+- **AT-WR-2.19** A plain text is a text record with its place, angle, height, line width, justification,
+  mirroring, and its stroke or TrueType font. `${VALUE}` and `%V` become `.Comment`. A hidden text that repeats a
+  property of the footprint, or is empty, is a field and no loss; other hidden texts are left out and
+  reported. A stroke text on a filled background is written without the background, reported.
+
 ## AT-WR-3 Symbol libraries
 
-- **AT-WR-3.1** The name is `lib_id`. A KiCad library prefix (`Device:R`) is removed. A symbol read from
+- **AT-WR-3.1** The name is `lib_id`. A library prefix (`Device:R`) up to the first colon is removed; that is
+  reported unless the symbol's reference field is KiCad's `Reference`. A symbol read from
   an Altium file, known by a reference field called `Designator`, or without a reference field by
   Altium's own properties or a field `Comment`, keeps its colon. An empty name is `Unnamed`,
   reported.
@@ -107,13 +123,15 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   vertices use `ExtraLocationCount` and continue with `EX51`, `EY51` and their `_Frac` keys.
 - **AT-WR-3.4** Pins are binary records on the 10 mil grid with names and numbers in Windows-1252, 255
   bytes at most. A pin that changes is reported (`altium.lib.pin-rounded`). `~{RST}` becomes
-  Altium's backslash overbar. Power outputs become power pins. Unspecified, free and
+  Altium's backslash overbar. The description of a pin is written. Power outputs become power pins. Unspecified, free and
   not-connected pins become passive, which is reported. Pins past 8.3 m from the origin, where
   16-bit places end, are moved there, reported.
 - **AT-WR-3.5** A hidden pin on the end of a shown pin is written as shown, with its name and number
   hidden, so that Altium joins the two.
 - **AT-WR-3.6** The designator gets a `?` unless it ends in `?` or `*`. The value is the `Comment`
-  parameter. Other properties are parameters, except KiCad's `ki_` keys and copies of a value
+  parameter. Their place and look are those of the fields `Designator` and `Comment`, or `Reference` and
+  `Value`, else of the first field with that role, whatever its name. A symbol without
+  such fields shows the designator above and the value below its body. Other properties are parameters, except KiCad's `ki_` keys and copies of a value
   written elsewhere. So are fields without a property, and empty ones. Of fields with one name the
   first is written and the others are reported. Non-ASCII values in property records, including
   the header, use Altium's `|%UTF8%Key=value|||Key=value` form. The second value uses Windows-1252.
@@ -188,7 +206,7 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-5.4** `UpdateError::Unsupported`, and nothing written: changes to texts, images, tracks,
   zones, vias and holes; parts added or removed; pins and drawings that several parts or display
   modes share; pads with a shape of their own or one per layer; items the file does not match.
-- **AT-WR-5.5** Reported (`altium.lib.not-written`), with the rest written: the place and look of a field, a
+- **AT-WR-5.5** Reported, with the rest written: the place and look of a field, a
   field's text without its property, a pin's text sizes, name offset and decoration width, "do not
   populate", the placement, other component attributes of a footprint, and what a pad cannot hold.
 - **AT-WR-5.6** A pin's long texts in `PinWideText` and its fractions in `PinFrac` go when the pin's

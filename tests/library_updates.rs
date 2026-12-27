@@ -881,7 +881,7 @@ fn a_pin_off_the_sheet_stops_at_its_edge() {
     s.pins[0].direction = 180.0;
     let written = schlib(&[s], &SymbolLibraryOptions::default());
     let codes: Vec<_> = written.diagnostics.iter().map(|d| &d.code[..]).collect();
-    assert_eq!(codes, ["altium.lib.pin-rounded"]);
+    assert_eq!(codes, ["altium.lib.pin-out-of-range"]);
     let read = read_schlib("t.SchLib", &written.bytes).unwrap();
     let x = read.symbols[0].pins[0].position.x;
     assert!(x < -8_000 * MM, "{x}");
@@ -1107,7 +1107,9 @@ fn symbols_of_one_name_are_all_reachable() {
         messages(&written),
         [
             "R: another symbol of this name is written as R~2",
-            "R: another symbol of this name is written as R~3"
+            "R: another symbol of this name is written as R~3",
+            "R: Device: before the name is left out, as the name of a library",
+            "R: Other: before the name is left out, as the name of a library"
         ]
     );
     assert!(
@@ -1231,7 +1233,6 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
         "component placement(s)",
         "different paste margin(s)",
         "hole(s) outside pads",
-        "text(s)",
     ];
     assert_eq!(messages.len(), left_out.len(), "{messages:?}");
     for (message, what) in messages.iter().zip(left_out) {
@@ -1247,20 +1248,33 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
     assert_eq!(read.zones[0].holes.len(), 1);
     assert_eq!(read.zones[0].holes[0].bbox(), square(MM).bbox());
     assert_eq!(read.pads[0].paste_margin, Some(-400_000));
+    // The designator and the value come from the part.
+    let texts: Vec<_> = read.texts.iter().map(|t| t.text.text.as_str()).collect();
+    assert_eq!(texts, ["T"]);
 }
 
+/// AT-WR-2.18, AT-WR-2.19: vias and texts that Altium saved are the same in a new library.
 #[test]
-fn the_texts_of_a_library_saved_by_altium_are_reported() {
+fn vias_and_texts_of_a_library_saved_by_altium_are_written() {
     let read = read_pcblib("a", &sample("Simple.PcbLib")).unwrap();
     let written = pcblib(&read.footprints, &LibraryOptions::default());
-    assert!(
-        written
-            .diagnostics
-            .iter()
-            .any(|d| d.message == "Strings on Layers: 13 text(s) not written"),
-        "{:?}",
-        written.diagnostics
-    );
+    assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+    let copy = read_pcblib("b", &written.bytes).unwrap();
+    let find = |all: &[Board], name: &str| -> Board {
+        let mut all = all.iter();
+        all.find(|b| b.components[0].footprint == name)
+            .unwrap()
+            .clone()
+    };
+    let name = "SQFP50P800X800X300_HS-33T300X300";
+    let (old, new) = (find(&read.footprints, name), find(&copy.footprints, name));
+    assert_eq!((old.vias.len(), &old.vias), (9, &new.vias));
+    let name = "Strings on Layers";
+    let (old, new) = (find(&read.footprints, name), find(&copy.footprints, name));
+    assert_eq!(old.texts.len(), 13);
+    for (old, new) in old.texts.iter().zip(&new.texts) {
+        assert_eq!(new, old);
+    }
 }
 
 #[test]
@@ -1296,7 +1310,7 @@ fn a_text_that_shows_the_designator_is_no_loss() {
         b.texts = texts
             .iter()
             .map(|text| BoardText {
-                layer: Layer::Fabrication(Side::Top),
+                layer: Layer::Silkscreen(Side::Top),
                 text: Text {
                     text: (*text).to_owned(),
                     position: Point::ZERO,
@@ -1312,19 +1326,22 @@ fn a_text_that_shows_the_designator_is_no_loss() {
             .collect();
         let new = pcblib(std::slice::from_ref(&b), &LibraryOptions::default());
         let added = add_footprint(&library, &b, false).unwrap();
-        let messages = |w: &Written| -> Vec<String> {
-            let all = w.diagnostics.iter().map(|d| d.message.clone());
-            all.filter(|m| m.contains("text(s)")).collect()
+        let written = |w: &Written| -> Vec<String> {
+            assert!(w.diagnostics.is_empty(), "{:?}", w.diagnostics);
+            let read = read_pcblib("", &w.bytes).unwrap().footprints;
+            let mut read = read.iter();
+            let new = read.find(|b| b.components[0].footprint == "NEW").unwrap();
+            new.texts.iter().map(|t| t.text.text.clone()).collect()
         };
-        assert_eq!(messages(&new), messages(&added));
-        messages(&new)
+        assert_eq!(written(&new), written(&added));
+        written(&new)
     };
     assert_eq!(
         texts(&["REF**", "${REFERENCE}", "%R", ".Designator"]),
         [""; 0]
     );
     assert_eq!(
-        texts(&["${REFERENCE}", "Pin 1 here", "REF"]),
-        ["NEW: 2 text(s) not written"]
+        texts(&["${REFERENCE}", "Pin 1 here", "REF", "${VALUE}"]),
+        ["Pin 1 here", "REF", ".Comment"]
     );
 }

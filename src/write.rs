@@ -32,25 +32,29 @@
 //! interpret (thermal-relief defaults, pad-stack tails) are copied from a pad saved by Altium
 //! (the `Simple.PcbLib` sample of the Apache-2.0 `altium` crate, see `tests/samples/NOTICE.md`).
 
+mod artwork;
 mod edit;
 mod identity;
+mod loss;
 mod schlib;
 mod update;
 
+pub(crate) use artwork::via_record;
 #[cfg(feature = "edit")]
 pub(crate) use edit::Raw;
 pub(crate) use edit::{FOOTPRINTS, SYMBOLS, changed_footprint, changed_symbol};
 pub use edit::{remove_footprint, remove_symbol, update_footprint, update_symbol};
+use loss::{Loss, Losses};
 pub use schlib::{SymbolLibraryOptions, schlib};
 pub use update::{UpdateError, add_footprint, add_symbol, symbol_name};
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use ecad_model::Diagnostic;
 use ecad_model::board::{
-    Board, Graphic, Hole, KeepOut, Model3d, ModelFormat, ModelSource, Pad, PadCopper, PadKind,
-    PadShape, TextRole,
+    Board, BoardText, Component, Graphic, Hole, KeepOut, Model3d, ModelFormat, ModelSource, Pad,
+    PadCopper, PadKind, PadShape, TextRole,
 };
 use ecad_model::geometry::{
     BBox, Contour, Coord, Dash, PathSegment, Point, Point3, Polygon, Shape, Size, normalize_degrees,
@@ -78,8 +82,11 @@ pub struct LibraryOptions {
 pub struct Written {
     /// The library file.
     pub bytes: Vec<u8>,
-    /// One warning per kind of item that was left out or approximated, in the codes
-    /// `altium.lib.not-written`, `altium.lib.name-changed` and `altium.lib.pin-rounded`.
+    /// One warning for each kind of loss and item, with its name in [`Diagnostic::items`] and the number in
+    /// [`Diagnostic::count`]. The code starts with `altium.lib.` and ends in `-not-written` when something is
+    /// left out, such as `altium.lib.pad-not-written`, and in `-approximated` when something near it is written. A
+    /// changed name has a code that ends in `name-changed` or `number-changed`; a moved pin has `altium.lib.pin-rounded`
+    /// or `altium.lib.pin-out-of-range`.
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -271,6 +278,15 @@ fn draws_on(board: &Board, layer: Layer) -> bool {
     board.graphics.iter().any(|g| g.layer == layer)
         || board.tracks.iter().any(|t| t.layer == layer)
         || board.zones.iter().any(|z| z.layer == layer)
+        || plain_texts(board).any(|t| t.layer == layer && t.text.visible)
+}
+
+/// The texts of a footprint that are not Altium's own, which it adds from the part.
+fn plain_texts(board: &Board) -> impl Iterator<Item = &BoardText> {
+    let part = board.components.first();
+    let designator = part.map_or("", |c| c.designator.as_str());
+    let texts = board.texts.iter();
+    texts.filter(move |t| t.role == TextRole::Plain && !is_designator(&t.text.text, designator))
 }
 
 /// The V7 id of mechanical layer 0.
@@ -586,18 +602,20 @@ fn foil(side: Side) -> Layer {
     }
 }
 
-const TOO_FAR: &str = "item(s) more than 5.4 m from the origin, where Altium's coordinates end,";
-const NO_ANGLE: &str = "angle(s) that are not numbers";
-
 /// Collects what one footprint writes.
 struct Footprint<'a> {
     board: &'a Board,
     data: Vec<u8>,
     count: u32,
     pad_count: u32,
-    skipped: BTreeMap<&'static str, usize>,
-    /// Pad numbers and model names with characters that were replaced.
-    changed: usize,
+    lost: Losses,
+    /// The texts, for the stream that holds them in full.
+    texts: Vec<String>,
+    /// Record and zlib stream of each embedded model.
+    models: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Pad numbers that are cut or have characters that were replaced, and such model names.
+    changed_pads: usize,
+    changed_models: usize,
     /// Model names that got the extension of their format.
     extended: usize,
     name: &'a str,
@@ -605,9 +623,55 @@ struct Footprint<'a> {
     roles: Roles,
 }
 
-impl Footprint<'_> {
-    fn skip(&mut self, what: &'static str) {
-        *self.skipped.entry(what).or_default() += 1;
+impl<'a> Footprint<'a> {
+    fn new(board: &'a Board, name: &'a str, roles: Roles) -> Self {
+        Self {
+            board,
+            data: Vec::new(),
+            count: 0,
+            pad_count: 0,
+            lost: Losses::default(),
+            texts: Vec::new(),
+            models: Vec::new(),
+            changed_pads: 0,
+            changed_models: 0,
+            extended: 0,
+            name,
+            roles,
+        }
+    }
+
+    /// What was left out or changed, but for the footprint's own name.
+    fn diagnostics(&self) -> Vec<Diagnostic> {
+        let mut out: Vec<Diagnostic> = self.lost.diagnostics(self.name).collect();
+        for (code, n, what) in [
+            (
+                "altium.lib.pad-number-changed",
+                self.changed_pads,
+                "pad number(s) shortened or with replaced characters",
+            ),
+            (
+                "altium.lib.model-name-changed",
+                self.changed_models,
+                "model name(s) with replaced characters",
+            ),
+            (
+                "altium.lib.model-name-changed",
+                self.extended,
+                "model name(s) with .step added, which tells the format",
+            ),
+        ] {
+            if n > 0 {
+                let count = u32::try_from(n).unwrap_or(u32::MAX);
+                let note = Diagnostic::warning(code, format!("{}: {n} {what}", self.name));
+                out.push(note.about(self.name).times(count));
+            }
+        }
+        out
+    }
+
+    fn skip(&mut self, what: Loss) {
+        self.lost.add(what, 1);
     }
 
     fn on(&self, layer: Layer, keepout: Option<u8>) -> Option<On> {
@@ -621,7 +685,7 @@ impl Footprint<'_> {
         let far = |v: Coord| !(-REACH..=REACH).contains(&v);
         let far = corners.iter().any(|p| far(p.x) || far(p.y));
         if far {
-            self.skip(TOO_FAR);
+            self.skip(loss::TOO_FAR);
         }
         far
     }
@@ -630,18 +694,12 @@ impl Footprint<'_> {
     fn layer_kept(&mut self, layer: Layer) {
         match layer {
             Layer::Mechanical(n) if self.roles.0.contains(&Some(n)) => {
-                self.skip(
-                    "own layer(s) of drawings on a mechanical layer that holds the assembly or \
-                     courtyard here (joined with it)",
-                );
+                self.skip(loss::LAYER_SHARED);
             }
             _ => {
                 let role = ROLES.iter().position(|(l, ..)| *l == layer);
                 if role.is_some_and(|i| self.roles.0[i].is_none()) {
-                    self.skip(
-                        "assembly or courtyard role(s) of drawings (on a mechanical layer \
-                         without one)",
-                    );
+                    self.skip(loss::LAYER_ROLE);
                 }
             }
         }
@@ -684,7 +742,7 @@ impl Footprint<'_> {
                         Some(Turn::Part(s, e)) => self.arc(on, center, radius, s, e, width),
                         Some(Turn::Full) => self.arc(on, center, radius, 0.0, 360.0, width),
                         Some(Turn::Point) => self.track(on, at, to, width),
-                        None => self.skip(NO_ANGLE),
+                        None => self.skip(loss::NO_ANGLE),
                     }
                     at = to;
                 }
@@ -695,11 +753,11 @@ impl Footprint<'_> {
     /// A filled region.
     fn region(&mut self, layer: Layer, polygon: &Polygon, keepout: Option<u8>) {
         let Some(on) = self.on(layer, keepout) else {
-            self.skip("region(s) on layers Altium libraries have no slot for");
+            self.skip(loss::REGION_LAYER);
             return;
         };
         let Ok(holes) = u16::try_from(polygon.holes.len()) else {
-            self.skip("region(s) with more than 65535 holes");
+            self.skip(loss::REGION_HOLES);
             return;
         };
         let rings = std::iter::once(&polygon.outline).chain(&polygon.holes);
@@ -736,7 +794,7 @@ impl Footprint<'_> {
     /// nothing Altium knows. What is lost is counted.
     fn restrictions(&mut self, k: KeepOut) -> Option<u8> {
         if k.footprints {
-            self.skip("restriction(s) of footprints in keep-outs");
+            self.skip(loss::KEEPOUT_PARTS);
         }
         let bits = [
             (k.vias, 0x01),
@@ -748,14 +806,14 @@ impl Footprint<'_> {
         .filter(|(on, _)| *on)
         .fold(0, |all, (_, bit)| all | bit);
         if bits == 0 && !k.footprints {
-            self.skip("keep-out(s) that restrict nothing");
+            self.skip(loss::KEEPOUT_EMPTY);
         }
         (bits != 0).then_some(bits)
     }
 
     fn graphic(&mut self, g: &Graphic) {
         if g.clear {
-            self.skip("graphic(s) that clear what is under them");
+            self.skip(loss::CLEARING);
             return;
         }
         // Everything on the Keep-Out layer is one.
@@ -769,12 +827,12 @@ impl Footprint<'_> {
             None => None,
         };
         let Some(on) = self.on(g.layer, keepout) else {
-            self.skip("graphic(s) on layers Altium libraries have no slot for");
+            self.skip(loss::GRAPHIC_LAYER);
             return;
         };
         self.layer_kept(g.layer);
         if g.stroke.dash != Dash::Solid {
-            self.skip("dash style(s) (drawn as solid lines)");
+            self.skip(loss::DASH);
         }
         self.draw(g, on);
     }
@@ -825,7 +883,7 @@ impl Footprint<'_> {
                     let p = arc_start(*center, *radius, *start_angle);
                     self.track(on, p, p, width);
                 }
-                None => self.skip(NO_ANGLE),
+                None => self.skip(loss::NO_ANGLE),
             },
             Shape::Circle { center, radius } => {
                 self.arc(on, *center, *radius, 0.0, 360.0, width);
@@ -850,7 +908,7 @@ impl Footprint<'_> {
                     self.outline(on, hole, width);
                 }
             }
-            Shape::Ellipse { .. } => self.skip("ellipse(s)"),
+            Shape::Ellipse { .. } => self.skip(loss::ELLIPSE),
             Shape::Bezier { points } => {
                 for pair in bezier_points(points).windows(2) {
                     self.track(on, pair[0], pair[1], width);
@@ -878,7 +936,7 @@ impl Footprint<'_> {
     fn pad(&mut self, pad: &Pad, index: usize) {
         let slot_turn = pad.drill.as_ref().map_or(0.0, |d| d.slot_rotation);
         if !pad.rotation.is_finite() || !slot_turn.is_finite() {
-            self.skip("angle(s) of pads that are not numbers (0 is)");
+            self.skip(loss::PAD_ANGLE);
             let mut pad = pad.clone();
             for angle in std::iter::once(&mut pad.rotation)
                 .chain(pad.drill.as_mut().map(|d| &mut d.slot_rotation))
@@ -889,7 +947,7 @@ impl Footprint<'_> {
         }
         let through = matches!(pad.kind, PadKind::ThroughHole | PadKind::NonPlated);
         if pad.drill.is_some() && !(through && pad.copper.is_some()) {
-            self.skip("hole(s) of pads without copper or on one side");
+            self.skip(loss::PAD_HOLE);
         }
         let Some(copper) = pad.copper else {
             // A paste (or mask) aperture without copper.
@@ -905,11 +963,11 @@ impl Footprint<'_> {
         } else if copper.from == Layer::TOP_COPPER {
             TOP
         } else {
-            self.skip("pad(s) on inner layers");
+            self.skip(loss::PAD_INNER);
             return;
         };
         if through && copper != LayerSpan::THROUGH {
-            self.skip("through pad(s) with copper on some layers only (written on all)");
+            self.skip(loss::PAD_SPAN);
         }
         // Top-middle-bottom mode records a different round land on the back
         // without changing the inner lands or the common hole.
@@ -925,7 +983,7 @@ impl Footprint<'_> {
                 Some(face.size.width.max(face.size.height))
             }
             _ => {
-                self.skip("pad(s) with a different shape per layer (top shape written)");
+                self.skip(loss::PAD_FACES);
                 None
             }
         };
@@ -955,7 +1013,7 @@ impl Footprint<'_> {
             }
             PadShape::Chamfered { .. } | PadShape::Trapezoid { .. } | PadShape::Custom { .. } => {
                 let Some((at, side)) = anchor(&face.polygons(), min_side / 2) else {
-                    self.skip("pad(s) of a shape too narrow to hold one of Altium's");
+                    self.skip(loss::PAD_NARROW);
                     return;
                 };
                 middle = at;
@@ -1016,7 +1074,7 @@ impl Footprint<'_> {
         } else {
             // Altium has one margin for both axes. The smaller one never adds paste.
             if paste_x != paste_y {
-                self.skip("different paste margin(s) for width and height (smaller one used)");
+                self.skip(loss::PASTE_MARGINS);
             }
             (2, iu(paste_x.min(paste_y)))
         };
@@ -1073,7 +1131,7 @@ impl Footprint<'_> {
         debug_assert_eq!(s.len(), 651);
 
         self.data.push(kind::PAD);
-        self.changed += usize::from(!fits(&pad.number));
+        self.changed_pads += usize::from(!fits(&pad.number));
         block(&mut self.data, &pascal(&pad.number));
         block(&mut self.data, &[0]);
         block(&mut self.data, &pascal("|&|0"));
@@ -1094,6 +1152,72 @@ impl Footprint<'_> {
             // side when they have no hole.
             let native = lands && !custom;
             self.openings(pad, side, !native, !native || through);
+        }
+    }
+
+    /// The 3D models of `part`. The library has `first` of them already.
+    fn part_models(&mut self, part: &Component, first: usize) {
+        let height = part.height.unwrap_or(0);
+        for model in &part.models {
+            if matches!(model.source, ModelSource::Extruded { .. }) {
+                self.extruded(model);
+                continue;
+            }
+            let (
+                ModelSource::Embedded {
+                    name: model_name,
+                    data,
+                },
+                ModelFormat::Step,
+            ) = (&model.source, model.format)
+            else {
+                self.skip(loss::MODEL_KIND);
+                continue;
+            };
+            if model.scale.iter().any(|&s| (s - 1.0).abs() > 1e-9) {
+                self.skip(loss::MODEL_SCALE);
+            }
+            if !model.visible {
+                self.skip(loss::MODEL_HIDDEN);
+            }
+            if self.too_far(&[
+                Point::new(model.offset.x, model.offset.y),
+                Point::new(model.offset.z, 0),
+            ]) {
+                continue;
+            }
+            if !model.rotation.iter().all(|r| r.is_finite()) || !model.opacity.is_finite() {
+                self.skip(loss::MODEL_ANGLE);
+            }
+            let id = guid(&format!(
+                "{}/model/{}",
+                self.name,
+                first + self.models.len()
+            ));
+            let checksum = model_checksum(data);
+            let mut file = if model_name.is_empty() {
+                format!("{}.step", self.name)
+            } else {
+                clean(model_name)
+            };
+            self.changed_models +=
+                usize::from(!spelled(&file) || !model_name.is_empty() && file != *model_name);
+            // The format is known by the name alone.
+            if ModelFormat::from_path(&file) != ModelFormat::Step {
+                file.push_str(".step");
+                self.extended += 1;
+            }
+            self.body(model, &id, &file, checksum, height.max(1));
+            // The model table stores the same bits as a signed decimal, the body as unsigned.
+            let checksum = checksum as i32;
+            let dz = iu(model.offset.z);
+            let [x, y, z] = model.rotation.map(|r| normalize_degrees(finite(r)));
+            let mut record = to_windows_1252(&format!(
+                "EMBED=TRUE|MODELSOURCE=Undefined|ID={id}|ROTX={x:.3}|ROTY={y:.3}|ROTZ={z:.3}|DZ={dz}|CHECKSUM={checksum}|NAME={file}"
+            ));
+            record.push(0);
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(data, 6);
+            self.models.push((record, packed));
         }
     }
 
@@ -1163,19 +1287,19 @@ impl Footprint<'_> {
             || model.rotation.iter().any(|&r| r != 0.0)
             || model.scale.iter().any(|&s| (s - 1.0).abs() > 1e-9);
         if is_placed {
-            self.skip("extruded 3D body(ies) with a placement of their own");
+            self.skip(loss::BODY_PLACED);
             return;
         }
         let points = outline.flatten(1_000.0);
         if points.len() < 3 {
-            self.skip("extruded 3D body(ies) without an area");
+            self.skip(loss::BODY_EMPTY);
             return;
         }
         if self.too_far(&points) {
             return;
         }
         if !model.visible {
-            self.skip("hidden state(s) of 3D models (written as shown)");
+            self.skip(loss::MODEL_HIDDEN);
         }
         let id = guid(&format!("{}/extruded/{}", self.name, self.count));
         self.body_record(
@@ -1216,8 +1340,10 @@ impl Footprint<'_> {
         } else {
             1.0
         };
+        // Altium keeps the bodies beside the assembly drawing.
+        let layer = layer_ids(Layer::Fabrication(Side::Top), self.roles).map_or(69, |(n, _)| n);
         let mut props = vec![
-            ("V7_LAYER", "MECHANICAL13".to_owned()),
+            ("V7_LAYER", layer_name(layer)),
             ("NAME", " ".to_owned()),
             ("KIND", "0".to_owned()),
             ("SUBPOLYINDEX", "-1".to_owned()),
@@ -1242,7 +1368,7 @@ impl Footprint<'_> {
         props.extend(model);
         self.data.push(kind::BODY);
         let mut r = Vec::new();
-        head(&mut r, 69, false);
+        head(&mut r, layer, false);
         r.push(0);
         r.extend_from_slice(&[0; 4]);
         props_block(&mut r, &props, false);
@@ -1448,6 +1574,7 @@ struct Parts {
     parameters: Vec<u8>,
     /// The line in the library's table of contents.
     contents: Vec<u8>,
+    texts: Vec<String>,
     /// Record and zlib stream of each embedded model.
     models: Vec<(Vec<u8>, Vec<u8>)>,
     diagnostics: Vec<Diagnostic>,
@@ -1525,6 +1652,18 @@ fn is_designator(text: &str, designator: &str) -> bool {
         || variables.iter().any(|v| v.eq_ignore_ascii_case(text))
 }
 
+/// Whether a hidden text is a field of the part, which KiCad draws as a text of the footprint.
+fn is_field(text: &str, part: &Component) -> bool {
+    text.trim().is_empty() || part.properties.values().any(|value| value == text)
+}
+
+/// The report of a library's name for an item that is not the one asked for.
+fn name_changed(name: &str, changes: &[String]) -> Option<Diagnostic> {
+    let text = format!("{name}: {}", changes.join("; "));
+    let note = Diagnostic::warning("altium.lib.name-changed", text).about(name);
+    (!changes.is_empty()).then_some(note)
+}
+
 impl Parts {
     /// Writes the footprint `name`. `first_model` counts the library's models before it.
     fn new(
@@ -1535,19 +1674,7 @@ impl Parts {
         roles: Roles,
     ) -> Self {
         let component = board.components.first();
-        let mut diagnostics = Vec::new();
-        let mut models = Vec::new();
-        let mut fp = Footprint {
-            board,
-            data: Vec::new(),
-            count: 0,
-            pad_count: 0,
-            skipped: BTreeMap::new(),
-            changed: 0,
-            extended: 0,
-            name,
-            roles,
-        };
+        let mut fp = Footprint::new(board, name, roles);
         block(&mut fp.data, &pascal(&listed));
         for (i, pad) in board.pads.iter().enumerate() {
             fp.pad(pad, i);
@@ -1597,108 +1724,41 @@ impl Parts {
         let nets = nets.chain(board.tracks.iter().map(|t| t.net));
         let nets = nets.chain(board.zones.iter().map(|z| z.net));
         let nets = nets.chain(board.graphics.iter().map(|g| g.net));
-        let designator = component.map_or("", |c| c.designator.as_str());
-        let texts = board
-            .texts
-            .iter()
-            .filter(|t| t.role == TextRole::Plain && !is_designator(&t.text.text, designator));
-        for (what, n) in [
-            ("via(s)", board.vias.len()),
-            ("text(s)", texts.count()),
-            (
-                "hole(s) outside pads that are plated or end inside the board",
-                board.holes.len() - holes.len(),
-            ),
-            ("net name(s) of items", nets.flatten().count()),
-            (
-                "component(s) after the first (their names and models)",
-                board.components.len().saturating_sub(1),
-            ),
-            (
-                "board outline(s) or cut-out(s)",
-                board.outlines.len() + board.cutouts.len(),
-            ),
-        ] {
-            if n > 0 {
-                fp.skipped.insert(what, n);
+        for via in &board.vias {
+            fp.via(via);
+        }
+        for t in plain_texts(board) {
+            if t.text.visible {
+                fp.text(t);
+            } else if !component.is_some_and(|c| is_field(&t.text.text, c)) {
+                fp.skip(loss::TEXT_HIDDEN);
             }
+        }
+        for (what, n) in [
+            (loss::HOLES, board.holes.len() - holes.len()),
+            (loss::NETS, nets.flatten().count()),
+            (loss::COMPONENTS, board.components.len().saturating_sub(1)),
+            (loss::OUTLINES, board.outlines.len() + board.cutouts.len()),
+        ] {
+            fp.lost.add(what, n);
         }
         if component.is_some_and(|c| {
             c.position != Point::ZERO
                 || normalize_degrees(c.rotation) != 0.0
                 || c.side == Side::Bottom
         }) {
-            fp.skip("component placement(s) other than the origin (items stay where they are)");
+            fp.skip(loss::PART_PLACED);
+        }
+        if let Some(part) = component {
+            fp.part_models(part, first_model);
         }
         let height = component.and_then(|c| c.height).unwrap_or(0);
-        for model in component.map_or(&[][..], |c| &c.models[..]) {
-            if matches!(model.source, ModelSource::Extruded { .. }) {
-                fp.extruded(model);
-                continue;
-            }
-            let (
-                ModelSource::Embedded {
-                    name: model_name,
-                    data,
-                },
-                ModelFormat::Step,
-            ) = (&model.source, model.format)
-            else {
-                fp.skip("3D model(s) that are neither embedded STEP files nor extruded outlines");
-                continue;
-            };
-            if model.scale.iter().any(|&s| (s - 1.0).abs() > 1e-9) {
-                fp.skip("3D model scale(s) (written at full size)");
-            }
-            if !model.visible {
-                fp.skip("hidden state(s) of 3D models (written as shown)");
-            }
-            if fp.too_far(&[
-                Point::new(model.offset.x, model.offset.y),
-                Point::new(model.offset.z, 0),
-            ]) {
-                continue;
-            }
-            if !model.rotation.iter().all(|r| r.is_finite()) || !model.opacity.is_finite() {
-                fp.skip("angle(s) or opacities of 3D models that are not numbers");
-            }
-            let id = guid(&format!("{name}/model/{}", first_model + models.len()));
-            let checksum = model_checksum(data);
-            let mut file = if model_name.is_empty() {
-                format!("{name}.step")
-            } else {
-                clean(model_name)
-            };
-            fp.changed +=
-                usize::from(!spelled(&file) || !model_name.is_empty() && file != *model_name);
-            // The format is known by the name alone.
-            if ModelFormat::from_path(&file) != ModelFormat::Step {
-                file.push_str(".step");
-                fp.extended += 1;
-            }
-            fp.body(model, &id, &file, checksum, height.max(1));
-            // The model table stores the same bits as a signed decimal, the body as unsigned.
-            let checksum = checksum as i32;
-            let dz = iu(model.offset.z);
-            let [x, y, z] = model.rotation.map(|r| normalize_degrees(finite(r)));
-            let mut record = to_windows_1252(&format!(
-                "EMBED=TRUE|MODELSOURCE=Undefined|ID={id}|ROTX={x:.3}|ROTY={y:.3}|ROTZ={z:.3}|DZ={dz}|CHECKSUM={checksum}|NAME={file}"
-            ));
-            record.push(0);
-            let packed = miniz_oxide::deflate::compress_to_vec_zlib(data, 6);
-            models.push((record, packed));
-        }
         let described = component.map_or("", |c| c.description());
         let description = clean(described);
         if description != described {
-            fp.skip("character(s) that end a field, in the description, (spaces are)");
+            fp.skip(loss::DESCRIPTION);
         }
-        for (what, n) in &fp.skipped {
-            diagnostics.push(Diagnostic::warning(
-                "altium.lib.not-written",
-                format!("{name}: {n} {what} not written"),
-            ));
-        }
+        let mut diagnostics = fp.diagnostics();
         let mut changes = Vec::new();
         if given_name(board).is_some_and(|given| clean(given) != given) {
             changes.push(SEPARATORS_IN_NAME.to_owned());
@@ -1706,24 +1766,7 @@ impl Parts {
         if listed != name {
             changes.push(format!("the library lists this footprint as {listed}"));
         }
-        if fp.changed > 0 {
-            changes.push(format!(
-                "{} pad number(s) or model name(s) shortened or with replaced characters",
-                fp.changed
-            ));
-        }
-        if fp.extended > 0 {
-            changes.push(format!(
-                "{} model name(s) with .step added, which tells the format",
-                fp.extended
-            ));
-        }
-        if !changes.is_empty() {
-            diagnostics.push(Diagnostic::warning(
-                "altium.lib.name-changed",
-                format!("{name}: {}", changes.join("; ")),
-            ));
-        }
+        diagnostics.extend(name_changed(name, &changes));
         let contents = to_windows_1252(&format!(
             "Name={listed}|Pad Count={}|Height={}|Description={description}\r\n",
             fp.pad_count,
@@ -1749,8 +1792,34 @@ impl Parts {
             data: fp.data,
             parameters: params,
             contents,
-            models,
+            texts: fp.texts,
+            models: fp.models,
             diagnostics,
+        }
+    }
+
+    /// The 3D models of `part` alone, for a footprint whose other records stay. Their bodies are about the drawing
+    /// or the pads of `board`.
+    fn of_models(
+        board: &Board,
+        part: &Component,
+        name: &str,
+        (storage, listed): (String, String),
+        roles: Roles,
+    ) -> Self {
+        let mut fp = Footprint::new(board, name, roles);
+        block(&mut fp.data, &pascal(&listed));
+        fp.part_models(part, 0);
+        Self {
+            storage,
+            listed,
+            count: fp.count,
+            diagnostics: fp.diagnostics(),
+            data: fp.data,
+            parameters: Vec::new(),
+            contents: Vec::new(),
+            texts: Vec::new(),
+            models: fp.models,
         }
     }
 
@@ -1761,7 +1830,7 @@ impl Parts {
             ("Header", self.count.to_le_bytes().to_vec()),
             ("Data", std::mem::take(&mut self.data)),
             ("Parameters", std::mem::take(&mut self.parameters)),
-            ("WideStrings", vec![1, 0, 0, 0, 0]),
+            ("WideStrings", artwork::wide_strings(&self.texts)),
         ] {
             cf.add_stream(&format!("{storage}/{stream}"), data);
         }
@@ -1801,8 +1870,8 @@ fn pcb_header(id: &[u8], extra: u32) -> Vec<u8> {
 ///
 /// let copy = altium_tools::read_pcblib("copy.PcbLib", &written.bytes)?;
 /// assert_eq!(copy.footprints.len(), library.footprints.len());
-/// // Texts and vias of footprints are left out, and reported.
-/// assert!(written.diagnostics.iter().all(|d| d.code == "altium.lib.not-written"));
+/// // What Altium cannot hold is left out or approximated, and reported.
+/// assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
