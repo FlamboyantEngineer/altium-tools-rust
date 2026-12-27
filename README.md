@@ -23,11 +23,11 @@ library.
 
 | File | Read | Written | Not supported |
 | --- | --- | --- | --- |
-| Board `.PcbDoc` | Stack-up, outline and cut-outs, pads with per-layer shapes, tracks, arcs, vias, fills, regions, polygon pours, text, components, length rules, embedded STEP models and extruded bodies | No | Design rules except lengths; dimensions other than linear ones |
-| Footprints `.PcbLib` | As boards, one board for each footprint | Pads, lines, arcs, regions, keep-outs, STEP bodies; new files, and items added, changed or removed in a file | Writing texts and vias |
-| Schematic `.SchDoc`, `.SchDot` | Symbols with parts, pins, wires, buses, net labels, power ports, ports, sheet symbols, harnesses, text, images | No | |
-| Symbols `.SchLib` | As schematics, every part of a symbol | Parts, pins, shapes, texts, parameters, footprint name with pad map; new files, and items added, changed or removed in a file | Writing images and text frames |
-| Project `.PrjPcb` | Its sheets and board, parameters, variants, channels, net names across sheets | No | Integrated and database libraries |
+| Board `.PcbDoc` | Stack-up, outline and cut-outs, pads with per-layer shapes, tracks, arcs, vias, fills, regions, polygon pours, text, components, length rules, embedded STEP models and extruded bodies; the design rules for new copper | Parts, tracks, vias and the layer stack of an existing board, with the feature `edit` | Other design rules; dimensions other than linear ones |
+| Footprints `.PcbLib` | As boards, one board for each footprint | Pads, lines, arcs, regions, keep-outs, through vias, texts, STEP bodies; new files, and items added, changed or removed in a file | Writing blind vias |
+| Schematic `.SchDoc`, `.SchDot` | Symbols with parts, pins, wires, buses, net labels, power ports, ports, sheet symbols, harnesses, text, images | Fields of parts in an existing sheet, with the feature `edit` | |
+| Symbols `.SchLib` | As schematics, every part of a symbol | Parts, pins, shapes, texts, parameters, footprint names with pad map; new files, and items added, changed or removed in a file | Writing images and text frames |
+| Project `.PrjPcb` | Its sheets and board, parameters, variants, channels, net names across sheets | More documents in an existing file | Integrated and database libraries |
 
 Only the binary files of Altium Designer are read, not ASCII ones, except for schematic sheets
 saved as text. What a reader skips or a writer leaves out is listed in the diagnostics of the
@@ -52,7 +52,7 @@ ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
 
 | Feature | Default | Adds | Cost |
 | --- | --- | --- | --- |
-| `serde` | No | Serialization of the project types and `FileKind` | `serde` |
+| `serde` | No | Serialization of the project types, `FileKind` and changed fields | `serde` |
 | `edit` | No | `edit`: moves parts and changes tracks and vias of a `.PcbDoc` in place, many at once; changes its layer stack; sets values and other fields of the parts in a `.SchDoc` | The crate `ecad-edit` of pcb-viewer-rust |
 
 To show the current date and time in the title blocks that print them, pass a `DocumentTime` to

@@ -320,3 +320,11 @@ fn one(sheet: &mut Sheet, change: &FieldChange) -> Result<Done, FieldConflict> {
     }
     Ok(done)
 }
+
+/// The feature `serde` reaches the types that `ecad-edit` lends.
+#[cfg(feature = "serde")]
+const _: () = {
+    const fn stored<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+    stored::<FieldChange>();
+    stored::<FieldsChanged>();
+};

@@ -26,7 +26,7 @@ default = []
 # Changes boards in place (`edit`).
 edit = ["dep:ecad-edit"]
 # Serde derives of the types that describe files and projects, and those of the design model.
-serde = ["dep:serde", "ecad-model/serde"]
+serde = ["dep:serde", "ecad-model/serde", "ecad-edit?/serde"]
 
 [dev-dependencies]
 # Tests create synthetic documents and check the writer's compound files.
