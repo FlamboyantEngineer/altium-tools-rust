@@ -3264,3 +3264,48 @@ fn a_board_says_which_layers_are_a_pair_and_whose_a_via_is() {
     );
     assert_eq!(board.flipped_layer(Layer::Mechanical(4)), assembly);
 }
+
+/// AT-PCB-9.7
+#[test]
+fn a_polygon_has_the_fill_settings_of_its_record() {
+    use ecad_model::board::{Islands, ZoneSettings};
+    let settings = |layer: &str, rest: &str| {
+        let mut polygons = Vec::new();
+        let record = polygon_record(&format!("{layer}|{rest}"), 0, 0);
+        block(&mut polygons, record.as_bytes());
+        read_board(&[("Polygons6", &polygons)]).zones[0]
+            .settings
+            .clone()
+    };
+    // 3100 square mils are 2 mm².
+    let solid = "POLYGONTYPE=Polygon|HATCHSTYLE=Solid|REMOVEISLANDSBYAREA=TRUE|AREATHRESHOLD=310000000000.000000\
+                 |REMOVENECKS=TRUE|NECKWIDTHTHRESHOLD=5mil";
+    let expected = |min_width, islands| {
+        Some(ZoneSettings {
+            min_width,
+            islands,
+            ..ZoneSettings::default()
+        })
+    };
+    let area = Islands::RemoveBelow {
+        area: 1_999_996_000_000,
+    };
+    assert_eq!(
+        settings("TOP", &format!("{solid}|REMOVEDEAD=FALSE")),
+        expected(Some(5 * MIL), Some(area))
+    );
+    assert_eq!(
+        settings("TOP", &format!("{solid}|REMOVEDEAD=TRUE")),
+        expected(Some(5 * MIL), Some(Islands::Remove))
+    );
+    // The two are for solid pours only.
+    let hatched = solid.replace("Solid", "45Degree");
+    assert_eq!(
+        settings("TOP", &format!("{hatched}|REMOVEDEAD=FALSE")),
+        expected(None, Some(Islands::Keep))
+    );
+    assert_eq!(settings("TOP", "POLYGONTYPE=Polygon"), None);
+    let plane = solid.replace("=Polygon", "=Split Plane");
+    assert_eq!(settings("TOP", &format!("{plane}|REMOVEDEAD=TRUE")), None);
+    assert_eq!(settings("MECHANICAL3", solid), None);
+}

@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use ecad_model::board::{
-    Board, BoardText, Component, ComponentId, Drill, Graphic, Ipc4761, Jumper, KeepOut, Model3d,
-    ModelFormat, ModelSource, NetId, NetInterner, Pad, PadCopper, PadKind, PadShape, TextRole,
-    Track, Via, ViaMask, ViaProtection, Zone,
+    Board, BoardText, Component, ComponentId, Drill, Graphic, Ipc4761, Islands, Jumper, KeepOut,
+    Model3d, ModelFormat, ModelSource, NetId, NetInterner, Pad, PadCopper, PadKind, PadShape,
+    TextRole, Track, Via, ViaMask, ViaProtection, Zone, ZoneSettings,
 };
 use ecad_model::geometry::{
     Contour, Coord, FontFamily, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke,
@@ -1051,6 +1051,38 @@ fn pin_package(block: &[u8]) -> Option<ecad_model::board::PinLength> {
     })
 }
 
+/// What a polygon record says of its own fill. Its clearance and the way it joins pads are rules of the board in
+/// Altium, which its record does not have.
+fn pour_settings(p: &Props) -> Option<ZoneSettings> {
+    // The square of Altium's unit of 2.54 nm.
+    const NM2_PER_UNIT2: f64 = 2.54 * 2.54;
+    if !p.str("POLYGONTYPE").eq_ignore_ascii_case("Polygon") {
+        return None;
+    }
+    // Only a solid pour is cleaned of small islands and of necks.
+    let solid = p.str("HATCHSTYLE").eq_ignore_ascii_case("Solid");
+    let islands = if p.bool("REMOVEDEAD") {
+        Some(Islands::Remove)
+    } else if solid && p.bool("REMOVEISLANDSBYAREA") {
+        let area = p.float("AREATHRESHOLD").filter(|v| *v >= 0.0);
+        area.map(|v| Islands::RemoveBelow {
+            area: (v * NM2_PER_UNIT2).round() as i64,
+        })
+    } else {
+        p.has("REMOVEDEAD").then_some(Islands::Keep)
+    };
+    let necks = solid && p.bool("REMOVENECKS");
+    let settings = ZoneSettings {
+        min_width: necks
+            .then(|| p.length("NECKWIDTHTHRESHOLD"))
+            .flatten()
+            .filter(|v| *v >= 0),
+        islands,
+        ..ZoneSettings::default()
+    };
+    (settings != ZoneSettings::default()).then_some(settings)
+}
+
 struct PolygonInfo {
     layer: Option<Layer>,
     zone: usize,
@@ -1816,7 +1848,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             .unwrap_or(0);
         if let Some(layer) = layer {
             self.board.zones.push(Zone {
-                settings: None,
+                settings: pour_settings(p).filter(|_| layer.is_copper()),
                 layer,
                 net,
                 outline,
