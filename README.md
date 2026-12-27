@@ -115,6 +115,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 what the reader gives, and only what differs is written, so its other settings stay.
 `write::remove_symbol` and `write::remove_footprint` take an item out. `library` has these for one item
 at a time: it lists the names, reads one item, and returns a changed item as the new library reads.
+`library::extract_symbol` and `library::extract_footprint` take a part out of a `.SchDoc` or `.PcbDoc` file as a
+library item, also when the library it came from is lost.
 
 [examples/summary.rs](examples/summary.rs) prints what a file holds, and
 [examples/pcblib_roundtrip.rs](examples/pcblib_roundtrip.rs) compares a library with its copy.

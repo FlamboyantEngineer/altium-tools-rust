@@ -59,9 +59,13 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   Altium verifies the uncompressed bytes against a 32-bit sum with weights 1, 1, 2, 3, ...
   The model table stores it as signed decimal and the body as unsigned decimal. The signed
   table offset `DZ` is in 1/10,000 mil and agrees with the body's `MODEL.3D.DZ`.
+- **AT-WR-2.16** An extruded model is a 3D body with its outline, lower and upper height, colour and opacity.
+  Arcs become straight pieces within 1 µm. One with an offset, rotation or scale of its own is left out and
+  reported.
 - **AT-WR-2.10** Left out and reported (`altium.lib.not-written`): items on other layers, pads on inner
   layers, shapes per layer (the top shape is written), ellipses, vias, plain texts, holes outside
-  pads that are plated or end inside the board, holes of pads without copper, board outlines and cut-outs, models that are not embedded STEP,
+  pads that are plated or end inside the board, holes of pads without copper, board outlines and
+  cut-outs, models that are neither embedded STEP nor extruded,
   model scale, a hidden model (written as shown), dash styles (written solid), drawings that clear
   what is under them, net names, the names and models of components after the first, a component
   that is not at the origin, items more than 5.4 m from the origin (Altium's coordinates end
@@ -85,7 +89,7 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-2.15** The table of contents counts only the pad records actually written. Edits to the
   footprint index keep unrelated `SectionKeys` pairs in their original encoding, including older
   NUL-terminated display names. A truncated index cannot be rewritten.
-- **AT-WR-2.16** Holes and slots without a pad (`Board::holes`) become unplated pads of the size of the
+- **AT-WR-2.17** Holes and slots without a pad (`Board::holes`) become unplated pads of the size of the
   hole, open to the mask. A slot of a pad keeps its angle, whatever it is.
 
 ## AT-WR-3 Symbol libraries
@@ -234,6 +238,22 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-6.4** `symbol_bytes` and `footprint_bytes` give what the library keeps for one item, byte for byte: they
   change with the item, also where no reader sees it, and not with the others. The files of 3D models,
   which footprints share, are not among them.
+
+## AT-WR-7 Taking items out of a design
+
+- **AT-WR-7.1** `extract_symbol` gives a part of a sheet as a library symbol, with all its parts, at the origin, not
+  turned or mirrored. The number of the designator becomes `?`. Footprint, pad map and description stay. The
+  display mode is the one on the sheet; others are noted. Images and text frames are left out and noted.
+- **AT-WR-7.2** A sheet does not tell which parameters came from the library. Without `keep_fields` the comment
+  and all parameters are left out and noted. With it they stay as they are written, with expressions such as
+  `=Value`. The names of the old library go in both cases.
+- **AT-WR-7.3** A part is found by its designator on the sheet, its unique id or its library name. A designator that
+  different items have is `Unsupported`, one that no item has `Missing`, another kind of file `NotLibrary`.
+- **AT-WR-7.4** `extract_footprint` gives a part of a board as a footprint at the origin, not turned, on the top side and
+  without nets, with its 3D models. Its description is the footprint's, not the part's.
+- **AT-WR-7.5** A part on the bottom is turned over with its layers. Mechanical layers change along the pairs of the
+  board; those without a pair stay and are noted. Vias through the board become plated pads without a number,
+  with the same mask openings. Blind and buried ones are left out and noted.
 
 ## Known gaps
 

@@ -187,7 +187,7 @@ fn native_pads_read_back_unchanged() {
     }
 }
 
-/// AT-WR-2.16: a hole without a pad is an unplated pad to Altium, and a slot goes any way.
+/// AT-WR-2.17: a hole without a pad is an unplated pad to Altium, and a slot goes any way.
 #[test]
 fn free_holes_and_turned_slots_read_back() {
     let mut board = footprint();
