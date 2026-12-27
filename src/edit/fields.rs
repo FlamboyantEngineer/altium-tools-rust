@@ -1,6 +1,6 @@
 //! Values and other fields of the parts on a schematic sheet.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::{EditError, damaged, unsupported};
 use crate::Error;
@@ -68,21 +68,62 @@ enum Place {
     New,
 }
 
+/// The records of a sheet. What a change is looked up by is found once, since a sheet can have thousands of parts.
 struct Sheet {
     records: Vec<Raw>,
     parsed: Vec<Props>,
+    /// By the place of a component, the places of the records it owns, in order.
+    owned: HashMap<usize, Vec<usize>>,
+    /// The places of the components, by designator and by unique id.
+    by_designator: HashMap<String, Vec<usize>>,
+    by_id: HashMap<String, Vec<usize>>,
+    /// The unique ids of all records.
+    ids: HashSet<String>,
 }
 
 impl Sheet {
+    fn new(records: Vec<Raw>, parsed: Vec<Props>) -> Self {
+        let mut sheet = Self {
+            records,
+            owned: HashMap::new(),
+            by_designator: HashMap::new(),
+            by_id: HashMap::new(),
+            ids: parsed
+                .iter()
+                .map(|p| p.str("UNIQUEID").to_owned())
+                .collect(),
+            parsed,
+        };
+        for (i, p) in sheet.parsed.iter().enumerate() {
+            // The header comes before the record that counts as the first.
+            let owner = p.int("OWNERINDEX").unwrap_or(0).saturating_add(1);
+            if let Ok(owner) = usize::try_from(owner) {
+                sheet.owned.entry(owner).or_default().push(i);
+            }
+        }
+        // The first record is the header, whatever a damaged file says there.
+        for (i, p) in sheet.parsed.iter().enumerate().skip(1) {
+            if p.int("RECORD") != Some(rec::COMPONENT) {
+                continue;
+            }
+            let designator = sheet.designator(i).to_owned();
+            let id = p.str("UNIQUEID").to_owned();
+            for (map, name) in [
+                (&mut sheet.by_designator, designator),
+                (&mut sheet.by_id, id),
+            ] {
+                if !name.is_empty() {
+                    map.entry(name).or_default().push(i);
+                }
+            }
+        }
+        sheet
+    }
+
     /// The records that a component owns.
     fn owned(&self, component: usize, kind: i64) -> impl Iterator<Item = usize> + '_ {
-        let owned = self.parsed.iter().enumerate().filter(move |(_, p)| {
-            // The header comes before the record that counts as the first.
-            let owner = p.int("OWNERINDEX").unwrap_or(0);
-            p.int("RECORD") == Some(kind)
-                && usize::try_from(owner.saturating_add(1)) == Ok(component)
-        });
-        owned.map(|(i, _)| i)
+        let owned = self.owned.get(&component).into_iter().flatten().copied();
+        owned.filter(move |&i| self.parsed[i].int("RECORD") == Some(kind))
     }
 
     fn designator(&self, component: usize) -> &str {
@@ -92,34 +133,23 @@ impl Sheet {
 
     /// The components of a part: one, or one for each of its units on the sheet.
     fn part(&self, name: &str) -> Result<Vec<usize>, FieldConflict> {
-        let components = self.parsed.iter().enumerate();
-        let components: Vec<usize> = components
-            .filter(|(_, p)| p.int("RECORD") == Some(rec::COMPONENT))
-            .map(|(i, _)| i)
-            .collect();
-        let id = |i: usize| self.parsed[i].str("UNIQUEID");
-        let mut found: Vec<usize> = components
-            .iter()
-            .copied()
-            .filter(|i| !name.is_empty() && self.designator(*i) == name)
-            .collect();
-        if found.is_empty() {
-            let by_id = |i: &usize| !name.is_empty() && id(*i) == name;
-            found = components.into_iter().filter(by_id).collect();
-        }
-        if found.is_empty() {
-            return Err(FieldConflict::NoPart);
-        }
+        let named = self
+            .by_designator
+            .get(name)
+            .or_else(|| self.by_id.get(name));
+        let found = named.ok_or(FieldConflict::NoPart)?;
         let of = |key: &'static str| {
             let values = found.iter().map(|i| self.parsed[*i].str(key));
             values.collect::<BTreeSet<_>>().len()
         };
         // Units have one library part and a number each. Others only share a designator, such as `R?`.
         if found.len() > 1 && (of("LIBREFERENCE") > 1 || of("CURRENTPARTID") < found.len()) {
-            let ids = found.iter().map(|i| id(*i).to_owned()).collect();
-            return Err(FieldConflict::SeveralParts(ids));
+            let ids = found
+                .iter()
+                .map(|i| self.parsed[*i].str("UNIQUEID").to_owned());
+            return Err(FieldConflict::SeveralParts(ids.collect()));
         }
-        Ok(found)
+        Ok(found.clone())
     }
 
     fn parameter(&self, component: usize, name: &str) -> Option<usize> {
@@ -174,11 +204,9 @@ impl Sheet {
         let near = &self.parsed[component];
         let mut record = Raw::new(0, Vec::new());
         let owner = (component - 1).to_string();
-        let ids = self.parsed.iter().map(|p| p.str("UNIQUEID"));
-        let ids: BTreeSet<&str> = ids.collect();
         let mut seed = format!("{}/{}", near.str("UNIQUEID"), change.field);
         let mut id = crate::write::unique_id(&seed);
-        while ids.contains(id.as_str()) {
+        while self.ids.contains(id.as_str()) {
             seed.push('+');
             id = crate::write::unique_id(&seed);
         }
@@ -202,7 +230,10 @@ impl Sheet {
                 record.set(key, Some(value));
             }
         }
+        let place = self.records.len();
+        self.owned.entry(component).or_default().push(place);
         self.parsed.push(Props::parse(&record.body));
+        self.ids.insert(id);
         // At the end, since records name their owner by its place in the list.
         self.records.push(record);
     }
@@ -256,10 +287,7 @@ pub fn change_fields(bytes: &[u8], changes: &[FieldChange]) -> Result<FieldsChan
     let missing = EditError::Read(Error::MissingStream("FileHeader"));
     let data = cf.stream("/FileHeader").ok_or(missing)?;
     let mut read = 0;
-    let mut sheet = Sheet {
-        records: Vec::new(),
-        parsed: Vec::new(),
-    };
+    let (mut records, mut parsed) = (Vec::new(), Vec::new());
     for (kind, body) in raw_records(&data) {
         read += 4 + body.len();
         let properties = if kind == 0 {
@@ -267,12 +295,13 @@ pub fn change_fields(bytes: &[u8], changes: &[FieldChange]) -> Result<FieldsChan
         } else {
             Props::default()
         };
-        sheet.parsed.push(properties);
-        sheet.records.push(Raw::new(kind, body.to_vec()));
+        parsed.push(properties);
+        records.push(Raw::new(kind, body.to_vec()));
     }
-    if read != data.len() || sheet.records.is_empty() {
+    if read != data.len() || records.is_empty() {
         return Err(damaged("FileHeader"));
     }
+    let mut sheet = Sheet::new(records, parsed);
     let before = sheet.records.len();
 
     let mut out = FieldsChanged {

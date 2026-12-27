@@ -105,6 +105,69 @@ fn fields_change_and_all_else_stays() {
     assert_eq!(again.bytes, result.bytes);
 }
 
+/// A sheet of `parts` parts with a designator, a comment and `parameters` parameters each.
+fn large_sheet(parts: usize, parameters: usize) -> Vec<u8> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    let mut data = Vec::new();
+    let mut put = |text: &str| {
+        data.extend_from_slice(&(text.len() as u32 + 1).to_le_bytes());
+        data.extend_from_slice(text.as_bytes());
+        data.push(0);
+    };
+    put("|HEADER=Protel for Windows - Schematic Capture Binary File Version 5.0|Weight=9");
+    put("|RECORD=31");
+    let mut records = 1;
+    for part in 0..parts {
+        put(&format!(
+            "|RECORD=1|LibReference=R|OwnerPartId=-1|CurrentPartId=1|PartCount=2|UniqueID=P{part:07}"
+        ));
+        let owner = format!("|OwnerIndex={records}|OwnerPartId=-1");
+        let mut own = format!("|RECORD=34{owner}|Text=R{part}|Name=Designator\n");
+        for i in 0..parameters {
+            let _ = writeln!(
+                own,
+                "|RECORD=41{owner}|Text=v{i}|Name=N{i}|UniqueID=V{part:03}{i:04}"
+            );
+        }
+        own.lines().for_each(&mut put);
+        records += parameters + 2;
+    }
+    let mut cf = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+    let mut stream = cf.create_stream("/FileHeader").unwrap();
+    stream.write_all(&data).unwrap();
+    drop(stream);
+    cf.into_inner().into_inner()
+}
+
+/// AT-ED-6.3: many changes of one sheet are each made on their own part, also one that a change before it added to.
+#[test]
+fn a_whole_sheet_changes_at_once() {
+    let bytes = large_sheet(1_000, 25);
+    let mut changes = Vec::new();
+    for i in 0..1_000 {
+        let part = if i % 2 == 0 {
+            format!("R{i}")
+        } else {
+            format!("P{i:07}")
+        };
+        changes.push(change(&part, "n3", Some("v3"), &format!("new {i}")));
+        changes.push(change(&part, "MPN", None, &format!("first {i}")));
+        changes.push(change(&part, "mpn", None, &format!("part {i}")));
+    }
+    let result = change_fields(&bytes, &changes).unwrap();
+    assert_eq!((result.changed.len(), result.added.len()), (3_000, 1_000));
+    let sheet = sheet(&result.bytes);
+    assert_eq!(sheet.symbols.len(), 1_000);
+    for i in [0, 1, 500, 999] {
+        let part = part(&sheet, &format!("R{i}"));
+        assert_eq!(part.properties["N3"], format!("new {i}"));
+        assert_eq!(part.properties["N4"], "v4");
+        assert_eq!(part.properties["MPN"], format!("part {i}"));
+    }
+}
+
 /// AT-ED-6.1: setting another property keeps the two empty fields of a Unicode pair.
 #[test]
 fn unicode_field_name_and_text_keep_their_native_separators() {

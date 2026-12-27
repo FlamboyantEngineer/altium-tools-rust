@@ -364,9 +364,10 @@ fn read_sheet_document(
         ..Schematic::default()
     };
     if let Err(message) = schematic.try_build_instances() {
-        design
-            .diagnostics
-            .push(Diagnostic::error("altium.sch.instance-limit", message.to_string()));
+        design.diagnostics.push(Diagnostic::error(
+            "altium.sch.instance-limit",
+            message.to_string(),
+        ));
     }
     design.schematic = Some(schematic);
     Ok((design, facts))
