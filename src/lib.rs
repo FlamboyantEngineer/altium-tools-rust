@@ -54,6 +54,8 @@ mod binary;
 mod compound;
 mod compound_writer;
 #[cfg(feature = "edit")]
+pub mod desktop;
+#[cfg(feature = "edit")]
 pub mod edit;
 mod extract;
 mod file_kind;
