@@ -493,6 +493,7 @@ fn drawings_on_a_layer_with_a_role_are_reported() {
     // A courtyard drawn as an area only.
     let mut area = footprint("A", vec![pad("1")]);
     area.zones.push(Zone {
+        settings: None,
         layer: Layer::Courtyard(Side::Top),
         net: None,
         outline: Contour::rect(Point::new(-MM, -MM), Point::new(MM, MM)),
