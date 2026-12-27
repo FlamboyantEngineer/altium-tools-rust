@@ -104,7 +104,7 @@ fn holds_the_coil(back: &Board) {
     assert_eq!(back.components[0].net_ties, [["1", "2"]]);
 }
 
-/// AT-WR-2.7, AT-WR-2.12, AT-WR-2.20, AT-WR-2.21
+/// AT-WR-2.7, AT-WR-2.12, AT-WR-2.21, AT-WR-2.22
 #[test]
 fn a_new_library_holds_copper_on_inner_layers_openings_and_net_ties() {
     let written = pcblib(&[coil()], &LibraryOptions::default());
@@ -124,7 +124,7 @@ fn a_new_library_holds_copper_on_inner_layers_openings_and_net_ties() {
     );
 }
 
-/// AT-WR-2.7, AT-FPL-2.8: the library has two copper layers.
+/// AT-WR-2.7, AT-FPL-2.9: the library has two copper layers.
 #[test]
 fn a_library_of_two_layers_takes_copper_on_mid_layers() {
     let changed = put_footprint(Some(SAVED), &coil(), &LibraryOptions::default(), false).unwrap();
@@ -132,7 +132,7 @@ fn a_library_of_two_layers_takes_copper_on_mid_layers() {
     holds_the_coil(&changed.item);
 }
 
-/// AT-WR-2.21
+/// AT-WR-2.22
 #[test]
 fn a_net_tie_of_some_pads_joins_all_and_is_reported() {
     let mut board = coil();
@@ -146,7 +146,7 @@ fn a_net_tie_of_some_pads_joins_all_and_is_reported() {
     assert_eq!(back.footprints[0].components[0].net_ties, [["1", "2", "3"]]);
 }
 
-/// AT-WR-2.21, AT-FPL-2.9
+/// AT-WR-2.22, AT-FPL-2.10
 #[test]
 fn a_net_tie_can_be_out_of_the_bill_of_materials() {
     let mut board = coil();
@@ -158,7 +158,7 @@ fn a_net_tie_can_be_out_of_the_bill_of_materials() {
     assert_eq!(part.net_ties, [["1", "2"]]);
 }
 
-/// AT-WR-2.21, AT-WR-5.1
+/// AT-WR-2.22, AT-WR-5.1
 #[test]
 fn a_footprint_becomes_a_net_tie_and_a_standard_one_again_in_place() {
     let mut plain = coil();
@@ -178,7 +178,7 @@ fn a_footprint_becomes_a_net_tie_and_a_standard_one_again_in_place() {
     assert_eq!(free.item.components[0].net_ties, [[""; 0]; 0]);
 }
 
-/// AT-WR-2.20
+/// AT-WR-2.21
 #[test]
 fn the_edge_of_an_opening_is_not_reported_as_a_lost_drawing() {
     let mut board = coil();

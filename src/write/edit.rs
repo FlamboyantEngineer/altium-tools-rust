@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use ecad_model::Diagnostic;
-use ecad_model::board::{Board, Component as Part, Graphic, Pad, PadShape};
+use ecad_model::board::{Board, Component as Part, Graphic, Jumper, Pad, PadShape};
 use ecad_model::geometry::{Coord, Point, Shape, normalize_degrees};
 use ecad_model::schematic::{Field, Pin, SchGraphic, SchSymbol};
 
@@ -46,6 +46,8 @@ fn free_names(library: &Writer, own: &str, reserved: &[&'static str]) -> Storage
 /// Tells whether two items have something in common.
 type Same<'a, T> = &'a dyn Fn(&T, &T) -> bool;
 
+type Match = (Option<usize>, Option<usize>);
+
 /// How the items of one list become those of another: pairs of indices. A removed item has no
 /// second index, a new one no first. An item with the same number is the same one changed, and
 /// so is one at the same place, and then one that `else_same` says is.
@@ -55,7 +57,7 @@ fn align<T: PartialEq>(
     number: impl Fn(&T) -> &str,
     place: impl Fn(&T) -> Point,
     else_same: Same<'_, T>,
-) -> Vec<(Option<usize>, Option<usize>)> {
+) -> Vec<Match> {
     let mut left: Vec<usize> = (0..before.len()).collect();
     let mut free: Vec<usize> = (0..after.len()).collect();
     let mut out = Vec::new();
@@ -74,13 +76,22 @@ fn align<T: PartialEq>(
             false
         });
     }
-    out.retain(|(i, j)| match (i, j) {
-        (Some(i), Some(j)) => before[*i] != after[*j],
-        _ => true,
-    });
     out.extend(left.into_iter().map(|i| (Some(i), None)));
     out.extend(free.into_iter().map(|j| (None, Some(j))));
     out
+}
+
+fn keep_changes<T: PartialEq>(pairs: &mut Vec<Match>, before: &[T], after: &[T]) {
+    pairs.retain(|(i, j)| match (i, j) {
+        (Some(i), Some(j)) => before[*i] != after[*j],
+        _ => true,
+    });
+}
+
+fn pin_changes(before: &[Pin], after: &[Pin]) -> Vec<Match> {
+    let mut pairs = align(before, after, |p| &p.number, |p| p.position, &moved_pin);
+    keep_changes(&mut pairs, before, after);
+    pairs
 }
 
 /// The most pairs of drawings that are compared to find those that stay.
@@ -623,7 +634,7 @@ impl Symbol {
         old: &[Pin],
         new: &[Pin],
     ) -> Result<(), LibraryError> {
-        let changes = align(old, new, |p| &p.number, |p| p.position, &moved_pin);
+        let changes = pin_changes(old, new);
         if changes.is_empty() {
             return Ok(());
         }
@@ -1330,7 +1341,7 @@ impl Symbol {
             let n: usize = want
                 .iter()
                 .zip(&got)
-                .map(|(w, g)| align(g, w, |p| &p.number, |p| p.position, &moved_pin).len())
+                .map(|(w, g)| pin_changes(g, w).len())
                 .sum();
             different.push((pins, n + usize::from(want.len() != got.len())));
         }
@@ -2355,6 +2366,41 @@ impl FootprintLibrary {
     }
 }
 
+/// The file keeps the surviving pads in record order and appends new pads. Even an
+/// unchanged pad can have a different index in the caller's list of jumper endpoints.
+fn jumpers_in_file_order(
+    before: &Board,
+    after: &Board,
+    pairs: &[Match],
+) -> Result<Vec<Jumper>, LibraryError> {
+    if after.jumpers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut order = vec![None; before.pads.len()];
+    for &(old, new) in pairs {
+        if let Some(i) = old {
+            order[i] = new;
+        } else {
+            order.push(new);
+        }
+    }
+    let mut places = vec![0; after.pads.len()];
+    for (place, j) in order.into_iter().flatten().enumerate() {
+        places[j] = place;
+    }
+    let mut groups = after.jumpers.clone();
+    for group in &mut groups {
+        for pad in &mut group.pads {
+            let Some(&place) = places.get(*pad) else {
+                return unsupported("a jumper refers to a missing pad");
+            };
+            *pad = place;
+        }
+        group.pads.sort_unstable();
+    }
+    Ok(groups)
+}
+
 /// Changes the footprint `item` of `streams`. Gives its new storage and names, and the report.
 fn changed_footprint(
     streams: &mut Writer,
@@ -2396,13 +2442,15 @@ fn changed_footprint(
     let pads: Vec<usize> = (0..records.len())
         .filter(|&i| records[i].kind == kind::PAD)
         .collect();
-    let changes = align(
+    let mut changes = align(
         &before.pads,
         &after.pads,
         |p| &p.number,
         |p| p.position,
         &|_, _| false,
     );
+    let jumpers = jumpers_in_file_order(before, after, &changes)?;
+    keep_changes(&mut changes, &before.pads, &after.pads);
     if !changes.is_empty() && pads.len() != before.pads.len() {
         return unsupported("the footprint's pads could not be matched with the file");
     }
@@ -2666,6 +2714,9 @@ fn changed_footprint(
     let read = store::read_stored_footprint(streams, &storage)?;
     let got = read.ok_or_else(bad)?.item;
     let part = got.components.first().ok_or_else(bad)?;
+    if got.jumpers != jumpers {
+        return unsupported("the footprint's jumper connections would read back differently");
+    }
     if part.footprint != *new_name {
         return unsupported("the footprint cannot be renamed in place");
     }

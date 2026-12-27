@@ -68,8 +68,8 @@ use ecad_model::layer::{Layer, LayerSpan, Side};
 
 use crate::compound_writer::{StorageNames, Writer};
 use crate::pcb::{
-    BOTTOM, MID_LAYERS, MULTI, NET_TIE, NET_TIE_WITHOUT_BOM, PAD_LAYER_ID, TOP, inner_layers,
-    model_checksum,
+    BOTTOM, MID_LAYERS, MULTI, NET_TIE, NET_TIE_WITHOUT_BOM, PAD_JUMPER, PAD_LAYER_ID, TOP,
+    inner_layers, model_checksum,
 };
 use crate::props::{to_windows_1252, windows_1252, windows_1252_byte};
 
@@ -635,6 +635,8 @@ struct Footprint<'a> {
     data: Vec<u8>,
     count: u32,
     pad_count: u32,
+    /// Byte position of the jumper number by source pad index. Some pads become regions or are omitted.
+    jumper_slots: HashMap<usize, usize>,
     lost: Losses,
     /// The texts, for the stream that holds them in full.
     texts: Vec<String>,
@@ -656,6 +658,7 @@ impl<'a> Footprint<'a> {
             data: Vec::new(),
             count: 0,
             pad_count: 0,
+            jumper_slots: HashMap::new(),
             lost: Losses::default(),
             texts: Vec::new(),
             models: Vec::new(),
@@ -1181,6 +1184,10 @@ impl<'a> Footprint<'a> {
         block(&mut self.data, &pascal("|&|0"));
         block(&mut self.data, &[0]);
         block(&mut self.data, &g);
+        if !self.board.jumpers.is_empty() && index < self.board.pads.len() {
+            let at = self.data.len() - g.len() + PAD_JUMPER.start;
+            self.jumper_slots.insert(index, at);
+        }
         block(&mut self.data, &s);
         self.count += 1;
         self.pad_count += 1;
@@ -1201,6 +1208,31 @@ impl<'a> Footprint<'a> {
             // side when they have no hole.
             let native = lands && !custom;
             self.openings(pad, side, !native, !native || through);
+        }
+    }
+
+    /// Each pad can carry just one number. Validate the entire group before joining any pads.
+    fn jumpers(&mut self) {
+        let mut number = 0_i16;
+        for group in &self.board.jumpers {
+            let mut seen = HashSet::new();
+            let complete = group.pads.len() >= 2
+                && group
+                    .pads
+                    .iter()
+                    .all(|i| self.jumper_slots.contains_key(i) && seen.insert(*i));
+            if !complete || number == i16::MAX {
+                self.lost.add(loss::JUMPER, 1);
+                continue;
+            }
+            number += 1;
+            for i in &group.pads {
+                let at = self
+                    .jumper_slots
+                    .remove(i)
+                    .expect("each pad has its own slot");
+                self.data[at..at + PAD_JUMPER.len()].copy_from_slice(&number.to_le_bytes());
+            }
         }
     }
 
@@ -1729,6 +1761,7 @@ impl Parts {
         for (i, pad) in board.pads.iter().enumerate() {
             fp.pad(pad, i);
         }
+        fp.jumpers();
         let holes: Vec<Pad> = board.holes.iter().filter_map(Hole::bare_pad).collect();
         for (i, pad) in holes.iter().enumerate() {
             fp.pad(pad, board.pads.len() + i);

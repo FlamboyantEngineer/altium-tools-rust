@@ -108,9 +108,13 @@ items of one. Boards are changed in place, see
   mirroring, and its stroke or TrueType font. `${VALUE}` and `%V` become `.Comment`. A hidden text that repeats a
   property of the footprint, or is empty, is a field and no loss; other hidden texts are left out and
   reported. A stroke text on a filled background is written without the background, reported.
-- **AT-WR-2.20** A cut-out of the board is a region through the board with `ISBOARDCUTOUT`. A drawing of the board's edge is
+- **AT-WR-2.20** Each jumper group gets a distinct positive pad jumper number in input order.
+  Pads must be distinct, written as pads and available to the group. A group with fewer than
+  two pads, a repeated, missing or already assigned pad, or no positive number left after 32767
+  groups is omitted in full and reported. Wire visibility belongs to the board net.
+- **AT-WR-2.21** A cut-out of the board is a region through the board with `ISBOARDCUTOUT`. A drawing of the board's edge is
   then not reported, nor beside an outline, which is.
-- **AT-WR-2.21** A part with `net_ties` has the component kind net tie: `COMPONENTKIND=3`, or 4 when the bill of materials
+- **AT-WR-2.22** A part with `net_ties` has the component kind net tie: `COMPONENTKIND=3`, or 4 when the bill of materials
   leaves it out. Altium's net tie joins all pads of the part; groups that do not are reported.
 
 ## AT-WR-3 Symbol libraries
@@ -212,6 +216,8 @@ items of one. Boards are changed in place, see
 - **AT-WR-5.4** `LibraryError::Unsupported`, and nothing written: changes to texts, images, tracks,
   zones, vias and holes; parts added or removed; pins and drawings that several parts or display
   modes share; pads with a shape of their own or one per layer; items the file does not match.
+  A footprint change that would read back different jumper groups is also refused. The check
+  follows the pads when their order in the edited footprint differs from the file.
 - **AT-WR-5.5** Reported, with the rest written: the place and look of a field, a
   field's text without its property, a pin's text sizes, name offset and decoration width, "do not
   populate", the placement, other component attributes of a footprint, and what a pad cannot hold.
