@@ -9,7 +9,6 @@ use std::path::PathBuf;
 
 use altium_tools::edit::{
     BoardBytes, BoardFile, EditError, Keep, change_board, change_fields_in_file, read_board,
-    replace_file,
 };
 use ecad_edit::{Change, Options, Snapshot, Target, ViaFinish, run};
 use ecad_model::Board;
@@ -1123,6 +1122,30 @@ fn a_link_stays_one_and_other_files_stay() {
     std::fs::remove_file(link).unwrap();
 }
 
+/// Removes one via of each finish and puts it back.
+fn vias_come_back(name: &str, bytes: &[u8]) {
+    let start = read_board(name, bytes).unwrap();
+    let mut finishes = Vec::new();
+    let mut gone = Vec::new();
+    for (via, id) in start.board.vias.iter().zip(&start.ids.vias) {
+        let finish = (ViaFinish::of(via), via.diameter, via.drill);
+        if let Some(id) = id.clone().filter(|_| !finishes.contains(&finish)) {
+            finishes.push(finish);
+            gone.push(Change::RemoveVia { id });
+        }
+    }
+    let without = change_board(name, bytes, &gone).unwrap();
+    let back = start.inverse(&gone, &[]).unwrap();
+    let back = change_board(name, &without.bytes, &back).unwrap();
+    let back = read_board(name, &back.bytes).unwrap();
+    let sorted = |board: &Board| {
+        let mut vias = board.vias.clone();
+        vias.sort_by_key(|v| (v.position.x, v.position.y, v.drill));
+        vias
+    };
+    assert_items_near("vias", &sorted(&start.board), &sorted(&back.board));
+}
+
 /// Every board in the folder `ALTIUM_BOARDS`.
 #[test]
 #[ignore = "needs a folder with boards"]
@@ -1147,6 +1170,7 @@ fn boards() {
                 if copper {
                     change_copper(&name, &bytes);
                 }
+                vias_come_back(&name, &bytes);
                 println!(
                     "{name}: {moved} of {} parts moved, copper changed: {copper}, {:?}",
                     start.board.components.len(),
@@ -1311,26 +1335,6 @@ fn a_folder_with_its_own_versions_gets_no_backups() {
     assert_ne!(std::fs::read(&path).unwrap(), sample());
 }
 
-/// AT-ED-5.10: any file can be replaced in the same way.
-#[test]
-fn a_file_of_another_kind_is_replaced_safely() {
-    use std::fs;
-
-    let dir = fixture::Fixture::new();
-    let path = dir.join("notes.txt");
-    fs::write(&path, b"old").unwrap();
-    let kept = replace_file(&path, b"old", b"new", Keep::Beside).unwrap();
-    assert_eq!(kept, Some(dir.join("notes.txt.bak")));
-    assert_eq!(fs::read(&path).unwrap(), b"new");
-    assert_eq!(fs::read(dir.join("notes.txt.bak")).unwrap(), b"old");
-    for keep in [Keep::Beside, Keep::Nothing] {
-        let late = replace_file(&path, b"old", b"newer", keep);
-        assert!(matches!(late, Err(EditError::Changed(p)) if p == path));
-    }
-    assert_eq!(fs::read(&path).unwrap(), b"new");
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
-}
-
 /// AT-ED-5.11: a burst on a board in memory leaves out what the file cannot take and makes the rest.
 #[test]
 fn a_board_in_memory_takes_a_burst() {
@@ -1343,13 +1347,21 @@ fn a_board_in_memory_takes_a_burst() {
         drill: 300_000,
         span: LayerSpan::THROUGH,
         net: net.map(str::to_owned),
-        finish: None,
+        finish: Some(ViaFinish {
+            protection: ViaProtection::from_ipc4761(Ipc4761::V, Side::Top),
+            ..ViaFinish::default()
+        }),
     };
     let changes = vec![via(None), via(Some("no such net"))];
     let options = Options::default();
     let report = run(&mut board, &start, changes, &options, |_, _| Vec::new()).unwrap();
     assert_eq!(report.applied.len(), 1, "{report:?}");
     assert_eq!(report.conflicts.len(), 1, "{report:?}");
+    let codes = report.diagnostics.iter().map(|d| d.code.as_str());
+    assert_eq!(
+        codes.collect::<Vec<_>>(),
+        ["altium.pcb.via-protection-not-written"]
+    );
     let now = read_board("simple.PcbDoc", board.bytes()).unwrap();
     assert_eq!(now.board.vias.len(), start.board.vias.len() + 1);
     assert_eq!(board.written(), Some(now));
@@ -1364,8 +1376,7 @@ fn an_error_names_its_file_and_its_cause() {
     let missing = PathBuf::from("tests/samples/none.PcbDoc");
     let board = BoardFile::new(&missing).read().unwrap_err();
     let fields = change_fields_in_file(&missing, &[], Keep::Nothing).unwrap_err();
-    let replaced = replace_file(&missing, b"", b"", Keep::Nothing).unwrap_err();
-    for error in [board, fields, replaced] {
+    for error in [board, fields] {
         assert!(error.to_string().contains("none.PcbDoc"), "{error}");
         let cause = std::error::Error::source(&error).unwrap();
         let cause = cause.downcast_ref::<std::io::Error>().unwrap();

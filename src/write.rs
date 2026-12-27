@@ -1696,6 +1696,7 @@ impl Parts {
                 net: None,
                 clear: false,
                 keepout: None,
+                id: None,
             });
         }
         for z in &board.zones {

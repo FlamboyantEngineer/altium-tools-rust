@@ -61,6 +61,7 @@ const BACK_MASK: usize = 242;
 /// Each layer has a land of its own.
 const BY_LAYER: u8 = 2;
 /// Older versions end the record of a via before here.
+#[cfg(feature = "edit")]
 pub(crate) const VIA_FINISH_END: usize = BACK_MASK + 4;
 
 /// Writes the mask openings of a via and the lands that differ from the others in its record. `lands` are those on the
@@ -92,6 +93,7 @@ pub(crate) fn finish_via(
 }
 
 /// Whether [`finish_via`] wrote something in a record that an older version has no place for.
+#[cfg(feature = "edit")]
 pub(crate) fn has_finish(record: &[u8]) -> bool {
     let tented = record[1] & (TENT_TOP | TENT_BOTTOM) == TENT_TOP | TENT_BOTTOM;
     !tented || record[LAND_MODE] != 0

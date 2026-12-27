@@ -3203,7 +3203,8 @@ fn openings_of_their_own_shape_go_into_a_library() {
     ]);
     let taken = altium_tools::library::extract_footprints(&document).unwrap();
     let taken = &taken[0].item;
-    let made = altium_tools::library::put_footprint(None, taken, &Default::default(), false);
+    let options = altium_tools::write::LibraryOptions::default();
+    let made = altium_tools::library::put_footprint(None, taken, &options, false);
     let made = made.unwrap();
     assert!(made.diagnostics.is_empty(), "{:?}", made.diagnostics);
     let openings = |board: &Board| {
@@ -3225,4 +3226,41 @@ fn openings_of_their_own_shape_go_into_a_library() {
     );
     assert_eq!(openings(taken), expected);
     assert_eq!(openings(&made.item), expected);
+}
+
+/// AT-PCB-3.15, AT-PCB-7.6
+#[test]
+fn a_board_says_which_layers_are_a_pair_and_whose_a_via_is() {
+    let mut components = Vec::new();
+    block(&mut components, b"|SOURCEDESIGNATOR=U1|");
+    let own = via(0, 2, false, false, None);
+    let mut part = own.clone();
+    // The component of a record is at byte 7 of its block.
+    part[5 + 7..5 + 9].copy_from_slice(&0_u16.to_le_bytes());
+    let mut free = own;
+    free[5 + 7..5 + 9].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+    let design = read_doc(
+        &[
+            ("Components6", &components),
+            ("Vias6", &[part, free].concat()),
+        ],
+        "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535\
+         |V9_CACHE_LAYER0_LAYERID=16908291|V9_CACHE_LAYER0_NAME=A|V9_CACHE_LAYER0_MECHKIND=AssemblyTop\
+         |MECHPAIR0L1=MECHANICAL11|MECHPAIR0L2=MECHANICAL21|MECHPAIR1L1=MECHANICAL3|MECHPAIR1L2=MECHANICAL4\
+         |MECHPAIR2L1=MECHANICAL11|MECHPAIR2L2=MECHANICAL12\
+         |MECHPAIR3L1=MECHANICAL13|MECHPAIR3L2=MECHANICAL14\r\n",
+    );
+    let board = design.board.unwrap();
+    let parts: Vec<_> = board.vias.iter().map(|v| v.component).collect();
+    assert_eq!(parts, [Some(0), None]);
+    let assembly = Layer::Fabrication(Side::Top);
+    assert_eq!(
+        board.layer_pairs,
+        [
+            [Layer::Mechanical(11), Layer::Mechanical(21)],
+            [assembly, Layer::Mechanical(4)],
+            [Layer::Mechanical(13), Layer::Mechanical(14)],
+        ]
+    );
+    assert_eq!(board.flipped_layer(Layer::Mechanical(4)), assembly);
 }

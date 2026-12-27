@@ -95,7 +95,8 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   name, or a copy that is on the disk where the file system has no second names. A power cut leaves the old or the new
   board, and the backup.
 - **AT-ED-5.9** With `Keep::Nothing` there is no backup, for a folder that has versions of its own. All else is the same.
-- **AT-ED-5.10** `replace_file` does the same for a file of any kind, with the bytes that it should have and the new ones.
+- **AT-ED-5.10** The file is replaced and kept by `ecad_edit::file::replace`, which a host can use for a file of any kind.
+  `BoardFile` and `change_fields_in_file` are not there on WebAssembly, which has no such files.
 - **AT-ED-5.11** `BoardBytes` is a target for a board in memory. It refuses, leaves out and reads back as `BoardFile` does,
   and changes no file. `change_board` reads its result back too.
 

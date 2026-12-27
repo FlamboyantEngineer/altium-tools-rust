@@ -175,6 +175,7 @@ fn drawing_round_trip(
         keepout: None,
         component: Some(0),
         net: None,
+        id: None,
     });
     let added = update_footprint(data, name, &edited)?;
     let found = library::read_footprint(&added.bytes, name)?.item;

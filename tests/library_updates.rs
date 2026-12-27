@@ -652,6 +652,7 @@ fn footprint_mask_settings_follow_the_region_after_a_drawing_is_removed() {
         keepout: None,
         component: Some(0),
         net: None,
+        id: None,
     };
     board.graphics.push(line.clone());
     board.graphics.push(Graphic {
@@ -1313,6 +1314,7 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
         net: None,
         clear: false,
         keepout: None,
+        id: None,
     });
     b.pads[0].size = Size::new(2 * MM, MM);
     b.pads[0].paste = [true, false];
@@ -1350,6 +1352,7 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
             component: Some(0),
             knockout: false,
             frame: None,
+            id: None,
         });
     }
     let written = pcblib(&[b], &LibraryOptions::default());
@@ -1455,6 +1458,7 @@ fn a_text_that_shows_the_designator_is_no_loss() {
                 component: Some(0),
                 knockout: false,
                 frame: None,
+                id: None,
             })
             .collect();
         let new = pcblib(std::slice::from_ref(&b), &LibraryOptions::default());

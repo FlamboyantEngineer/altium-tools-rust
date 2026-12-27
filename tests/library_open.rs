@@ -63,6 +63,7 @@ fn drawn_on(name: &str, layer: Layer) -> Board {
         net: None,
         clear: false,
         keepout: None,
+        id: None,
     });
     b
 }

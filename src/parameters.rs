@@ -600,6 +600,7 @@ mod tests {
                 role: TextRole::Plain,
                 knockout: false,
                 frame: None,
+                id: None,
             });
         }
         board_texts(&mut board, "a.PcbDoc", Some(&p));

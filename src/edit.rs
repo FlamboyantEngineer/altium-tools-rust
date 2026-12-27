@@ -25,10 +25,11 @@
 //! [`Access::unsaved_changes`](ecad_edit::Access::unsaved_changes) and
 //! [`undo`](ecad_edit::Access::undo) where the interface has them.
 
-mod backup;
+#[cfg(not(target_family = "wasm"))]
+mod disk;
 mod fields;
-mod file;
 mod guids;
+mod memory;
 mod motion;
 mod plan;
 mod records;
@@ -42,9 +43,12 @@ use ecad_model::Diagnostic;
 use ecad_model::board::Board;
 use ecad_model::geometry::{Point, Shape, normalize_degrees};
 
-pub use backup::{Keep, backup_of, replace_file};
+#[cfg(not(target_family = "wasm"))]
+pub use disk::{BoardFile, change_fields_in_file};
+#[cfg(not(target_family = "wasm"))]
+pub use ecad_edit::file::{Keep, backup_of};
 pub use fields::{FieldChange, FieldConflict, FieldsChanged, change_fields};
-pub use file::{BoardBytes, BoardFile, change_fields_in_file};
+pub use memory::BoardBytes;
 pub use stack::{STACKUP, StackupChanged, change_stackup, stackup_support};
 
 use crate::Error;
@@ -116,16 +120,6 @@ impl std::error::Error for EditError {
             | Self::Changed(_)
             | Self::ReadOnly(_)
             | Self::Busy { .. } => None,
-        }
-    }
-}
-
-impl EditError {
-    /// The error of working on the file at `path`.
-    fn io(path: &std::path::Path) -> impl Fn(std::io::Error) -> Self + '_ {
-        |error| Self::Io {
-            path: path.to_owned(),
-            error,
         }
     }
 }
@@ -247,7 +241,6 @@ fn read(file_name: &str, cf: &Compound<'_>) -> Result<(Snapshot, Places), Error>
         components: places.components.clone(),
         tracks: places.tracks.clone(),
         vias: places.vias.clone(),
-        via_parts: places.via_parts.clone(),
         stable: false,
     };
     let board = design.board.unwrap_or_default();

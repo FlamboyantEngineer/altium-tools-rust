@@ -196,6 +196,7 @@ fn a_loss_has_a_kind_a_number_and_an_effect() {
         net: None,
         clear: false,
         keepout: None,
+        id: None,
     };
     b.graphics = vec![line(0), line(MM)];
     let corners = [(0, 0), (MM, 0), (MM, 2_000), (0, 2_000)];
@@ -280,6 +281,7 @@ fn texts_are_written_and_fields_are_no_loss() {
         component: Some(0),
         knockout: false,
         frame: None,
+        id: None,
     };
     let left = TextStyle {
         height: MM,
@@ -369,6 +371,7 @@ fn a_3d_body_goes_to_the_layer_with_the_assembly_role() {
         net: None,
         clear: false,
         keepout: None,
+        id: None,
     });
     let library = pcblib(&[drawn], &LibraryOptions::default()).bytes;
     let mut data = stream(&library, "/Library/Data");

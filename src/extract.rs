@@ -1,16 +1,13 @@
 //! Takes single symbols and footprints out of sheets and boards.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use ecad_model::Diagnostic;
-use ecad_model::board::{
-    Board, BoardText, Component, ComponentId, Graphic, ModelSource, Pad, PadShape, Via, Zone,
-};
-use ecad_model::geometry::{Contour, HAlign, Point, Polygon, Shape, normalize_degrees};
-use ecad_model::layer::{Layer, LayerSpan, Side};
+use ecad_model::board::{Board, Component, ComponentId};
+use ecad_model::geometry::{HAlign, Point, normalize_degrees};
+use ecad_model::layer::{Layer, Side};
 use ecad_model::schematic::{Field, FieldRole, Pin, SchGraphic, SchSymbol};
 
-use crate::compound::Compound;
 use crate::library::{LibraryError, open_container};
 use crate::sch::PlacedParts;
 
@@ -365,9 +362,6 @@ pub fn extract_footprints(document: &[u8]) -> Result<Vec<Extracted<Board>>, Libr
 /// A board to take footprints from.
 struct OpenBoard {
     board: Board,
-    /// The component of each via.
-    via_parts: Vec<Option<ComponentId>>,
-    mechanical: Vec<[u8; 2]>,
 }
 
 impl OpenBoard {
@@ -377,27 +371,24 @@ impl OpenBoard {
         let cf = open_container(document, BOARD)?;
         // As in a PcbLib, preserve component variables for the next placement.
         let read = crate::pcb::read_with_places("", &cf, None, None);
-        let (design, places) = read.map_err(|_| unreadable())?;
+        let (design, _) = read.map_err(|_| unreadable())?;
         Ok(Self {
             board: design.board.ok_or_else(unreadable)?,
-            via_parts: places.via_parts,
-            mechanical: mechanical_pairs(&cf),
         })
     }
 
     fn footprint(&self, index: ComponentId, part: &Component, name: String) -> Extracted<Board> {
-        let home = Home {
-            part,
-            copper: self.board.copper_layer_count,
-            mechanical: &self.mechanical,
-        };
-        let mut item = home.footprint(&self.board, index, &name);
-        let vias = self.board.vias.iter().zip(&self.via_parts);
-        let vias = vias.filter(|(_, part)| **part == Some(index));
-        item.vias = vias.map(|(via, _)| home.via(via)).collect();
-        let single = home.unpaired(&item);
+        let mut item = self.board.footprint_of(index).unwrap_or_default();
+        for own in &mut item.components {
+            own.footprint.clone_from(&name);
+            // The other descriptions are of the part.
+            let described = part.properties.get("footprintdescription");
+            let described = described.map(|d| ("description".to_owned(), d.clone()));
+            own.properties.extend(described);
+        }
         let mut diagnostics = Vec::new();
-        if !single.is_empty() {
+        let single = self.unpaired(&item);
+        if part.side == Side::Bottom && !single.is_empty() {
             let text = format!(
                 "the part is on the bottom, and drawings stay on layers that have no pair: {}",
                 single.join(", ")
@@ -412,267 +403,25 @@ impl OpenBoard {
             diagnostics,
         }
     }
-}
 
-/// The mechanical layers that belong together, one for each side.
-fn mechanical_pairs(cf: &Compound<'_>) -> Vec<[u8; 2]> {
-    let data = cf.stream("/Board6/Data").unwrap_or_default();
-    let mut out = Vec::new();
-    for record in crate::pcb::pcb_records(&data) {
-        let layer = |i: usize, end: &str| {
-            let name = record.get(&format!("MECHPAIR{i}{end}"))?;
-            name.strip_prefix("MECHANICAL")?.parse().ok()
-        };
-        // Each layer is in one pair at most.
-        let pairs =
-            (0..usize::from(u8::MAX)).map_while(|i| Some([layer(i, "L1")?, layer(i, "L2")?]));
-        out.extend(pairs);
-    }
-    out
-}
-
-/// The way of a part back to where its library had it.
-struct Home<'a> {
-    part: &'a Component,
-    copper: u8,
-    mechanical: &'a [[u8; 2]],
-}
-
-impl Home<'_> {
-    fn is_over(&self) -> bool {
-        self.part.side == Side::Bottom
-    }
-
-    fn point(&self, p: Point) -> Point {
-        self.part.board_to_local(p)
-    }
-
-    /// The angle in the footprint of what has this one on the board.
-    fn angle(&self, angle: f64) -> f64 {
-        let own = angle - self.part.rotation;
-        turned(if self.is_over() { -own } else { own })
-    }
-
-    fn layer(&self, layer: Layer) -> Layer {
-        if !self.is_over() {
-            return layer;
-        }
-        match layer {
-            Layer::Copper(n) if n > 0 && n < u8::MAX => {
-                Layer::Copper(self.copper.saturating_sub(1).saturating_sub(n))
-            }
-            Layer::Mechanical(n) => {
-                let pair = self.mechanical.iter().find(|pair| pair.contains(&n));
-                let other = pair.map_or(n, |&[a, b]| if a == n { b } else { a });
-                Layer::Mechanical(other)
-            }
-            Layer::Copper(_)
-            | Layer::Silkscreen(_)
-            | Layer::SolderMask(_)
-            | Layer::SolderPaste(_)
-            | Layer::Adhesive(_)
-            | Layer::Courtyard(_)
-            | Layer::Fabrication(_)
-            | Layer::BoardOutline
-            | Layer::User(_)
-            | Layer::KeepOut
-            | Layer::Drill => layer.flipped(),
-        }
-    }
-
-    /// The mechanical layers with drawings that could not change sides.
+    /// The mechanical layers with drawings that are the same on both sides.
     fn unpaired(&self, item: &Board) -> Vec<String> {
-        if !self.is_over() {
-            return Vec::new();
-        }
         let layers = item.graphics.iter().map(|g| g.layer);
         let layers = layers.chain(item.tracks.iter().map(|t| t.layer));
         let layers = layers.chain(item.zones.iter().map(|z| z.layer));
         let layers = layers.chain(item.texts.iter().map(|t| t.layer));
-        let mut single: Vec<u8> = layers
+        let single: BTreeSet<u8> = layers
+            .filter(|&layer| self.board.flipped_layer(layer) == layer)
             .filter_map(|layer| match layer {
                 Layer::Mechanical(n) => Some(n),
                 _ => None,
             })
-            .filter(|n| !self.mechanical.iter().any(|pair| pair.contains(n)))
             .collect();
-        single.sort_unstable();
-        single.dedup();
         single.iter().map(|n| format!("Mechanical {n}")).collect()
-    }
-
-    fn contour(&self, contour: &Contour) -> Contour {
-        contour.mapped(|p| self.point(p), self.is_over())
-    }
-
-    fn polygon(&self, polygon: &Polygon) -> Polygon {
-        Polygon {
-            outline: self.contour(&polygon.outline),
-            holes: polygon.holes.iter().map(|h| self.contour(h)).collect(),
-        }
-    }
-
-    /// The items of the component `index` as a footprint of this name.
-    fn footprint(&self, board: &Board, index: ComponentId, name: &str) -> Board {
-        let is_own = |component: Option<ComponentId>| component == Some(index);
-        let shape =
-            |shape: &Shape| shape.mapped(|p| self.point(p), -self.part.rotation, self.is_over());
-        let mut out = Board {
-            thickness: board.thickness,
-            layers: board.layers.clone(),
-            copper_layer_count: board.copper_layer_count,
-            components: vec![self.component(name)],
-            ..Board::default()
-        };
-        let pads = board.pads.iter().filter(|p| is_own(p.component));
-        out.pads = pads.map(|p| self.pad(p)).collect();
-        let tracks = board.tracks.iter().filter(|t| is_own(t.component));
-        out.tracks = tracks
-            .map(|t| {
-                let mut t = t.clone();
-                t.layer = self.layer(t.layer);
-                t.shape = shape(&t.shape);
-                t.net = None;
-                t.component = Some(0);
-                t
-            })
-            .collect();
-        let graphics = board.graphics.iter().filter(|g| is_own(g.component));
-        out.graphics = graphics
-            .map(|g| Graphic {
-                layer: self.layer(g.layer),
-                shape: shape(&g.shape),
-                component: Some(0),
-                net: None,
-                ..g.clone()
-            })
-            .collect();
-        let zones = board.zones.iter().filter(|z| is_own(z.component));
-        out.zones = zones
-            .map(|z| Zone {
-                layer: self.layer(z.layer),
-                net: None,
-                outline: self.contour(&z.outline),
-                holes: z.holes.iter().map(|h| self.contour(h)).collect(),
-                fill: z.fill.iter().map(|p| self.polygon(p)).collect(),
-                component: Some(0),
-                ..z.clone()
-            })
-            .collect();
-        let texts = board.texts.iter().filter(|t| is_own(t.component));
-        out.texts = texts.map(|t| self.text(t)).collect();
-        out
-    }
-
-    fn component(&self, name: &str) -> Component {
-        let mut models = self.part.models.clone();
-        for model in &mut models {
-            // Others are placed in the frame of the footprint already.
-            if let ModelSource::Extruded { outline, .. } = &mut model.source {
-                *outline = self.contour(outline);
-            }
-        }
-        // The other descriptions are of the part.
-        let described = self.part.properties.get("footprintdescription");
-        let described = described.map(|d| ("description".to_owned(), d.clone()));
-        Component {
-            footprint: name.to_owned(),
-            models,
-            height: self.part.height,
-            properties: described.into_iter().collect(),
-            ..Component::default()
-        }
-    }
-
-    fn text(&self, text: &BoardText) -> BoardText {
-        let mut text = text.clone();
-        text.layer = self.layer(text.layer);
-        text.component = Some(0);
-        text.text.position = self.point(text.text.position);
-        text.text.rotation = self.angle(text.text.rotation);
-        if self.is_over() {
-            // To mirror about the axis along a text is to turn it by half and mirror it across.
-            text.text.rotation = turned(text.text.rotation + 180.0);
-            text.text.style.mirrored = !text.text.style.mirrored;
-        }
-        text
-    }
-
-    fn pad(&self, pad: &Pad) -> Pad {
-        let mut pad = pad.clone();
-        pad.component = Some(0);
-        pad.net = None;
-        pad.position = self.point(pad.position);
-        pad.rotation = self.angle(pad.rotation);
-        if !self.is_over() {
-            return pad;
-        }
-        turn_over(&mut pad.shape);
-        for (layer, copper) in &mut pad.layer_overrides {
-            *layer = self.layer(*layer);
-            turn_over(&mut copper.shape);
-            copper.offset.y = copper.offset.y.saturating_neg();
-        }
-        pad.copper = pad.copper.map(|span| self.span(span));
-        pad.mask.reverse();
-        pad.paste.reverse();
-        if let Some(drill) = &mut pad.drill {
-            drill.offset.y = drill.offset.y.saturating_neg();
-            drill.slot_rotation = turned(-drill.slot_rotation);
-        }
-        pad
-    }
-
-    fn span(&self, span: LayerSpan) -> LayerSpan {
-        LayerSpan {
-            from: self.layer(span.to),
-            to: self.layer(span.from),
-        }
-    }
-
-    fn via(&self, via: &Via) -> Via {
-        let mut via = via.clone();
-        via.net = None;
-        via.position = self.point(via.position);
-        if self.is_over() {
-            via.span = self.span(via.span);
-            for (layer, _) in &mut via.layer_diameters {
-                *layer = self.layer(*layer);
-            }
-            via.mask.reverse();
-            via.protection.plugged.reverse();
-            via.protection.covered.reverse();
-        }
-        via
     }
 }
 
 /// An angle from 0 up to 360 degrees. A negative zero would be written with its sign.
 fn turned(angle: f64) -> f64 {
     normalize_degrees(angle) + 0.0
-}
-
-/// Mirrors a pad's shape about its own X axis.
-fn turn_over(shape: &mut PadShape) {
-    match shape {
-        PadShape::Chamfered { corners, .. } => {
-            let [top_left, top_right, bottom_left, bottom_right] = *corners;
-            *corners = [bottom_left, bottom_right, top_left, top_right];
-        }
-        PadShape::Trapezoid { delta } => delta.height = delta.height.saturating_neg(),
-        PadShape::Custom { polygons } => {
-            let over = |p: Point| Point::new(p.x, p.y.saturating_neg());
-            for polygon in polygons {
-                polygon.outline = polygon.outline.mapped(over, true);
-                for hole in &mut polygon.holes {
-                    *hole = hole.mapped(over, true);
-                }
-            }
-        }
-        PadShape::Circle
-        | PadShape::Rect
-        | PadShape::Oval
-        | PadShape::RoundRect { .. }
-        | PadShape::Octagon => {}
-    }
 }

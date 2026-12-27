@@ -98,6 +98,7 @@ fn drawing(layer: Layer, shape: Shape) -> Graphic {
         net: None,
         clear: false,
         keepout: None,
+        id: None,
     }
 }
 
@@ -501,6 +502,7 @@ fn drawings_on_a_layer_with_a_role_are_reported() {
         keepout: None,
         component: Some(0),
         name: None,
+        id: None,
     });
     let w = library(&[area]);
     reports(&w.diagnostics, &[]);

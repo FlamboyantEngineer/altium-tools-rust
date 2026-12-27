@@ -63,6 +63,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_with`, and `pcb::read_rules` 
 - **AT-PCB-3.14** That document also gives a layer's construction, resin content, frequency, glass transition, maker,
   description and process, further figures by their names, the finish of each side, the plating of holes and the via
   spans. A damaged document is left out and the rows still give the stack.
+- **AT-PCB-3.15** `MECHPAIR<n>L1` and `L2` are the mechanical layers for the two sides of a part, `Board::layer_pairs`, with the
+  role that AT-PCB-3.8 gives them. A layer of an earlier pair, and pairs of two roles, are left out.
 
 ## AT-PCB-4 Rigid-flex
 
@@ -125,6 +127,7 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_with`, and `pcb::read_rules` 
   types IIa, IIIa, IVa and VIa, the `SIDE<n>` of the covering or plugging feature names the side. In a
   footprint library, the two are streams of the footprint that begin with a record count, and the index of
   a via counts the footprint's records of every type.
+- **AT-PCB-7.6** A via of a part has its `component`, and in a footprint library that of the footprint.
 
 ## AT-PCB-8 Pads
 

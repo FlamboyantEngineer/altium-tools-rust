@@ -84,6 +84,7 @@ fn graphic(layer: Layer, shape: Shape, keepout: Option<KeepOut>) -> Graphic {
         net: None,
         clear: false,
         keepout,
+        id: None,
     }
 }
 
@@ -110,6 +111,7 @@ fn zone(layer: Layer, keepout: KeepOut) -> Zone {
         component: Some(0),
         name: None,
         holes: vec![square(MM)],
+        id: None,
     }
 }
 
@@ -230,6 +232,7 @@ fn what_a_footprint_loses_is_reported() {
         shape: line(0),
         net: Some(0),
         component: Some(0),
+        id: None,
     });
     let mut dashed = graphic(Layer::Silkscreen(Side::Top), line(0), None);
     dashed.stroke.dash = Dash::Dash;
@@ -581,6 +584,7 @@ fn changes_a_footprint_cannot_take_in_place_are_not_silent() {
         shape: line(0),
         net: None,
         component: Some(0),
+        id: None,
     });
     assert!(update_footprint(FOOTPRINTS, name, &b).is_err());
     let mut b = old.clone();

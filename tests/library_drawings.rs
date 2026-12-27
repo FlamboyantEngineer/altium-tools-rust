@@ -190,6 +190,7 @@ fn drawing(layer: Layer, shape: Shape, width: i64, filled: bool) -> Graphic {
         net: None,
         clear: false,
         keepout: None,
+        id: None,
     }
 }
 

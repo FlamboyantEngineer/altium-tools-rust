@@ -177,8 +177,6 @@ pub(crate) struct Places {
     pub(crate) tracks: Vec<Option<String>>,
     /// `via:3` is the fourth record of `Vias6`.
     pub(crate) vias: Vec<Option<String>>,
-    /// The components of the vias.
-    pub(crate) via_parts: Vec<Option<ComponentId>>,
     /// The layer bytes of the copper layers.
     pub(crate) copper: HashMap<u8, Layer>,
     /// The rows of the layers in [`Board::stackup`]. A coating that only the 3D view has a color for has none.
@@ -219,10 +217,14 @@ fn read_items(
         .ok_or(Error::MissingStream("Board6"))?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
     design.diagnostics.extend(cf.damage());
-    let mut details = pcb_records(&board_props).into_iter();
-    let mut board_props = details.next().unwrap_or_default();
+    let mut details = pcb_records(&board_props);
+    let mut board_props = if details.is_empty() {
+        Props::default()
+    } else {
+        details.remove(0)
+    };
     // Display settings may be stored in separate Board6 records.
-    for record in details {
+    for record in &details {
         for key in ["2DCONFIGURATION", "3DCONFIGURATION"] {
             if board_props.str(key).is_empty()
                 && let Some(value) = record.get(key).filter(|s| !s.is_empty())
@@ -233,6 +235,9 @@ fn read_items(
     }
     design.source.version = board_props.get("VERSION").map(str::to_owned);
     let mut r = PcbReader::new(&board_props, &mut design.diagnostics);
+    for record in &details {
+        r.read_layer_pairs(record);
+    }
     r.read_outline(&board_props);
     r.limits = Limits::new(options);
 
@@ -1191,6 +1196,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
         .find_map(|key| p.length(key));
         let mut r = Self::blank(origin, default_mask, default_paste, diagnostics);
         r.read_stack(p);
+        r.read_layer_pairs(p);
         r.copper_faces = r
             .board
             .copper_layers()
@@ -1276,6 +1282,23 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             pad_layer_conflicts: 0,
             step_conflicts: 0,
             diagnostics,
+        }
+    }
+
+    /// Reads which mechanical layers are for the two sides of a part.
+    fn read_layer_pairs(&mut self, p: &Props) {
+        let side = |i: usize, end: &str| {
+            let name = p.get(&format!("MECHPAIR{i}{end}"))?;
+            name.trim().strip_prefix("MECHANICAL")?.parse::<u8>().ok()
+        };
+        let pairs = (0..usize::from(u8::MAX)).map_while(|i| Some([side(i, "L1")?, side(i, "L2")?]));
+        for pair in pairs {
+            let pair = pair.map(|n| self.mech.get(&n).copied().unwrap_or(Layer::Mechanical(n)));
+            let mut known = self.board.layer_pairs.iter().flatten();
+            let own = |layer: &Layer| matches!(layer, Layer::Mechanical(_));
+            if pair[0] != pair[1] && pair.iter().any(own) && !known.any(|l| pair.contains(l)) {
+                self.board.layer_pairs.push(pair);
+            }
         }
     }
 
@@ -1408,9 +1431,8 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             // the colour even when a plane and a signal layer trade places.
             if let (Some(layer), Some(native)) = (layer, legacy) {
                 self.board.layers.push(LayerInfo {
-                    layer,
-                    name: name.clone(),
                     color: palette.layer(native, (id >= 0).then_some((&*context, id))),
+                    ..LayerInfo::new(layer, name.clone())
                 });
             }
             // Permittivity and loss tangent of dielectrics and coatings (`DIELCONST`,
@@ -1505,9 +1527,8 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             let name = p.str(k.key("NAME"));
             if !name.is_empty() && !self.board.layers.iter().any(|l| l.layer == layer) {
                 self.board.layers.push(LayerInfo {
-                    layer,
-                    name: name.to_owned(),
                     color: palette.mechanical(n, id),
+                    ..LayerInfo::new(layer, name)
                 });
             }
         }
@@ -1529,9 +1550,8 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                 && !self.board.layers.iter().any(|l| l.layer == layer)
             {
                 self.board.layers.push(LayerInfo {
-                    layer,
-                    name: p.str(&format!("LAYER{id}NAME")).to_owned(),
                     color: palette.layer(id, None),
+                    ..LayerInfo::new(layer, p.str(&format!("LAYER{id}NAME")))
                 });
             }
         }
@@ -1724,6 +1744,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                     keepout: None,
                     component: None,
                     name: None,
+                    id: None,
                 });
             }
         }
@@ -1803,6 +1824,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                 component: None,
                 name,
                 holes: Vec::new(),
+                id: None,
             });
         }
         if layer.is_none() {
@@ -2125,7 +2147,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             match t {
                 kind::ARC => self.arc(b, fixed_component),
                 kind::TRACK => self.track(b, fixed_component),
-                kind::VIA => self.via(b),
+                kind::VIA => self.via(b, fixed_component),
                 kind::PAD => self.pad(&blocks, fixed_component),
                 kind::TEXT => self.text(b, blocks[1], fixed_component),
                 kind::FILL => self.fill(b, fixed_component),
@@ -2221,6 +2243,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                 filled: false,
                 component: head.component,
                 net: None,
+                id: None,
             });
             return;
         }
@@ -2258,6 +2281,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                     shape: shape.clone(),
                     net: head.net,
                     component: head.component,
+                    id: None,
                 });
             } else {
                 self.board.graphics.push(Graphic {
@@ -2272,6 +2296,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                     filled: false,
                     component: head.component,
                     net: head.net,
+                    id: None,
                 });
             }
         }
@@ -2289,15 +2314,14 @@ impl<'d, 'f> PcbReader<'d, 'f> {
         .then_some(info.zone)
     }
 
-    fn via(&mut self, b: &[u8]) {
+    fn via(&mut self, b: &[u8], fixed: Option<ComponentId>) {
         if b.len() < VIA_GEOMETRY {
             self.skip_unsupported("via(s) without complete geometry", 1);
             return;
         }
         let mut c = Cursor::new(b);
-        let head = self.head(&mut c, None);
+        let head = self.head(&mut c, fixed);
         let id = head.free().then(|| format!("via:{}", self.primitive_index));
-        let part = head.component;
         let Head { flags1, net, .. } = head;
         c.skip(4);
         let position = self.pt(c.i32(), c.i32());
@@ -2324,6 +2348,8 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             net,
             mask: [ViaMask::Covered; 2],
             layer_diameters: via_layer_diameters(b, diameter, span, &self.copper_faces),
+            component: head.component,
+            id: None,
             protection: self
                 .via_structures
                 .get(&self.record_index)
@@ -2333,7 +2359,6 @@ impl<'d, 'f> PcbReader<'d, 'f> {
         let lands = [Layer::TOP_COPPER, Layer::BOTTOM_COPPER].map(|l| via.diameter_on(l));
         via.mask = via_mask(b, flags1, drill, lands, self.via_mask_from_hole);
         self.places.vias.push(id);
-        self.places.via_parts.push(part);
         self.board.vias.push(via);
     }
 
@@ -2620,6 +2645,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             net,
             die: pin_package(blocks[4]),
             id: self.pad_ids.remove(&self.primitive_index),
+            function: None,
         };
         for (layer, opening) in own_openings {
             self.pad_artwork(&pad, layer, &opening);
@@ -2657,6 +2683,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                 filled: true,
                 component: pad.component,
                 net: pad.net,
+                id: None,
             });
         }
     }
@@ -2800,6 +2827,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             component,
             knockout: inverted,
             frame,
+            id: None,
         });
         if font_kind != 2 {
             self.board.texts.extend(texts);
@@ -2962,6 +2990,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                 filled: false,
                 component: None,
                 net: None,
+                id: None,
             });
         }
         self.board.texts.push(BoardText {
@@ -2986,6 +3015,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             component: None,
             knockout: false,
             frame: None,
+            id: None,
         });
         true
     }
@@ -3071,6 +3101,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                 filled: true,
                 component: item.component,
                 net: None,
+                id: None,
             });
         }
         true
@@ -3117,6 +3148,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                 filled: true,
                 component: head.component,
                 net: head.net,
+                id: None,
             });
         }
     }
@@ -3178,6 +3210,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                     filled,
                     component: head.component,
                     net: None,
+                    id: None,
                 });
             }
         }
@@ -3205,6 +3238,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             component: head.component,
             name: None,
             holes: polygon.holes,
+            id: None,
         });
     }
 
@@ -3269,6 +3303,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                     filled: false,
                     component: head.component,
                     net: None,
+                    id: None,
                 });
             }
             return;
@@ -3304,6 +3339,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                     component: head.component,
                     name: None,
                     holes: poly.holes.clone(),
+                    id: None,
                 });
             } else {
                 self.board.graphics.push(Graphic {
@@ -3315,6 +3351,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                     filled: true,
                     component: head.component,
                     net: head.net,
+                    id: None,
                 });
             }
         }
