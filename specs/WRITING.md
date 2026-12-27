@@ -35,7 +35,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   its longer side. The legacy layer byte and the V7 layer id agree on top, bottom or
   multi-layer for both new pads and changes to the layer or drill. When package data extends the
   geometry block to 202 bytes, the extension length at byte 172 becomes 26. Shape edits set the
-  enable byte at 531 with the per-layer shapes and corner radii.
+  enable byte at 531 with the per-layer shapes and corner radii. A round through pad with a different
+  concentric diameter on the bottom alone uses the top, middle and bottom mode.
 - **AT-WR-2.4** Chamfered, trapezoid and custom pads become a square pad inside the copper, of half the
   shorter side at most, plus regions of the exact shape on copper, mask and paste. The square is
   moved where the middle of the shape has no copper, by the hole offset for pads with a hole. Its
@@ -63,7 +64,7 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   Arcs become straight pieces within 1 µm. One with an offset, rotation or scale of its own is left out and
   reported.
 - **AT-WR-2.10** Left out and reported (`altium.lib.not-written`): items on other layers, pads on inner
-  layers, shapes per layer (the top shape is written), ellipses, vias, plain texts, holes outside
+  layers, shapes per layer except AT-WR-2.3 (the top shape is written), ellipses, vias, plain texts, holes outside
   pads that are plated or end inside the board, holes of pads without copper, board outlines and
   cut-outs, models that are neither embedded STEP nor extruded,
   model scale, a hidden model (written as shown), dash styles (written solid), drawings that clear
@@ -253,7 +254,9 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   without nets, with its 3D models. Its description is the footprint's, not the part's.
 - **AT-WR-7.5** A part on the bottom is turned over with its layers. Mechanical layers change along the pairs of the
   board; those without a pair stay and are noted. Vias through the board become plated pads without a number,
-  with the same mask openings. Blind and buried ones are left out and noted.
+  in either span order. Their land diameters follow the layers. Openings with different mask margins use the pad for its
+  front and a mask drawing for its back. Via protection cannot go on a pad and is noted. Blind and buried vias are left out
+  and noted. AT-WR-2.10 applies when writing pads with different faces to a library.
 
 ## AT-DESKTOP-1 Desktop script generation
 

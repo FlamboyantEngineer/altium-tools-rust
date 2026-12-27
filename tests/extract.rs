@@ -386,6 +386,58 @@ fn a_footprint_is_the_same_from_both_sides() {
 
 /// AT-WR-7.5
 #[test]
+fn a_reversed_through_via_keeps_its_lands_and_asymmetric_mask_on_the_bottom() {
+    let part = "|SOURCEDESIGNATOR=B1|PATTERN=SOT|LAYER=BOTTOM|X=0mil|Y=0mil".to_owned();
+    let props = "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535";
+    let mut bytes = via(0, (10, 50), [32, 1]);
+    bytes.resize(5 + 246, 0);
+    bytes[1..5].copy_from_slice(&246_u32.to_le_bytes());
+    let data = &mut bytes[5..];
+    data[74] = 1;
+    for (offset, mils) in [(75, 26), (75 + 31 * 4, 30), (54, 4), (242, 1)] {
+        data[offset..offset + 4].copy_from_slice(&(mils * MILS).to_le_bytes());
+    }
+    let board = compound(&[
+        ("Board6/Data", records(&[props.to_owned()])),
+        ("Components6/Data", records(&[part])),
+        ("Vias6/Data", bytes),
+    ]);
+    let taken = extract_footprint(&board, Pick::Name("SOT"), &PLAIN).unwrap();
+    assert_eq!(taken.item.pads.len(), 1);
+    let pad = &taken.item.pads[0];
+    assert_eq!(pad.size.width, mil(30.0));
+    let back = pad.copper_on(Layer::BOTTOM_COPPER).unwrap();
+    assert_eq!(back.size.width, mil(26.0));
+    assert_eq!(pad.mask_margin, Some(mil(1.0)));
+    assert_eq!(pad.mask, [true, false]);
+    let mask = &taken.item.graphics[0];
+    assert_eq!(mask.layer, Layer::SolderMask(Side::Bottom));
+    assert_eq!(
+        mask.shape,
+        Shape::Circle {
+            center: pad.position,
+            radius: mil(17.0)
+        }
+    );
+    assert!(mask.filled);
+    let written = put_footprint(None, &taken.item, &LibraryOptions::default(), false).unwrap();
+    assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+    let read = &written.item.pads[0];
+    assert_eq!(read.size, pad.size);
+    assert_eq!(read.copper_on(Layer::BOTTOM_COPPER), Some(back));
+    assert_eq!(read.mask_margin, pad.mask_margin);
+    assert_eq!(read.mask, pad.mask);
+    assert!(
+        written
+            .item
+            .graphics
+            .iter()
+            .any(|g| g.layer == Layer::SolderMask(Side::Bottom) && g.filled)
+    );
+}
+
+/// AT-WR-7.5
+#[test]
 fn what_cannot_change_sides_or_be_a_pad_is_noted() {
     let part = "|SOURCEDESIGNATOR=B1|PATTERN=SOT|LAYER=BOTTOM|X=0mil|Y=0mil".to_owned();
     let props =
