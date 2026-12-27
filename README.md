@@ -117,7 +117,7 @@ copy, update and remove. `update_symbol` and `update_footprint` change an item i
 what the reader gives, and only what differs is written, so its other settings stay. `copy_symbol` and
 `copy_footprint` move an item to another library with all that this crate does not read. For more than one item
 open a `SymbolLibrary` or `FootprintLibrary`, which have the same as methods.
-`library::extract_symbol` and `library::extract_footprint` take a part out of a `.SchDoc` or `.PcbDoc` file as a
+`extract_symbol` and `extract_footprint` take a part out of a `.SchDoc` or `.PcbDoc` file as a
 library item, also when the library it came from is lost.
 
 [examples/summary.rs](examples/summary.rs) prints what a file holds, and

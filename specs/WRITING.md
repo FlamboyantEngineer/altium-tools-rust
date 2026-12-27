@@ -275,21 +275,25 @@ those in `kicad_tools::library`.
 
 - **AT-WR-7.1** `extract_symbol` gives a part of a sheet as a library symbol, with all its parts, at the origin, not
   turned or mirrored. The number of the designator becomes `?`. Footprint, pad map and description stay. The
-  display mode is the one on the sheet; others are noted. Images and text frames are left out and noted.
+  display mode is the one on the sheet; others are noted. Images and text frames are left out and noted
+  (`altium.extract.image-left-out`).
 - **AT-WR-7.2** A sheet does not tell which parameters came from the library. Without `keep_fields` the comment
-  and all parameters are left out and noted. With it they stay as they are written, with expressions such as
+  and all parameters are left out and noted (`altium.extract.field-left-out`). With it they stay as they are written, with expressions such as
   `=Value`. The names of the old library go in both cases.
 - **AT-WR-7.3** A part is found by its designator on the sheet, its unique id or its library name. A designator that
-  different items have is `Unsupported`, one that no item has `Missing`, another kind of file `NotLibrary`.
+  different items have is `Unsupported`, one that no item has `Missing`, another kind of file `WrongFile`, and an item
+  without a name `NoName`.
 - **AT-WR-7.4** `extract_footprint` gives a part of a board as a footprint at the origin, not turned, on the top side and
   without nets, with its 3D models. Its description is the footprint's. Component variables in plain
   text keep their placeholders so the next placement can supply its own designator and comment.
   Barcodes become fixed artwork with the values from the original placement.
 - **AT-WR-7.5** A part on the bottom is turned over with its layers. Mechanical layers change along the pairs of the
-  board; those without a pair stay and are noted. Vias through the board become plated pads without a number,
-  in either span order. Their land diameters follow the layers. Openings with different mask margins use the pad for its
-  front and a mask drawing for its back. Via protection cannot go on a pad and is noted. Blind and buried vias are left out
-  and noted. AT-WR-2.10 applies when writing pads with different faces to a library.
+  board; those without a pair stay and are noted (`altium.extract.layer-not-changed`). Vias stay vias, with their
+  lands by layer, mask openings and protection changing sides. What a library cannot hold of them AT-WR-2.18 reports
+  when the footprint is written.
+- **AT-WR-7.6** `extract_symbols` and `extract_footprints` take one item of each library name, in the order of the
+  file, and read the file once. Each is what the function for one item gives for the name. Parts without a name are
+  left out.
 
 ## AT-DESKTOP-1 Desktop script generation
 

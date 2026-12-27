@@ -46,7 +46,10 @@ use crate::compound_writer::same_name;
 use crate::write::{self, LibraryOptions, SymbolLibraryOptions};
 use crate::{pcb, sch};
 
-pub use crate::extract::{ExtractOptions, Extracted, Pick, extract_footprint, extract_symbol};
+pub use crate::extract::{
+    ExtractOptions, Extracted, Pick, extract_footprint, extract_footprints, extract_symbol,
+    extract_symbols,
+};
 pub use crate::write::{FootprintLibrary, SymbolLibrary};
 
 pub(crate) const SYMBOLS: &str = "Altium symbol library (.SchLib)";
