@@ -3,15 +3,16 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use ecad_edit::{Change, ItemId, Snapshot};
+use ecad_edit::{Change, ItemId, Snapshot, ViaFinish};
 use ecad_model::Board;
 use ecad_model::geometry::Point;
 use ecad_model::layer::{Layer, LayerSpan};
 
 use super::records::{self, Kind};
-use super::{EditError, copper, in_range, part_places, unsupported, via};
+use super::{EditError, copper, in_range, part_places, unsupported};
 use crate::compound::Compound;
 use crate::pcb::{Places, pcb_records};
+use crate::write::{finish_via, via_record};
 
 /// The changes that cannot be made, by their places in the list, and why.
 pub(super) type Refused = Vec<(usize, String)>;
@@ -147,6 +148,7 @@ impl<'a> Planner<'a> {
                 drill,
                 span,
                 net,
+                finish,
             } => {
                 if *span != LayerSpan::THROUGH && !self.spans.contains(span) {
                     return Err(unsupported(
@@ -156,7 +158,20 @@ impl<'a> Planner<'a> {
                 let place = *position + origin;
                 in_range([place])?;
                 let layers = [self.layer(span.from)?, self.layer(span.to)?];
-                let record = via(place, *diameter, *drill, layers, self.net(net.as_deref())?);
+                let mut record =
+                    via_record(place, *diameter, *drill, layers, self.net(net.as_deref())?);
+                if let Some(finish) = finish.as_ref().filter(|f| **f != ViaFinish::default()) {
+                    let mut lands = Vec::new();
+                    for (layer, land) in &finish.layer_diameters {
+                        lands.push((usize::from(self.layer(*layer)?) - 1, *land));
+                    }
+                    let ends = [Layer::TOP_COPPER, Layer::BOTTOM_COPPER].map(|end| {
+                        let own = finish.layer_diameters.iter().find(|(l, _)| *l == end);
+                        span.contains(end)
+                            .then(|| own.map_or(*diameter, |(_, land)| *land))
+                    });
+                    finish_via(&mut record, finish.mask, ends, lands);
+                }
                 Ok(Some((Kind::Via, record)))
             }
             Change::RemoveTrack { id } | Change::RemoveVia { id } => {

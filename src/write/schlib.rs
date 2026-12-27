@@ -9,17 +9,18 @@
 //! Images, text boxes and polygon holes are not written, and symbols are written where they are;
 //! each is reported.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use ecad_model::Diagnostic;
 use ecad_model::geometry::{
-    Color, Coord, Dash, Fill, FontFamily, HAlign, Point, Shape, Text, TextStyle, VAlign,
+    BBox, Color, Coord, Dash, Fill, FontFamily, HAlign, Point, Shape, Text, TextStyle, VAlign,
 };
 use ecad_model::schematic::{
     Field, FieldRole, Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, SimModel,
 };
 
+use super::loss::{self, Loss, Losses};
 use super::{Turn, Written, arc_start, bezier_points, block, clean, puti, turn, unique_id};
 use crate::compound_writer::{StorageNames, Writer, same_name};
 use crate::props::{Props, to_windows_1252};
@@ -73,10 +74,6 @@ pub(super) fn raw_fields(text: &[u8]) -> impl Iterator<Item = (&[u8], usize)> {
 /// values held characters that end a field, which became spaces.
 #[derive(Default)]
 pub(super) struct Record(pub(super) Vec<u8>, pub(super) usize);
-
-/// Said of values with characters that end a field.
-pub(super) const SEPARATORS: &str =
-    "bar(s), line breaks and such in values, which would end them (spaces are)";
 
 /// Schematic text and descriptions can store a literal pipe. Names in library
 /// indexes and binary pin strings have different encoding rules.
@@ -160,10 +157,22 @@ impl Record {
     }
 }
 
+/// A font of a library.
+#[derive(Clone, PartialEq)]
+pub(super) struct Font {
+    points: i64,
+    name: String,
+    /// Bold, italic, underlined and struck out, as in [`FONT_MARKS`].
+    marks: [bool; 4],
+    rotation: i64,
+}
+
+const FONT_MARKS: [&str; 4] = ["Bold", "Italic", "Underline", "StrikeOut"];
+
 /// The fonts of a library, which its texts name by number from 1.
+#[derive(Clone)]
 pub(super) struct Fonts {
-    /// Points, name, bold and italic.
-    fonts: Vec<(i64, String, bool, bool)>,
+    fonts: Vec<Font>,
     /// How many of them the library had before.
     before: usize,
 }
@@ -174,13 +183,12 @@ impl Fonts {
         // The count comes from the file; the header cannot list more than its keys.
         let count = header.int("FONTIDCOUNT").unwrap_or(0);
         let fonts: Vec<_> = (1..=count.clamp(0, header.len() as i64))
-            .map(|i| {
-                (
-                    header.int(&format!("SIZE{i}")).unwrap_or(DEFAULT_POINTS),
-                    header.str(&format!("FONTNAME{i}")).to_owned(),
-                    header.bool(&format!("BOLD{i}")),
-                    header.bool(&format!("ITALIC{i}")),
-                )
+            .map(|i| Font {
+                points: header.int(&format!("SIZE{i}")).unwrap_or(DEFAULT_POINTS),
+                name: header.str(&format!("FONTNAME{i}")).to_owned(),
+                marks: FONT_MARKS
+                    .map(|key| header.bool(&format!("{}{i}", key.to_ascii_uppercase()))),
+                rotation: header.int(&format!("ROTATION{i}")).unwrap_or(0),
             })
             .collect();
         let before = fonts.len();
@@ -192,14 +200,30 @@ impl Fonts {
     }
 
     fn number(&mut self, points: i64, name: &str, bold: bool, italic: bool) -> usize {
-        let same = |f: &(i64, String, bool, bool)| {
-            f.0 == points && f.1.eq_ignore_ascii_case(name) && (f.2, f.3) == (bold, italic)
+        self.number_of(&Font {
+            points,
+            name: name.to_owned(),
+            marks: [bold, italic, false, false],
+            rotation: 0,
+        })
+    }
+
+    /// The number of `font`, which the library gets when it does not have it.
+    pub fn number_of(&mut self, font: &Font) -> usize {
+        let same = |f: &Font| {
+            f.name.eq_ignore_ascii_case(&font.name)
+                && (f.points, f.marks, f.rotation) == (font.points, font.marks, font.rotation)
         };
         let at = self.fonts.iter().position(same);
         at.unwrap_or_else(|| {
-            self.fonts.push((points, name.to_owned(), bold, italic));
+            self.fonts.push(font.clone());
             self.fonts.len() - 1
         }) + 1
+    }
+
+    /// The font with this number.
+    pub fn get(&self, number: usize) -> Option<&Font> {
+        self.fonts.get(number.checked_sub(1)?)
     }
 
     /// The font for a text whose capitals are `height` tall. A text that names neither a font
@@ -223,18 +247,27 @@ impl Fonts {
         self.number(points, &clean(name), bold, italic)
     }
 
+    /// The same fonts, when the header has them all.
+    pub fn written(mut self) -> Self {
+        self.before = self.fonts.len();
+        self
+    }
+
     /// Adds the header's keys: the count, and the fonts the library did not have.
     fn write(&self, mut r: Record) -> Record {
         r = r.with("FontIdCount", self.fonts.len());
-        for (i, (points, name, bold, italic)) in self.fonts.iter().enumerate().skip(self.before) {
+        for (i, font) in self.fonts.iter().enumerate().skip(self.before) {
             let i = i + 1;
             r = r
-                .with(&format!("Size{i}"), points)
-                .with(&format!("FontName{i}"), name);
-            for (key, set) in [("Bold", bold), ("Italic", italic)] {
-                if *set {
+                .with(&format!("Size{i}"), font.points)
+                .with(&format!("FontName{i}"), &font.name);
+            for (key, set) in FONT_MARKS.iter().zip(font.marks) {
+                if set {
                     r = r.with(&format!("{key}{i}"), "T");
                 }
+            }
+            if font.rotation != 0 {
+                r = r.with(&format!("Rotation{i}"), font.rotation);
             }
         }
         r
@@ -257,6 +290,20 @@ fn overbar(name: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The field with the designator or the value: by the name that Altium or KiCad has for it, and else, for a symbol of
+/// another tool, by its role.
+fn main_field(s: &SchSymbol, role: FieldRole) -> Option<&Field> {
+    let altium = from_altium(s);
+    let name = match (role == FieldRole::Reference, altium) {
+        (true, true) => "Designator",
+        (true, false) => "Reference",
+        (false, true) => "Comment",
+        (false, false) => "Value",
+    };
+    let named = s.fields.iter().find(|f| f.name == name);
+    named.or_else(|| s.fields.iter().find(|f| f.role == role && !altium))
 }
 
 /// Whether `s` was read from an Altium file: that reader calls the designator field
@@ -284,10 +331,23 @@ fn from_altium(s: &SchSymbol) -> bool {
 /// `name` without a KiCad library prefix. In Altium's own names a colon is a character like
 /// any other.
 pub(super) fn bare<'a>(s: &SchSymbol, name: &'a str) -> &'a str {
-    match name.rsplit_once(':') {
+    match name.split_once(':') {
         Some((_, rest)) if !from_altium(s) => rest,
         _ => name,
     }
+}
+
+/// The report of a prefix that [`bare`] takes off the name of a symbol that is not known to be KiCad's, where it can
+/// be part of the name.
+fn prefix_note(s: &SchSymbol) -> Option<Diagnostic> {
+    let name = bare(s, &s.lib_id);
+    let prefix = s.lib_id.strip_suffix(name)?.strip_suffix(':')?;
+    let field = main_field(s, FieldRole::Reference);
+    if field.is_some_and(|f| f.name == "Reference") {
+        return None;
+    }
+    let text = format!("{name}: {prefix}: before the name is left out, as the name of a library");
+    Some(Diagnostic::warning("altium.lib.name-changed", text).about(name))
 }
 
 /// The name a symbol gets in a library.
@@ -310,31 +370,31 @@ pub(super) fn name_note(given: &str, name: &str) -> Option<Diagnostic> {
     } else {
         return None;
     };
-    Some(Diagnostic::warning(
-        "altium.lib.name-changed",
-        format!("{name}: {what}"),
-    ))
+    Some(Diagnostic::warning("altium.lib.name-changed", format!("{name}: {what}")).about(name))
 }
 
-/// The report of pins that are not where, or not called what, they should.
-pub(super) fn pin_note(name: &str, rounded: usize, far: usize) -> Option<Diagnostic> {
-    let mut what = Vec::new();
-    if rounded > 0 {
-        what.push(format!(
-            "{rounded} pin(s) moved to the 10 mil grid or with characters Altium pins cannot hold"
-        ));
-    }
-    if far > 0 {
-        what.push(format!(
-            "{far} pin(s) moved to 8.3 m from the origin, where Altium's sheets end"
-        ));
-    }
-    (!what.is_empty()).then(|| {
-        Diagnostic::warning(
+/// The reports of pins that are not where, or not called what, they should.
+pub(super) fn pin_notes(name: &str, rounded: usize, far: usize) -> Vec<Diagnostic> {
+    [
+        (
             "altium.lib.pin-rounded",
-            format!("{name}: {}", what.join("; ")),
-        )
+            rounded,
+            "pin(s) moved to the 10 mil grid or with characters Altium pins cannot hold",
+        ),
+        (
+            "altium.lib.pin-out-of-range",
+            far,
+            "pin(s) moved to 8.3 m from the origin, where Altium's sheets end",
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, n, _)| *n > 0)
+    .map(|(code, n, what)| {
+        Diagnostic::warning(code, format!("{name}: {n} {what}"))
+            .about(name)
+            .times(u32::try_from(n).unwrap_or(u32::MAX))
     })
+    .collect()
 }
 
 /// The description in Altium's component record.
@@ -354,7 +414,7 @@ pub(super) struct Component {
     /// The streams beside `data` that hold more about its pins.
     pub side: Vec<(&'static str, Vec<u8>)>,
     /// What was left out, and how often.
-    skipped: BTreeMap<&'static str, usize>,
+    lost: Losses,
 }
 
 impl Component {
@@ -365,17 +425,13 @@ impl Component {
             records: 0,
             diagnostics: Vec::new(),
             side: Vec::new(),
-            skipped: BTreeMap::new(),
+            lost: Losses::default(),
         };
         out.write(symbol, name, fonts);
         let given = bare(symbol, &symbol.lib_id);
+        out.diagnostics.extend(prefix_note(symbol));
         out.diagnostics.extend(name_note(given, name));
-        for (what, n) in &out.skipped {
-            out.diagnostics.push(Diagnostic::warning(
-                "altium.lib.not-written",
-                format!("{name}: {n} {what} not written"),
-            ));
-        }
+        out.diagnostics.extend(out.lost.diagnostics(name));
         out
     }
 
@@ -393,21 +449,19 @@ impl Component {
             records,
             diagnostics: Vec::new(),
             side: Vec::new(),
-            skipped: BTreeMap::new(),
+            lost: Losses::default(),
         };
         out.implementations(symbol, footprint, symbol_name(symbol), list);
-        let changed = out.skipped.get(SEPARATORS).copied().unwrap_or(0);
+        let changed = out.lost.count(loss::SEPARATORS);
         (out.data, changed)
     }
 
-    fn skip(&mut self, what: &'static str, n: usize) {
-        if n > 0 {
-            *self.skipped.entry(what).or_default() += n;
-        }
+    fn skip(&mut self, what: Loss, n: usize) {
+        self.lost.add(what, n);
     }
 
     fn text(&mut self, r: Record) {
-        self.skip(SEPARATORS, r.1);
+        self.skip(loss::SEPARATORS, r.1);
         let mut bytes = r.0;
         bytes.push(0);
         block(&mut self.data, &bytes);
@@ -415,15 +469,12 @@ impl Component {
     }
 
     fn write(&mut self, s: &SchSymbol, name: &str, fonts: &mut Fonts) {
-        self.skip(
-            "\"do not populate\" mark(s)",
-            usize::from(s.do_not_populate),
-        );
-        self.skip("image(s)", s.images.len());
-        self.skip("text box(es)", s.text_boxes.len());
+        self.skip(loss::UNPOPULATED, usize::from(s.do_not_populate));
+        self.skip(loss::IMAGES, s.images.len());
+        self.skip(loss::TEXT_BOXES, s.text_boxes.len());
         let turned = s.rotation.rem_euclid(360.0) != 0.0 || s.mirror_x || s.mirror_y;
         self.skip(
-            "placement(s) other than the origin (items stay where they are)",
+            loss::SYMBOL_PLACED,
             usize::from(turned || s.position != Point::ZERO),
         );
         let mut units = vec![(s.unit.max(1), &s.graphics, &s.pins)];
@@ -472,7 +523,7 @@ impl Component {
                 // Texts of the body are fields without a name.
                 let texts = s.fields.iter().filter(|f| f.name.is_empty());
                 for t in texts.map(|f| &f.text).filter(|t| t.visible) {
-                    self.skip("line break(s) in texts", t.text.matches('\n').count());
+                    self.skip(loss::LINE_BREAKS, t.text.matches('\n').count());
                     let text = t.text.replace('\n', " ");
                     drawings.push(placed(Record::new(4), t, fonts).with("Text", text));
                 }
@@ -509,9 +560,9 @@ impl Component {
                 self.records += 1;
                 rounded += usize::from(!written.on_grid || !written.spelled);
                 far += usize::from(!written.in_reach);
-                self.skip(TURNED, usize::from(between_quarters(p.direction)));
+                self.skip(loss::TURNED, usize::from(between_quarters(p.direction)));
                 index += 1;
-                self.skip(PIN_TYPE, usize::from(foreign_type(p)));
+                self.skip(loss::PIN_TYPE, usize::from(foreign_type(p)));
                 if let Some(net) = &p.hidden_net {
                     self.text(hidden_net(name, own, net));
                 }
@@ -536,27 +587,21 @@ impl Component {
                 self.side.push((stream, side_stream(stream, &entries)));
             }
         }
-        self.diagnostics.extend(pin_note(name, rounded, far));
+        self.diagnostics.extend(pin_notes(name, rounded, far));
         self.fields(s, name, fonts);
         let map = pin_map(s);
         let mapped = map.iter().any(|(pin, pads)| pads[..] != [*pin]);
         let footprint = s.footprint.as_deref().unwrap_or_default();
-        self.skip(
-            "pin to pad map(s) without a footprint",
-            usize::from(mapped && footprint.is_empty()),
-        );
-        self.skip(
-            "pad map(s) of pins that share a number",
-            conflicting_maps(s, &map),
-        );
+        self.skip(loss::MAP_ALONE, usize::from(mapped && footprint.is_empty()));
+        self.skip(loss::MAP_SHARED, conflicting_maps(s, &map));
         self.implementations(s, bare(s, footprint), name, None);
     }
 
     fn fields(&mut self, s: &SchSymbol, name: &str, fonts: &mut Fonts) {
         let field = |key: &str| s.fields.iter().find(|f| f.name == key);
-        let mut place = |r: Record, key: &str| {
+        let mut place = |r: Record, field: Option<&Field>| {
             let r = r.with("IndexInSheet", -1).with("OwnerPartId", -1);
-            match field(key) {
+            match field {
                 Some(Field {
                     text, show_name, ..
                 }) => {
@@ -576,10 +621,20 @@ impl Component {
             }
         };
         let altium = from_altium(s);
-        let (reference, value) = if altium {
-            ("Designator", "Comment")
-        } else {
-            ("Reference", "Value")
+        // Without a field of its own each text is shown beside the body.
+        let [above, below] = beside_body(s);
+        let made = |role: FieldRole, at: Point| Field {
+            name: String::new(),
+            text: Text::new(String::new(), at),
+            role,
+            show_name: false,
+        };
+        let own = [(FieldRole::Reference, above), (FieldRole::Value, below)]
+            .map(|(role, at)| (main_field(s, role), made(role, at)));
+        let [reference, value] = own.each_ref().map(|(own, made)| Some(own.unwrap_or(made)));
+        let written_above = |f: &str| {
+            let mut found = own.iter().filter_map(|(own, _)| *own);
+            found.any(|own| own.name == f)
         };
         // `*` is Altium's "not set".
         let designator = if s.designator.ends_with(['?', '*']) {
@@ -613,6 +668,7 @@ impl Component {
                 "datasheet" => same_elsewhere(),
                 "Description" => !s.properties.contains_key(COMPONENT_DESCRIPTION),
                 "Reference" | "Value" | "Footprint" => !altium,
+                _ if written_above(key) => true,
                 // The ki_ keys are KiCad's own.
                 _ => key.starts_with("ki_"),
             };
@@ -625,12 +681,12 @@ impl Component {
             // Altium has one of each, written above.
             let own = [("Designator", &s.designator), ("Comment", &s.value)];
             if let Some((_, written)) = own.iter().find(|(n, _)| key.eq_ignore_ascii_case(n)) {
-                let what = "field(s) with a name Altium reserves (Designator, Comment)";
+                let what = loss::FIELD_RESERVED;
                 self.skip(what, usize::from(*written != value));
                 continue;
             }
             self.text(
-                place(Record::new(41), key)
+                place(Record::new(41), field(key))
                     .with("Text", value)
                     .with("Name", key)
                     .with("UniqueID", unique_id(&format!("{name}/{key}"))),
@@ -641,7 +697,7 @@ impl Component {
         for f in s.fields.iter().filter(|f| !f.name.is_empty()) {
             let key = f.name.as_str();
             if !seen.insert(key) {
-                self.skip("field(s) with the name of another one", 1);
+                self.skip(loss::FIELD_REPEATED, 1);
                 continue;
             }
             let known = match key {
@@ -649,19 +705,19 @@ impl Component {
                     !altium
                         && (key != "Datasheet" && key != "Description" || f.text.text.is_empty())
                 }
-                _ => key == reference || key == value || key.starts_with("ki_"),
+                _ => written_above(key) || key.starts_with("ki_"),
             };
             if known || s.properties.contains_key(key) {
                 continue;
             }
             let own = [("Designator", &s.designator), ("Comment", &s.value)];
             if let Some((_, written)) = own.iter().find(|(n, _)| key.eq_ignore_ascii_case(n)) {
-                let what = "field(s) with a name Altium reserves (Designator, Comment)";
+                let what = loss::FIELD_RESERVED;
                 self.skip(what, usize::from(**written != f.text.text));
                 continue;
             }
             self.text(
-                place(Record::new(41), key)
+                place(Record::new(41), field(key))
                     .with("Text", &f.text.text)
                     .with("Name", key)
                     .with("UniqueID", unique_id(&format!("{name}/{key}"))),
@@ -670,7 +726,7 @@ impl Component {
         let written = |f: &&Field| f.text.visible || !f.name.is_empty();
         let turned = s.fields.iter().filter(written);
         let turned = turned.filter(|f| between_quarters(f.text.rotation)).count();
-        self.skip(TURNED, turned);
+        self.skip(loss::TURNED, turned);
     }
 
     /// The list of models: the footprint and the simulation model, each current for its type.
@@ -788,6 +844,26 @@ impl Component {
             );
         }
     }
+}
+
+/// Where the designator and the value of a symbol go that has no place for them: above and below its first part.
+fn beside_body(s: &SchSymbol) -> [Point; 2] {
+    let mut body = BBox::default();
+    for g in &s.graphics {
+        body.union(&g.shape.bbox());
+    }
+    for pin in &s.pins {
+        body.include(pin.position);
+    }
+    if body.is_empty() {
+        body.include(Point::ZERO);
+    }
+    let grid = |v: Coord| (v as f64 / UNIT as f64).round() as Coord * UNIT;
+    let x = grid(body.min.x);
+    [
+        Point::new(x, grid(body.max.y) + 5 * UNIT),
+        Point::new(x, grid(body.min.y) - 15 * UNIT),
+    ]
 }
 
 /// The pads of every pin number of a symbol, a complete map as Altium keeps it. Pins of several
@@ -981,9 +1057,6 @@ fn justification(s: &TextStyle) -> u8 {
     h + 3 * v
 }
 
-/// Said of texts and pins that Altium cannot turn as asked.
-pub(super) const TURNED: &str = "angle(s) between quarter turns (the nearest one is)";
-
 /// Whether an angle is none of the four Altium has for texts and pins.
 pub(super) fn between_quarters(degrees: f64) -> bool {
     let past = degrees.rem_euclid(90.0);
@@ -1029,19 +1102,16 @@ fn closed(points: &[Point]) -> bool {
 }
 
 /// Counts what the record of `g` cannot hold.
-pub(super) fn lost(g: &SchGraphic, mut skip: impl FnMut(&'static str, usize)) {
+pub(super) fn lost(g: &SchGraphic, mut skip: impl FnMut(Loss, usize)) {
     if let Shape::Polygon(p) = &g.shape {
-        skip("polygon hole(s)", p.holes.len());
+        skip(loss::POLYGON_HOLES, p.holes.len());
     }
     if let Shape::Arc {
         start_angle, sweep, ..
     } = g.shape
     {
         let lost = !start_angle.is_finite() || !sweep.is_finite();
-        skip(
-            "arc(s) with an angle that is not a number",
-            usize::from(lost),
-        );
+        skip(loss::ARC_ANGLE, usize::from(lost));
     }
     let filled = !matches!(g.fill, Fill::None);
     let open = match &g.shape {
@@ -1049,7 +1119,7 @@ pub(super) fn lost(g: &SchGraphic, mut skip: impl FnMut(&'static str, usize)) {
         Shape::Polyline { points } => !closed(points),
         _ => false,
     };
-    skip("fill(s) of open shapes", usize::from(filled && open));
+    skip(loss::OPEN_FILL, usize::from(filled && open));
     let straight = match &g.shape {
         Shape::Line { .. } | Shape::Bezier { .. } => true,
         Shape::Polyline { points } => !(filled && closed(points)),
@@ -1057,17 +1127,11 @@ pub(super) fn lost(g: &SchGraphic, mut skip: impl FnMut(&'static str, usize)) {
         _ => false,
     };
     let dashed = g.stroke.dash != Dash::Solid && !g.stroke.is_none();
-    skip(
-        "dash style(s) of curves and polygons",
-        usize::from(dashed && !straight),
-    );
-    skip("line ending(s)", usize::from(g.stroke.has_endings()));
+    skip(loss::CURVE_DASH, usize::from(dashed && !straight));
+    skip(loss::LINE_ENDINGS, usize::from(g.stroke.has_endings()));
     if let Fill::Color(c) = g.fill {
         let kept = matches!(c.a, 0 | HALF | 255);
-        skip(
-            "fill opacity value(s) other than none, half and full (the nearest is)",
-            usize::from(!kept),
-        );
+        skip(loss::OPACITY, usize::from(!kept));
     }
 }
 
@@ -1209,8 +1273,6 @@ pub(super) fn graphic(g: &SchGraphic) -> Option<Record> {
     })
 }
 
-pub(super) const PIN_TYPE: &str = "pin type(s) Altium does not have (passive is)";
-
 /// Whether Altium has no electrical type like the pin's.
 pub(super) fn foreign_type(p: &Pin) -> bool {
     use PinElectrical::{Free, NoConnect, Unspecified};
@@ -1272,8 +1334,10 @@ pub(super) fn pin(p: &Pin, unit: u32) -> PinBytes {
     out.push(0);
     out.extend_from_slice(&(unit as u16).to_le_bytes());
     out.extend_from_slice(&[0, inner_edge, outer_edge, 0, outer]);
-    // No description, then a byte Altium always sets.
-    out.extend_from_slice(&[0, 1, electrical, flags]);
+    spelled &= super::fits(&p.description);
+    out.extend(super::pascal(&p.description));
+    // Altium always sets the first byte.
+    out.extend_from_slice(&[1, electrical, flags]);
     for v in place {
         out.extend_from_slice(&v.to_le_bytes());
     }
@@ -1312,6 +1376,18 @@ pub(super) fn pin(p: &Pin, unit: u32) -> PinBytes {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn schlib(symbols: &[SchSymbol], options: &SymbolLibraryOptions) -> Written {
+    let (file, diagnostics) = schlib_file(symbols, options);
+    Written {
+        bytes: file.finish(),
+        diagnostics,
+    }
+}
+
+/// [`schlib`] before the file is laid out.
+pub(super) fn schlib_file(
+    symbols: &[SchSymbol],
+    options: &SymbolLibraryOptions,
+) -> (Writer, Vec<Diagnostic>) {
     let mut cf = Writer::new();
     let mut diagnostics = Vec::new();
     let mut taken = StorageNames::new(super::SCHLIB_ENTRIES);
@@ -1326,7 +1402,7 @@ pub fn schlib(symbols: &[SchSymbol], options: &SymbolLibraryOptions) -> Written 
         let storage = taken.give(&name);
         let c = Component::new(s, &name, &mut fonts);
         weight += c.records;
-        list = entry(list, i, s, &name);
+        list = Entry::of(s, &name).listed(list, i);
         diagnostics.extend(c.diagnostics);
         cf.add_stream(&format!("{storage}/Data"), c.data);
         for (stream, data) in c.side {
@@ -1362,21 +1438,35 @@ pub fn schlib(symbols: &[SchSymbol], options: &SymbolLibraryOptions) -> Written 
     if !keys.is_empty() {
         cf.add_stream("SectionKeys", section_keys(&keys));
     }
-    Written {
-        bytes: cf.finish(),
-        diagnostics,
-    }
+    (cf, diagnostics)
 }
 
-/// Adds symbol number `i`, called `name`, to a header's component list.
-fn entry(r: Record, i: usize, s: &SchSymbol, name: &str) -> Record {
-    let r = r.with(&format!("LibRef{i}"), name);
-    let r = match description(s) {
-        "" => r,
-        d => r.with(&format!("CompDescr{i}"), d),
-    };
-    let parts = s.other_units.iter().map(|u| u.unit).max().unwrap_or(1);
-    r.with(&format!("PartCount{i}"), parts.max(s.unit) + 1)
+/// What a library's header lists of a symbol.
+pub(super) struct Entry<'a> {
+    pub(super) name: &'a str,
+    pub(super) description: &'a str,
+    pub(super) parts: u32,
+}
+
+impl<'a> Entry<'a> {
+    pub(super) fn of(s: &'a SchSymbol, name: &'a str) -> Self {
+        let parts = s.other_units.iter().map(|u| u.unit).max().unwrap_or(1);
+        Self {
+            name,
+            description: description(s),
+            parts: parts.max(s.unit),
+        }
+    }
+
+    /// Adds it to a header's component list as number `i`.
+    fn listed(&self, r: Record, i: usize) -> Record {
+        let r = r.with(&format!("LibRef{i}"), self.name);
+        let r = match self.description {
+            "" => r,
+            d => r.with(&format!("CompDescr{i}"), d),
+        };
+        r.with(&format!("PartCount{i}"), self.parts + 1)
+    }
 }
 
 /// The `SectionKeys` stream: storage names of symbols whose own name cannot be one.
@@ -1393,17 +1483,17 @@ pub(super) fn section_keys(keys: &[(String, String)]) -> Vec<u8> {
     out
 }
 
-/// The library header `old` with `symbol` added to its component list as `name`, or in the
+/// The library header `old` with `entry` added to its component list, or in the
 /// place of the entry called `old_name`. `records` is how many records the library gained, and
 /// `fonts` its fonts with the new ones.
 pub(super) fn updated_header(
     old: &[u8],
-    symbol: &SchSymbol,
-    name: &str,
+    entry: &Entry<'_>,
     old_name: &str,
     records: i64,
     fonts: Option<&Fonts>,
 ) -> Option<Vec<u8>> {
+    let name = entry.name;
     let len = u32::from_le_bytes(old.get(..4)?.try_into().ok()?) as usize;
     let text = old.get(4..4 + len)?;
     let rest = &old[4 + len..];
@@ -1427,16 +1517,22 @@ pub(super) fn updated_header(
     };
     let count = usize::try_from(number("CompCount").unwrap_or(0)).ok()?;
     count.checked_add(1)?;
-    let parsed = Props::parse(text);
-    // The count comes from the file; the record cannot list more than its keys.
-    let listed = |i: &usize| parsed.str(&format!("LIBREF{i}"));
-    let mut places = 0..count.min(parsed.len());
-    // Names that differ only in case can stand side by side.
-    let place = places
-        .clone()
-        .find(|i| listed(i) == old_name)
-        .or_else(|| places.find(|i| same_name(listed(i), old_name)))
-        .unwrap_or(count);
+    // The names of a large library take long to parse. One of plain letters stands in its field as it is.
+    let is_listed = !old_name.is_ascii()
+        || props.iter().any(|(_, value, _)| {
+            let value = value.strip_prefix(b"=").unwrap_or(value);
+            value.eq_ignore_ascii_case(old_name.as_bytes())
+        });
+    let place = is_listed.then(|| {
+        let parsed = Props::parse(text);
+        // The count comes from the file; the record cannot list more than its keys.
+        let listed = |i: &usize| parsed.str(&format!("LIBREF{i}"));
+        let mut places = 0..count.min(parsed.len());
+        // Names that differ only in case can stand side by side.
+        let exact = places.clone().find(|i| listed(i) == old_name);
+        exact.or_else(|| places.find(|i| same_name(listed(i), old_name)))
+    });
+    let place = place.flatten().unwrap_or(count);
     // The keys rewritten below, in both spellings.
     let mut dropped = vec!["CompCount".to_owned(), "Weight".to_owned()];
     for key in ["LibRef", "CompDescr", "PartCount"] {
@@ -1470,7 +1566,7 @@ pub(super) fn updated_header(
     if let Some(fonts) = fonts {
         out = fonts.write(out);
     }
-    out = entry(out, place, symbol, name);
+    out = entry.listed(out, place);
     out.0.push(0);
     let mut bytes = Vec::new();
     block(&mut bytes, &out.0);

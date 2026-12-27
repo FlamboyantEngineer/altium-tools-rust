@@ -20,9 +20,11 @@ use crate::props::fold;
 use crate::{Error, FileKind, ReadOptions};
 
 mod documents;
+mod edit;
 mod harness;
 
 pub use documents::{OpenedProject, ProjectDocuments, project_documents};
+pub use edit::{ProjectEditError, add_documents, library_sources};
 
 /// A parsed `.PrjPcb`: its documents, variants and the design options the readers use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

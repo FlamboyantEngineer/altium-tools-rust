@@ -4,10 +4,10 @@
 //! | File | Read with | Result in [`Design`] | Written with |
 //! | --- | --- | --- | --- |
 //! | `.PcbDoc` board | [`read_pcbdoc`] | `board` | changed in place with the feature `edit` |
-//! | `.PcbLib` footprints | [`read_pcblib`] | `footprints`, one board each | [`write::pcblib`], [`write::add_footprint`] |
+//! | `.PcbLib` footprints | [`read_pcblib`] | `footprints`, one board each | [`write::pcblib`], [`library::put_footprint`] |
 //! | `.SchDoc`, `.SchDot` sheet | [`read_schdoc`] | `schematic` with one sheet | fields of parts changed in place with the feature `edit` |
-//! | `.SchLib` symbols | [`read_schlib`] | `symbols` | [`write::schlib`], [`write::add_symbol`] |
-//! | `.PrjPcb` project | [`read_project`], [`read_project_from`] | `schematic`, `board`, `variants` | |
+//! | `.SchLib` symbols | [`read_schlib`] | `symbols` | [`write::schlib`], [`library::put_symbol`] |
+//! | `.PrjPcb` project | [`read_project`], [`read_project_from`] | `schematic`, `board`, `variants` | [`project::add_documents`] lists more documents |
 //!
 //! [`read_any`] chooses the reader of a single file by its extension, or by what is in it when the name has none
 //! that is known ([`FileKind`]). A project is more than its
@@ -28,7 +28,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! [`library`] lists, reads, adds, changes and removes single items of a library.
+//! [`library`] lists, reads, adds, copies, changes and removes the items of a library.
 //!
 //! Readers fail only when a file cannot be opened at all ([`Error`]). Everything else that cannot
 //! be read is skipped and listed in [`Design::diagnostics`]. The `specs` folder of the repository
@@ -240,7 +240,7 @@ fn is_ascii_document(bytes: &[u8]) -> bool {
     })
 }
 
-/// Errors returned by the readers. Adding to a library has its own, [`write::UpdateError`].
+/// Errors returned by the readers. Adding to a library has its own, [`library::LibraryError`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {

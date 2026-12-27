@@ -5,12 +5,18 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read as _, Write as _};
 use std::path::PathBuf;
 
-use altium_tools::edit::{BoardFile, EditError, StackupChanged, change_stackup, read_board};
+use altium_tools::edit::{
+    BoardBytes, BoardFile, EditError, STACKUP, StackupChanged, change_stackup, read_board,
+    stackup_support,
+};
 use ecad_model::Board;
 use ecad_model::board::Track;
 use ecad_model::geometry::Color;
-use ecad_model::layer::{Layer, StackEntry, StackMaterial};
-use ecad_model::stackup::{DielectricKind, StackLayer, Stackup, SurfaceFinish, ViaKind};
+use ecad_model::layer::{Layer, Side, StackEntry, StackMaterial};
+use ecad_model::stackup::{
+    DielectricKind, DielectricModel, MaterialProperties, StackLayer, Stackup, SurfaceFinish,
+    ViaKind,
+};
 
 const NAME: &str = "simple.PcbDoc";
 const TOP: usize = 3;
@@ -160,12 +166,17 @@ fn change(bytes: &[u8], edit: impl FnOnce(&mut Stackup)) -> StackupChanged {
     change_stackup(NAME, bytes, &stack).unwrap()
 }
 
+fn messages(changed: &StackupChanged) -> Vec<&str> {
+    let all = changed.diagnostics.iter();
+    all.map(|d| d.message.as_str()).collect()
+}
+
 fn refused(bytes: &[u8], edit: impl FnOnce(&mut Stackup)) -> String {
     let mut stack = board(bytes).stack();
     edit(&mut stack);
     match change_stackup(NAME, bytes, &stack) {
         Err(EditError::Unsupported(why)) => why,
-        other => panic!("not refused: {:?}", other.map(|c| c.notes)),
+        other => panic!("not refused: {:?}", other.map(|c| c.diagnostics)),
     }
 }
 
@@ -201,7 +212,7 @@ fn the_same_stack_changes_nothing() {
     for bytes in [sample(), with_document(DOCUMENT)] {
         let changed = change(&bytes, |_| {});
         assert!(changed.bytes == bytes);
-        assert_eq!(changed.notes, Vec::<String>::new());
+        assert_eq!(messages(&changed), [""; 0]);
     }
 }
 
@@ -315,7 +326,7 @@ fn values_change_in_the_document() {
         stack.finish = [None, Some(gold.clone())];
         stack.plating.hole_wall = Some(25_000);
     });
-    assert_eq!(changed.notes, Vec::<String>::new());
+    assert_eq!(messages(&changed), [""; 0]);
     let text = document(&changed.bytes);
     for there in [
         r#"Type="LengthValue">2.7559mil<"#,
@@ -534,26 +545,26 @@ fn notes_name_what_is_not_written() {
         stack.plating.hole_wall = Some(20_000);
     });
     assert!(
-        plain.notes[0].contains("the plating of holes, the further properties"),
+        messages(&plain)[0].contains("the plating of holes, the further properties"),
         "{:?}",
-        plain.notes
+        plain.diagnostics
     );
     let bytes = with_document(DOCUMENT);
-    let notes = change(&bytes, |stack| {
+    let changed = change(&bytes, |stack| {
         stack.layers[CORE].entry.properties.modulus_gpa = Some(24.0);
         stack.layers[CORE].entry.thickness_locked = true;
         stack.build.impedance_controlled = true;
-    })
-    .notes;
+    });
+    let notes = messages(&changed);
     assert!(
         notes[0].contains("locked thickness of Dielectric 1"),
         "{notes:?}"
     );
     assert!(notes[1].contains("impedance control"), "{notes:?}");
-    let notes = change(&bytes, |stack| {
+    let changed = change(&bytes, |stack| {
         stack.layers[TOP].entry.name = "Front".to_owned();
-    })
-    .notes;
+    });
+    let notes = messages(&changed);
     assert!(notes[0].contains("Design rules"), "{notes:?}");
 }
 
@@ -567,14 +578,14 @@ fn notes_name_what_the_file_keeps() {
         assert!(stack.plating.hole_wall.is_some());
         stack.plating.hole_wall = None;
     });
-    let notes = changed.notes.join("\n");
+    let notes = messages(&changed).join("\n");
     assert!(notes.contains("core or prepreg of Dielectric 1"), "{notes}");
     assert!(notes.contains("plating of holes"), "{notes}");
     let kept = board(&changed.bytes).stack();
     assert_eq!(kept.plating.hole_wall, Some(18_000));
     // The rows alone can be without.
     let plain = change(&sample(), |s| s.layers[CORE].entry.kind = None);
-    assert_eq!(plain.notes, [""; 0]);
+    assert_eq!(messages(&plain), [""; 0]);
     assert_eq!(board(&plain.bytes).stack().layers[CORE].entry.kind, None);
 }
 
@@ -597,6 +608,10 @@ fn a_file_changes_with_a_backup() {
     let now = std::fs::read(&path).unwrap();
     assert_eq!(board(&now).stack().layers[CORE].entry.thickness, 1_000_000);
     let late = file.change_stackup(&old, &new).unwrap_err();
+    assert!(
+        matches!(&late, EditError::Changed(p) if *p == path),
+        "{late}"
+    );
     assert!(late.to_string().contains("changed meanwhile"), "{late}");
     assert_eq!(std::fs::read(&path).unwrap(), now);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -640,7 +655,10 @@ fn boards() {
                     let off = (a.entry.thickness - b.entry.thickness).abs();
                     assert!(off <= 3, "{name}: {off} nm");
                 }
-                assert_eq!(changed.notes.iter().find(|n| n.starts_with("Not")), None);
+                assert_eq!(
+                    messages(&changed).iter().find(|n| n.starts_with("Not")),
+                    None
+                );
 
                 // Two more copper layers, below the top one.
                 let mut more = old.clone();
@@ -666,4 +684,159 @@ fn boards() {
             });
         }
     });
+}
+
+/// The layer with a value in every field.
+fn everything(entry: &StackEntry) -> StackEntry {
+    let text = |t: &str| Some(t.to_owned());
+    StackEntry {
+        layer: entry.layer,
+        material: entry.material,
+        name: format!("New {}", entry.name),
+        thickness: 76_200,
+        thickness_locked: true,
+        color: Some(Color {
+            r: 1,
+            g: 2,
+            b: 3,
+            a: 255,
+        }),
+        kind: (entry.material == StackMaterial::Dielectric).then_some(DielectricKind::Prepreg),
+        substance: "Stuff".to_owned(),
+        dielectric_constant: Some(3.3),
+        loss_tangent: Some(0.012),
+        properties: MaterialProperties {
+            manufacturer: text("Maker"),
+            description: text("Words"),
+            construction: text("1080"),
+            process: text("Pressed"),
+            flammability: text("V-0"),
+            resin_percent: Some(55.0),
+            frequency_hz: Some(1e9),
+            dielectric_model: Some(DielectricModel::DjordjevicSarkar),
+            resistivity_ohm_m: Some(1e12),
+            strength_kv_mm: Some(50.0),
+            glass_transition_c: Some(150.0),
+            decomposition_c: Some(340.0),
+            conductivity_w_mk: Some(0.4),
+            expansion_xy_ppm: Some(14.0),
+            expansion_z_ppm: Some(45.0),
+            density_g_cm3: Some(1.9),
+            modulus_gpa: Some(24.0),
+            poisson: Some(0.15),
+            tensile_mpa: Some(300.0),
+            moisture_percent: Some(0.1),
+            other: BTreeMap::from([("Batch".to_owned(), "7".to_owned())]),
+        },
+    }
+}
+
+/// AT-ED-7.9: a file reads back with what its support says, and without the rest.
+#[test]
+fn a_file_stores_what_its_support_says() {
+    for (bytes, described) in [(with_document(DOCUMENT), true), (sample(), false)] {
+        let support = stackup_support(&bytes).unwrap();
+        assert_eq!(support == STACKUP, described);
+        let old = board(&bytes).stack();
+        for at in 0..old.layers.len() {
+            // The document of the sample has no bottom solder mask.
+            if described && old.layers[at].entry.layer == Some(Layer::SolderMask(Side::Bottom)) {
+                continue;
+            }
+            let mut new = old.clone();
+            new.layers[at].entry = everything(&old.layers[at].entry);
+            let changed = change_stackup(NAME, &bytes, &new).unwrap();
+            assert_eq!(changed.stack, board(&changed.bytes).stack());
+            let mut expected = support.trimmed_layer(&new.layers[at].entry);
+            // What the file cannot change is as it was.
+            expected.color = old.layers[at].entry.color;
+            expected.properties.other = old.layers[at].entry.properties.other.clone();
+            assert_eq!(changed.stack.layers[at].entry, expected);
+        }
+        let mut new = old;
+        let finish = SurfaceFinish {
+            name: "ENIG".to_owned(),
+            ..SurfaceFinish::default()
+        };
+        new.finish = [Some(finish.clone()), Some(finish)];
+        new.plating.hole_wall = Some(25_400);
+        new.plating.cap = Some(10_160);
+        new.build.impedance_controlled = true;
+        let got = change_stackup(NAME, &bytes, &new).unwrap().stack;
+        let expected = support.trimmed(&new);
+        assert_eq!(got.finish, expected.finish);
+        assert_eq!(got.plating, expected.plating);
+        assert_eq!(got.build, expected.build);
+    }
+}
+
+/// AT-ED-7.6: the figures that a file did not keep are given for each layer.
+#[test]
+fn lost_figures_are_data() {
+    let bytes = with_document(DOCUMENT);
+    let changed = change(&bytes, |stack| {
+        let core = &mut stack.layers[CORE].entry.properties;
+        core.glass_transition_c = Some(150.0);
+        core.density_g_cm3 = Some(1.9);
+    });
+    let [lost] = &changed.lost[..] else {
+        panic!("{:?}", changed.lost)
+    };
+    assert_eq!(lost.layer, CORE);
+    let density = MaterialProperties {
+        density_g_cm3: Some(1.9),
+        ..MaterialProperties::default()
+    };
+    assert_eq!(lost.properties, density);
+    assert_eq!(
+        changed.diagnostics[0].code,
+        "altium.pcb.stackup-not-written"
+    );
+    let fits = change(&bytes, |stack| {
+        stack.layers[CORE].entry.properties.glass_transition_c = Some(150.0);
+    });
+    assert_eq!(fits.lost, []);
+    // The document of the sample does not list this layer.
+    let mut unlisted = 0;
+    let changed = change(&bytes, |stack| {
+        unlisted = stack.layers.len() - 3;
+        stack.layers[unlisted].entry.properties.manufacturer = Some("Smith".to_owned());
+    });
+    assert_eq!(changed.lost[0].layer, unlisted);
+    let notes = messages(&changed);
+    assert!(notes[0].contains("Bottom Solder"), "{notes:?}");
+}
+
+/// AT-ED-7.5: a stack with more copper than Altium has layers for is refused.
+#[test]
+fn more_than_32_copper_layers_are_refused() {
+    let with = |copper: usize| {
+        let mut stack = board(&sample()).stack();
+        let new = (2..copper).flat_map(|i| {
+            [
+                layer(&format!("Prepreg {i}"), StackMaterial::Dielectric, 25_400),
+                layer(&format!("Inner {i}"), StackMaterial::Copper, 12_700),
+            ]
+        });
+        stack.layers.splice(CORE..CORE, new);
+        change_stackup(NAME, &sample(), &stack)
+    };
+    let most = with(32).unwrap();
+    assert_eq!(board(&most.bytes).copper_layers().len(), 32);
+    let why = with(34).unwrap_err().to_string();
+    assert!(why.contains("32"), "{why}");
+}
+
+/// AT-ED-7.7: a board in memory changes its stack as one on disk does.
+#[test]
+fn a_board_in_memory_gets_another_stack() {
+    let mut file = BoardBytes::new(NAME, sample()).unwrap();
+    let old = board(&sample()).stack();
+    let mut new = old.clone();
+    new.layers[CORE].entry.thickness = 1_000_000;
+    let changed = file.change_stackup(&old, &new).unwrap();
+    assert!(changed.bytes == file.bytes());
+    let late = file.change_stackup(&old, &new);
+    assert!(matches!(late, Err(EditError::Changed(_))));
+    assert!(changed.bytes == file.into_bytes());
 }

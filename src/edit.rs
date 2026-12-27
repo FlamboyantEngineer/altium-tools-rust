@@ -2,7 +2,7 @@
 //!
 //! [`change_board`] turns the bytes of a `.PcbDoc` file into those of the changed board. Every
 //! record that no change is about stays as it is, byte for byte, including what this crate does not read.
-//! [`BoardFile`] does the same to a file on disk, as an [`ecad_edit::Target`]:
+//! [`BoardBytes`] and, for a file on disk, [`BoardFile`] do the same as an [`ecad_edit::Target`]:
 //!
 //! ```no_run
 //! use altium_tools::edit::BoardFile;
@@ -35,27 +35,31 @@ mod records;
 mod stack;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 
 use ecad_edit::{BoardIds, Change, ItemId, Snapshot};
+use ecad_model::Diagnostic;
 use ecad_model::board::Board;
 use ecad_model::geometry::{Point, Shape, normalize_degrees};
 
+pub use backup::{Keep, backup_of, replace_file};
 pub use fields::{FieldChange, FieldConflict, FieldsChanged, change_fields};
-pub use file::{BoardFile, change_fields_in_file};
-pub use stack::{StackupChanged, change_stackup};
+pub use file::{BoardBytes, BoardFile, change_fields_in_file};
+pub use stack::{STACKUP, StackupChanged, change_stackup, stackup_support};
 
 use crate::Error;
 use crate::compound::Compound;
 use crate::pcb::{Places, rules};
 use crate::props::{Props, records as properties};
-use crate::write::{arc_record, iu, mil, track_record};
+use crate::write::{VIA_FINISH_END, arc_record, has_finish, mil, track_record};
 use motion::Motion;
 use records::{Kind, set_property, split, split_properties, without};
 
-/// Why a board was not changed.
+/// Why a board or a sheet was not changed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum EditError {
-    /// The board cannot be read.
+    /// It cannot be read.
     Read(Error),
     /// The file cannot be read or written.
     Io(std::io::Error),
@@ -63,6 +67,15 @@ pub enum EditError {
     Damaged(String),
     /// The change cannot be made in a file; holds the reason.
     Unsupported(String),
+    /// This file is no longer what the change was made from: read it again.
+    Changed(PathBuf),
+    /// This file may not be written.
+    ReadOnly(PathBuf),
+    /// Another edit of the file is at work, or one was interrupted.
+    Busy {
+        /// The folder that says so. After an interrupted edit it can be deleted.
+        staging: PathBuf,
+    },
 }
 
 impl std::fmt::Display for EditError {
@@ -70,8 +83,18 @@ impl std::fmt::Display for EditError {
         match self {
             Self::Read(e) => e.fmt(f),
             Self::Io(e) => e.fmt(f),
-            Self::Damaged(what) => write!(f, "{what} of the board is damaged"),
+            Self::Damaged(what) => write!(f, "{what} is damaged"),
             Self::Unsupported(why) => f.write_str(why),
+            Self::Changed(path) => {
+                write!(f, "{} changed meanwhile: read it again", path.display())
+            }
+            Self::ReadOnly(path) => write!(f, "{} is read-only", path.display()),
+            Self::Busy { staging } => write!(
+                f,
+                "{} exists: another edit is at work, or one was interrupted. In that case delete it; the file and its \
+                 backups are beside it",
+                staging.display()
+            ),
         }
     }
 }
@@ -81,8 +104,18 @@ impl std::error::Error for EditError {
         match self {
             Self::Read(e) => Some(e),
             Self::Io(e) => Some(e),
-            Self::Damaged(_) | Self::Unsupported(_) => None,
+            Self::Damaged(_)
+            | Self::Unsupported(_)
+            | Self::Changed(_)
+            | Self::ReadOnly(_)
+            | Self::Busy { .. } => None,
         }
+    }
+}
+
+impl From<std::io::Error> for EditError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
     }
 }
 
@@ -91,7 +124,7 @@ fn unsupported(why: impl Into<String>) -> EditError {
 }
 
 /// A changed board.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Changed {
     /// The bytes of the file.
@@ -99,7 +132,7 @@ pub struct Changed {
     /// The ids of the new tracks and vias, in the order of the changes that add them.
     pub added: Vec<ItemId>,
     /// What to do or to know when the file is opened in Altium Designer.
-    pub notes: Vec<String>,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Reads a board for changing it: with ids of what can be changed, and with its rules.
@@ -111,7 +144,7 @@ pub struct Changed {
 /// # Errors
 /// As [`read_pcbdoc`](crate::read_pcbdoc).
 pub fn read_board(file_name: &str, bytes: &[u8]) -> Result<Snapshot, Error> {
-    let cf = Compound::open(bytes).map_err(Error::NotCompound)?;
+    let cf = crate::open_compound(bytes)?;
     read(file_name, &cf).map(|(snapshot, _)| snapshot)
 }
 
@@ -295,20 +328,18 @@ const PRIMITIVES: [(&str, bool); 10] = [
 ///
 /// # Errors
 /// When the file is damaged or a change cannot be made; the error names the parts and places of those
-/// that cannot. All changes are made, or none.
+/// that cannot. All changes are made, or none. The result is read back, and has to be the board that was planned.
 pub fn change_board(
     file_name: &str,
     bytes: &[u8],
     changes: &[Change],
 ) -> Result<Changed, EditError> {
-    let cf = open(bytes)?;
-    let (snapshot, places) = read(file_name, &cf).map_err(EditError::Read)?;
-    unbroken(&cf)?;
-    change(&cf, &snapshot, &places, changes).map(|(changed, _)| changed)
+    let board = BoardBytes::new(file_name, bytes.to_vec())?;
+    board.with(changes).map(|(_, changed)| changed)
 }
 
 fn open(bytes: &[u8]) -> Result<Compound<'_>, EditError> {
-    Compound::open(bytes).map_err(|e| EditError::Read(Error::NotCompound(e)))
+    crate::open_compound(bytes).map_err(EditError::Read)
 }
 
 /// Tells which of `changes` the board in `cf` cannot take, and why, by their places in the list.
@@ -395,31 +426,42 @@ fn change(
         let there = data.as_deref().and_then(split).unwrap_or_default();
         if let Some(length) = there.iter().map(|r| r.main.len()).max() {
             for record in &mut records {
-                record.truncate(length.max(kind.shortest()));
+                let needed = if kind == Kind::Via && has_finish(record) {
+                    VIA_FINISH_END
+                } else {
+                    kind.shortest()
+                };
+                record.truncate(length.max(needed));
             }
         }
         edit.append(kind.stream(), &records);
     }
 
-    let mut notes = Vec::new();
+    let mut diagnostics = Vec::new();
+    diagnostics.extend(edit.protect_vias(changes, &added)?);
     if !changes.is_empty() {
         let pours = snapshot.board.zones.iter().any(|z| z.keepout.is_none());
         if pours {
-            notes.push("Polygon pours are as before: repour them in Altium Designer.".to_owned());
+            diagnostics.push(Diagnostic::warning(
+                "altium.pcb.pours-not-filled",
+                "Polygon pours are as before: repour them in Altium Designer.",
+            ));
         }
     }
     let (_, unread) = rules::read(&edit.get("Rules6"), &rules::classes(&snapshot.board));
     if !unread.is_empty() && !changes.is_empty() {
-        notes.push(format!(
+        let text = format!(
             "These design rules were not looked at: {}. Run Altium's rule check.",
             unread.join(", ")
-        ));
+        );
+        let note = Diagnostic::warning("altium.pcb.rule-not-read", text);
+        diagnostics.push(unread.into_iter().fold(note, Diagnostic::about));
     }
     let bytes = edit.finish()?;
     let changed = Changed {
         bytes,
         added,
-        notes,
+        diagnostics,
     };
     Ok((changed, planned))
 }
@@ -469,35 +511,6 @@ fn copper(
     };
     record[records::NET..records::NET + 2].copy_from_slice(&net.to_le_bytes());
     Ok((kind, record))
-}
-
-/// A tented via with the same land on all layers, as saved by Altium Designer; places, sizes, layers and net are
-/// overwritten.
-const VIA: &str = concat!(
-    "4a6c00ffffffffffffffffffff00000000000000000000000000000000",
-    "0120",
-    "00a08601000400a0860100400d0300400d030000000000000000000000000000000000020000000000000000",
-);
-/// What follows the 32 lands by layer.
-const VIA_TAIL: &str = concat!(
-    "0f000301000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-    "00000000002a00000000452c4187be495344ba7c27bb448f2b1ce0cd2c96514be54bbe5b32b41ddc97c5ffffff7f",
-    "ffffff7f00000000001e00000009000000000000000000000001",
-);
-
-fn via(at: Point, diameter: i64, drill: i64, layers: [u8; 2], net: u16) -> Vec<u8> {
-    let mut out = crate::write::hex(VIA);
-    out[records::NET..records::NET + 2].copy_from_slice(&net.to_le_bytes());
-    for (i, value) in [at.x, at.y, diameter, drill].into_iter().enumerate() {
-        let place = records::PLACE + 4 * i;
-        out[place..place + 4].copy_from_slice(&iu(value).to_le_bytes());
-    }
-    out[29..31].copy_from_slice(&layers);
-    for _ in 0..32 {
-        out.extend_from_slice(&iu(diameter).to_le_bytes());
-    }
-    out.extend(crate::write::hex(VIA_TAIL));
-    out
 }
 
 /// The streams of a board that changed.
@@ -603,6 +616,52 @@ impl Edit<'_> {
         Ok(())
     }
 
+    /// Says of the new vias in `changes`, whose ids are in `added`, what closes their holes. The file lists each kind of
+    /// work in full, and only one that it has can be named. A warning tells of the vias with another.
+    fn protect_vias(
+        &mut self,
+        changes: &[Change],
+        added: &[ItemId],
+    ) -> Result<Option<Diagnostic>, EditError> {
+        const LINKS: &str = "ViaStructures";
+        let kinds = crate::pcb::via_protections(&self.get("ViaStructureManager"));
+        let (mut links, mut missing) = (Vec::new(), Vec::new());
+        let copper = |c: &&Change| matches!(c, Change::AddTrack { .. } | Change::AddVia { .. });
+        for (change, id) in changes.iter().filter(copper).zip(added) {
+            let Change::AddVia {
+                finish: Some(finish),
+                ..
+            } = change
+            else {
+                continue;
+            };
+            if finish.protection.is_none() {
+                continue;
+            }
+            let kind = kinds.iter().position(|k| *k == Some(finish.protection));
+            match kind {
+                Some(kind) => links.push((plan::place_of(id)?.1, kind)),
+                None => missing.push(id.clone()),
+            }
+        }
+        if !links.is_empty() {
+            let mut data = self.get(LINKS);
+            for (via, kind) in &links {
+                let link = format!("|PRIMITIVEINDEX={via}|VIASTRUCTUREINDEX={kind}\0");
+                data.extend_from_slice(&(link.len() as u32).to_le_bytes());
+                data.extend_from_slice(link.as_bytes());
+            }
+            self.set(LINKS, data, links.len() as i64);
+        }
+        Ok((!missing.is_empty()).then(|| {
+            let note = Diagnostic::warning(
+                "altium.pcb.via-protection-not-written",
+                "The filling, plugging or capping of some new vias is not written: no via type of the board has it.",
+            );
+            crate::about_all(note, missing)
+        }))
+    }
+
     /// The file with the changed streams.
     fn finish(self) -> Result<Vec<u8>, EditError> {
         let mut writer = self
@@ -628,6 +687,7 @@ impl Edit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::write::via_record;
 
     /// AT-ED-2.1: a via of Altium Designer with the same values has the same bytes.
     #[test]
@@ -641,7 +701,7 @@ mod tests {
             let [x, y, diameter, drill] =
                 [13, 17, 21, 25].map(|at| (f64::from(int(at)) * 2.54).round() as i64);
             let net = u16::from_le_bytes([theirs[3], theirs[4]]);
-            let ours = via(
+            let ours = via_record(
                 Point::new(x, y),
                 diameter,
                 drill,

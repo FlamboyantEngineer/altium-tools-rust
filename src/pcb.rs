@@ -786,8 +786,8 @@ const VIA_FEATURES: usize = 5;
 /// IPC-4761, from 1. The features of that record (`TYPE<n>` 0 tenting, 1 covering, 2 plugging,
 /// 3 filling, 4 capping) have a side (`SIDE<n>` 0 top, 1 bottom, 2 both) that decides which side
 /// a one-sided type means; those the type does not have say nothing.
-fn via_structures(manager: &[u8], links: &[u8]) -> HashMap<usize, (Ipc4761, Side)> {
-    let kinds: Vec<_> = records(manager)
+fn via_kinds(manager: &[u8]) -> Vec<Option<(Ipc4761, Side)>> {
+    records(manager)
         .iter()
         .map(|p| {
             let kind = p.int("STRUCTURETYPE")?.checked_sub(1)?;
@@ -810,7 +810,20 @@ fn via_structures(manager: &[u8], links: &[u8]) -> HashMap<usize, (Ipc4761, Side
             let bottom = side == Some(1);
             Some((kind, if bottom { Side::Bottom } else { Side::Top }))
         })
-        .collect();
+        .collect()
+}
+
+/// What the records of `ViaStructureManager` do to a via, each in its place.
+#[cfg(feature = "edit")]
+pub(crate) fn via_protections(manager: &[u8]) -> Vec<Option<ViaProtection>> {
+    let kinds = via_kinds(manager).into_iter();
+    let what = |(kind, side)| ViaProtection::from_ipc4761(kind, side);
+    kinds.map(|kind| kind.map(what)).collect()
+}
+
+/// The type of each via that `links` names, by the index of its record.
+fn via_structures(manager: &[u8], links: &[u8]) -> HashMap<usize, (Ipc4761, Side)> {
+    let kinds = via_kinds(manager);
     let index = |p: &Props, key: &str| usize::try_from(p.int(key)?).ok();
     records(links)
         .iter()
