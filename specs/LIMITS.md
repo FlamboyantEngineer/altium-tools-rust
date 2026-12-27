@@ -19,7 +19,7 @@
 - **AT-LIM-1.4** The crate has no `unsafe` code.
 - **AT-LIM-1.5** `FileKind::of_bytes` tells the kind from the bytes: the streams of a compound file, the
   sections of a project or annotation file, or the first record of an ASCII document. A sheet template
-  is a sheet, and harness files are not known.
+  is a sheet, a library package is a project, and harness files are not known.
 - **AT-LIM-1.6** Boards and libraries saved as ASCII are `Error::Ascii`. ASCII sheets are read.
 - **AT-LIM-1.7** `ReadOptions` leaves out 3D models or pictures, or bounds the bytes that each of the two
   unpacks to in one document. A model that is left out keeps its name and place; only what does not

@@ -19,6 +19,9 @@ use crate::compound::Compound;
 pub enum FileKind {
     /// `.PrjPcb`, a project.
     Project,
+    /// `.LibPkg`, a list of the libraries that make up an integrated library
+    /// ([`library_sources`](crate::project::library_sources)).
+    LibraryPackage,
     /// `.PcbDoc`, a board.
     Board,
     /// `.SchDoc`, a schematic sheet.
@@ -37,8 +40,9 @@ pub enum FileKind {
 
 impl FileKind {
     /// Every kind.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Project,
+        Self::LibraryPackage,
         Self::Board,
         Self::Sheet,
         Self::SheetTemplate,
@@ -59,7 +63,7 @@ impl FileKind {
     /// The kind of a file by what is in it, for bytes without a name or with one that says nothing.
     ///
     /// A sheet template looks like a sheet and is told as one. A board saved as ASCII is a [`FileKind::Board`],
-    /// although it cannot be read. Signal harness files have no mark, so they are `None`.
+    /// although it cannot be read. A library package looks like a project and is told as one. Signal harness files have no mark, so they are `None`.
     ///
     /// ```
     /// use altium_tools::FileKind;
@@ -89,6 +93,7 @@ impl FileKind {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Project => "PrjPcb",
+            Self::LibraryPackage => "LibPkg",
             Self::Board => "PcbDoc",
             Self::Sheet => "SchDoc",
             Self::SheetTemplate => "SchDot",
@@ -107,7 +112,7 @@ impl FileKind {
             | Self::SheetTemplate
             | Self::FootprintLibrary
             | Self::SymbolLibrary => true,
-            Self::Project | Self::Annotation | Self::Harness => false,
+            Self::Project | Self::LibraryPackage | Self::Annotation | Self::Harness => false,
         }
     }
 
@@ -117,7 +122,9 @@ impl FileKind {
             Self::Board | Self::Sheet | Self::SheetTemplate | Self::Annotation | Self::Harness => {
                 true
             }
-            Self::Project | Self::FootprintLibrary | Self::SymbolLibrary => false,
+            Self::Project | Self::LibraryPackage | Self::FootprintLibrary | Self::SymbolLibrary => {
+                false
+            }
         }
     }
 }

@@ -100,6 +100,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `project::read_project_from` reads one from any source of files, such as an upload or an archive, and
 `project::open_project` also tells which document became what. Both can take another board than the first.
 
+Find out what a folder or an upload holds, and open it. The reader for each design is chosen for you:
+
+```rust
+use altium_tools::{find_designs, open_design, project::ProjectOptions};
+use ecad_model::files::Folder;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut folder = Folder::new("tests/samples").ignoring_case();
+    for found in find_designs(&folder.paths()?, &mut folder) {
+        let loaded = open_design(&found, &mut folder, &ProjectOptions::default())?;
+        println!("{}: read from {} files", found.name, loaded.read.len());
+    }
+    Ok(())
+}
+```
+
+A map of paths and bytes takes the place of `Folder` for files in memory. `FileKind::of` tells a file by its name and
+`FileKind::of_bytes` by its content. For KiCad's files, `kicad-tools` has functions with the same names and results.
+
 `pcb::read_rules` gives the clearances, widths and via sizes that the design rules of a board ask for.
 
 Write a library, and add a symbol to an existing one:
