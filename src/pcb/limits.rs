@@ -16,7 +16,7 @@ pub(super) const MAX_SUBSTACKS: usize = 256;
 /// Bytes of the stack rows copied into substacks and board regions.
 const MAX_STACK_COPIES: usize = 32 << 20;
 /// Entries of nets, xSignals and class names resolved for rules, pairs and signals.
-const MAX_NAMED: usize = 4_000_000;
+pub(super) const MAX_NAMED: usize = 4_000_000;
 /// Bytes of the layer stack document of a board, which is text.
 pub(super) const MAX_STACK_DOCUMENT: usize = 16 << 20;
 /// Largest inflated size accepted for one embedded file (256 MiB).

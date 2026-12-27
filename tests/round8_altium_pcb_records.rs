@@ -483,11 +483,16 @@ fn hatched_pours_are_poured_copper() {
     // The arc under its own pen is still copper without a length.
     assert_eq!(board.graphics.len(), 1);
     assert_eq!(board.graphics[0].net, Some(0));
+    // Reading measures nothing (AT-PCB-13.5).
+    assert!(board.lengths.is_empty());
+    let mut board = board;
+    board.update_lengths();
     assert_eq!(board.lengths.nets[0].unrouted.len(), 1);
 
     // A track of no polygon, and one of a polygon past the list, are routing.
     for polygon in [0xFFFF, 7] {
-        let board = hatched(&track(1, 0, polygon, ends), &[]);
+        let mut board = hatched(&track(1, 0, polygon, ends), &[]);
+        board.update_lengths();
         assert_eq!(board.tracks.len(), 1);
         assert_eq!(board.zones[0].fill.len(), 0);
         assert_eq!(board.lengths.nets[0].unrouted.len(), 0);

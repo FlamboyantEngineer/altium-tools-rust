@@ -192,7 +192,7 @@ fn a_source_can_lend_its_files() {
     let project = manifest(&["Main.PcbDoc", "Top.SchDoc"]);
     let named = |(name, bytes): (&str, Vec<u8>)| (name.to_owned(), bytes);
     let files = [
-        ("p.PrjPcb", project.clone()),
+        ("p.PrjPcb", project),
         ("Main.PcbDoc", sample("simple.PcbDoc")),
         ("Top.SchDoc", sample("simple.SchDoc")),
     ];
@@ -263,7 +263,9 @@ fn a_file_that_cannot_be_read_says_why() {
     assert_eq!(design.source.board_file, None);
     let error = open("x/p.PrjPcb").unwrap_err();
     assert_eq!(error.to_string(), "cannot read x/p.PrjPcb: in use");
-    assert!(std::error::Error::source(&error).is_some_and(|e| e.is::<io::Error>()));
+    assert!(
+        std::error::Error::source(&error).is_some_and(<dyn std::error::Error>::is::<io::Error>)
+    );
     // A path that leads nowhere names itself, on disk too.
     let error = altium_tools::read_project("no/such/p.PrjPcb".as_ref()).unwrap_err();
     assert!(error.to_string().contains("p.PrjPcb"), "{error}");

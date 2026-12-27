@@ -247,9 +247,10 @@ fn open_sheet(bytes: &[u8], options: &ReadOptions) -> Result<SheetFile, Error> {
                 continue;
             }
             let record = parse(line);
-            if record.has("BINARY") && images.unwanted {
-                continue;
-            } else if record.has("BINARY") {
+            if record.has("BINARY") {
+                if images.unwanted {
+                    continue;
+                }
                 // Embedded files of a text document (the binary `Storage` stream's content).
                 let image = binary_storage(&record, budget);
                 match &image {

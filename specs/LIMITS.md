@@ -70,6 +70,8 @@ messages are for people. `file`, `items`, `count` and `layer` say what a message
 | `altium.pcb.approximated-body` | info | Sphere bodies became cylinders, or tilted cylinders were drawn upright |
 | `altium.pcb.approximated-hole` | info | Square pad holes became round |
 | `altium.pcb.collapsed-opening` | warning | Mask or paste openings shrank to nothing |
+| `altium.pcb.custom-mask-shape` | warning | Pad openings of a shape that is not known are read like the copper |
+| `altium.pcb.rule-not-read` | warning | `pcb::read_rules` left design rules out |
 | `altium.pcb.pad-layer-conflict` | warning | Inconsistent legacy and V7 pad layers in a footprint |
 | `altium.pcb.step-checksum` | warning | An embedded STEP checksum differs from the model bytes |
 | `altium.pcb.unmapped-layer` | warning | Items on a layer that is not in the stack were skipped |

@@ -96,6 +96,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `project::read_project_from` reads one from any source of files, such as an upload or an archive, and
 `project::open_project` also tells which document became what. Both can take another board than the first.
 
+`pcb::read_rules` gives the clearances, widths and via sizes that the design rules of a board ask for.
+
 Write a library, and add a symbol to an existing one:
 
 ```rust
