@@ -1191,6 +1191,7 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
     b.holes.push(Hole {
         drill: Drill {
             diameter: MM,
+            plated: true,
             ..Drill::default()
         },
         ..Hole::default()

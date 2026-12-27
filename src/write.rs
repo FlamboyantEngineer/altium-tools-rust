@@ -49,8 +49,8 @@ use std::fmt::Write as _;
 
 use ecad_model::Diagnostic;
 use ecad_model::board::{
-    Board, Graphic, KeepOut, Model3d, ModelFormat, ModelSource, Pad, PadCopper, PadKind, PadShape,
-    TextRole,
+    Board, Graphic, Hole, KeepOut, Model3d, ModelFormat, ModelSource, Pad, PadCopper, PadKind,
+    PadShape, TextRole,
 };
 use ecad_model::geometry::{
     BBox, Contour, Coord, Dash, PathSegment, Point, Polygon, Shape, Size, normalize_degrees,
@@ -1034,7 +1034,7 @@ impl Footprint<'_> {
         }
         s.extend_from_slice(&[code; 29]);
         s.push(0);
-        let slot = drill.and_then(|d| d.slot_length);
+        let slot = drill.and_then(|d| d.slot_length.filter(|&l| l > d.diameter));
         s.push(if slot.is_some() { 2 } else { 0 });
         puti(&mut s, slot.map_or(0, iu));
         s.extend_from_slice(&drill.map_or(0.0, |d| d.slot_rotation).to_le_bytes());
@@ -1469,6 +1469,10 @@ impl Parts {
         for (i, pad) in board.pads.iter().enumerate() {
             fp.pad(pad, i);
         }
+        let holes: Vec<Pad> = board.holes.iter().filter_map(Hole::bare_pad).collect();
+        for (i, pad) in holes.iter().enumerate() {
+            fp.pad(pad, board.pads.len() + i);
+        }
         for g in &board.graphics {
             fp.graphic(g);
         }
@@ -1518,7 +1522,10 @@ impl Parts {
         for (what, n) in [
             ("via(s)", board.vias.len()),
             ("text(s)", texts.count()),
-            ("hole(s) outside pads", board.holes.len()),
+            (
+                "hole(s) outside pads that are plated or end inside the board",
+                board.holes.len() - holes.len(),
+            ),
             ("net name(s) of items", nets.flatten().count()),
             (
                 "component(s) after the first (their names and models)",

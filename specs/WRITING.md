@@ -61,7 +61,7 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
   table offset `DZ` is in 1/10,000 mil and agrees with the body's `MODEL.3D.DZ`.
 - **AT-WR-2.10** Left out and reported (`altium.lib.not-written`): items on other layers, pads on inner
   layers, shapes per layer (the top shape is written), ellipses, vias, plain texts, holes outside
-  pads, holes of pads without copper, board outlines and cut-outs, models that are not embedded STEP,
+  pads that are plated or end inside the board, holes of pads without copper, board outlines and cut-outs, models that are not embedded STEP,
   model scale, a hidden model (written as shown), dash styles (written solid), drawings that clear
   what is under them, net names, the names and models of components after the first, a component
   that is not at the origin, items more than 5.4 m from the origin (Altium's coordinates end
@@ -85,6 +85,8 @@ Entry points in `altium_tools::write`: `pcblib`, `schlib`, `add_footprint`, `add
 - **AT-WR-2.15** The table of contents counts only the pad records actually written. Edits to the
   footprint index keep unrelated `SectionKeys` pairs in their original encoding, including older
   NUL-terminated display names. A truncated index cannot be rewritten.
+- **AT-WR-2.16** Holes and slots without a pad (`Board::holes`) become unplated pads of the size of the
+  hole, open to the mask. A slot of a pad keeps its angle, whatever it is.
 
 ## AT-WR-3 Symbol libraries
 
