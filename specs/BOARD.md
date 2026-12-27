@@ -233,10 +233,11 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_with`, and `pcb::read_rules` 
   `Board::net_display`. The file holds no such lines unless a From-To was made; `ecad_model::ratsnest` works them out.
 
 - **AT-PCB-13.8** `pcb::read_rules` gives the sizes and distances that new copper has to keep. Clearance, width, via
-  size, hole to hole and board outline clearance come from the enabled rules for all nets, or for one
+  size, the width and gap of differential pairs, hole to hole and board outline clearance come from the enabled rules for all nets, or for one
   `InNetClass('…')`, in any case; `All Nets` is all of them. Hole to hole and board outline distances are only
   read for all nets. The lowest `PRIORITY` wins. Without a rule the defaults of `ecad_model::rules` count. A net in
   several classes with rules takes the first class in the order of the file, not the rule with the lowest priority.
+  A rule for pairs counts with its preferred gap and the preferred width of the top layer, for all layers.
 - **AT-PCB-13.9** Such rules with other scopes or for a class that no net has, and clearances by kind of object,
   are not read and reported by their names (`altium.pcb.rule-not-read`).
 
