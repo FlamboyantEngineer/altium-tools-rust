@@ -105,17 +105,18 @@ fn fields_change_and_all_else_stays() {
     assert_eq!(again.bytes, result.bytes);
 }
 
+fn put_record(data: &mut Vec<u8>, text: &str) {
+    data.extend_from_slice(&(text.len() as u32 + 1).to_le_bytes());
+    data.extend_from_slice(text.as_bytes());
+    data.push(0);
+}
+
 /// A sheet of `parts` parts with a designator, a comment and `parameters` parameters each.
 fn large_sheet(parts: usize, parameters: usize) -> Vec<u8> {
     use std::fmt::Write as _;
-    use std::io::Write as _;
 
     let mut data = Vec::new();
-    let mut put = |text: &str| {
-        data.extend_from_slice(&(text.len() as u32 + 1).to_le_bytes());
-        data.extend_from_slice(text.as_bytes());
-        data.push(0);
-    };
+    let mut put = |text: &str| put_record(&mut data, text);
     put("|HEADER=Protel for Windows - Schematic Capture Binary File Version 5.0|Weight=9");
     put("|RECORD=31");
     let mut records = 1;
@@ -134,11 +135,75 @@ fn large_sheet(parts: usize, parameters: usize) -> Vec<u8> {
         own.lines().for_each(&mut put);
         records += parameters + 2;
     }
+    binary_sheet(&data)
+}
+
+fn binary_sheet(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+
     let mut cf = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
     let mut stream = cf.create_stream("/FileHeader").unwrap();
-    stream.write_all(&data).unwrap();
+    stream.write_all(data).unwrap();
     drop(stream);
     cf.into_inner().into_inner()
+}
+
+fn first_component() -> Vec<u8> {
+    let mut data = Vec::new();
+    put_record(&mut data, "|HEADER=Schematic Capture|Weight=3");
+    put_record(&mut data, "|RECORD=1|LibReference=R|UniqueID=FIRST");
+    put_record(&mut data, "|RECORD=34|OwnerIndex=0|Text=R1");
+    data
+}
+
+/// AT-ED-6.1
+#[test]
+fn a_short_last_record_stops_the_edit() {
+    let mut data = first_component();
+    put_record(&mut data, "|RECORD=41|OwnerIndex=0|Name=Note|Text=old");
+    data.pop();
+    let changes = [change("R1", "Note", Some("old"), "new")];
+    let result = change_fields(&binary_sheet(&data), &changes);
+    assert!(matches!(result, Err(EditError::Damaged(_))));
+}
+
+/// AT-ED-6.1
+#[test]
+fn the_first_component_does_not_own_the_sheet_parameters() {
+    let mut data = first_component();
+    put_record(&mut data, "|RECORD=41|Name=Revision|Text=sheet");
+    let changes = [change("R1", "Revision", None, "part")];
+    let result = change_fields(&binary_sheet(&data), &changes).unwrap();
+    assert_eq!(result.added, [0]);
+    let after = sheet(&result.bytes);
+    assert_eq!(after.title_block["Revision"], "sheet");
+    assert_eq!(part(&after, "R1").properties["Revision"], "part");
+}
+
+/// AT-ED-6.2
+#[test]
+fn only_distinct_unit_numbers_allow_one_designator() {
+    let changes = [change("R1", "Note", None, "both")];
+    for number in ["1", "01", "2"] {
+        let mut data = first_component();
+        let second = format!("|RECORD=1|LibReference=R|UniqueID=SECOND|CurrentPartId={number}");
+        put_record(&mut data, &second);
+        put_record(&mut data, "|RECORD=34|OwnerIndex=2|Text=R1");
+        let bytes = binary_sheet(&data);
+        let result = change_fields(&bytes, &changes).unwrap();
+        if number == "2" {
+            assert_eq!(result.added, [0]);
+            let after = sheet(&result.bytes);
+            assert_eq!(after.symbols.len(), 2);
+            for symbol in after.symbols {
+                assert_eq!(symbol.properties["Note"], "both");
+            }
+        } else {
+            let ids = vec!["FIRST".to_owned(), "SECOND".to_owned()];
+            assert_eq!(result.conflicts, [(0, FieldConflict::SeveralParts(ids))]);
+            assert_eq!(result.bytes, bytes);
+        }
+    }
 }
 
 /// AT-ED-6.3: many changes of one sheet are each made on their own part, also one that a change before it added to.

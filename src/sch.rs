@@ -453,7 +453,7 @@ impl PlacedParts {
     }
 }
 
-fn owner_of(record: &Props) -> Option<usize> {
+pub(crate) fn owner_of(record: &Props) -> Option<usize> {
     usize::try_from(record.int("OWNERINDEX")?).ok()
 }
 
