@@ -107,8 +107,11 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **6.1** Only the records of the changed fields are written, in both spellings when the text is not ASCII. All others stay
   byte for byte. Three pipes separate the UTF-8 spelling from its Windows-1252 twin in names and values.
   A new parameter is hidden and comes at the end, since records name their owner by its place.
+  An incomplete record in `FileHeader` stops the edit, including a short final record.
+  A parameter with no owner belongs to the sheet even if the first record is a component.
 - **6.2** A part is named by its designator or its unique id. The units of one part are changed together. Field names count
-  in any case; `Description` is that of the part when it has no such parameter.
+  in any case. `Description` is that of the part when it has no such parameter. Unit numbers must be
+  distinct as numbers. A missing `CurrentPartId` means unit 1.
 - **6.3** Each change stands for itself. With `was`, a field that has another text by now stays and is a conflict; a field that
   has the new text already is none. A field that does not exist counts as empty.
 - **6.4** A comment such as `=Value` changes the parameter it refers to, unless `was` is that reference.

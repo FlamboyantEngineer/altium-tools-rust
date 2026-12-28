@@ -145,6 +145,24 @@ fn every_document_is_told_by_its_use() {
     assert_eq!(listed, opened.documents);
 }
 
+/// AT-PRJ-1.2
+#[test]
+fn equal_bytes_only_merge_spellings_of_the_same_path() {
+    let paths = ["A.SchDoc", "a.SchDoc", "B.SchDoc", "b.SchDoc", "B.schdoc"];
+    let (opened, loaded) = open(&paths, &options(), |path| {
+        let label = match path {
+            "a.SchDoc" => "Y",
+            "B.SchDoc" => "Z",
+            _ => "X",
+        };
+        let sheet = format!("|HEADER=Schematic Capture\n|RECORD=31\n|RECORD=25|TEXT={label}\n");
+        Some(Ok(sheet.into_bytes()))
+    });
+    assert_eq!(loaded, paths);
+    assert_eq!(opened.documents.sheets, paths[..4]);
+    assert_eq!(opened.loaded.design.schematic.unwrap().sheets.len(), 4);
+}
+
 /// AT-PRJ-7.2
 #[test]
 fn listed_files_have_the_names_of_the_caller() {

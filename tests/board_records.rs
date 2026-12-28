@@ -5,7 +5,7 @@ mod source;
 use std::io::{Cursor, Write as _};
 
 use ecad_model::Design;
-use ecad_model::board::{Board, KeepOut, ViaProtection};
+use ecad_model::board::{Board, KeepOut, PadShape, ViaProtection};
 use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::{Layer, Side};
 
@@ -2898,11 +2898,45 @@ fn pad_block(layer: u8, component: u16) -> [u8; 120] {
 }
 
 fn pad_record(main: &[u8]) -> Vec<u8> {
+    pad_with_stack(main, &[])
+}
+
+fn pad_with_stack(main: &[u8], stack: &[u8]) -> Vec<u8> {
     let mut out = vec![2];
-    for bytes in [&b"\x011"[..], &[], &[], &[], main, &[]] {
+    for bytes in [&b"\x011"[..], &[], &[], &[], main, stack] {
         block(&mut out, bytes);
     }
     out
+}
+
+/// AT-PCB-8.2, AT-PCB-8.4
+#[test]
+fn rounded_pad_faces_can_have_rectangular_legacy_shapes() {
+    let mut main = pad_block(74, u16::MAX);
+    main[60] = 1;
+    main[62] = 1;
+    let mut stack = [0; 596];
+    stack[532] = 9;
+    stack[564] = 40;
+    stack[532 + 31] = 9;
+    stack[564 + 31] = 100;
+    // Konium writes all 32 shape codes but leaves byte 531 clear.
+    for flag in [1, 0] {
+        stack[531] = flag;
+        if flag == 0 {
+            stack[533..563].fill(2);
+        }
+        let pads = pad_with_stack(&main, &stack);
+        let board = read_board(&[("Pads6", &pads)]);
+        let pad = &board.pads[0];
+        let rounded = PadShape::RoundRect {
+            corner_radius: 2 * MIL,
+        };
+        assert_eq!(pad.shape, rounded);
+        assert_eq!(pad.layer_overrides.len(), 1);
+        assert_eq!(pad.layer_overrides[0].0, Layer::BOTTOM_COPPER);
+        assert_eq!(pad.layer_overrides[0].1.shape, PadShape::Oval);
+    }
 }
 
 /// A pad whose paste, or else mask, opening has a shape of its own.

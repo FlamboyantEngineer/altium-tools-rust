@@ -2,10 +2,11 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use super::records::split_properties;
 use super::{EditError, damaged, unsupported};
 use crate::Error;
-use crate::props::{Props, raw_records};
-use crate::sch::rec;
+use crate::props::Props;
+use crate::sch::{owner_of, rec};
 use crate::write::Raw;
 
 pub use ecad_edit::fields::{FieldChange, FieldConflict, FieldsChanged};
@@ -46,8 +47,7 @@ impl Sheet {
         };
         for (i, p) in sheet.parsed.iter().enumerate() {
             // The header comes before the record that counts as the first.
-            let owner = p.int("OWNERINDEX").unwrap_or(0).saturating_add(1);
-            if let Ok(owner) = usize::try_from(owner) {
+            if let Some(owner) = owner_of(p).and_then(|o| o.checked_add(1)) {
                 sheet.owned.entry(owner).or_default().push(i);
             }
         }
@@ -88,12 +88,16 @@ impl Sheet {
             .get(name)
             .or_else(|| self.by_id.get(name));
         let found = named.ok_or(FieldConflict::NoPart)?;
-        let of = |key: &'static str| {
-            let values = found.iter().map(|i| self.parsed[*i].str(key));
-            values.collect::<BTreeSet<_>>().len()
+        // An omitted unit is unit 1, as when reading the sheet.
+        let same_part = || {
+            let mut records = found.iter().map(|&i| &self.parsed[i]);
+            let mut names = records.clone().map(|p| p.str("LIBREFERENCE"));
+            let first = names.next();
+            let mut units = BTreeSet::new();
+            names.all(|name| Some(name) == first)
+                && records.all(|p| units.insert(p.int("CURRENTPARTID").unwrap_or(1)))
         };
-        // Units have one library part and a number each. Others only share a designator, such as `R?`.
-        if found.len() > 1 && (of("LIBREFERENCE") > 1 || of("CURRENTPARTID") < found.len()) {
+        if found.len() > 1 && !same_part() {
             let ids = found
                 .iter()
                 .map(|i| self.parsed[*i].str("UNIQUEID").to_owned());
@@ -232,10 +236,9 @@ pub fn change_fields(bytes: &[u8], changes: &[FieldChange]) -> Result<FieldsChan
     let cf = crate::open_compound(bytes).map_err(EditError::Read)?;
     let missing = EditError::Read(Error::MissingStream("FileHeader"));
     let data = cf.stream("/FileHeader").ok_or(missing)?;
-    let mut read = 0;
+    let rows = split_properties(&data).ok_or_else(|| damaged("FileHeader"))?;
     let (mut records, mut parsed) = (Vec::new(), Vec::new());
-    for (kind, body) in raw_records(&data) {
-        read += 4 + body.len();
+    for (kind, body) in rows {
         let properties = if kind == 0 {
             Props::parse(body)
         } else {
@@ -244,7 +247,7 @@ pub fn change_fields(bytes: &[u8], changes: &[FieldChange]) -> Result<FieldsChan
         parsed.push(properties);
         records.push(Raw::new(kind, body.to_vec()));
     }
-    if read != data.len() || records.is_empty() {
+    if records.is_empty() {
         return Err(damaged("FileHeader"));
     }
     let mut sheet = Sheet::new(records, parsed);
