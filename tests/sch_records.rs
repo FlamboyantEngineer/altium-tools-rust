@@ -1300,6 +1300,37 @@ fn schlib_pin_mapping_applies_to_every_unit_of_the_symbol() {
     assert_eq!(sym.other_units[0].pins[0].pad_numbers(), ["4"]);
 }
 
+/// AT-SYM-3.1: a missing field must neither create an electrical pin at the origin nor
+/// move the next pin's side data to a different pin.
+#[test]
+fn a_short_binary_pin_still_counts_for_side_streams() {
+    let mut data = text_records(&["|RECORD=1|LIBREFERENCE=U|PARTCOUNT=2"]);
+    data.extend(0x0100_0004_u32.to_le_bytes());
+    data.extend(2_i32.to_le_bytes());
+    data.extend(text_records(&[
+        "|RECORD=2|OWNERPARTID=1|NAME=CLK|DESIGNATOR=7",
+        "|RECORD=41|OWNERINDEX=2|NAME=HiddenNetName|TEXT=CLOCK",
+    ]));
+    let mut side = text_records(&["|HEADER=PinFrac|Weight=1"]);
+    let mut frac = [0; 12];
+    frac[..4].copy_from_slice(&50_000_i32.to_le_bytes());
+    side.extend(pin_side_record(1, &frac));
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    file.create_storage("/U").unwrap();
+    for (path, bytes) in [("/U/Data", data), ("/U/PinFrac", side)] {
+        file.create_stream(path).unwrap().write_all(&bytes).unwrap();
+    }
+    let bytes = file.into_inner().into_inner();
+    let d = altium_tools::read_schlib("lib.SchLib", &bytes).unwrap();
+    let pins = &d.symbols[0].pins;
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].number, "7");
+    assert_eq!(pins[0].position, at(0.5, 0.0));
+    assert_eq!(pins[0].hidden_net.as_deref(), Some("CLOCK"));
+    let mut notes = d.diagnostics.iter();
+    assert!(notes.any(|d| d.code == "altium.sch.unsupported-record"));
+}
+
 #[test]
 fn schlib_pins_take_long_names_from_the_wide_text_stream() {
     // AS6 / R17: `PinWideText` holds, per pin ordinal, a u32 byte length and UTF-16LE property
@@ -1340,7 +1371,7 @@ fn schlib_pins_take_long_names_from_the_wide_text_stream() {
     let names: Vec<&str> = d.symbols[0].pins.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["A", long.as_str()]);
     let pins = &d.symbols[0].pins;
-    assert!(pins[0].description.is_empty());
+    assert_eq!(pins[0].description, "");
     assert_eq!(pins[1].description, "温度 ΔT");
     assert_eq!(pins[1].electrical, pins[0].electrical);
 }

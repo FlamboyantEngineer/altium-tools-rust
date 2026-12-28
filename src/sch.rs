@@ -857,6 +857,10 @@ fn keep_plain_file_name(p: &mut Props, body: &[u8]) {
     }
 }
 
+// A NUL cannot be part of a property key in a file. A broken pin still has a record
+// index and a pin ordinal, so side streams must count it before it is left out.
+const TRUNCATED_PIN: &str = "\0TRUNCATED_PIN";
+
 /// Decodes a binary pin record (used by symbol libraries) into the text property form.
 fn binary_pin(b: &[u8]) -> Props {
     let mut c = Cursor::new(b);
@@ -888,6 +892,11 @@ fn binary_pin(b: &[u8]) -> Props {
     p.set("NAME", &name);
     let designator = c.pascal_string();
     p.set("DESIGNATOR", &designator);
+    if c.pos() > b.len() {
+        p = Props::default();
+        p.set("RECORD", "2");
+        p.set(TRUNCATED_PIN, "1");
+    }
     p
 }
 
@@ -1804,6 +1813,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         for &i in order {
             let p = &records[i];
             let kind = self.kind(i);
+            if kind == rec::PIN && p.has(TRUNCATED_PIN) {
+                self.drop_part(i, "truncated binary pin");
+                continue;
+            }
             match self.placement(i) {
                 Placement::Symbol(ci) => {
                     if let Some(&slot) = component_slot.get(&ci)

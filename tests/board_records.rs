@@ -2916,21 +2916,27 @@ fn rounded_pad_faces_can_have_rectangular_legacy_shapes() {
     main[60] = 1;
     main[62] = 1;
     let mut stack = [0; 596];
-    stack[531] = 1;
     stack[532] = 9;
     stack[564] = 40;
     stack[532 + 31] = 9;
     stack[564 + 31] = 100;
-    let pads = pad_with_stack(&main, &stack);
-    let board = read_board(&[("Pads6", &pads)]);
-    let pad = &board.pads[0];
-    let rounded = PadShape::RoundRect {
-        corner_radius: 2 * MIL,
-    };
-    assert_eq!(pad.shape, rounded);
-    assert_eq!(pad.layer_overrides.len(), 1);
-    assert_eq!(pad.layer_overrides[0].0, Layer::BOTTOM_COPPER);
-    assert_eq!(pad.layer_overrides[0].1.shape, PadShape::Oval);
+    // Konium writes all 32 shape codes but leaves byte 531 clear.
+    for flag in [1, 0] {
+        stack[531] = flag;
+        if flag == 0 {
+            stack[533..563].fill(2);
+        }
+        let pads = pad_with_stack(&main, &stack);
+        let board = read_board(&[("Pads6", &pads)]);
+        let pad = &board.pads[0];
+        let rounded = PadShape::RoundRect {
+            corner_radius: 2 * MIL,
+        };
+        assert_eq!(pad.shape, rounded);
+        assert_eq!(pad.layer_overrides.len(), 1);
+        assert_eq!(pad.layer_overrides[0].0, Layer::BOTTOM_COPPER);
+        assert_eq!(pad.layer_overrides[0].1.shape, PadShape::Oval);
+    }
 }
 
 /// A pad whose paste, or else mask, opening has a shape of its own.

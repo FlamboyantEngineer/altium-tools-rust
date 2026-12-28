@@ -2552,6 +2552,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
         let mut inner_shapes = Vec::new();
         let mut alt_shapes = [0u8; 32];
         let mut radius_pct = [0u8; 32];
+        let mut use_rect_corners = false;
         let mut hole_shape = 0u8;
         let mut slot_length = 0;
         let mut slot_rotation = 0.0;
@@ -2576,9 +2577,12 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             for offset in &mut offsets {
                 offset.y = units(i64::from(s.i32()));
             }
-            s.skip(1);
+            let enabled = s.u8() != 0;
             alt_shapes.copy_from_slice(&s.bytes(32)[..32]);
             radius_pct.copy_from_slice(&s.bytes(32)[..32]);
+            // Native stacks can leave stale 9s on rectangular faces in a sparse, disabled
+            // table. Konium writes a complete table but leaves the enable byte clear.
+            use_rect_corners = enabled || alt_shapes.iter().all(|b| matches!(b, 1..=3 | 9));
         }
         if fixed.is_some() && conflicting_pad_layer(blocks[4], layer_b) {
             self.pad_layer_conflicts += 1;
@@ -2623,8 +2627,13 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                 _ => (mid, mid_shape),
             };
             let at = |values: &[u8; 32]| index.and_then(|i| values.get(i)).copied().unwrap_or(0);
+            let alternate = if code == 2 && !use_rect_corners {
+                0
+            } else {
+                at(&alt_shapes)
+            };
             PadCopper {
-                shape: pad_shape(code, at(&alt_shapes), at(&radius_pct), size),
+                shape: pad_shape(code, alternate, at(&radius_pct), size),
                 size,
                 offset: index.map_or(Point::ZERO, |i| {
                     offsets.get(i).copied().unwrap_or(offsets[0])
