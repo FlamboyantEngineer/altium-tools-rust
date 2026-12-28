@@ -5,7 +5,7 @@
 //! including records and streams this crate does not read. A change that the file cannot take in
 //! place is refused, or left out and reported.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use ecad_model::Diagnostic;
@@ -20,7 +20,7 @@ use super::update::{blocks, give_roles, models, pascal_text};
 use super::{
     Layers, PACKAGE_DELAY, PACKAGE_LENGTH, PCBLIB_ENTRIES, Parts, SCHLIB_ENTRIES,
     SEPARATORS_IN_NAME, TENT_BOTTOM, TENT_TOP, block, clean, footprint_name, iu, joins_all, kind,
-    mil, name_changed, net_tie_kind, pascal, place, put32, schlib, unicode_twins,
+    mil, name_changed, part_kind, pascal, place, put32, schlib, unicode_twins,
 };
 use crate::compound_writer::{StorageNames, Writer, same_name};
 use crate::library::{FOOTPRINTS, LibraryError, SYMBOLS};
@@ -645,6 +645,10 @@ impl Symbol {
                 continue;
             }
             let r = &r.raw;
+            // The reader leaves out a pin that is cut off, and here it stays as it is.
+            if r.kind == 1 && PinRecord::parse(&r.body).is_none() {
+                continue;
+            }
             if r.kind != 1 {
                 return unsupported("this library stores its pins as text");
             }
@@ -1374,7 +1378,7 @@ impl Symbol {
             different.push((value, usize::from(n)));
             let mut n = 0;
             let keys = before.properties.keys().chain(after.properties.keys());
-            for key in keys.collect::<std::collections::BTreeSet<_>>() {
+            for key in keys.collect::<BTreeSet<_>>() {
                 let of = |s: &SchSymbol| s.properties.get(key).cloned();
                 let (b, a, g) = (of(before), of(after), of(got));
                 // The reader's own copies, and what the component's record holds, where empty
@@ -1752,7 +1756,11 @@ pub(super) fn primitive_data(name: &[u8], records: &[Primitive]) -> Vec<u8> {
 }
 
 /// The one record of a pad drawn by one, and what it cannot hold.
-fn pad_record(board: &Board, pad: &Pad) -> Result<(Primitive, Vec<Diagnostic>), LibraryError> {
+fn pad_record(
+    board: &Board,
+    pad: &Pad,
+    layers: Layers,
+) -> Result<(Primitive, Vec<Diagnostic>), LibraryError> {
     let plain = !matches!(
         pad.shape,
         PadShape::Custom { .. } | PadShape::Chamfered { .. } | PadShape::Trapezoid { .. }
@@ -1768,13 +1776,7 @@ fn pad_record(board: &Board, pad: &Pad) -> Result<(Primitive, Vec<Diagnostic>), 
             c.models.clear();
         }
         let name = footprint_name(&alone, 0);
-        let made = Parts::new(
-            &alone,
-            &name,
-            (name.clone(), name.clone()),
-            0,
-            Layers::default(),
-        );
+        let made = Parts::new(&alone, &name, (name.clone(), name.clone()), 0, layers);
         let (_, records) = primitives(&made.data).map_err(|_| bad_footprints())?;
         let mut records = records.into_iter();
         if let Some(own) = records.next().filter(|r| r.kind == kind::PAD) {
@@ -2297,6 +2299,7 @@ fn other_attributes(before: &Part, after: &Part) -> bool {
     same.footprint.clone_from(&before.footprint);
     same.height = before.height;
     same.net_ties.clone_from(&before.net_ties);
+    same.exclude_from_bom = before.exclude_from_bom;
     same.models.clone_from(&before.models);
     for key in DESCRIPTIONS {
         same.properties.remove(key);
@@ -2451,6 +2454,7 @@ fn changed_footprint(
         &|_, _| false,
     );
     let jumpers = jumpers_in_file_order(before, after, &changes)?;
+    let layers = Layers::in_library(streams.stream("Library/Data").unwrap_or_default());
     keep_changes(&mut changes, &before.pads, &after.pads);
     if !changes.is_empty() && pads.len() != before.pads.len() {
         return unsupported("the footprint's pads could not be matched with the file");
@@ -2459,8 +2463,8 @@ fn changed_footprint(
     for (i, j) in changes {
         match (i, j) {
             (Some(i), Some(j)) => {
-                let (b, known) = pad_record(before, &before.pads[i])?;
-                let (a, mut notes) = pad_record(before, &after.pads[j])?;
+                let (b, known) = pad_record(before, &before.pads[i], layers)?;
+                let (a, mut notes) = pad_record(before, &after.pads[j], layers)?;
                 notes.retain(|d| !known.contains(d));
                 if b == a && notes.is_empty() {
                     lost.add(loss::PAD_NO_PLACE, 1);
@@ -2471,7 +2475,7 @@ fn changed_footprint(
             }
             (Some(i), None) => removed.push(pads[i]),
             (None, Some(j)) => {
-                let (mut record, notes) = pad_record(before, &after.pads[j])?;
+                let (mut record, notes) = pad_record(before, &after.pads[j], layers)?;
                 asked.push(Some((j, !notes.is_empty())));
                 diagnostics.extend(notes);
                 // Its id comes from the footprint's name and has to be one of its own.
@@ -2690,12 +2694,13 @@ fn changed_footprint(
         contents.push(("Height", height.trim_end_matches("mil").to_owned()));
         params.push(("HEIGHT", height));
     }
-    if old.net_ties != new.net_ties {
-        // A footprint that is no net tie any more is a standard one.
-        params.push(("COMPONENTKIND", net_tie_kind(new).unwrap_or(0).to_string()));
-        if !joins_all(new, &after.pads) {
-            lost.add(loss::NET_TIES, 1);
-        }
+    if part_kind(old) != part_kind(new) {
+        // A footprint that is no net tie any more is a standard one. The newer key counts first.
+        params.push(("COMPONENTKIND", "0".to_owned()));
+        params.extend(part_kind(new).map(|(key, kind)| (key, kind.to_string())));
+    }
+    if old.net_ties != new.net_ties && !joins_all(new, &after.pads) {
+        lost.add(loss::NET_TIES, 1);
     }
     if before.pads.len() != after.pads.len() {
         contents.push(("Pad Count", after.pads.len().to_string()));
@@ -2715,7 +2720,11 @@ fn changed_footprint(
     let read = store::read_stored_footprint(streams, &storage)?;
     let got = read.ok_or_else(bad)?.item;
     let part = got.components.first().ok_or_else(bad)?;
-    if got.jumpers != jumpers {
+    // Whether a wire is shown is not in a library.
+    let groups = |jumpers: &[Jumper]| -> BTreeSet<Vec<usize>> {
+        jumpers.iter().map(|jumper| jumper.pads.clone()).collect()
+    };
+    if groups(&got.jumpers) != groups(&jumpers) {
         return unsupported("the footprint's jumper connections would read back differently");
     }
     if part.footprint != *new_name {

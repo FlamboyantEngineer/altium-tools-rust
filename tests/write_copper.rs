@@ -1,10 +1,12 @@
 //! Printed copper in a footprint library: inner layers, openings of the board and net ties.
 
+use std::io::{Cursor, Read as _, Write as _};
+
 use altium_tools::library::{put_footprint, read_footprint, update_footprint};
 use altium_tools::read_pcblib;
 use altium_tools::write::{LibraryOptions, pcblib};
 use ecad_model::Diagnostic;
-use ecad_model::board::{Board, Component, Graphic, Pad, PadShape, Track};
+use ecad_model::board::{Board, Component, Graphic, Pad, PadShape, Track, Via};
 use ecad_model::geometry::{Contour, Coord, Point, Polygon, Shape, Size, Stroke};
 use ecad_model::layer::{Layer, LayerSpan};
 
@@ -191,4 +193,107 @@ fn the_edge_of_an_opening_is_not_reported_as_a_lost_drawing() {
         .push(Graphic::new(Layer::BoardOutline, edge, Stroke::default()));
     let written = pcblib(&[board], &LibraryOptions::default());
     assert_eq!(written.diagnostics, []);
+}
+
+/// AT-WR-2.21
+#[test]
+fn an_edge_that_closes_nothing_is_reported_beside_an_opening() {
+    let mut board = coil();
+    let edge = |shape| Graphic::new(Layer::BoardOutline, shape, Stroke::default());
+    // The four sides of the opening, and a line that is part of nothing.
+    let opening = &board.cutouts[0];
+    let corners: Vec<Point> = opening.flatten(1_000.0);
+    let sides = corners.iter().zip(corners.iter().cycle().skip(1));
+    let sides = sides.map(|(&start, &end)| edge(Shape::Line { start, end }));
+    let sides: Vec<Graphic> = sides.collect();
+    board.graphics.extend(sides);
+    let written = pcblib(&[board.clone()], &LibraryOptions::default());
+    assert_eq!(written.diagnostics, []);
+    board.graphics.push(edge(Shape::Line {
+        start: at(-5, -5),
+        end: at(40, -5),
+    }));
+    let written = pcblib(&[board], &LibraryOptions::default());
+    assert_eq!(
+        codes(&written.diagnostics),
+        ["altium.lib.layer-not-written"]
+    );
+    assert_eq!(written.diagnostics[0].count, Some(1));
+}
+
+/// AT-WR-2.22, AT-WR-5.3, AT-FPL-2.10
+#[test]
+fn a_part_stays_out_of_the_bill_of_materials_without_its_net_tie() {
+    let mut board = coil();
+    board.components[0].exclude_from_bom = true;
+    let library = pcblib(&[board], &LibraryOptions::default()).bytes;
+    let mut part = read_footprint(&library, "Coil").unwrap().item;
+    part.components[0].net_ties.clear();
+    let free = update_footprint(&library, "Coil", &part).unwrap();
+    assert_eq!(free.diagnostics, []);
+    let own = &free.item.components[0];
+    assert_eq!(own.net_ties, [[""; 0]; 0]);
+    assert!(own.exclude_from_bom);
+
+    // A new library holds the same, and the part can go back into the bill of materials.
+    let new = pcblib(&[free.item], &LibraryOptions::default()).bytes;
+    let mut part = read_footprint(&new, "Coil").unwrap().item;
+    assert!(part.components[0].exclude_from_bom);
+    part.components[0].exclude_from_bom = false;
+    let listed = update_footprint(&new, "Coil", &part).unwrap();
+    assert_eq!(listed.diagnostics, []);
+    assert!(!listed.item.components[0].exclude_from_bom);
+}
+
+/// AT-FPL-2.9: the library has two copper layers.
+#[test]
+fn a_via_keeps_its_lands_on_mid_layers_that_the_library_lacks() {
+    let mut board = coil();
+    board.vias.push(Via {
+        layer_diameters: vec![(Layer::Copper(2), 2 * MM)],
+        component: Some(0),
+        ..Via::new(at(5, 8), MM, MM / 2)
+    });
+    let changed = put_footprint(Some(SAVED), &board, &LibraryOptions::default(), false).unwrap();
+    assert_eq!(
+        changed.item.vias[0].layer_diameters,
+        [(Layer::Copper(2), 2 * MM)]
+    );
+}
+
+/// AT-WR-5.7: an internal plane takes the number of its layer, so the mid layers after it move.
+#[test]
+fn a_pad_on_an_inner_layer_changes_beside_internal_planes() {
+    let library = pcblib(&[coil()], &LibraryOptions::default()).bytes;
+    let mut file = cfb::CompoundFile::open(Cursor::new(library)).unwrap();
+    let mut data = Vec::new();
+    let mut stream = file.open_stream("/Library/Data").unwrap();
+    stream.read_to_end(&mut data).unwrap();
+    drop(stream);
+    // Mid-Layer 1 becomes Internal Plane 1, and Mid-Layer 2 the first mid layer.
+    let text: String = data.iter().map(|&b| char::from(b)).collect();
+    let text = text
+        .replacen("LAYERID=16777218|", "LAYERID=16842753|", 1)
+        .replacen("LAYERID=16777219|", "LAYERID=16777218|", 1);
+    let data: Vec<u8> = text.chars().map(|c| c as u8).collect();
+    let mut stream = file.create_stream("/Library/Data").unwrap();
+    stream.write_all(&data).unwrap();
+    drop(stream);
+    let library = file.into_inner().into_inner();
+    let mut other = coil();
+    other.components[0].footprint = "Other".into();
+    other.components[0].net_ties.clear();
+    let library = put_footprint(Some(&library), &other, &LibraryOptions::default(), false);
+    let library = library.unwrap().bytes;
+    let mut part = read_footprint(&library, "Other").unwrap().item;
+    let inner = part.pads.iter().position(|p| p.number == "2").unwrap();
+    let on = part.pads[inner].copper.unwrap().from;
+    assert_eq!(on, Layer::Copper(2));
+    part.pads[inner].size = Size::new(2 * MM, MM);
+    part.pads[0].copper = part.pads[inner].copper;
+    part.pads.push(pad("3", Layer::Copper(2), at(9, 9)));
+    let changed = update_footprint(&library, "Other", &part).unwrap();
+    assert_eq!(changed.diagnostics, []);
+    let pads = |b: &Board| -> Vec<_> { b.pads.iter().map(|p| (p.copper, p.size)).collect() };
+    assert_eq!(pads(&changed.item), pads(&part));
 }

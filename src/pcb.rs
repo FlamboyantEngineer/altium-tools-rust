@@ -510,6 +510,7 @@ fn read_library(
     library.origin = Point::ZERO;
     library.limits = Limits::new(options);
     add_mid_layers(&mut library.legacy_copper);
+    library.via_faces = via_faces(&library.copper_faces, &library.legacy_copper);
     for (name, pattern) in footprint_names(cf) {
         if only.is_some_and(|only| only != name) {
             continue;
@@ -555,7 +556,7 @@ fn read_library(
                     ]
                 })
                 .collect(),
-            exclude_from_bom: component_kind(&params) == Some(NET_TIE_WITHOUT_BOM),
+            exclude_from_bom: component_kind(&params).is_some_and(is_without_bom),
             ..Component::default()
         });
         r.component_visibility
@@ -1118,6 +1119,15 @@ struct Barcode {
 pub(crate) const NET_TIE: i64 = 3;
 pub(crate) const NET_TIE_WITHOUT_BOM: i64 = 4;
 
+/// The kind of a standard component without a line in the bill of materials, which versions before kinds 3 to 5 do
+/// not know.
+pub(crate) const WITHOUT_BOM: i64 = 5;
+
+/// Whether the bill of materials leaves out a component of this kind: graphical, a net tie or a standard one without it.
+pub(crate) const fn is_without_bom(kind: i64) -> bool {
+    matches!(kind, 2 | NET_TIE_WITHOUT_BOM | WITHOUT_BOM)
+}
+
 /// The kind of a component. Newer versions keep kinds that older ones do not know under keys of their own.
 pub(crate) fn component_kind(p: &Props) -> Option<i64> {
     p.int("COMPONENTKINDVERSION3")
@@ -1154,6 +1164,16 @@ fn add_mid_layers(copper: &mut HashMap<u8, Layer>) {
     }
 }
 
+/// `faces` and the mid layers that are only in `copper`, each with its index in a stack of lands.
+fn via_faces(faces: &[Face], copper: &HashMap<u8, Layer>) -> Vec<Face> {
+    let mids = (legacy::TOP + 1..legacy::BOTTOM).filter_map(|byte| {
+        let layer = *copper.get(&byte)?;
+        let is_new = faces.iter().all(|&(known, _)| known != layer);
+        is_new.then_some((layer, Some(usize::from(byte - legacy::TOP))))
+    });
+    faces.iter().copied().chain(mids).collect()
+}
+
 /// The layer bytes of the inner copper layers in a library with the setup record `p`, from the first on. An internal
 /// plane has none, since what is drawn there is no copper.
 pub(crate) fn library_mid_layers(p: &Props) -> [Option<u8>; MID_LAYERS as usize] {
@@ -1170,6 +1190,9 @@ pub(crate) fn library_mid_layers(p: &Props) -> [Option<u8>; MID_LAYERS as usize]
     }
     out
 }
+
+/// A copper layer with its index in a stack of lands, when it is a signal mid layer.
+type Face = (Layer, Option<usize>);
 
 /// What is needed of a component after reading `Components6`.
 struct ComponentVisibility {
@@ -1218,7 +1241,9 @@ struct PcbReader<'d, 'f> {
     via_mask_from_hole: bool,
     legacy_copper: HashMap<u8, Layer>,
     /// Copper in physical order with each signal mid layer's Altium pad-stack index.
-    copper_faces: Vec<(Layer, Option<usize>)>,
+    copper_faces: Vec<Face>,
+    /// The faces that a via can have a land of its own on. In a library these are also mid layers that its stack lacks.
+    via_faces: Vec<Face>,
     mech: HashMap<u8, Layer>,
     wide_strings: HashMap<u32, String>,
     models: HashMap<String, EmbeddedModel<'f>>,
@@ -1305,6 +1330,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             .into_iter()
             .map(|layer| (layer, r.mid_layer_index(layer)))
             .collect();
+        r.via_faces.clone_from(&r.copper_faces);
         appearance::apply(&mut r.board, p);
         if let (None, [Some(top), Some(bottom)]) = (&r.board.finish, &r.board.finish_layers)
             && top.name == bottom.name
@@ -1330,6 +1356,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
         r.via_mask_from_hole = self.via_mask_from_hole;
         r.legacy_copper = self.legacy_copper.clone();
         r.copper_faces = self.copper_faces.clone();
+        r.via_faces = self.via_faces.clone();
         r.mech = self.mech.clone();
         r
     }
@@ -1355,6 +1382,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             via_mask_from_hole: false,
             legacy_copper: HashMap::new(),
             copper_faces: Vec::new(),
+            via_faces: Vec::new(),
             mech: HashMap::new(),
             wide_strings: HashMap::new(),
             models: HashMap::new(),
@@ -1890,7 +1918,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             properties,
             height: p.length("HEIGHT").filter(|&h| h > 0),
             uid: component_uid(p),
-            exclude_from_bom: component_kind(p) == Some(NET_TIE_WITHOUT_BOM),
+            exclude_from_bom: component_kind(p).is_some_and(is_without_bom),
             id: Some(p.str("UNIQUEID").trim())
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned),
@@ -2452,7 +2480,7 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             span,
             net,
             mask: [ViaMask::Covered; 2],
-            layer_diameters: via_layer_diameters(b, diameter, span, &self.copper_faces),
+            layer_diameters: via_layer_diameters(b, diameter, span, &self.via_faces),
             component: head.component,
             id: None,
             protection: self
@@ -2494,16 +2522,19 @@ impl<'d, 'f> PcbReader<'d, 'f> {
 
     /// A net tie joins all its pads: Altium does not name them.
     fn net_ties(&mut self) {
-        for (index, component) in self.board.components.iter_mut().enumerate() {
-            if self
-                .component_visibility
-                .get(index)
-                .is_some_and(|c| c.net_tie)
-            {
-                let pads = self.board.pads.iter();
-                let own = pads.filter(|p| p.component == Some(index) && !p.number.is_empty());
-                let numbers: BTreeSet<_> = own.map(|p| p.number.clone()).collect();
-                component.net_ties = vec![numbers.into_iter().collect()];
+        let ties = self.component_visibility.iter().enumerate();
+        let ties = ties.filter(|(_, c)| c.net_tie);
+        let mut numbers: BTreeMap<usize, BTreeSet<String>> =
+            ties.map(|(index, _)| (index, BTreeSet::new())).collect();
+        for pad in &self.board.pads {
+            let of_tie = pad.component.and_then(|index| numbers.get_mut(&index));
+            if let Some(own) = of_tie.filter(|_| !pad.number.is_empty()) {
+                own.insert(pad.number.clone());
+            }
+        }
+        for (index, own) in numbers {
+            if let Some(component) = self.board.components.get_mut(index) {
+                component.net_ties = vec![own.into_iter().collect()];
             }
         }
     }
@@ -3779,7 +3810,7 @@ fn via_layer_diameters(
     b: &[u8],
     diameter: Coord,
     span: LayerSpan,
-    layers: &[(Layer, Option<usize>)],
+    layers: &[Face],
 ) -> Vec<(Layer, Coord)> {
     if b.len() < 75 + 32 * 4 {
         return Vec::new();

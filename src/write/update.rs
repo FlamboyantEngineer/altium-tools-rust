@@ -288,7 +288,7 @@ pub(super) fn give_roles(
         return out;
     };
     let props = Props::parse(&setup);
-    out.inner = crate::pcb::library_mid_layers(&props);
+    out.inner = Layers::in_library(data).inner;
     let layers = mechanical_rows(&props);
     let kind = |row: &str| props.str(&format!("{row}MECHKIND"));
     let mut record = Raw::new(0, setup.clone());

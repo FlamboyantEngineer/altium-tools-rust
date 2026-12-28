@@ -136,7 +136,7 @@ Entry points: `read_project` (from disk), `project::read_project_from` (from any
 - **AT-PRJ-8.4** Sheet templates, library packages and files of other programs are left out. A project that cannot be read is found
   without documents.
 - **AT-PRJ-8.5** `open_design` opens what was found, with the reader for its file. It asks the source for the paths of the list, and the
-  design and its diagnostics have the same paths.
+  design and its diagnostics have the same paths, also where the project spells them in another case.
 
 ## Known gaps
 

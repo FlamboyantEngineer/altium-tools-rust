@@ -112,10 +112,11 @@ items of one. Boards are changed in place, see
   Pads must be distinct, written as pads and available to the group. A group with fewer than
   two pads, a repeated, missing or already assigned pad, or no positive number left after 32767
   groups is omitted in full and reported. Wire visibility belongs to the board net.
-- **AT-WR-2.21** A cut-out of the board is a region through the board with `ISBOARDCUTOUT`. A drawing of the board's edge is
-  then not reported, nor beside an outline, which is.
+- **AT-WR-2.21** A cut-out of the board is a region through the board with `ISBOARDCUTOUT`. A drawing of the board's edge
+  that such a cut-out or an outline is made of is then not reported; one that closes nothing is.
 - **AT-WR-2.22** A part with `net_ties` has the component kind net tie: `COMPONENTKIND=3`, or 4 when the bill of materials
   leaves it out. Altium's net tie joins all pads of the part; groups that do not are reported.
+  Another part that the bill of materials leaves out has `COMPONENTKINDVERSION2=5`.
 
 ## AT-WR-3 Symbol libraries
 
@@ -203,7 +204,7 @@ items of one. Boards are changed in place, see
   references and changes the source text, keeping the references. The edit goes to `Comment`
   itself for a new expression, an empty value, an ambiguous or unresolved reference, a formula,
   a locked source or a conflicting edit to the source.
-- **AT-WR-5.3** Footprints take changes of the name, description (under either key), height, 3D models,
+- **AT-WR-5.3** Footprints take changes of the name, description (under either key), height, net tie, bill of materials, 3D models,
   graphics (AT-WR-5.14), and pads of a native shape, which can be added and removed. A 3D model that did not change keeps
   its record, whatever its format. Editing the first `Parameters` record keeps any later records.
   Removing primitives updates the footprint count and identity lists even when only the
@@ -217,7 +218,8 @@ items of one. Boards are changed in place, see
   zones, vias and holes; parts added or removed; pins and drawings that several parts or display
   modes share; pads with a shape of their own or one per layer; items the file does not match.
   A footprint change that would read back different jumper groups is also refused. The check
-  follows the pads when their order in the edited footprint differs from the file.
+  follows the pads when their order in the edited footprint differs from the file. The order of the groups and whether
+  their wires are shown do not count. A pin whose record is cut off stays as it is and locks no other.
 - **AT-WR-5.5** Reported, with the rest written: the place and look of a field, a
   field's text without its property, a pin's text sizes, name offset and decoration width, "do not
   populate", the placement, other component attributes of a footprint, and what a pad cannot hold.
@@ -230,7 +232,7 @@ items of one. Boards are changed in place, see
   without changing their compressed payloads.
 - **AT-WR-5.7** A pad's fields are written by groups (place, size, hole, margins, openings, number), only
   those that changed. A place counts from what the reader gives, so the offset of a pad without a
-  hole stays. A square hole stays square, and flags the reader does not give stay. A changed
+  hole stays. The inner layer of a pad is one of the library's own stack. A square hole stays square, and flags the reader does not give stay. A changed
   plating or margin also sets the mode that makes it count.
 - **AT-WR-5.8** An item is found by the name the reader gives, also when its record has none. A new name
   is written like that of a new item, but keeps a colon; what changes in it is reported
