@@ -1332,7 +1332,10 @@ fn a_short_binary_pin_still_counts_for_side_streams() {
 }
 
 fn wide_pin(ordinal: usize, properties: &str) -> Vec<u8> {
-    let wide: Vec<u8> = properties.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let wide: Vec<u8> = properties
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
     let mut entry = u32::try_from(wide.len()).unwrap().to_le_bytes().to_vec();
     entry.extend(wide);
     let mut side = text_records(&["|HEADER=PinWideText|Weight=1"]);
