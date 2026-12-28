@@ -1331,20 +1331,58 @@ fn a_short_binary_pin_still_counts_for_side_streams() {
     assert!(notes.any(|d| d.code == "altium.sch.unsupported-record"));
 }
 
+fn wide_pin(ordinal: usize, properties: &str) -> Vec<u8> {
+    let wide: Vec<u8> = properties.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut entry = u32::try_from(wide.len()).unwrap().to_le_bytes().to_vec();
+    entry.extend(wide);
+    let mut side = text_records(&["|HEADER=PinWideText|Weight=1"]);
+    side.extend(pin_side_record(ordinal, &entry));
+    side
+}
+
+/// AT-WR-5.6
+#[test]
+fn changing_a_pin_description_clears_both_aliases_and_keeps_the_wide_name() {
+    use altium_tools::library::{put_symbol, update_symbol};
+    use ecad_model::schematic::{Pin, SchSymbol};
+
+    let symbol = SchSymbol {
+        lib_id: "Sensor".into(),
+        unit: 1,
+        unit_count: 1,
+        pins: vec![Pin {
+            number: "1".into(),
+            name: "Temp".into(),
+            description: "Old".into(),
+            ..Pin::default()
+        }],
+        ..SchSymbol::default()
+    };
+    let lib = put_symbol(None, &symbol, false).unwrap();
+    let mut file = cfb::CompoundFile::open(Cursor::new(lib.bytes)).unwrap();
+    let wide = wide_pin(0, "|NAME=温度|DESC=ΔT|DESCRIPTION=legacy");
+    file.create_stream("/Sensor/PinWideText")
+        .unwrap()
+        .write_all(&wide)
+        .unwrap();
+    let bytes = file.into_inner().into_inner();
+    let lib = altium_tools::read_schlib("s.SchLib", &bytes).unwrap();
+    let mut changed = lib.symbols[0].clone();
+    assert_eq!(changed.pins[0].description, "ΔT");
+    changed.pins[0].description = "New".into();
+    let saved = update_symbol(&bytes, "Sensor", &changed).unwrap();
+    assert_eq!(saved.item.pins[0].description, "New");
+    assert_eq!(saved.item.pins[0].name, "温度");
+}
+
 #[test]
 fn schlib_pins_take_long_names_from_the_wide_text_stream() {
     // AS6 / R17: `PinWideText` holds, per pin ordinal, a u32 byte length and UTF-16LE property
     // text with the full name the binary pin record cuts (layout read from the pluots
     // `long-pindata.SchLib` and `simple.SchLib` samples).
     let long = format!("Ünïcode {}", "x".repeat(300));
-    let wide: Vec<u8> = format!("|NAME={long}|DESC=温度 ΔT|OWNERPARTID=2|ELECTRICAL=7")
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    let mut entry = u32::try_from(wide.len()).unwrap().to_le_bytes().to_vec();
-    entry.extend(&wide);
-    let mut side = text_records(&["|HEADER=PinWideText|Weight=1"]);
-    side.extend(pin_side_record(1, &entry));
+    let fields = format!("|NAME={long}|DESC=温度 ΔT|OWNERPARTID=2|ELECTRICAL=7");
+    let side = wide_pin(1, &fields);
     let data = text_records(&[
         "|RECORD=1|LIBREFERENCE=U|PARTCOUNT=2",
         "|RECORD=2|OWNERPARTID=1|LOCATION.X=0|LOCATION.Y=0|PINLENGTH=10|NAME=A|DESIGNATOR=1",
