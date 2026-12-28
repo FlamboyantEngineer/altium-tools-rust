@@ -173,3 +173,27 @@ fn what_was_found_opens_with_its_reader() {
     let gone = open_design(&found[1], &mut BTreeMap::<String, Vec<u8>>::new(), &all);
     assert!(matches!(gone, Err(Error::Io { path, .. }) if path == found[1].path));
 }
+
+/// AT-PRJ-8.3, AT-PRJ-8.5: documents whose names differ in case from what the project says, which Windows allows.
+#[test]
+fn documents_in_another_case_are_read() {
+    let mut files = disk(
+        &["p/main.pcbdoc", "p/Sub/TOP.SchDoc"],
+        &[("p/x.PrjPcb", &["Main.PcbDoc", "sub\\Top.SchDoc"])],
+    );
+    let found = find(&mut files);
+    assert_eq!(found.len(), 1);
+    let opened = open_design(&found[0], &mut files, &ProjectOptions::default()).unwrap();
+    assert_eq!(
+        opened.read,
+        ["p/Sub/TOP.SchDoc", "p/main.pcbdoc", "p/x.PrjPcb"]
+    );
+    let design = opened.design;
+    let missing = |d: &&ecad_model::Diagnostic| d.code == "altium.project.missing-document";
+    assert_eq!(design.diagnostics.iter().find(missing), None);
+    assert_eq!(design.source.board_file.as_deref(), Some("p/main.pcbdoc"));
+    assert_eq!(
+        design.schematic.unwrap().sheets[0].file_name,
+        "p/Sub/TOP.SchDoc"
+    );
+}

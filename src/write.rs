@@ -65,13 +65,14 @@ use ecad_model::geometry::{
     BBox, Contour, Coord, Dash, PathSegment, Point, Point3, Polygon, Shape, Size, normalize_degrees,
 };
 use ecad_model::layer::{Layer, LayerSpan, Side};
+use ecad_model::outline;
 
 use crate::compound_writer::{StorageNames, Writer};
 use crate::pcb::{
     BOTTOM, MID_LAYERS, MULTI, NET_TIE, NET_TIE_WITHOUT_BOM, PAD_JUMPER, PAD_LAYER_ID, TOP,
-    inner_layers, model_checksum,
+    WITHOUT_BOM, inner_layers, library_mid_layers, model_checksum,
 };
-use crate::props::{to_windows_1252, windows_1252, windows_1252_byte};
+use crate::props::{Props, to_windows_1252, windows_1252, windows_1252_byte};
 
 /// Root entries of a `.PcbLib` that are not footprints.
 const PCBLIB_ENTRIES: [&str; 4] = ["Library", "FileHeader", "SectionKeys", "FileVersionInfo"];
@@ -280,6 +281,18 @@ impl Layers {
         Self {
             roles: ROLES.map(|(layer, n, ..)| drawn(layer).then_some(n)),
             ..Self::default()
+        }
+    }
+
+    /// The inner copper layers of the library with this `Library/Data`, by the setup record at its start.
+    fn in_library(data: &[u8]) -> Self {
+        let inner = update::blocks(data)
+            .first()
+            .map(|setup| library_mid_layers(&Props::parse(setup)));
+        let new = Self::default();
+        Self {
+            inner: inner.unwrap_or(new.inner),
+            ..new
         }
     }
 
@@ -1746,6 +1759,83 @@ fn name_changed(name: &str, changes: &[String]) -> Option<Diagnostic> {
     (!changes.is_empty()).then_some(note)
 }
 
+/// How far `p` is from the line between `a` and `b`.
+fn distance_to_line(p: Point, a: Point, b: Point) -> f64 {
+    let [ax, ay] = [a.x, a.y].map(|v| v as f64);
+    let (x, y) = (b.x as f64 - ax, b.y as f64 - ay);
+    let (u, v) = (p.x as f64 - ax, p.y as f64 - ay);
+    let length = x * x + y * y;
+    let along = if length > 0.0 {
+        ((u * x + v * y) / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (u - along * x).hypot(v - along * y)
+}
+
+/// The drawings of the board's edge that its outlines and openings are made of.
+struct EdgeDrawings {
+    /// The corners of the outlines and openings.
+    rings: Vec<Vec<Point>>,
+    /// Whether some drawings close nothing, so that each has to be looked at.
+    open: bool,
+}
+
+impl EdgeDrawings {
+    /// How far curves are from their chords, in nanometres.
+    const CHORD: f64 = 1_000.0;
+
+    fn of(board: &Board) -> Self {
+        let edges = board.graphics.iter();
+        let edges = edges.filter(|g| g.layer == Layer::BoardOutline);
+        let edges: Vec<Shape> = edges.map(|g| g.shape.clone()).collect();
+        let rings = board.outlines.iter().chain(&board.cutouts);
+        let found = outline::assemble(&edges, outline::DEFAULT_TOLERANCE);
+        Self {
+            rings: rings.map(|ring| ring.flatten(Self::CHORD)).collect(),
+            open: found.open_segments > 0,
+        }
+    }
+
+    /// Whether `shape` is part of an outline or opening.
+    fn describe(&self, shape: &Shape) -> bool {
+        const NEAR: f64 = outline::DEFAULT_TOLERANCE as f64 + EdgeDrawings::CHORD;
+        if self.rings.is_empty() || !self.open {
+            return !self.rings.is_empty();
+        }
+        let points = match shape {
+            Shape::Line { start, end } => vec![*start, *end],
+            Shape::Polyline { points } => points.clone(),
+            Shape::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => outline::arc_points(*center, *radius, *start_angle, *sweep, Self::CHORD),
+            Shape::Bezier { points } => {
+                outline::flatten_bezier(points, outline::bezier_steps(points, Self::CHORD))
+            }
+            // Closed ones are outlines or openings themselves.
+            Shape::Circle { .. }
+            | Shape::Ellipse { .. }
+            | Shape::Rect { .. }
+            | Shape::Polygon(_) => return true,
+        };
+        self.rings.iter().any(|ring| {
+            let side = |p: Point| {
+                let mut sides = ring.iter().zip(ring.iter().cycle().skip(1));
+                sides.any(|(&a, &b)| distance_to_line(p, a, b) <= NEAR)
+            };
+            // A chord between two corners has its middle inside.
+            let middles = points.windows(2).map(|ends| match ends {
+                [a, b] => Point::new(a.x / 2 + b.x / 2, a.y / 2 + b.y / 2),
+                _ => Point::ZERO,
+            });
+            points.iter().copied().chain(middles).all(side)
+        })
+    }
+}
+
 impl Parts {
     /// Writes the footprint `name`. `first_model` counts the library's models before it.
     fn new(
@@ -1770,9 +1860,9 @@ impl Parts {
             fp.cutout(cutout);
         }
         // The edge that the outlines and the openings describe is drawn once.
-        let edge = !(board.outlines.is_empty() && board.cutouts.is_empty());
+        let edge = EdgeDrawings::of(board);
         for g in &board.graphics {
-            if !(edge && g.layer == Layer::BoardOutline) {
+            if !(g.layer == Layer::BoardOutline && edge.describe(&g.shape)) {
                 fp.graphic(g);
             }
         }
@@ -1849,7 +1939,7 @@ impl Parts {
         if description != described {
             fp.skip(loss::DESCRIPTION);
         }
-        let kind = component.and_then(net_tie_kind);
+        let kind = component.and_then(part_kind);
         if component.is_some_and(|c| !joins_all(c, &board.pads)) {
             fp.skip(loss::NET_TIES);
         }
@@ -1870,7 +1960,7 @@ impl Parts {
             ("ITEMGUID".to_owned(), String::new()),
             ("REVISIONGUID".to_owned(), String::new()),
         ];
-        parameters.extend(kind.map(|kind| ("COMPONENTKIND".to_owned(), kind.to_string())));
+        parameters.extend(kind.map(|(key, kind)| (key.to_owned(), kind.to_string())));
         parameters.extend(unicode_twins(&[
             ("PATTERN", &listed, name),
             ("DESCRIPTION", &description, &description),
@@ -1930,12 +2020,13 @@ impl Parts {
 }
 
 /// The kind of a component whose pads the copper joins. Others have none here.
-fn net_tie_kind(part: &Component) -> Option<i64> {
-    (!part.net_ties.is_empty()).then_some(if part.exclude_from_bom {
-        NET_TIE_WITHOUT_BOM
-    } else {
-        NET_TIE
-    })
+fn part_kind(part: &Component) -> Option<(&'static str, i64)> {
+    match (part.net_ties.is_empty(), part.exclude_from_bom) {
+        (false, false) => Some(("COMPONENTKIND", NET_TIE)),
+        (false, true) => Some(("COMPONENTKIND", NET_TIE_WITHOUT_BOM)),
+        (true, true) => Some(("COMPONENTKINDVERSION2", WITHOUT_BOM)),
+        (true, false) => None,
+    }
 }
 
 /// Whether a net tie of `part` joins all `pads`, which is what Altium's do. One without a net tie is fine too.

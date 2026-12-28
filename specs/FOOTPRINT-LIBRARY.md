@@ -37,8 +37,10 @@ Entry points: `read_pcblib`, `read_any`. Writing is in [WRITING.md](WRITING.md).
   because a library footprint has no assigned nets.
 - **AT-FPL-2.9** Copper on a mid layer that the stack of the library does not list is on the inner copper layer of that
   number: a footprint can be made for boards with more layers. The board then has as many copper layers as it needs.
+  A via keeps its own land sizes on such mid layers.
 - **AT-FPL-2.10** The component kinds net tie (3) and net tie without a bill of materials (4) give one group of
-  `net_ties` with the numbers of all pads. Kind 4 also sets `exclude_from_bom`. This is so for the parts of a board too.
+  `net_ties` with the numbers of all pads. The kinds without a bill of materials, which are
+  2, 4 and 5, set `exclude_from_bom`. This is so for the parts of a board too.
 
 ## Known gaps
 

@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 
 use ecad_model::SourceFormat;
-use ecad_model::files::{FoundDesign, FoundKind, Loaded, PathList, SourceFiles, Tracked};
+use ecad_model::files::{
+    FoundDesign, FoundKind, Loaded, PathList, Respelled, SourceFiles, Tracked,
+};
 
 use crate::project::{ProjectOptions, project_documents, read_project_from};
 use crate::{Error, FileKind, read_any_with};
@@ -127,7 +129,18 @@ pub fn open_design(
 ) -> Result<Loaded, Error> {
     let path = found.path.as_str();
     if FileKind::of(path) == Some(FileKind::Project) {
-        return read_project_from(path, options, files);
+        // The project can spell its documents in another case than they have.
+        let own = [path]
+            .into_iter()
+            .chain(found.files.iter().map(String::as_str));
+        let own: Vec<&str> = own.collect();
+        let mut files = Tracked::new(files);
+        let mut design = {
+            let mut files = Respelled::new(PathList::new(&own), &mut files);
+            read_project_from(path, options, &mut files)?.design
+        };
+        PathList::new(&own).respell(&mut design);
+        return Ok(files.loaded(design));
     }
     let failed = |error| Error::Io {
         path: path.to_owned(),

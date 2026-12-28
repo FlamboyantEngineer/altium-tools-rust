@@ -1484,3 +1484,25 @@ fn a_text_that_shows_the_designator_is_no_loss() {
         ["Pin 1 here", "REF", ".Comment"]
     );
 }
+
+/// AT-WR-5.4, AT-WR-5.6
+#[test]
+fn a_pin_that_is_cut_off_does_not_lock_the_others() {
+    let path = "/A/Data";
+    let base = symbols(&["A"]).bytes;
+    let mut data = contents(&base).0[path].clone();
+    // A pin record that ends within its name.
+    let mut cut = vec![2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0];
+    cut.extend([10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, b'X']);
+    let size = cut.len() as u32 | 1 << 24;
+    data.extend(size.to_le_bytes());
+    data.extend(&cut);
+    let library = with_stream(&base, path, &data);
+    let read = altium_tools::library::read_symbol(&library, "A").unwrap();
+    let mut item = read.item;
+    assert_eq!(item.pins.len(), 1);
+    item.pins[0].name = "EN".into();
+    let changed = altium_tools::library::update_symbol(&library, "A", &item).unwrap();
+    assert_eq!(changed.item.pins, item.pins);
+    assert!(contents(&changed.bytes).0[path].ends_with(&cut));
+}

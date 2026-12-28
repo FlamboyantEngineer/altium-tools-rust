@@ -144,6 +144,11 @@ fn a_library_keeps_distinct_jumper_groups_without_a_net() {
     item.pads[0].number = "A".into();
     let changed = update_footprint(&written.bytes, "JP", &item).unwrap();
     assert_eq!(changed.item.jumpers, footprint.jumpers);
+    // AT-WR-5.4: whether the wire is shown is up to the board, and so is the order of the groups.
+    item.jumpers[0].drawn = true;
+    item.jumpers.reverse();
+    let changed = update_footprint(&changed.bytes, "JP", &item).unwrap();
+    assert_eq!(changed.item.jumpers, footprint.jumpers);
     item.jumpers.clear();
     assert!(matches!(
         update_footprint(&changed.bytes, "JP", &item),
