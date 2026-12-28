@@ -1026,8 +1026,9 @@ fn unicode_codes(v: &str) -> Option<String> {
 /// `SizeAndShape` block.
 fn pad_shape(code: u8, alternate: u8, percent: u8, size: Size) -> PadShape {
     match (code, alternate) {
-        (1, 9) if percent >= 100 => PadShape::Oval,
-        (1, 9) => {
+        // A rounded face can have either a round or a rectangular legacy fallback.
+        (1 | 2, 9) if percent >= 100 => PadShape::Oval,
+        (1 | 2, 9) => {
             let half = size.width.min(size.height) as f64 / 2.0;
             PadShape::RoundRect {
                 corner_radius: (f64::from(percent) / 100.0 * half).round() as Coord,

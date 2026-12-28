@@ -588,7 +588,7 @@ fn distinct_documents(
             let first = at == 0;
             if wanted(document, &files.path(&path)) {
                 let data = files.load(&path).map(Cow::into_owned);
-                let mut known = loaded.values();
+                let mut known = group[..at].iter().filter_map(|prior| loaded.get(prior));
                 let same = |other: &Result<Vec<u8>, String>| other.is_ok() && *other == data;
                 if !first && (data.is_err() || known.any(same)) {
                     continue;

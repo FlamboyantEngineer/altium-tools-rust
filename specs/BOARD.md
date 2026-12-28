@@ -135,6 +135,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_with`, and `pcb::read_rules` 
   `Smd` on its layer; a hole it names is left out and reported.
 - **AT-PCB-8.2** Shapes are circle or oval, rectangle, octagon and rounded rectangle. A corner radius
   of 100 % is an oval; below that the radius is the percentage of half the shorter side.
+  Alternate shape 9 takes precedence over both the round and rectangular legacy shape codes
+  on each face of the pad.
 - **AT-PCB-8.3** `position` is the centre of the copper. The hole keeps its offset in `drill`.
 - **AT-PCB-8.4** Pad stacks (top, middle, bottom, and full stacks) become `layer_overrides` for each
   copper layer that differs from the top.

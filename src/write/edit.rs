@@ -721,6 +721,7 @@ impl Symbol {
                     if was.description != is.description {
                         o.head.truncate(PinRecord::DESCRIPTION);
                         o.head.extend(pascal(&is.description));
+                        self.renamed.push((ordinal, "DESC"));
                         self.renamed.push((ordinal, "DESCRIPTION"));
                         off |= !super::fits(&is.description);
                     }

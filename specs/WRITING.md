@@ -223,7 +223,8 @@ items of one. Boards are changed in place, see
   populate", the placement, other component attributes of a footprint, and what a pad cannot hold.
 - **AT-WR-5.6** A pin's long texts in `PinWideText` and its fractions in `PinFrac` go when the pin's
   record gets a new value for them. Changing the pin number clears both `DESIG` and `DESIGNATOR`
-  in the wide text. The other settings beside the records follow their pin, also when it gets
+  in the wide text. Changing the description clears both `DESC` and `DESCRIPTION`. The other
+  settings beside the records follow their pin, also when it gets
   a new number and a new place at once. Removing pins renumbers the surviving entries, including
   descriptions, pair swap IDs, package lengths, propagation delays and vertical margins,
   without changing their compressed payloads.

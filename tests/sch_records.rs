@@ -1306,7 +1306,7 @@ fn schlib_pins_take_long_names_from_the_wide_text_stream() {
     // text with the full name the binary pin record cuts (layout read from the pluots
     // `long-pindata.SchLib` and `simple.SchLib` samples).
     let long = format!("Ünïcode {}", "x".repeat(300));
-    let wide: Vec<u8> = format!("|NAME={long}")
+    let wide: Vec<u8> = format!("|NAME={long}|DESC=温度 ΔT|OWNERPARTID=2|ELECTRICAL=7")
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
@@ -1339,6 +1339,10 @@ fn schlib_pins_take_long_names_from_the_wide_text_stream() {
     let d = altium_tools::read_schlib("lib.SchLib", &bytes).unwrap();
     let names: Vec<&str> = d.symbols[0].pins.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["A", long.as_str()]);
+    let pins = &d.symbols[0].pins;
+    assert!(pins[0].description.is_empty());
+    assert_eq!(pins[1].description, "温度 ΔT");
+    assert_eq!(pins[1].electrical, pins[0].electrical);
 }
 
 #[test]

@@ -14,7 +14,8 @@ Entry points: `read_project` (from disk), `project::read_project_from` (from any
 - **AT-PRJ-1.2** `[Document<n>]` and `[DeviceSheet<n>]` name documents by `DocumentPath`, as written.
   Paths that mean the same file count once. Paths that differ in case only are listed once by the
   parser; the project reader loads up to 4 spellings of one, and keeps each that loads with other
-  contents as a document of its own.
+  contents as a document of its own. Only spellings of that same path are compared. A sheet
+  with the same contents under an unrelated name is a separate document.
 - **AT-PRJ-1.3** `[Parameter<n>]` gives project parameters.
 - **AT-PRJ-1.4** `[Design]` gives the net scope (`HierarchyMode`), net naming options, the channel
   designator format and the room separator.

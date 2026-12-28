@@ -714,6 +714,10 @@ fn read_library(
                     if let Some(name) = extra.get("NAME") {
                         pin.set("NAME", name);
                     }
+                    let description = extra.get("DESC").or_else(|| extra.get("DESCRIPTION"));
+                    if let Some(text) = description {
+                        pin.set("DESCRIPTION", text);
+                    }
                     // Altium shortens the designator key in the wide text stream.
                     if let Some(number) = extra.get("DESIG").or_else(|| extra.get("DESIGNATOR")) {
                         pin.set("DESIGNATOR", number);
