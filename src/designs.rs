@@ -3,9 +3,7 @@
 use std::collections::BTreeSet;
 
 use ecad_model::SourceFormat;
-use ecad_model::files::{
-    FoundDesign, FoundKind, Loaded, PathList, Respelled, SourceFiles, Tracked,
-};
+use ecad_model::files::{FoundDesign, FoundKind, Loaded, PathList, SourceFiles, Tracked};
 
 use crate::project::{ProjectOptions, project_documents, read_project_from};
 use crate::{Error, FileKind, read_any_with};
@@ -39,7 +37,7 @@ use crate::{Error, FileKind, read_any_with};
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn find_designs<P: AsRef<str>>(paths: &[P], files: &mut dyn SourceFiles) -> Vec<FoundDesign> {
-    let list = PathList::new(paths);
+    let mut paths_by_name = None;
     let known: BTreeSet<(&str, FileKind)> = paths
         .iter()
         .map(AsRef::as_ref)
@@ -48,6 +46,7 @@ pub fn find_designs<P: AsRef<str>>(paths: &[P], files: &mut dyn SourceFiles) -> 
     let mut out = Vec::new();
     let mut covered = BTreeSet::new();
     for &(path, _) in known.iter().filter(|(_, k)| *k == FileKind::Project) {
+        let list = paths_by_name.get_or_insert_with(|| PathList::new(paths));
         let project = files.read(path).ok().flatten().unwrap_or_default();
         let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
         let documents = project_documents(&project, |document| {
@@ -129,18 +128,9 @@ pub fn open_design(
 ) -> Result<Loaded, Error> {
     let path = found.path.as_str();
     if FileKind::of(path) == Some(FileKind::Project) {
-        // The project can spell its documents in another case than they have.
-        let own = [path]
-            .into_iter()
-            .chain(found.files.iter().map(String::as_str));
-        let own: Vec<&str> = own.collect();
-        let mut files = Tracked::new(files);
-        let mut design = {
-            let mut files = Respelled::new(PathList::new(&own), &mut files);
-            read_project_from(path, options, &mut files)?.design
-        };
-        PathList::new(&own).respell(&mut design);
-        return Ok(files.loaded(design));
+        return found.load_project(files, |files| {
+            read_project_from(path, options, files).map(|project| project.design)
+        });
     }
     let failed = |error| Error::Io {
         path: path.to_owned(),
