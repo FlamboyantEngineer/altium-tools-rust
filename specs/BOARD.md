@@ -160,6 +160,9 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_with`, and `pcb::read_rules` 
   that is not known, or that the file does not give, is read like the copper and reported
   (`altium.pcb.custom-mask-shape`).
 - **AT-PCB-8.12** `id` of a pad comes from `UniqueIDPrimitiveInformation`, unless another pad has the same.
+- **AT-PCB-8.13** A pad that is a fabrication test point on top (0x80 of the first flag byte) or at the bottom (0x01 of the
+  second) is a `Test` land in `Board::fabrication`. The model keeps no side, so a through pad is one on both. No flag proves
+  nothing: test points for assembly are not read. The file has no word for BGA and thermal pads.
 
 ## AT-PCB-9 Regions, polygons and planes
 
@@ -257,4 +260,5 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_with`, and `pcb::read_rules` 
 - From-Tos and net topologies are not read. Missing connections follow the shortest way.
 - That `VISIBLE` of a net means its connection lines was concluded from the name. No sample has it off.
 - Coordinate markers, embedded board arrays and embedded objects are reported, not read.
-- Hole tolerances, thermal reliefs, testpoints, rooms and unions are not read and not reported.
+- Test points that are vias, and those for assembly, are not read.
+- Hole tolerances, thermal reliefs, rooms and unions are not read and not reported.

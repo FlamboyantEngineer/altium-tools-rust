@@ -13,6 +13,7 @@ use ecad_model::board::{
     Model3d, ModelFormat, ModelSource, NetId, NetInterner, Pad, PadCopper, PadKind, PadShape,
     TextRole, Track, Via, ViaMask, ViaProtection, Zone, ZoneSettings,
 };
+use ecad_model::fabrication::{LandFunction, LandRecord};
 use ecad_model::geometry::{
     Contour, Coord, FontFamily, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke,
     Text, TextMetrics, TextStyle, VAlign, normalize_degrees,
@@ -22,7 +23,7 @@ use ecad_model::layer::{
 };
 use ecad_model::lettering::{TextBox, stroke_width};
 use ecad_model::stackup::{DielectricKind, ViaKind, ViaSpan};
-use ecad_model::{Design, Diagnostic, SourceFormat};
+use ecad_model::{Design, Diagnostic, Owner, SourceFormat};
 
 use crate::binary::{Cursor, utf16_z};
 use crate::compound::Compound;
@@ -654,6 +655,11 @@ impl Head {
     /// layer" (AP5-6).
     fn keepout(&self) -> bool {
         self.flags2 == 2 || self.layer == legacy::KEEP_OUT
+    }
+
+    /// Whether a pad is a fabrication test point on top or at the bottom.
+    fn test_point(&self) -> bool {
+        self.flags1 & 0x80 != 0 || self.flags2 & 1 != 0
     }
 }
 
@@ -2542,13 +2548,15 @@ impl<'d, 'f> PcbReader<'d, 'f> {
     fn pad(&mut self, blocks: &[&[u8]], fixed: Option<ComponentId>) {
         let number = Cursor::new(blocks[0]).pascal_string();
         let mut c = Cursor::new(blocks[4]);
+        let head = self.head(&mut c, fixed);
+        let test_point = head.test_point();
         let Head {
             layer: layer_b,
             flags1,
             net,
             component,
             ..
-        } = self.head(&mut c, fixed);
+        } = head;
         c.skip(4);
         let position = self.pt(c.i32(), c.i32());
         let mut size_of = || Size::new(units(i64::from(c.i32())), units(i64::from(c.i32())));
@@ -2820,6 +2828,13 @@ impl<'d, 'f> PcbReader<'d, 'f> {
             {
                 let pads = self.jumper_pads.entry((component, jumper)).or_default();
                 pads.push(self.board.pads.len());
+            }
+            if test_point {
+                let mut land = LandRecord::new(Owner::Pad(self.board.pads.len()));
+                land.function = Some(LandFunction::Test);
+                let fabrication = &mut self.board.fabrication;
+                fabrication.unstated = vec![LandFunction::Bga, LandFunction::Thermal];
+                fabrication.lands.push(land);
             }
             self.board.pads.push(pad);
             return;

@@ -328,6 +328,26 @@ fn pad_mask_and_paste_values_respect_modes_and_tenting_per_face() {
     );
 }
 
+/// AT-PCB-8.13: either fabrication flag makes a pad a test point.
+#[test]
+fn a_fabrication_test_point_is_told_from_other_pads() {
+    use ecad_model::Owner;
+    use ecad_model::fabrication::LandFunction;
+    let pad = |flags: [u8; 2]| {
+        let mut p = stack(1, 0);
+        p[24..26].copy_from_slice(&flags);
+        p
+    };
+    let pads = [[0x04, 0], [0x84, 0], [0x04, 1], [0x64, 0]].map(pad);
+    let b = read_board(&[("Pads6", &pads.concat())]);
+    assert_eq!(b.pads.len(), 4);
+    let lands = b.fabrication.lands.iter();
+    let lands: Vec<_> = lands.map(|l| (l.owner, l.function)).collect();
+    let test = Some(LandFunction::Test);
+    assert_eq!(lands, [(Owner::Pad(1), test), (Owner::Pad(2), test)]);
+    assert!(b.fabrication.unstated.contains(&LandFunction::Bga));
+}
+
 #[test]
 fn via_tenting_flags_are_independent_of_pad_settings() {
     let mut bytes = Vec::new();
