@@ -104,14 +104,19 @@ fn pcblib_footprints() {
     assert!(strings.texts.iter().all(|t| !t.text.text.is_empty()));
 }
 
-// Guards for refactors: the whole model read from each sample must not change. The hash is of
-// the model's `Debug` text; when a deliberate change alters the output, check the difference and
-// paste the new value from the failure message.
-
-fn fnv(text: &str) -> u64 {
-    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
+// The reference model hashes predate the finish properties. Check those fields separately.
+fn model_hash(design: &ecad_model::Design) -> u64 {
+    let finishes: [ecad_model::stackup::MaterialProperties; 2] = Default::default();
+    for board in design.board.iter().chain(&design.footprints) {
+        assert_eq!(board.fabrication.finishes, finishes);
+    }
+    let empty = format!(", finishes: {finishes:?}");
+    format!("{design:?}")
+        .split(&empty)
+        .flat_map(str::bytes)
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
 }
 
 // The sample title block displays =CurrentDate. Freeze the input clock,
@@ -139,7 +144,7 @@ fn sample_models_are_unchanged() {
     for (name, hash) in expected {
         let bytes = std::fs::read(format!("tests/samples/{name}")).unwrap();
         let design = altium_tools::read_any_with(name, &bytes, &options).expect("readable");
-        let got = fnv(&format!("{design:?}"));
+        let got = model_hash(&design);
         if got != hash {
             wrong.push(format!("{name}: {got:#018x}"));
         }
@@ -158,7 +163,7 @@ fn project_model_is_unchanged() {
         };
         std::fs::read(format!("tests/samples/{sample}")).map_err(|e| e.to_string())
     });
-    let got = fnv(&format!("{design:?}"));
+    let got = model_hash(&design);
     assert_eq!(got, 0x5058_cc52_c201_6c95, "model changed: {got:#018x}");
 }
 
