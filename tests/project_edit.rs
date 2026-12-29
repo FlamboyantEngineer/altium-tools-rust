@@ -69,7 +69,11 @@ fn what_a_project_file_cannot_hold_is_refused() {
     assert_eq!(refused, Err(ProjectEditError::Encoding(greek.to_owned())));
     let refused = add_documents(b"some notes", &["A.SchLib"]);
     assert_eq!(refused, Err(ProjectEditError::NotAProject));
-    let full = b"[Document4294967295]\r\nDocumentPath=A.SchLib\r\n";
-    let refused = add_documents(full, &["B.SchLib"]);
-    assert_eq!(refused, Err(ProjectEditError::TooMany));
+    for number in ["4294967295", "4294967296", "99999999999999999999"] {
+        let full = format!("[Document{number}]\r\nDocumentPath=A.SchLib\r\n");
+        let bytes = full.as_bytes();
+        assert_eq!(add_documents(bytes, &["A.SchLib"]).unwrap(), bytes);
+        let refused = add_documents(bytes, &["B.SchLib"]);
+        assert_eq!(refused, Err(ProjectEditError::TooMany));
+    }
 }

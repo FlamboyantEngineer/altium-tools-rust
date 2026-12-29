@@ -130,9 +130,10 @@ pub fn add_documents(manifest: &[u8], paths: &[&str]) -> Result<Vec<u8>, Project
 fn document_number(line: &str) -> Option<u32> {
     let line = line.trim_start_matches('\u{feff}').trim();
     let name = line.strip_prefix('[')?.strip_suffix(']')?;
-    numbered(&name.to_ascii_uppercase(), "DOCUMENT")?
-        .parse()
-        .ok()
+    let upper = name.to_ascii_uppercase();
+    let digits = numbered(&upper, "DOCUMENT")?;
+    // A larger section number likewise leaves no room for another document.
+    Some(digits.parse().unwrap_or(u32::MAX))
 }
 
 /// The libraries of symbols and footprints that a project or library package lists, in its order and as it writes them.

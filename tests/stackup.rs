@@ -299,6 +299,19 @@ fn the_document_gives_materials_finish_and_via_spans() {
     assert_eq!(stack.via_spans[0].kind, ViaKind::Through);
 }
 
+/// AT-PCB-3.14
+#[test]
+fn a_bad_finish_thickness_leaves_the_rest_of_the_stack_readable() {
+    let text = DOCUMENT
+        .replace("0.02mm", "-10000000000m")
+        .replace("0.018mm", "1.8e-5m");
+    let stack = board(&with_document(&text)).stack();
+    let finish = stack.finish[0].as_ref().unwrap();
+    assert_eq!(finish.name, "HASL");
+    assert_eq!(finish.thickness, None);
+    assert_eq!(stack.plating.hole_wall, Some(18_000));
+}
+
 /// AT-ED-7.3: values, finishes and plating change in the document, in the units that it has.
 #[test]
 fn values_change_in_the_document() {

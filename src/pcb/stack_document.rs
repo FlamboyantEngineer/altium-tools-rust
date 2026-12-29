@@ -106,11 +106,13 @@ fn unescape(text: &str) -> String {
     let mut rest = text;
     while let Some((before, after)) = rest.split_once('&') {
         out.push_str(before);
-        let Some((entity, tail)) = after.split_once(';').filter(|(e, _)| e.len() < 10) else {
+        // Do not scan the rest of the document for each unterminated entity.
+        let Some(end) = after.bytes().take(10).position(|b| b == b';') else {
             out.push('&');
             rest = after;
             continue;
         };
+        let entity = &after[..end];
         let known = match entity {
             "amp" => Some('&'),
             "lt" => Some('<'),
@@ -133,7 +135,7 @@ fn unescape(text: &str) -> String {
             out.push_str(entity);
             out.push(';');
         }
-        rest = tail;
+        rest = &after[end + 1..];
     }
     out.push_str(rest);
     out
@@ -343,10 +345,10 @@ fn finish(layer: &DocumentLayer) -> SurfaceFinish {
 /// A number with its unit.
 fn quantity(text: &str) -> Option<(f64, &str)> {
     let text = text.trim();
-    let digits = |c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+');
+    let digits = |c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'E' | 'e');
     let end = text.find(|c| !digits(c)).unwrap_or(text.len());
     let value: f64 = text[..end].parse().ok()?;
-    Some((value, text[end..].trim()))
+    value.is_finite().then(|| (value, text[end..].trim()))
 }
 
 pub(crate) fn length(text: &str) -> Option<Coord> {
@@ -357,7 +359,7 @@ pub(crate) fn length(text: &str) -> Option<Coord> {
         (v, "m") => Some(nanometres(1e9, v)),
         _ => parse_length(text),
     }
-    .filter(|t| t.abs() < 1_000_000_000)
+    .filter(|t| t.unsigned_abs() < 1_000_000_000)
 }
 
 pub(crate) fn percent(text: &str) -> Option<f64> {
@@ -373,7 +375,8 @@ pub(crate) fn frequency(text: &str) -> Option<f64> {
         "Hz" | "" => 1.0,
         _ => return None,
     };
-    Some(value * factor)
+    let hz = value * factor;
+    hz.is_finite().then_some(hz)
 }
 
 pub(crate) fn celsius(text: &str) -> Option<f64> {
@@ -385,7 +388,8 @@ pub(crate) fn celsius(text: &str) -> Option<f64> {
         _ => return None,
     };
     // Whole degrees come back whole from the other scale.
-    Some((value * 1e6).round() / 1e6)
+    let degrees = (value * 1e6).round() / 1e6;
+    degrees.is_finite().then_some(degrees)
 }
 
 /// `#AARRGGBB`.
@@ -510,6 +514,25 @@ mod tests {
         assert_eq!(frequency("2.5GHz"), Some(2.5e9));
         assert_eq!(percent("48%"), Some(48.0));
         assert_eq!(length("Infinity"), None);
+    }
+
+    /// AT-PCB-3.14
+    #[test]
+    fn stack_quantities_preserve_exponents_and_reject_overflow() {
+        assert_eq!(length("4e-6m"), Some(4_000));
+        assert_eq!(frequency("2.5E+3 MHz"), Some(2.5e9));
+        assert_eq!(percent("4.8e1%"), Some(48.0));
+        assert_eq!(length("-10000000000m"), None);
+        assert_eq!(length("10000000000m"), None);
+        assert_eq!(frequency("1e307GHz"), None);
+        assert_eq!(celsius("1e307C"), None);
+        assert_eq!(percent("1e999%"), None);
+    }
+
+    #[test]
+    fn only_short_terminated_entities_are_decoded() {
+        let text = "&&&&&&&&&&&&界界界界&amp; &#x20ac; &unknown; &";
+        assert_eq!(unescape(text), "&&&&&&&&&&&&界界界界& € &unknown; &");
     }
 
     #[test]
