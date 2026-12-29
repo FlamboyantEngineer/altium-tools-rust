@@ -26,6 +26,7 @@ Entry points: `read_project` (from disk), `project::read_project_from` (from any
   of the file: that of its byte order mark, else UTF-8 when the file is that, else Windows-1252. A document that is listed by
   AT-PRJ-1.2 is not added again. Nothing is added when a path is empty, has spaces around it or a line end, or has a
   character that the encoding lacks, or when the file has text and no section of a project.
+  Adding a new document fails with `TooMany` if the highest section number is already 4,294,967,295 or greater.
 
 ## AT-PRJ-2 Documents
 
