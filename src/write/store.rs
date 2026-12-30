@@ -10,7 +10,7 @@ use super::{LibraryOptions, PCBLIB_ENTRIES, SCHLIB_ENTRIES, SymbolLibraryOptions
 use crate::compound::Compound;
 use crate::compound_writer::{Writer, name_key, same_name};
 use crate::library::{FOOTPRINTS, LibraryError, Read, SYMBOLS, open_container};
-use crate::props::{Props, raw_records};
+use crate::props::Props;
 use crate::{pcb, sch};
 
 /// An item of a library.
@@ -168,9 +168,6 @@ fn open(
     whole.ok_or(LibraryError::WrongFile { expected: what })
 }
 
-/// No storage: reading it only tells whether the file is a library of the kind.
-const NONE: &str = "";
-
 /// The symbol in `storage`, with the reader's report of it.
 pub(crate) fn symbol_in(
     cf: &Compound<'_>,
@@ -199,25 +196,24 @@ pub(crate) fn footprint_in(
 
 /// Fails when the file is not a symbol library.
 pub(crate) fn expect_symbols(cf: &Compound<'_>) -> Result<(), LibraryError> {
-    symbol_in(cf, NONE).map(drop)
+    sch::library_header(cf)
+        .map(drop)
+        .map_err(|_| LibraryError::WrongFile { expected: SYMBOLS })
 }
 
 /// Fails when the file is not a footprint library.
 pub(crate) fn expect_footprints(cf: &Compound<'_>) -> Result<(), LibraryError> {
-    footprint_in(cf, NONE).map(drop)
+    pcb::check_library(cf).map_err(|_| LibraryError::WrongFile {
+        expected: FOOTPRINTS,
+    })
 }
 
 /// The symbols of a library.
 pub(super) fn symbols(library: &Writer) -> Items {
     let named = |storage: &str| {
         let data = library.stream(&format!("{storage}/Data"))?;
-        let (_, first) = raw_records(data).next()?;
-        let first = Props::parse(first);
-        let name = first.str("LIBREFERENCE");
-        // One without a name in its record is called like its storage.
-        let name = if name.is_empty() { storage } else { name };
-        (first.int("RECORD") == Some(sch::rec::COMPONENT))
-            .then(|| Stored::new(storage.to_owned(), name.to_owned()))
+        let name = sch::stored_symbol_name(data, storage)?;
+        Some(Stored::new(storage.to_owned(), name))
     };
     Items::new(library.root_names().filter_map(named).collect())
 }
@@ -234,7 +230,7 @@ pub(super) fn footprints(library: &Writer) -> Items {
             continue;
         }
         let record = library.stream(&format!("{storage}/Parameters"));
-        let record = record.and_then(|d| blocks(d).first().copied());
+        let record = record.and_then(|d| blocks(d).next());
         let record = record.map(Props::parse).unwrap_or_default();
         let name = pcb::unicode_value(&record, "PATTERN").filter(|n| !n.is_empty());
         let listed = record
@@ -288,7 +284,7 @@ pub(super) fn lone_footprint(file: &Writer, storage: &str) -> Vec<u8> {
     let mut alone = file.part(&["Library", "SectionKeys", storage]);
     let own = file.stream(&format!("{storage}/Data")).unwrap_or_default();
     let table = file.stream("Library/Models/Data").unwrap_or_default();
-    for (i, record) in blocks(table).into_iter().enumerate() {
+    for (i, record) in blocks(table).enumerate() {
         if !contains(own, &model_id(record)) {
             alone.remove(&format!("Library/Models/{i}"));
         }
@@ -377,9 +373,11 @@ impl FootprintLibrary {
         let cut = |w: &Writer, item: &str| {
             let stream = |name: &str| w.stream(&format!("{item}/{name}"));
             // The name is in the first record of the parameters.
-            let nameless = |d: &[u8]| !d.is_empty() && blocks(d).is_empty();
-            stream("Data").is_some_and(|d| matches!(primitives(d), Err(Damage::Cut)))
-                || stream("Data").is_some() && stream("Parameters").is_some_and(nameless)
+            let nameless = |d: &[u8]| !d.is_empty() && blocks(d).next().is_none();
+            stream("Data").is_some_and(|data| {
+                matches!(primitives(data), Err(Damage::Cut))
+                    || stream("Parameters").is_some_and(nameless)
+            })
         };
         let mut file = open(&cf, FOOTPRINTS, &PCBLIB_ENTRIES, cut)?;
         // Older releases counted the Pascal length bytes too. Recognise only that exact

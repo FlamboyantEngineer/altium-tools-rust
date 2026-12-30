@@ -429,27 +429,41 @@ pub(crate) fn section_names(data: &[u8]) -> HashMap<crate::compound_writer::Name
 }
 
 /// The footprints of a library with their storages, by the names that [`read_pcblib`] gives them.
-pub(crate) fn footprint_names(cf: &Compound<'_>) -> Vec<(String, String)> {
+pub(crate) fn footprint_names(cf: &Compound<'_>) -> impl Iterator<Item = (String, String)> {
+    footprint_parameters(cf, None).map(|(storage, name, _)| (storage, name))
+}
+
+/// The first Parameters record gives both the footprint name and the component properties.
+fn footprint_parameters(
+    cf: &Compound<'_>,
+    only: Option<&str>,
+) -> impl Iterator<Item = (String, String, Props)> {
     let keys = section_names(&cf.stream("/SectionKeys").unwrap_or_default());
-    let named = |storage: String| {
-        // Compound directory names are case insensitive, including the
-        // reserved metadata storages. Neither is a footprint.
+    cf.root_storages().into_iter().filter_map(move |storage| {
         let reserved = ["Library", "FileVersionInfo"];
-        if reserved.iter().any(|r| storage.eq_ignore_ascii_case(r))
+        if only.is_some_and(|only| only != storage)
+            || reserved.iter().any(|r| storage.eq_ignore_ascii_case(r))
             || !cf.has(&format!("/{storage}/Data"))
         {
             return None;
         }
-        let params = cf.stream(&format!("/{storage}/Parameters"));
-        let params = params.and_then(|d| records(&d).into_iter().next());
-        let name = unicode_value(&params.unwrap_or_default(), "PATTERN");
-        let name = name.filter(|name| !name.is_empty()).or_else(|| {
-            keys.get(&crate::compound_writer::name_key(&storage))
-                .cloned()
-        });
-        Some((storage.clone(), name.unwrap_or(storage)))
-    };
-    cf.root_storages().into_iter().filter_map(named).collect()
+        let params = cf
+            .stream(&format!("/{storage}/Parameters"))
+            .and_then(|d| {
+                crate::props::raw_records(&d)
+                    .next()
+                    .map(|(_, body)| Props::parse(body))
+            })
+            .unwrap_or_default();
+        let name = unicode_value(&params, "PATTERN")
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                keys.get(&crate::compound_writer::name_key(&storage))
+                    .cloned()
+            })
+            .unwrap_or_else(|| storage.clone());
+        Some((storage, name, params))
+    })
 }
 
 /// [`read_pcblib`], or only the footprint in the storage `only`.
@@ -471,6 +485,20 @@ pub(crate) fn footprints_and_records(
     read_library(file_name, cf, only, &ReadOptions::default())
 }
 
+/// Footprints without the library's own data are still read.
+pub(crate) fn check_library(cf: &Compound<'_>) -> Result<(), Error> {
+    let schematic = || {
+        let header = cf.stream("/FileHeader").unwrap_or_default();
+        header
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"|HEADER="))
+    };
+    if !cf.has("/Library/Data") && (cf.has("/Board6") || schematic() || !cf.has_item_data()) {
+        return Err(Error::MissingStream("Library/Data"));
+    }
+    Ok(())
+}
+
 fn read_library(
     file_name: &str,
     cf: &Compound<'_>,
@@ -478,20 +506,7 @@ fn read_library(
     options: &ReadOptions,
 ) -> Result<(Design, Vec<usize>), Error> {
     let mut graphic_records = Vec::new();
-    // Another kind of file. Footprints without the library's own data are still read.
-    let footprints = || {
-        let mut storages = cf.root_storages().into_iter();
-        storages.any(|name| cf.has(&format!("/{name}/Data")))
-    };
-    let schematic = || {
-        let header = cf.stream("/FileHeader").unwrap_or_default();
-        header
-            .windows(8)
-            .any(|w| w.eq_ignore_ascii_case(b"|HEADER="))
-    };
-    if !cf.has("/Library/Data") && (cf.has("/Board6") || schematic() || !footprints()) {
-        return Err(Error::MissingStream("Library/Data"));
-    }
+    check_library(cf)?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
     design.diagnostics.extend(cf.damage());
     let library_props = cf
@@ -512,19 +527,12 @@ fn read_library(
     library.limits = Limits::new(options);
     add_mid_layers(&mut library.legacy_copper);
     library.via_faces = via_faces(&library.copper_faces, &library.legacy_copper);
-    for (name, pattern) in footprint_names(cf) {
-        if only.is_some_and(|only| only != name) {
-            continue;
-        }
+    for (name, pattern, params) in footprint_parameters(cf, only) {
         let Some(data) = cf.stream(&format!("/{name}/Data")) else {
             continue;
         };
         let wide = cf
             .stream(&format!("/{name}/WideStrings"))
-            .unwrap_or_default();
-        let params = cf
-            .stream(&format!("/{name}/Parameters"))
-            .map(|d| records(&d).into_iter().next().unwrap_or_default())
             .unwrap_or_default();
         let mut r = library.fork(&mut design.diagnostics);
         r.wide_strings = wide_strings(&wide);

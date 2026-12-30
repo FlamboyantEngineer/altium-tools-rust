@@ -263,10 +263,10 @@ impl Fields {
     /// Sets a length unless it is the same already, in the unit of the file.
     fn set_length(&mut self, row: &str, name: &str, value: Coord) {
         let old = self.get(&format!("{row}{name}"));
-        let same = old.as_deref().and_then(parse_length) == Some(value);
-        if !same {
-            let millimetres = old.is_some_and(|o| o.trim_end().ends_with("mm"));
-            self.set(row, name, &length_text(value, millimetres));
+        let before = old.as_deref().and_then(parse_length);
+        if before != Some(value) {
+            // Only the document can use units beyond those accepted by a board row.
+            self.set(row, name, &length_text(value, before.and(old.as_deref())));
         }
     }
 
@@ -328,12 +328,12 @@ impl Family {
     }
 }
 
-fn length_text(value: Coord, millimetres: bool) -> String {
-    if millimetres {
-        let text = format!("{:.6}", value as f64 / 1e6);
-        format!("{}mm", text.trim_end_matches('0').trim_end_matches('.'))
-    } else {
-        mil(value)
+fn length_text(value: Coord, like: Option<&str>) -> String {
+    match like.and_then(stack_document::length_parts) {
+        Some((_, unit, scale)) if !unit.is_empty() && !unit.eq_ignore_ascii_case("mil") => {
+            format!("{}{unit}", value as f64 / scale)
+        }
+        _ => mil(value),
     }
 }
 
@@ -434,7 +434,8 @@ fn property_changes(
     let mut out = Properties::new();
     let changed = |same: &dyn Fn(&StackEntry) -> bool| !old.is_some_and(same);
     if changed(&|o| o.thickness == new.thickness) {
-        let text = length_text(new.thickness, unit("Thickness", "mm"));
+        let old_length = like.and_then(|l| l.get("Thickness"));
+        let text = length_text(new.thickness, old_length);
         out.push(("Thickness", "LengthValue", Some(text)));
         if let Some(ounces) = new.copper_ounces() {
             let (kind, text) = if unit("Weight", "g") {
@@ -1202,8 +1203,7 @@ impl<'a> Change<'a> {
             return;
         }
         let Some(wall) = wall else { return };
-        let old = stackup.get(NAME);
-        let text = length_text(wall, old.is_some_and(|o| o.ends_with("mm")));
+        let text = length_text(wall, stackup.get(NAME));
         if let Some(place) = stackup.place(NAME) {
             edits.push((place, text));
         } else {
@@ -1328,9 +1328,8 @@ fn finish_changes(
         out.push(("Process", "String", text(&new.name)));
     }
     if old.map(|o| o.thickness) != Some(new.thickness) {
-        let millimetres = like.and_then(|l| l.get("Thickness"));
-        let millimetres = millimetres.is_some_and(|t| t.ends_with("mm"));
-        let text = new.thickness.map(|t| length_text(t, millimetres));
+        let old_length = like.and_then(|l| l.get("Thickness"));
+        let text = new.thickness.map(|t| length_text(t, old_length));
         out.push(("Thickness", "LengthValue", text));
     }
     if old.map(|o| o.color) != Some(new.color) {

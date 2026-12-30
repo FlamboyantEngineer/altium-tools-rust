@@ -8,7 +8,7 @@ use ecad_model::geometry::{Color, Coord};
 use ecad_model::layer::{StackEntry, StackMaterial};
 use ecad_model::stackup::{DielectricKind, SurfaceFinish};
 
-use crate::props::parse_length;
+use crate::props::{BOARD_LENGTH_UNITS, snap_nm};
 
 /// The key of the document.
 pub(crate) const KEY: &str = "V9_STACKCUSTOMDATA";
@@ -351,15 +351,25 @@ fn quantity(text: &str) -> Option<(f64, &str)> {
     value.is_finite().then(|| (value, text[end..].trim()))
 }
 
+/// A length, the unit as written, and the nanometres per unit.
+pub(crate) fn length_parts(text: &str) -> Option<(f64, &str, f64)> {
+    let (value, unit) = quantity(text)?;
+    let scale = match unit {
+        "um" | "µm" | "μm" => 1e3,
+        "nm" => 1.0,
+        "m" => 1e9,
+        "" => ecad_model::geometry::NM_PER_MIL,
+        _ => BOARD_LENGTH_UNITS
+            .into_iter()
+            .find_map(|(name, scale)| unit.eq_ignore_ascii_case(name).then_some(scale))?,
+    };
+    Some((value, unit, scale))
+}
+
 pub(crate) fn length(text: &str) -> Option<Coord> {
-    let nanometres = |per_unit: f64, value: f64| crate::props::snap_nm(value * per_unit);
-    match quantity(text)? {
-        (v, "um" | "µm") => Some(nanometres(1e3, v)),
-        (v, "nm") => Some(nanometres(1.0, v)),
-        (v, "m") => Some(nanometres(1e9, v)),
-        _ => parse_length(text),
-    }
-    .filter(|t| t.unsigned_abs() < 1_000_000_000)
+    let (value, _, scale) = length_parts(text)?;
+    let nm = snap_nm(value * scale);
+    (nm.unsigned_abs() < 1_000_000_000).then_some(nm)
 }
 
 pub(crate) fn percent(text: &str) -> Option<f64> {
@@ -509,7 +519,13 @@ mod tests {
     fn quantities_have_units() {
         assert_eq!(length("0.0175mm"), Some(17_500));
         assert_eq!(length("1mil"), Some(25_400));
-        assert_eq!(length("4um"), Some(4_000));
+        for unit in ["um", "µm", "μm"] {
+            assert_eq!(length(&format!("4{unit}")), Some(4_000));
+        }
+        assert_eq!(length("1e-3 IN"), Some(25_400));
+        assert_eq!(length("0.25 Mm"), Some(250_000));
+        assert_eq!(length("1"), Some(25_400));
+        assert_eq!(length("1miles"), None);
         assert_eq!(celsius("356F"), Some(180.0));
         assert_eq!(frequency("2.5GHz"), Some(2.5e9));
         assert_eq!(percent("48%"), Some(48.0));

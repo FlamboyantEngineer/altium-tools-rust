@@ -122,11 +122,20 @@ impl std::error::Error for LibraryError {}
 
 /// The storage of the item `name`, by its storage and name. Names that differ only in case can stand
 /// side by side, so the exact one counts first.
-fn storage_of(items: &[(String, String)], name: &str) -> Result<String, LibraryError> {
-    let exact = items.iter().find(|(_, own)| own == name);
-    let found = exact.or_else(|| items.iter().find(|(_, own)| same_name(own, name)));
-    let found = found.map(|(storage, _)| storage.clone());
-    found.ok_or_else(|| LibraryError::Missing(name.to_owned()))
+fn storage_of(
+    items: impl Iterator<Item = (String, String)>,
+    name: &str,
+) -> Result<String, LibraryError> {
+    let mut fallback = None;
+    for (storage, own) in items {
+        if own == name {
+            return Ok(storage);
+        }
+        if fallback.is_none() && same_name(&own, name) {
+            fallback = Some(storage);
+        }
+    }
+    fallback.ok_or_else(|| LibraryError::Missing(name.to_owned()))
 }
 
 /// Opens the container of a file that should be `expected`.
@@ -159,7 +168,8 @@ fn open_footprints(library: &[u8]) -> Result<Compound<'_>, LibraryError> {
 /// # Errors
 /// When `library` is not a symbol library.
 pub fn symbol_names(library: &[u8]) -> Result<Vec<String>, LibraryError> {
-    let names = sch::symbol_names(&open_symbols(library)?).into_iter();
+    let cf = open_symbols(library)?;
+    let names = sch::symbol_names(&cf);
     Ok(names.map(|(_, name)| name).collect())
 }
 
@@ -169,7 +179,8 @@ pub fn symbol_names(library: &[u8]) -> Result<Vec<String>, LibraryError> {
 /// # Errors
 /// When `library` is not a footprint library.
 pub fn footprint_names(library: &[u8]) -> Result<Vec<String>, LibraryError> {
-    let names = pcb::footprint_names(&open_footprints(library)?).into_iter();
+    let cf = open_footprints(library)?;
+    let names = pcb::footprint_names(&cf);
     Ok(names.map(|(_, name)| name).collect())
 }
 
@@ -180,7 +191,7 @@ pub fn footprint_names(library: &[u8]) -> Result<Vec<String>, LibraryError> {
 /// When `library` is not a symbol library or has no such symbol.
 pub fn read_symbol(library: &[u8], name: &str) -> Result<Read<SchSymbol>, LibraryError> {
     let cf = open_symbols(library)?;
-    let storage = storage_of(&sch::symbol_names(&cf), name)?;
+    let storage = storage_of(sch::symbol_names(&cf), name)?;
     write::symbol_in(&cf, &storage)?.ok_or_else(|| LibraryError::Missing(name.to_owned()))
 }
 
@@ -191,7 +202,7 @@ pub fn read_symbol(library: &[u8], name: &str) -> Result<Read<SchSymbol>, Librar
 /// When `library` is not a footprint library or has no such footprint.
 pub fn read_footprint(library: &[u8], name: &str) -> Result<Read<Board>, LibraryError> {
     let cf = open_footprints(library)?;
-    let storage = storage_of(&pcb::footprint_names(&cf), name)?;
+    let storage = storage_of(pcb::footprint_names(&cf), name)?;
     write::footprint_in(&cf, &storage)?.ok_or_else(|| LibraryError::Missing(name.to_owned()))
 }
 
@@ -216,7 +227,7 @@ fn stored(cf: &Compound<'_>, storage: &str) -> Vec<u8> {
 /// As [`read_symbol`].
 pub fn symbol_bytes(library: &[u8], name: &str) -> Result<Vec<u8>, LibraryError> {
     let cf = open_symbols(library)?;
-    let storage = storage_of(&sch::symbol_names(&cf), name)?;
+    let storage = storage_of(sch::symbol_names(&cf), name)?;
     Ok(stored(&cf, &storage))
 }
 
@@ -227,7 +238,7 @@ pub fn symbol_bytes(library: &[u8], name: &str) -> Result<Vec<u8>, LibraryError>
 /// As [`read_footprint`].
 pub fn footprint_bytes(library: &[u8], name: &str) -> Result<Vec<u8>, LibraryError> {
     let cf = open_footprints(library)?;
-    let storage = storage_of(&pcb::footprint_names(&cf), name)?;
+    let storage = storage_of(pcb::footprint_names(&cf), name)?;
     Ok(stored(&cf, &storage))
 }
 

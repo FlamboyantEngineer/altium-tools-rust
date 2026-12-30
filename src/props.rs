@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use ecad_model::geometry::{Color, Coord};
+use ecad_model::geometry::{Color, Coord, NM_PER_MIL, NM_PER_MM};
 
 /// One property record. Keys are stored upper-case; Altium spells them inconsistently.
 #[derive(Debug, Clone, Default)]
@@ -168,14 +168,16 @@ pub fn snap_nm(nm: f64) -> Coord {
     }
 }
 
+/// Nanometres per unit in board properties and the Layer Stack Manager.
+pub(crate) const BOARD_LENGTH_UNITS: [(&str, f64); 3] = [
+    ("mil", NM_PER_MIL),
+    ("mm", NM_PER_MM),
+    ("in", NM_PER_MIL * 1000.0),
+];
+
 fn parse_length_any(v: &str) -> Option<f64> {
-    const NM_PER_MIL: f64 = 25_400.0;
     let v = v.trim();
-    for (unit, nm) in [
-        ("mil", NM_PER_MIL),
-        ("mm", 1e6),
-        ("in", NM_PER_MIL * 1000.0),
-    ] {
+    for (unit, nm) in BOARD_LENGTH_UNITS {
         if let Some(n) = strip_suffix_ignore_case(v, unit) {
             return n.trim().parse::<f64>().ok().map(|x| x * nm);
         }

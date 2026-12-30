@@ -30,27 +30,28 @@ fn new_names(library: &Writer, reserved: &[&'static str]) -> StorageNames {
     StorageNames::new(library.root_names().chain(reserved.iter().copied()))
 }
 
-/// Splits a run of `u32`-prefixed blocks.
-pub(super) fn blocks(mut data: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    while let Some((len, rest)) = data.split_first_chunk::<4>() {
-        let Some((body, rest)) = rest.split_at_checked(u32::from_le_bytes(*len) as usize) else {
-            break;
-        };
-        out.push(body);
-        data = rest;
-    }
-    out
+/// Unlike the document reader, the writer must distinguish cut blocks from complete ones.
+pub(super) fn take_block<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (len, rest) = data.split_first_chunk::<4>()?;
+    let (body, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+    *data = rest;
+    Some(body)
+}
+
+/// Complete `u32`-prefixed blocks, stopping at the first incomplete one.
+pub(super) fn blocks(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || take_block(&mut data))
 }
 
 /// Appends an item of `per` blocks to the list at `at`: a `u32` count and the items' blocks.
 /// What follows the list stays behind it. `None` when the list is damaged.
 fn append(data: &mut Vec<u8>, at: usize, per: usize, item: &[&[u8]]) -> Option<()> {
-    let (count, list) = data.get(at..)?.split_first_chunk::<4>()?;
+    let (count, mut list) = data.get(at..)?.split_first_chunk::<4>()?;
     let count = u32::from_le_bytes(*count);
-    let listed = blocks(list);
-    let listed = listed.get(..(count as usize).checked_mul(per)?)?;
-    let end = at + 4 + listed.iter().map(|b| b.len() + 4).sum::<usize>();
+    for _ in 0..(count as usize).checked_mul(per)? {
+        take_block(&mut list)?;
+    }
+    let end = data.len() - list.len();
     let more = count.checked_add(1)?;
     let mut entry = Vec::new();
     for text in item {
@@ -124,7 +125,7 @@ impl SymbolLibrary {
     /// The fonts that `header` lists.
     pub(super) fn known_fonts(&self, header: &[u8]) -> schlib::Fonts {
         self.fonts.clone().unwrap_or_else(|| {
-            let listed = blocks(header).first().map(|b| Props::parse(b));
+            let listed = blocks(header).next().map(Props::parse);
             schlib::Fonts::read(&listed.unwrap_or_default())
         })
     }
@@ -211,9 +212,9 @@ impl FootprintLibrary {
         mut data: Vec<u8>,
         replace: bool,
     ) -> Result<Slot, LibraryError> {
-        let setup = blocks(&data).first().map_or(0, |b| b.len() + 4);
+        let setup = blocks(&data).next().map_or(0, |b| b.len() + 4);
         let list = blocks(data.get(setup + 4..).unwrap_or_default());
-        let list: HashSet<String> = list.into_iter().map(pascal_text).collect();
+        let list: HashSet<String> = list.map(pascal_text).collect();
         // The lists can have the name for another footprint, whose own they cannot spell.
         let is_listed = list.iter().any(|listed| same_name(listed, name))
             && !self.items.iter().any(|item| same_name(&item.listed, name));
@@ -284,11 +285,11 @@ pub(super) fn give_roles(
     own: Option<&str>,
 ) -> Layers {
     let mut out = Layers::default();
-    let Some(setup) = blocks(data).first().map(|b| b.to_vec()) else {
+    let Some(setup) = blocks(data).next().map(<[u8]>::to_vec) else {
         return out;
     };
     let props = Props::parse(&setup);
-    out.inner = Layers::in_library(data).inner;
+    out.inner = crate::pcb::library_mid_layers(&props);
     let layers = mechanical_rows(&props);
     let kind = |row: &str| props.str(&format!("{row}MECHKIND"));
     let mut record = Raw::new(0, setup.clone());
@@ -390,7 +391,7 @@ pub(super) fn contents_list(library: &mut Writer, listed: &str, line: &[u8]) {
     let Some(old) = library.stream(PATH) else {
         return;
     };
-    let text = blocks(old).first().copied().unwrap_or_default();
+    let text = blocks(old).next().unwrap_or_default();
     let tail = old.get(4 + text.len()..).unwrap_or_default().to_vec();
     let text: Vec<u8> = text.iter().copied().filter(|&b| b != 0).collect();
     let spelled = to_windows_1252(listed);
@@ -460,7 +461,7 @@ pub(super) fn models(
     const HEADER: &str = "Library/Models/Header";
     let list = format!("{STORE}/Data");
     let table = library.stream(&list).unwrap_or_default();
-    let rows = blocks(table);
+    let rows: Vec<_> = blocks(table).collect();
     let mut kept: Vec<Model> = rows
         .iter()
         .enumerate()

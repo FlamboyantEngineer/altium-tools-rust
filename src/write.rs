@@ -287,7 +287,7 @@ impl Layers {
     /// The inner copper layers of the library with this `Library/Data`, by the setup record at its start.
     fn in_library(data: &[u8]) -> Self {
         let inner = update::blocks(data)
-            .first()
+            .next()
             .map(|setup| library_mid_layers(&Props::parse(setup)));
         let new = Self::default();
         Self {

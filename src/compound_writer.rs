@@ -52,6 +52,14 @@ pub(crate) type NameKey = (usize, Vec<u16>);
 
 /// The [`NameKey`] of `name`. Only one-to-one upper-case forms count, as in the format.
 pub(crate) fn name_key(name: &str) -> NameKey {
+    // Each ASCII byte is already one UTF-16 unit, including after case folding.
+    if name.is_ascii() {
+        let key = name
+            .bytes()
+            .map(|b| u16::from(b.to_ascii_uppercase()))
+            .collect();
+        return (name.len(), key);
+    }
     let up = |c: u16| {
         let mut upper = char::from_u32(u32::from(c))?.to_uppercase();
         match (upper.next(), upper.next()) {
@@ -101,20 +109,22 @@ impl StorageNames {
             })
             .collect();
         let mut candidate = cut_name(&base, MAX_NAME);
-        let first = name_key(&candidate);
-        if let Some(&next) = self.used.get(&first) {
+        let mut key = name_key(&candidate);
+        if let Some(&next) = self.used.get(&key) {
+            let first = key;
             let mut n = next;
             loop {
                 let suffix = format!("~{n}");
                 candidate = cut_name(&base, MAX_NAME - suffix.len()) + &suffix;
                 n += 1;
-                if !self.used.contains_key(&name_key(&candidate)) {
+                key = name_key(&candidate);
+                if !self.used.contains_key(&key) {
                     break;
                 }
             }
             self.used.insert(first, n);
         }
-        self.used.insert(name_key(&candidate), 1);
+        self.used.insert(key, 1);
         self.given.push(candidate.clone());
         candidate
     }
@@ -539,6 +549,10 @@ impl Writer {
 
 /// A name cut to `most` UTF-16 code units.
 fn cut_name(name: &str, most: usize) -> String {
+    // UTF-8 uses at least one byte per UTF-16 unit.
+    if name.len() <= most {
+        return name.to_owned();
+    }
     let mut units = 0;
     name.chars()
         .take_while(|c| {

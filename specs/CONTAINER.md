@@ -13,10 +13,12 @@ Altium's binary documents are OLE compound files (MS-CFB) that hold streams of r
 - **AT-CF-1.4** A stream whose sector chain leaves the allocation table, loops, or ends before the
   declared size gives no bytes, and is reported by name (`altium.container.damaged-stream`). So is
   one that the end of the file cuts, which gives the bytes that are there.
-  A broken chain of the directory, the mini stream or the tables fails the whole file; a mini
+  A broken chain of the directory, the mini stream or the tables fails the whole file. This
+  includes a mini stream sharing sectors with the directory or an allocation table. A mini
   stream whose chain loops ends where it loops.
-- **AT-CF-1.5** A stream that shares a sector with an earlier entry, or with the file's own tables,
-  gives no bytes and is reported in the same way. So a small file cannot expand without bound.
+- **AT-CF-1.5** A stream that shares a sector with an earlier entry, the directory, the mini stream
+  or an allocation table gives no bytes and is reported in the same way. This includes a stream
+  whose final sector is a FAT or DIFAT sector.
 - **AT-CF-1.6** A FAT that claims more sectors than the file has fails before memory is reserved.
 - **AT-CF-1.7** An entry with the name of an earlier one of its storage, or with a `/` in its name, is
   not read and is reported with the same code. So one storage is not read once per entry.

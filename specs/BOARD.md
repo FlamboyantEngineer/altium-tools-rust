@@ -62,7 +62,8 @@ Entry points: `read_pcbdoc`, `read_any`, `read_any_with`, and `pcb::read_rules` 
   Stack Manager (`V9_STACKCUSTOMDATA`) says which. `DIELMATERIAL`, else the document's material, is the substance.
 - **AT-PCB-3.14** That document also gives a layer's construction, resin content, frequency, glass transition, maker,
   description and process, further figures by their names, the finish of each side, the plating of holes and the via
-  spans. Quantities can use decimal exponents. Non-finite values and lengths of magnitude 1 m or more are ignored.
+  spans. Quantities can use decimal exponents. The document accepts the board units of AT-CF-4.3 and
+  `m`, `um`, `µm`, `μm` and `nm`. Non-finite values and lengths of magnitude 1 m or more are ignored.
   A damaged document is left out and the rows still give the stack.
 - **AT-PCB-3.15** `MECHPAIR<n>L1` and `L2` are the mechanical layers for the two sides of a part, `Board::layer_pairs`, with the
   role that AT-PCB-3.8 gives them. A layer of an earlier pair, and pairs of two roles, are left out.

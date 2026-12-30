@@ -16,7 +16,7 @@ use ecad_model::schematic::{Field, Pin, SchGraphic, SchSymbol};
 use super::loss::{self, Loss, Losses};
 use super::schlib::{Component, Record};
 use super::store::{self, FootprintLibrary, Items, Stored, SymbolLibrary};
-use super::update::{blocks, give_roles, models, pascal_text};
+use super::update::{blocks, give_roles, models, pascal_text, take_block};
 use super::{
     Layers, PACKAGE_DELAY, PACKAGE_LENGTH, PCBLIB_ENTRIES, Parts, SCHLIB_ENTRIES,
     SEPARATORS_IN_NAME, TENT_BOTTOM, TENT_TOP, block, clean, footprint_name, iu, joins_all, kind,
@@ -357,10 +357,10 @@ const MAX_WIDE_TEXT: usize = 1 << 20;
 /// An entry of the `PinWideText` stream without the properties `keys`, which the pin's record
 /// now holds. `None` when nothing is left.
 fn without(entry: &[u8], keys: &[&str]) -> Option<Vec<u8>> {
-    let packed = blocks(entry).first().copied()?;
+    let packed = blocks(entry).next()?;
     let data =
         miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(packed, MAX_WIDE_TEXT).ok()?;
-    let text = blocks(&data).first().copied()?;
+    let text = blocks(&data).next()?;
     let units = text.as_chunks::<2>().0;
     let units: Vec<u16> = units.iter().map(|&u| u16::from_le_bytes(u)).collect();
     let kept: Vec<&[u16]> = units
@@ -1676,7 +1676,7 @@ fn changed_symbol(
 pub(super) fn set_symbol_keys(streams: &mut Writer, old: &str, new: Option<(&str, &str)>) {
     let mut keys = Vec::new();
     if let Some(data) = streams.stream("SectionKeys") {
-        let p = blocks(data).first().map(|b| Props::parse(b));
+        let p = blocks(data).next().map(Props::parse);
         let p = p.unwrap_or_default();
         // The count comes from the file; the record cannot list more than its keys.
         for i in 0..p.int("KEYCOUNT").unwrap_or(0).min(p.len() as i64) {
@@ -1716,14 +1716,8 @@ pub(super) enum Damage {
 
 /// Splits a footprint's `Data` stream into its name and its primitives.
 pub(super) fn primitives(data: &[u8]) -> Result<(Vec<u8>, Vec<Primitive>), Damage> {
-    fn one<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
-        let (len, rest) = data.split_first_chunk::<4>()?;
-        let (body, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
-        *data = rest;
-        Some(body)
-    }
     let mut data = data;
-    let name = one(&mut data).ok_or(Damage::Cut)?.to_vec();
+    let name = take_block(&mut data).ok_or(Damage::Cut)?.to_vec();
     let mut out = Vec::new();
     while let Some((&kind, rest)) = data.split_first() {
         data = rest;
@@ -1733,7 +1727,7 @@ pub(super) fn primitives(data: &[u8]) -> Result<(Vec<u8>, Vec<Primitive>), Damag
             1 | 3 | 4 | 6 | 11 | 12 => 1,
             _ => return Err(Damage::Unknown),
         };
-        let blocks = (0..count).map(|_| one(&mut data).map(<[u8]>::to_vec));
+        let blocks = (0..count).map(|_| take_block(&mut data).map(<[u8]>::to_vec));
         out.push(Primitive {
             kind,
             blocks: blocks.collect::<Option<_>>().ok_or(Damage::Cut)?,
@@ -2147,12 +2141,13 @@ fn drawing_records(
 /// The names in `Library/Data` and where their list starts.
 fn footprint_names(streams: &Writer) -> Option<(usize, Vec<String>, usize)> {
     let data = streams.stream("Library/Data")?;
-    let setup = blocks(data).first().map_or(0, |b| b.len() + 4);
-    let (count, rest) = data.get(setup..)?.split_first_chunk::<4>()?;
-    let names = blocks(rest);
-    let names = names.get(..u32::from_le_bytes(*count) as usize)?;
-    let end = setup + 4 + names.iter().map(|b| b.len() + 4).sum::<usize>();
-    Some((setup, names.iter().map(|b| pascal_text(b)).collect(), end))
+    let setup = blocks(data).next().map_or(0, |b| b.len() + 4);
+    let (count, mut rest) = data.get(setup..)?.split_first_chunk::<4>()?;
+    let mut names = Vec::new();
+    for _ in 0..u32::from_le_bytes(*count) {
+        names.push(pascal_text(take_block(&mut rest)?));
+    }
+    Some((setup, names, data.len() - rest.len()))
 }
 
 /// Changes the name of the footprint in `storage` in the library's lists, or removes it from
@@ -2251,7 +2246,7 @@ fn set_contents(streams: &mut Writer, old: &str, new: Option<&[(&str, String)]>)
     let Some(old_data) = streams.stream(PATH) else {
         return;
     };
-    let Some(text) = blocks(old_data).first().copied() else {
+    let Some(text) = blocks(old_data).next() else {
         return;
     };
     let tail = old_data.get(4 + text.len()..).unwrap_or_default();
@@ -2313,7 +2308,7 @@ fn other_attributes(before: &Part, after: &Part) -> bool {
 /// The id of the embedded model a 3D body shows.
 fn body_model(body: &Primitive) -> String {
     let props = body.blocks[0].get(18..).unwrap_or_default();
-    let props = blocks(props).first().map(|b| Props::parse(b));
+    let props = blocks(props).next().map(Props::parse);
     props.unwrap_or_default().str("MODELID").to_owned()
 }
 
