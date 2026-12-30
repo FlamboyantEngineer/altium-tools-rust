@@ -1300,37 +1300,48 @@ fn component_metadata_accepts_unicode_scalars_and_utf16_pairs() {
     assert_eq!(c.properties["description"], "fallback");
 }
 
+/// AT-PCB-11.1: each `WideStrings6` entry holds an index and the UTF-16LE byte length.
+/// Only a non-empty string stores the bytes, including its terminator.
+fn read_wide_texts(entries: &[(u32, &str)], references: &[(u32, &str)]) -> Vec<String> {
+    let mut table = Vec::new();
+    for &(index, value) in entries {
+        let units: Vec<u8> = value
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let length = u32::try_from(units.len()).unwrap();
+        table.extend(index.to_le_bytes());
+        table.extend(length.to_le_bytes());
+        if !value.is_empty() {
+            table.extend(units);
+        }
+    }
+    let texts: Vec<u8> = references
+        .iter()
+        .flat_map(|&(wide_index, fallback)| {
+            text(
+                &TextRec {
+                    wide_index,
+                    ..TextRec::default()
+                },
+                fallback,
+            )
+        })
+        .collect();
+    read_board(&[("WideStrings6", &table), ("Texts6", &texts)])
+        .texts
+        .into_iter()
+        .map(|t| t.text.text)
+        .collect()
+}
+
 #[test]
 fn wide_strings_are_read_from_the_binary_table() {
-    // AP9: `WideStrings6` holds index, byte length and UTF-16LE text.
-    let mut table = Vec::new();
-    for (index, s) in [(0_u32, "Ωμ 测试"), (1, "second")] {
-        let mut units: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        units.extend([0, 0]);
-        table.extend(index.to_le_bytes());
-        table.extend(u32::try_from(units.len()).unwrap().to_le_bytes());
-        table.extend(units);
-    }
-    let texts = [
-        text(&TextRec::default(), "??"),
-        text(
-            &TextRec {
-                wide_index: 1,
-                ..TextRec::default()
-            },
-            "x",
-        ),
-        text(
-            &TextRec {
-                wide_index: 7,
-                ..TextRec::default()
-            },
-            "pascal",
-        ),
-    ]
-    .concat();
-    let board = read_board(&[("WideStrings6", &table), ("Texts6", &texts)]);
-    let got: Vec<_> = board.texts.iter().map(|t| t.text.text.as_str()).collect();
+    let got = read_wide_texts(
+        &[(0, "Ωμ 测试"), (1, "second")],
+        &[(0, "??"), (1, "x"), (7, "pascal")],
+    );
     assert_eq!(got, ["Ωμ 测试", "second", "pascal"]);
 }
 
@@ -1426,35 +1437,10 @@ fn text_frames_hold_unstretched_text_at_their_justification() {
 
 #[test]
 fn empty_wide_strings_carry_no_bytes() {
-    // AP9: an empty entry stores length 2 and no text; the next entry follows at once.
-    let mut table = Vec::new();
-    for index in 0_u32..3 {
-        table.extend(index.to_le_bytes());
-        table.extend(2_u32.to_le_bytes());
-    }
-    let units: Vec<u8> = "ok\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
-    table.extend(3_u32.to_le_bytes());
-    table.extend(u32::try_from(units.len()).unwrap().to_le_bytes());
-    table.extend(units);
-    let texts = [
-        text(
-            &TextRec {
-                wide_index: 1,
-                ..TextRec::default()
-            },
-            "legacy",
-        ),
-        text(
-            &TextRec {
-                wide_index: 3,
-                ..TextRec::default()
-            },
-            "x",
-        ),
-    ]
-    .concat();
-    let board = read_board(&[("WideStrings6", &table), ("Texts6", &texts)]);
-    let got: Vec<_> = board.texts.iter().map(|t| t.text.text.as_str()).collect();
+    let got = read_wide_texts(
+        &[(0, ""), (1, ""), (2, ""), (3, "ok")],
+        &[(1, "legacy"), (3, "x")],
+    );
     assert_eq!(got, ["legacy", "ok"]);
 }
 

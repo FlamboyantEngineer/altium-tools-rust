@@ -17,7 +17,7 @@ use crate::pcb::StackPlace;
 use crate::pcb::stack_document::{
     self, CORE_TYPE, Document, DocumentLayer, FINISH, PREPREG_TYPE, plain_id,
 };
-use crate::props::{parse_length, to_windows_1252, windows_1252};
+use crate::props::{Props, parse_length, to_windows_1252, upper_latin1, windows_1252};
 use crate::write::{guid, mil};
 
 /// A board file with another layer stack.
@@ -36,48 +36,25 @@ pub struct StackupChanged {
 
 const NOT_WRITTEN: &str = "altium.pcb.stackup-not-written";
 
-const COPPER: &[LayerField] = &[
-    LayerField::Name,
-    LayerField::Thickness,
-    LayerField::Substance,
-    LayerField::Manufacturer,
-    LayerField::Description,
-    LayerField::Construction,
-    LayerField::Process,
-    LayerField::ResinPercent,
-    LayerField::FrequencyHz,
-    LayerField::GlassTransitionC,
-];
-const DIELECTRIC_LAYER: &[LayerField] = &[
-    LayerField::Name,
-    LayerField::Thickness,
-    LayerField::Substance,
-    LayerField::DielectricConstant,
-    LayerField::LossTangent,
-    LayerField::Kind,
-    LayerField::Manufacturer,
-    LayerField::Description,
-    LayerField::Construction,
-    LayerField::Process,
-    LayerField::ResinPercent,
-    LayerField::FrequencyHz,
-    LayerField::GlassTransitionC,
-];
-const MASK: &[LayerField] = &[
-    LayerField::Name,
-    LayerField::Thickness,
-    LayerField::Substance,
-    LayerField::DielectricConstant,
-    LayerField::LossTangent,
-    LayerField::Manufacturer,
-    LayerField::Description,
-    LayerField::Construction,
-    LayerField::Process,
-    LayerField::ResinPercent,
-    LayerField::FrequencyHz,
-    LayerField::GlassTransitionC,
-];
-/// The rows alone.
+/// The document adds the same material properties to each kind of layer.
+macro_rules! with_material {
+    ($($field:ident),*) => {
+        &[
+            LayerField::Name,
+            LayerField::Thickness,
+            LayerField::Substance,
+            $(LayerField::$field,)*
+            LayerField::Manufacturer,
+            LayerField::Description,
+            LayerField::Construction,
+            LayerField::Process,
+            LayerField::ResinPercent,
+            LayerField::FrequencyHz,
+            LayerField::GlassTransitionC,
+        ]
+    }
+}
+
 const DIELECTRIC_ROW: &[LayerField] = &[
     LayerField::Name,
     LayerField::Thickness,
@@ -86,22 +63,17 @@ const DIELECTRIC_ROW: &[LayerField] = &[
     LayerField::LossTangent,
     LayerField::Kind,
 ];
-const COATING_ROW: &[LayerField] = &[
-    LayerField::Name,
-    LayerField::Thickness,
-    LayerField::Substance,
-    LayerField::DielectricConstant,
-    LayerField::LossTangent,
-];
+/// Coatings do not distinguish core from prepreg.
+const COATING_ROW: &[LayerField] = DIELECTRIC_ROW.split_last().expect("ends in Kind").1;
 
 /// What a `.PcbDoc` file of a current Altium Designer stores of a stack. [`change_stackup`] writes nothing else. Files that
 /// were last saved by an old one store less: see [`stackup_support`].
 pub const STACKUP: StackupSupport = StackupSupport {
     most_copper: 32,
     movable: &[StackMaterial::Copper, StackMaterial::Dielectric],
-    copper: COPPER,
-    dielectric: DIELECTRIC_LAYER,
-    mask: MASK,
+    copper: with_material!(),
+    dielectric: with_material!(DielectricConstant, LossTangent, Kind),
+    mask: with_material!(DielectricConstant, LossTangent),
     print: COATING_ROW,
     finish: FinishSupport::Sides,
     hole_plating: true,
@@ -119,7 +91,9 @@ pub fn stackup_support(bytes: &[u8]) -> Result<StackupSupport, EditError> {
     let data = cf.stream("/Board6/Data").unwrap_or_default();
     let records = split_properties(&data).ok_or_else(|| damaged("Board6"))?;
     let (_, record) = records.first().ok_or_else(|| damaged("Board6"))?;
-    if Fields::new(record).get(stack_document::KEY).is_some() {
+    let mut properties = Props::parse(record);
+    crate::pcb::prefer_unicode(&mut properties);
+    if properties.has(stack_document::KEY) {
         return Ok(STACKUP);
     }
     Ok(StackupSupport {
@@ -154,7 +128,7 @@ struct Field {
 impl Field {
     fn new(bytes: &[u8]) -> Self {
         let end = bytes.iter().position(|b| *b == b'=').unwrap_or(0);
-        let key = windows_1252(&bytes[..end]).trim().to_ascii_uppercase();
+        let key = upper_latin1(&bytes[..end]);
         Self {
             key,
             bytes: bytes.to_vec(),
@@ -176,6 +150,12 @@ impl Field {
         windows_1252(start.map_or(&[], |s| &self.bytes[s + 1..]))
     }
 
+    /// Both the UTF-8 and the numbered Unicode spelling belong to the same field.
+    fn plain_key(&self) -> &str {
+        let key = self.key.strip_prefix("%UTF8%").unwrap_or(&self.key);
+        key.strip_prefix("UNICODE__").unwrap_or(key)
+    }
+
     /// Takes the line end off. The board's record has lines, each with a `RECORD=Board` of its own, and what ends one is
     /// at the end of its last value.
     fn take_line_end(&mut self) -> Vec<u8> {
@@ -189,8 +169,10 @@ impl Field {
 
     /// The same field in another row: `from` is the start of its key now.
     fn moved(&self, from: &str, to: &str) -> Self {
-        let mut bytes = to.as_bytes().to_vec();
-        bytes.extend_from_slice(self.bytes.get(from.len()..).unwrap_or_default());
+        let prefix = self.key.len() - self.plain_key().len();
+        let mut bytes = self.bytes[..prefix].to_vec();
+        bytes.extend_from_slice(to.as_bytes());
+        bytes.extend_from_slice(self.bytes.get(prefix + from.len()..).unwrap_or_default());
         Self::new(&bytes)
     }
 }
@@ -212,24 +194,47 @@ impl Fields {
         out
     }
 
+    /// Resolve repeated keys and both kinds of Unicode twins as the board reader does.
+    fn properties(&self, include: impl Fn(&str) -> bool) -> Props {
+        let fields: Vec<_> = self
+            .parts
+            .iter()
+            .filter(|field| include(field.plain_key()))
+            .map(|field| field.bytes.as_slice())
+            .collect();
+        let mut props = Props::parse(&fields.join(&b'|'));
+        crate::pcb::prefer_unicode(&mut props);
+        props
+    }
+
     fn get(&self, key: &str) -> Option<String> {
-        let found = self.parts.iter().find(|f| f.key == key);
-        found.map(Field::value)
+        let mut matches = self.parts.iter().rev().filter(|f| f.plain_key() == key);
+        let last = matches.next()?;
+        if last.key == key && matches.all(|f| f.key == key) {
+            return Some(last.value());
+        }
+        self.properties(|k| k == key).get(key).map(str::to_owned)
     }
 
     /// Sets a field, after those with the same start `row` when it is new.
     fn set(&mut self, row: &str, name: &str, value: &str) {
         let key = format!("{row}{name}");
         let twin = format!("%UTF8%{key}");
-        self.discard(|f| f.key == twin);
-        let mut made = vec![Field::made(&key, value)];
-        if windows_1252(&to_windows_1252(value)) != value {
+        self.discard(|f| f.key != key && f.plain_key() == key);
+        let plain = Field::made(&key, value);
+        let wide_needed = !value.is_ascii() && windows_1252(&plain.bytes[key.len() + 1..]) != value;
+        let mut made = vec![plain];
+        if wide_needed {
             let mut wide = Field::made(&twin, "");
             wide.bytes.extend_from_slice(value.as_bytes());
             made.push(wide);
         }
-        let own = self.parts.iter().position(|f| f.key == key);
-        let last = own.or_else(|| self.parts.iter().rposition(|f| Family::has(&f.key, row)));
+        let own = self.parts.iter().rposition(|f| f.key == key);
+        let last = own.or_else(|| {
+            self.parts
+                .iter()
+                .rposition(|f| Family::has(f.plain_key(), row))
+        });
         // The line ends after the new fields then.
         let end = last.map(|i| self.parts[i].take_line_end());
         if let (Some(end), Some(field)) = (end, made.last_mut()) {
@@ -241,6 +246,9 @@ impl Fields {
 
     /// Takes fields out. The line that one of them ended ends with the field before it.
     fn discard(&mut self, gone: impl Fn(&Field) -> bool) {
+        if !self.parts.iter().any(&gone) {
+            return;
+        }
         let mut kept: Vec<Field> = Vec::with_capacity(self.parts.len());
         for mut field in std::mem::take(&mut self.parts) {
             if !gone(&field) {
@@ -256,8 +264,7 @@ impl Fields {
 
     fn remove(&mut self, row: &str, name: &str) {
         let key = format!("{row}{name}");
-        let twin = format!("%UTF8%{key}");
-        self.discard(|f| f.key == key || f.key == twin);
+        self.discard(|f| f.plain_key() == key);
     }
 
     /// Sets a length unless it is the same already, in the unit of the file.
@@ -270,29 +277,28 @@ impl Fields {
         }
     }
 
-    /// The rows of a family of keys, by their number: `prefix`, the number, `separator`, `LAYERID`.
-    fn rows(&self, family: &Family) -> Vec<(usize, i64)> {
-        let ending = format!("{}LAYERID", family.separator);
-        let mut out: Vec<(usize, i64)> = self
-            .parts
-            .iter()
-            .filter_map(|f| {
-                let index = f.key.strip_prefix(family.prefix)?.strip_suffix(&ending)?;
-                Some((index.parse().ok()?, f.value().trim().parse().ok()?))
-            })
-            .collect();
-        out.sort_unstable();
-        out
-    }
-
-    /// Takes the fields of a row out.
-    fn take(&mut self, family: &Family, index: usize) -> Vec<Field> {
-        let start = format!("{}{index}", family.prefix);
-        let (row, rest) = std::mem::take(&mut self.parts)
-            .into_iter()
-            .partition(|f| Family::has(&f.key, &start));
-        self.parts = rest;
-        row
+    /// One pass for all the rows in this family. Keys for absent rows stay where they were.
+    fn replace_rows(&mut self, family: &Family, rows: &[(usize, i64)], order: Vec<Vec<Field>>) {
+        let mut first = None;
+        let mut kept = 0;
+        self.parts.retain(|field| {
+            if let Some(index) = field.plain_key().strip_prefix(family.prefix) {
+                let digits =
+                    index.len() - index.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                let number = &index[..digits];
+                if !(digits > 1 && number.starts_with('0'))
+                    && let Ok(n) = number.parse::<usize>()
+                    && rows.binary_search_by_key(&n, |&(i, _)| i).is_ok()
+                {
+                    first.get_or_insert(kept);
+                    return false;
+                }
+            }
+            kept += 1;
+            true
+        });
+        let at = first.unwrap_or(self.parts.len());
+        self.parts.splice(at..at, order.into_iter().flatten());
     }
 }
 
@@ -316,13 +322,16 @@ const EIGHT: Family = Family {
 };
 
 impl Family {
+    fn rows(&self, ids: &Props) -> Vec<(usize, i64)> {
+        crate::pcb::layer_rows(ids, self.prefix, &format!("{}LAYERID", self.separator))
+    }
+
     fn row(&self, index: usize) -> String {
         format!("{}{index}{}", self.prefix, self.separator)
     }
 
     /// Whether a key belongs to the row whose keys begin with `start`, and not to one with a longer number.
     fn has(key: &str, start: &str) -> bool {
-        let key = key.strip_prefix("%UTF8%").unwrap_or(key);
         let rest = key.strip_prefix(start);
         rest.is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit()))
     }
@@ -647,6 +656,7 @@ struct Change<'a> {
     new: &'a Stackup,
     places: &'a [Option<StackPlace>],
     fields: Fields,
+    layer_ids: Props,
     diagnostics: Vec<Diagnostic>,
     /// Layers are added, removed or moved.
     structure: bool,
@@ -655,12 +665,12 @@ struct Change<'a> {
 impl<'a> Change<'a> {
     /// The layers with their ids. New ones take ids that the stack does not use.
     fn plan(&self) -> Result<Vec<Option<Planned<'a>>>, EditError> {
-        let family = if self.fields.rows(&PRESENT).is_empty() {
+        let family = if PRESENT.rows(&self.layer_ids).is_empty() {
             &EIGHT
         } else {
             &PRESENT
         };
-        let cache = self.fields.rows(&CACHE);
+        let cache = CACHE.rows(&self.layer_ids);
         let mut taken: Vec<i64> = self.places.iter().flatten().map(|p| p.id).collect();
         let mut out = Vec::new();
         for (n, layer) in self.new.layers.iter().enumerate() {
@@ -706,7 +716,7 @@ impl<'a> Change<'a> {
     /// Changes the rows in place when no layer comes, goes or moves.
     fn change_rows(&mut self, planned: &[Option<Planned<'_>>]) {
         for family in [&PRESENT, &CACHE, &EIGHT] {
-            let rows = self.fields.rows(family);
+            let rows = family.rows(&self.layer_ids);
             for layer in planned.iter().flatten() {
                 for (index, id) in &rows {
                     if *id == layer.place.id {
@@ -719,23 +729,28 @@ impl<'a> Change<'a> {
     }
 
     /// Writes the rows of the stack again in their new order.
-    fn move_rows(&mut self, planned: &[Option<Planned<'_>>]) {
+    fn move_rows(&mut self, planned: &[Option<Planned<'_>>]) -> Result<(), EditError> {
         // The cache has a row for each layer that was ever used; its order means nothing.
-        let mut rows = self.fields.rows(&CACHE);
+        let mut rows = CACHE.rows(&self.layer_ids);
         if !rows.is_empty() {
             for new in planned.iter().flatten().filter(|p| p.old.is_none()) {
                 if rows.iter().any(|(_, id)| *id == new.place.id) {
                     continue;
                 }
                 let like = Self::like(planned, new, &rows);
-                let next = rows.iter().map(|(i, _)| i + 1).max().unwrap_or(0);
                 if let Some(like) = like {
+                    let next =
+                        rows.last()
+                            .and_then(|(i, _)| i.checked_add(1))
+                            .ok_or_else(|| {
+                                unsupported("the layer cache has no room for another row")
+                            })?;
                     let row = self.copy_row(&CACHE, like, next);
                     let last = self
                         .fields
                         .parts
                         .iter()
-                        .rposition(|f| f.key.starts_with(CACHE.prefix));
+                        .rposition(|f| f.plain_key().starts_with(CACHE.prefix));
                     let at = last.map_or(self.fields.parts.len(), |i| i + 1);
                     self.fields.parts.splice(at..at, row);
                     rows.push((next, new.place.id));
@@ -744,7 +759,7 @@ impl<'a> Change<'a> {
             }
         }
         for family in [&PRESENT, &EIGHT] {
-            let rows = self.fields.rows(family);
+            let rows = family.rows(&self.layer_ids);
             if rows.is_empty() {
                 continue;
             }
@@ -774,21 +789,12 @@ impl<'a> Change<'a> {
             for other in others {
                 order.push(self.copy_row(family, other, order.len()));
             }
-            let first = self.fields.parts.iter().position(|f| {
-                rows.iter()
-                    .any(|(i, _)| Family::has(&f.key, &format!("{}{i}", family.prefix)))
-            });
-            for (index, _) in &rows {
-                self.fields.take(family, *index);
-            }
-            let at = first.unwrap_or(self.fields.parts.len());
-            self.fields
-                .parts
-                .splice(at..at, order.into_iter().flatten());
+            self.fields.replace_rows(family, &rows, order);
             for (n, layer) in news {
                 self.name_row(&family.row(n), layer);
             }
         }
+        Ok(())
     }
 
     /// The row of the nearest layer of the same kind, as a pattern for a new one.
@@ -805,9 +811,7 @@ impl<'a> Change<'a> {
         });
         // An inner signal layer has all that a new one needs.
         let inner = |p: &&Planned<'_>| p.layer.entry.layer.is_none_or(|l| l.side().is_none());
-        let mut same: Vec<&Planned<'_>> = same.collect();
-        same.sort_by_key(|p| (!inner(p), p.place.id));
-        let id = same.first()?.place.id;
+        let id = same.min_by_key(|p| (!inner(p), p.place.id))?.place.id;
         rows.iter().find(|(_, i)| *i == id).map(|(i, _)| *i)
     }
 
@@ -818,15 +822,8 @@ impl<'a> Change<'a> {
             .fields
             .parts
             .iter()
-            .filter(|f| Family::has(&f.key, &start));
-        row.map(|f| {
-            if f.key.starts_with("%UTF8%") {
-                f.moved(&format!("%UTF8%{start}"), &format!("%UTF8%{new}"))
-            } else {
-                f.moved(&start, &new)
-            }
-        })
-        .collect()
+            .filter(|f| Family::has(f.plain_key(), &start));
+        row.map(|f| f.moved(&start, &new)).collect()
     }
 
     /// Turns the copy of another row into that of a new layer.
@@ -835,8 +832,10 @@ impl<'a> Change<'a> {
         self.fields.set(row, "ID", &new.guid);
         self.fields.set(row, "LAYERID", &new.place.id.to_string());
         for part in &mut self.fields.parts {
-            if Family::has(&part.key, row) && part.key.ends_with("USEDBYPRIMS") {
-                *part = Field::made(&part.key, "FALSE");
+            if Family::has(part.plain_key(), row) && part.key.ends_with("USEDBYPRIMS") {
+                let end = part.take_line_end();
+                *part = Field::made(part.plain_key(), "FALSE");
+                part.bytes.extend(end);
             }
         }
         if entry.material == StackMaterial::Copper {
@@ -1089,7 +1088,7 @@ impl<'a> Change<'a> {
                 continue;
             };
             let id = [&PRESENT, &EIGHT].into_iter().find_map(|family| {
-                let rows = self.fields.rows(family);
+                let rows = family.rows(&self.layer_ids);
                 let index = rows.iter().find(|(_, id)| *id == place.id)?.0;
                 self.fields.get(&format!("{}ID", family.row(index)))
             });
@@ -1457,6 +1456,14 @@ fn check_structure(
     }
 }
 
+fn copper_names(stack: &Stackup) -> impl Iterator<Item = &str> {
+    stack
+        .layers
+        .iter()
+        .filter(|l| l.was.is_some() && l.entry.material == StackMaterial::Copper)
+        .map(|l| l.entry.name.as_str())
+}
+
 /// Gives the board of a `.PcbDoc` file the layer stack `new`, which is a changed [`Board::stack`] of the same file.
 ///
 /// Thicknesses, materials and names change in place. Copper layers, cores and prepregs can be added, and removed when nothing
@@ -1497,9 +1504,11 @@ pub fn change_stackup(
     let records = split_properties(&data).ok_or_else(|| damaged("Board6"))?;
     let (kind, record) = records.first().copied().ok_or_else(|| damaged("Board6"))?;
     let fields = Fields::new(record);
-    let same: Vec<Option<usize>> = (0..old.layers.len()).map(Some).collect();
-    let now: Vec<Option<usize>> = new.layers.iter().map(|l| l.was).collect();
-    let structure = same != now;
+    let structure = new
+        .layers
+        .iter()
+        .map(|l| l.was)
+        .ne((0..old.layers.len()).map(Some));
     if structure {
         check_structure(&snapshot.board, &old, &new, &places.stack, &fields)?;
     }
@@ -1507,6 +1516,7 @@ pub fn change_stackup(
         old: &old,
         new: &new,
         places: &places.stack,
+        layer_ids: fields.properties(|key| key.ends_with("LAYERID")),
         fields,
         diagnostics: Vec::new(),
         structure,
@@ -1525,22 +1535,12 @@ pub fn change_stackup(
     change.change_document(&planned)?;
     change.change_rows(&planned);
     if structure {
-        change.move_rows(&planned);
+        change.move_rows(&planned)?;
     }
     change.change_chain(&planned);
     change.note_losses();
     let mut diagnostics = std::mem::take(&mut change.diagnostics);
-    let names = |s: &Stackup| -> Vec<Option<String>> {
-        let copper = s
-            .layers
-            .iter()
-            .filter(|l| l.entry.material == StackMaterial::Copper);
-        copper
-            .filter(|l| l.was.is_some())
-            .map(|l| Some(l.entry.name.clone()))
-            .collect()
-    };
-    if !structure && names(&old) != names(&new) {
+    if !structure && copper_names(&old).ne(copper_names(&new)) {
         diagnostics.push(Diagnostic::warning(
             "altium.pcb.rules-keep-layer-name",
             "Design rules that name a renamed layer keep the old name: look at them.",

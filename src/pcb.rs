@@ -996,7 +996,7 @@ pub(crate) fn pcb_records(data: &[u8]) -> Vec<Props> {
 }
 
 /// Replaces each value by its `UNICODE__<KEY>` twin, where there is one that decodes.
-fn prefer_unicode(p: &mut Props) {
+pub(crate) fn prefer_unicode(p: &mut Props) {
     let twins: Vec<_> = p
         .iter()
         .filter_map(|(key, codes)| {
@@ -1227,7 +1227,7 @@ impl ComponentVisibility {
 
 /// Physical stack and layer-cache rows can have gaps. Walk the actual
 /// indices in numeric order without probing up to an arbitrary upper bound.
-fn layer_rows(props: &Props, family: &str, suffix: &str) -> Vec<(usize, i64)> {
+pub(crate) fn layer_rows(props: &Props, family: &str, suffix: &str) -> Vec<(usize, i64)> {
     let mut rows: Vec<_> = props
         .iter()
         .filter_map(|(key, _)| {
