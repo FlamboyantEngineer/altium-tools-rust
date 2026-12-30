@@ -439,7 +439,7 @@ fn footprint_parameters(
     only: Option<&str>,
 ) -> impl Iterator<Item = (String, String, Props)> {
     let keys = section_names(&cf.stream("/SectionKeys").unwrap_or_default());
-    cf.root_storages().into_iter().filter_map(move |storage| {
+    cf.root_storages().filter_map(move |storage| {
         let reserved = ["Library", "FileVersionInfo"];
         if only.is_some_and(|only| only != storage)
             || reserved.iter().any(|r| storage.eq_ignore_ascii_case(r))
@@ -458,11 +458,11 @@ fn footprint_parameters(
         let name = unicode_value(&params, "PATTERN")
             .filter(|name| !name.is_empty())
             .or_else(|| {
-                keys.get(&crate::compound_writer::name_key(&storage))
+                keys.get(&crate::compound_writer::name_key(storage))
                     .cloned()
             })
-            .unwrap_or_else(|| storage.clone());
-        Some((storage, name, params))
+            .unwrap_or_else(|| storage.to_owned());
+        Some((storage.to_owned(), name, params))
     })
 }
 

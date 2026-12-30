@@ -1,10 +1,12 @@
 //! Round 8 regressions of the board reader, built from synthetic documents: names outside
 //! Windows-1252, barcodes, 3D bodies, hatched pours, limits, layer names and board regions.
 
+mod pcb_records;
 mod source;
 
+use pcb_records::{block, compound};
+
 use std::fmt::Write as _;
-use std::io::{Cursor, Write as _};
 
 use ecad_model::Design;
 use ecad_model::board::{Board, ModelSource};
@@ -12,11 +14,6 @@ use ecad_model::layer::{Layer, Side};
 
 const MIL: i64 = 25_400;
 const TWO: &str = "|V9_STACK_LAYER0_LAYERID=1|V9_STACK_LAYER1_LAYERID=65535|";
-
-fn block(out: &mut Vec<u8>, payload: &[u8]) {
-    out.extend(u32::try_from(payload.len()).unwrap().to_le_bytes());
-    out.extend(payload);
-}
 
 fn blocks(texts: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -26,29 +23,8 @@ fn blocks(texts: &[&str]) -> Vec<u8> {
     out
 }
 
-/// A compound file with one `<storage>/Data` stream per entry without a slash.
-fn compound(streams: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-    for &(name, bytes) in streams {
-        let path = if name.contains('/') {
-            name.to_owned()
-        } else {
-            format!("{name}/Data")
-        };
-        let storage = &path[..path.rfind('/').unwrap()];
-        if !cf.exists(storage) {
-            cf.create_storage_all(storage).unwrap();
-        }
-        cf.create_stream(&path).unwrap().write_all(bytes).unwrap();
-    }
-    cf.into_inner().into_inner()
-}
-
 fn doc(streams: &[(&str, &[u8])], props: &str) -> Design {
-    let props = blocks(&[props]);
-    let mut all = streams.to_vec();
-    all.push(("Board6", &props));
-    altium_tools::read_pcbdoc("Demo Board.PcbDoc", &compound(&all)).unwrap()
+    pcb_records::document("Demo Board.PcbDoc", streams, props)
 }
 
 fn board(streams: &[(&str, &[u8])], props: &str) -> Board {

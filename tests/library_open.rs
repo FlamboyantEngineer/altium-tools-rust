@@ -1,6 +1,12 @@
 //! Open libraries, copies between libraries, names in another case and reports of single items.
 
-use std::io::{Cursor, Read as _, Write as _};
+mod parts;
+mod streams;
+
+use parts::MM;
+use streams::{stream, with_stream};
+
+use std::io::{Cursor, Read as _};
 
 use altium_tools::library::{
     FootprintLibrary, ItemCopy, LibraryError, SymbolLibrary, copy_footprint, copy_symbol,
@@ -9,13 +15,12 @@ use altium_tools::library::{
 };
 use altium_tools::write::{LibraryOptions, SymbolLibraryOptions, pcblib};
 use altium_tools::{read_pcblib, read_schlib};
-use ecad_model::board::{Board, Component, Graphic};
-use ecad_model::geometry::{Point, Shape, Stroke};
+use ecad_model::board::Board;
+use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::Layer;
 
 const SYMBOLS: &[u8] = include_bytes!("samples/simple.SchLib");
 const FOOTPRINTS: &[u8] = include_bytes!("samples/Simple.PcbLib");
-const MM: i64 = 1_000_000;
 
 fn streams(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut cf = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
@@ -33,40 +38,15 @@ fn streams(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
     paths.into_iter().map(read).collect()
 }
 
-fn stream(bytes: &[u8], path: &str) -> Vec<u8> {
-    let mut all = streams(bytes).into_iter();
-    all.find(|(own, _)| own == path).unwrap().1
-}
-
-fn with_stream(bytes: &[u8], path: &str, data: &[u8]) -> Vec<u8> {
-    let mut cf = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).unwrap();
-    cf.create_stream(path).unwrap().write_all(data).unwrap();
-    cf.into_inner().into_inner()
-}
-
 fn drawn_on(name: &str, layer: Layer) -> Board {
-    let mut b = Board::default();
-    b.components.push(Component {
-        footprint: name.into(),
-        ..Component::default()
-    });
-    b.graphics.push(Graphic {
+    let mut b = parts::footprint(name, vec![]);
+    b.graphics.push(parts::drawing(
         layer,
-        shape: Shape::Line {
+        Shape::Line {
             start: Point::ZERO,
             end: Point::new(MM, 0),
         },
-        stroke: Stroke {
-            width: 100_000,
-            ..Stroke::default()
-        },
-        filled: false,
-        component: Some(0),
-        net: None,
-        clear: false,
-        keepout: None,
-        id: None,
-    });
+    ));
     b
 }
 

@@ -1,13 +1,16 @@
 //! Libraries from items that no tool of Altium or KiCad gave: built by hand, or by another reader.
 
-use std::io::{Cursor, Read as _};
+mod parts;
+mod streams;
+
+use parts::MM;
+use streams::{stream, with_stream};
 
 use altium_tools::library::{put_footprint, put_symbol, update_footprint, update_symbol};
 use altium_tools::write::{LibraryOptions, pcblib};
 use ecad_model::Diagnostic;
 use ecad_model::board::{
-    Board, BoardText, Component, Graphic, Model3d, ModelFormat, ModelSource, Pad, PadShape,
-    TextRole, Via, ViaMask,
+    Board, BoardText, Model3d, ModelFormat, ModelSource, Pad, PadShape, TextRole, Via, ViaMask,
 };
 use ecad_model::geometry::{
     Contour, Dash, HAlign, Point, Polygon, Shape, Size, Stroke, Text, TextStyle, VAlign,
@@ -17,14 +20,6 @@ use ecad_model::schematic::{Field, FieldRole, Pin, SchGraphic, SchSymbol};
 
 const SYMBOLS: &[u8] = include_bytes!("samples/simple.SchLib");
 const FOOTPRINTS: &[u8] = include_bytes!("samples/Simple.PcbLib");
-const MM: i64 = 1_000_000;
-
-fn stream(bytes: &[u8], path: &str) -> Vec<u8> {
-    let mut cf = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
-    let mut out = Vec::new();
-    cf.open_stream(path).unwrap().read_to_end(&mut out).unwrap();
-    out
-}
 
 fn codes(diagnostics: &[Diagnostic]) -> Vec<(&str, u32)> {
     diagnostics
@@ -69,12 +64,7 @@ fn symbol(name: &str) -> SchSymbol {
 }
 
 fn footprint(name: &str) -> Board {
-    let mut b = Board::default();
-    b.components.push(Component {
-        footprint: name.into(),
-        ..Component::default()
-    });
-    b
+    parts::footprint(name, vec![])
 }
 
 fn step(name: &str) -> Model3d {
@@ -180,23 +170,16 @@ fn a_loss_has_a_kind_a_number_and_an_effect() {
         },
         ..Via::new(Point::ZERO, MM, MM / 2)
     });
-    let line = |y: i64| Graphic {
-        layer: Layer::Silkscreen(Side::Top),
-        shape: Shape::Line {
-            start: Point::new(0, y),
-            end: Point::new(MM, y),
-        },
-        stroke: Stroke {
-            width: 100_000,
-            dash: Dash::Dash,
-            ..Stroke::default()
-        },
-        filled: false,
-        component: Some(0),
-        net: None,
-        clear: false,
-        keepout: None,
-        id: None,
+    let line = |y: i64| {
+        let mut drawing = parts::drawing(
+            Layer::Silkscreen(Side::Top),
+            Shape::Line {
+                start: Point::new(0, y),
+                end: Point::new(MM, y),
+            },
+        );
+        drawing.stroke.dash = Dash::Dash;
+        drawing
     };
     b.graphics = vec![line(0), line(MM)];
     let corners = [(0, 0), (MM, 0), (MM, 2_000), (0, 2_000)];
@@ -356,23 +339,13 @@ fn a_changed_model_name_is_reported_in_place_too() {
 fn a_3d_body_goes_to_the_layer_with_the_assembly_role() {
     // Move the role that the first footprint gives to mechanical 13 to mechanical 2.
     let mut drawn = footprint("Drawn");
-    drawn.graphics.push(Graphic {
-        layer: Layer::Fabrication(Side::Top),
-        shape: Shape::Line {
+    drawn.graphics.push(parts::drawing(
+        Layer::Fabrication(Side::Top),
+        Shape::Line {
             start: Point::ZERO,
             end: Point::new(MM, 0),
         },
-        stroke: Stroke {
-            width: 100_000,
-            ..Stroke::default()
-        },
-        filled: false,
-        component: Some(0),
-        net: None,
-        clear: false,
-        keepout: None,
-        id: None,
-    });
+    ));
     let library = pcblib(&[drawn], &LibraryOptions::default()).bytes;
     let mut data = stream(&library, "/Library/Data");
     let text = String::from_utf8_lossy(&data).into_owned();
@@ -400,9 +373,7 @@ fn a_3d_body_goes_to_the_layer_with_the_assembly_role() {
         &format!("{other}{}", id(2)),
         &format!("{other}{}", id(13)),
     );
-    let mut cf = cfb::CompoundFile::open(Cursor::new(library)).unwrap();
-    std::io::Write::write_all(&mut cf.create_stream("/Library/Data").unwrap(), &data).unwrap();
-    let library = cf.into_inner().into_inner();
+    let library = with_stream(&library, "/Library/Data", &data);
 
     let mut plain = footprint("Plain");
     plain.components[0].models = vec![step("body.step")];

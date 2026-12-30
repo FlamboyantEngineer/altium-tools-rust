@@ -28,7 +28,6 @@ pub(super) fn update(
     let Some(name) = edit
         .cf
         .root_storages()
-        .into_iter()
         .find(|s| s.eq_ignore_ascii_case(STORAGE))
     else {
         return Ok(());
@@ -84,6 +83,6 @@ pub(super) fn update(
         rows = out;
     }
     let more = rows.len() as i64 - table.rows.len() as i64;
-    edit.set(&name, rows.into_flattened(), more);
+    edit.set(name, rows.into_flattened(), more);
     Ok(())
 }

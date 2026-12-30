@@ -1,18 +1,12 @@
 //! Changing a library whose records hold more than Altium reads of them.
 
-use std::io::{Cursor, Read, Write};
+mod streams;
+
+use streams::{stream, with_stream};
 
 use altium_tools::library::{put_footprint, remove_symbol, update_symbol};
 use altium_tools::read_schlib;
 use altium_tools::write::{self, LibraryOptions};
-
-fn stream(bytes: &[u8], path: &str) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut cf = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
-    let mut stream = cf.open_stream(path).unwrap();
-    stream.read_to_end(&mut data).unwrap();
-    data
-}
 
 /// The library with the first text record of the stream changed by `change`.
 fn with_record(bytes: &[u8], path: &str, change: impl Fn(String) -> String) -> Vec<u8> {
@@ -23,9 +17,7 @@ fn with_record(bytes: &[u8], path: &str, change: impl Fn(String) -> String) -> V
     let mut new = (text.len() as u32).to_le_bytes().to_vec();
     new.extend(text.as_bytes());
     new.extend(&data[4 + len..]);
-    let mut cf = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).unwrap();
-    cf.create_stream(path).unwrap().write_all(&new).unwrap();
-    cf.into_inner().into_inner()
+    with_stream(bytes, path, &new)
 }
 
 fn library() -> Vec<u8> {
@@ -112,11 +104,7 @@ fn extreme_owners_and_weights_of_a_sheet_do_not_overflow() {
     let record = format!("|RECORD=41|OwnerIndex={}|Name=X\0", i64::MAX);
     data.extend((record.len() as u32).to_le_bytes());
     data.extend(record.as_bytes());
-    let mut cf = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
-    let mut header = cf.create_stream("/FileHeader").unwrap();
-    header.write_all(&data).unwrap();
-    drop(header);
-    let bytes = cf.into_inner().into_inner();
+    let bytes = with_stream(&bytes, "/FileHeader", &data);
     let change = FieldChange {
         // The unique id of a part.
         part: "QGWUWWUG".into(),

@@ -1,18 +1,21 @@
 //! What a written or changed library keeps, and that the rest is reported.
 
+mod diagnostics;
+mod parts;
+
+use diagnostics::reports;
+use parts::MM;
+
 use altium_tools::library::{
     put_footprint, put_symbol, remove_footprint, update_footprint, update_symbol,
 };
 use altium_tools::write::{LibraryOptions, SymbolLibraryOptions, pcblib, schlib};
 use altium_tools::{read_pcblib, read_schlib};
-use ecad_model::Diagnostic;
 use ecad_model::board::{
-    Board, Component, Graphic, KeepOut, Model3d, ModelFormat, ModelSource, Pad, PinLength, Track,
+    Board, Component, Graphic, KeepOut, Model3d, ModelFormat, ModelSource, PinLength, Track,
     ValueSource, Zone,
 };
-use ecad_model::geometry::{
-    Color, Contour, Dash, Fill, Point, Polygon, Shape, Size, Stroke, TextStyle,
-};
+use ecad_model::geometry::{Color, Contour, Dash, Fill, Point, Polygon, Shape, Stroke, TextStyle};
 use ecad_model::layer::{Layer, LayerSpan, Side};
 use ecad_model::schematic::{
     Field, FieldRole, Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, UnitBody,
@@ -20,7 +23,6 @@ use ecad_model::schematic::{
 
 const SYMBOLS: &[u8] = include_bytes!("samples/simple.SchLib");
 const FOOTPRINTS: &[u8] = include_bytes!("samples/Simple.PcbLib");
-const MM: i64 = 1_000_000;
 
 const VIAS: KeepOut = KeepOut {
     vias: true,
@@ -31,60 +33,14 @@ const ALL: KeepOut = KeepOut {
     ..KeepOut::ALL
 };
 
-fn messages(written: &[Diagnostic]) -> Vec<&str> {
-    let all = written.iter();
-    all.map(|d| d.message.as_str()).collect()
-}
-
-#[track_caller]
-fn reports(written: &[Diagnostic], wanted: &[&str]) {
-    let all = messages(written);
-    assert_eq!(all.len(), wanted.len(), "{all:#?}");
-    for what in wanted {
-        assert!(
-            all.iter().any(|m| m.contains(what)),
-            "{what} is not in {all:#?}"
-        );
-    }
-}
-
 fn footprint(name: &str) -> Board {
-    let mut b = Board::default();
-    b.components.push(Component {
-        footprint: name.into(),
-        ..Component::default()
-    });
-    b.pads.push(Pad {
-        component: Some(0),
-        number: "1".into(),
-        size: Size::new(MM, MM),
-        copper: Some(LayerSpan {
-            from: Layer::TOP_COPPER,
-            to: Layer::TOP_COPPER,
-        }),
-        mask: [true, false],
-        paste: [true, false],
-        mask_margin: Some(50_800),
-        paste_margin: Some(0),
-        ..Pad::default()
-    });
-    b
+    parts::footprint(name, vec![parts::smd("1")])
 }
 
 fn graphic(layer: Layer, shape: Shape, keepout: Option<KeepOut>) -> Graphic {
     Graphic {
-        layer,
-        shape,
-        stroke: Stroke {
-            width: 100_000,
-            ..Stroke::default()
-        },
-        filled: false,
-        component: Some(0),
-        net: None,
-        clear: false,
         keepout,
-        id: None,
+        ..parts::drawing(layer, shape)
     }
 }
 

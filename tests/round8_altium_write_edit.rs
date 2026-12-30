@@ -1,6 +1,10 @@
 //! Items of a library changed in place read back as asked, or the difference is reported.
 
-use std::io::{Cursor, Read as _, Write as _};
+mod diagnostics;
+mod streams;
+
+use diagnostics::{messages, reports};
+use streams::{stream, with_stream};
 
 use altium_tools::library::{
     LibraryError, put_footprint, put_symbol, remove_footprint, remove_symbol, update_footprint,
@@ -8,7 +12,6 @@ use altium_tools::library::{
 };
 use altium_tools::write::{LibraryOptions, SymbolLibraryOptions, pcblib, schlib};
 use altium_tools::{read_pcblib, read_schlib};
-use ecad_model::Diagnostic;
 use ecad_model::board::{Board, Component, Drill, Pad, PadKind, PadShape};
 use ecad_model::geometry::{Color, Fill, Point, Shape, Size, Stroke};
 use ecad_model::layer::{Layer, LayerSpan};
@@ -18,18 +21,6 @@ const FOOTPRINTS: &[u8] = include_bytes!("samples/Simple.PcbLib");
 const SYMBOLS: &[u8] = include_bytes!("samples/simple.SchLib");
 const MM: i64 = 1_000_000;
 const MIL: i64 = 25_400;
-
-fn messages(w: &[Diagnostic]) -> Vec<&str> {
-    w.iter().map(|d| &d.message[..]).collect()
-}
-
-fn reports(w: &[Diagnostic], wanted: &[&str]) {
-    let got = messages(w);
-    assert_eq!(got.len(), wanted.len(), "{got:?}");
-    for text in wanted {
-        assert!(got.iter().any(|m| m.contains(text)), "{text}: {got:?}");
-    }
-}
 
 fn footprint(bytes: &[u8], name: &str) -> Board {
     let read = read_pcblib("", bytes).unwrap();
@@ -41,20 +32,6 @@ fn symbol(bytes: &[u8], name: &str) -> SchSymbol {
     let read = read_schlib("", bytes).unwrap();
     let mut all = read.symbols.into_iter();
     all.find(|s| s.lib_id == name).unwrap()
-}
-
-fn stream(bytes: &[u8], path: &str) -> Vec<u8> {
-    let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
-    let mut out = Vec::new();
-    let mut stream = file.open_stream(path).unwrap();
-    stream.read_to_end(&mut out).unwrap();
-    out
-}
-
-fn with_stream(bytes: &[u8], path: &str, data: &[u8]) -> Vec<u8> {
-    let mut file = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).unwrap();
-    file.create_stream(path).unwrap().write_all(data).unwrap();
-    file.into_inner().into_inner()
 }
 
 fn block(data: &[u8]) -> Vec<u8> {

@@ -1,5 +1,9 @@
 //! Writes footprints with [`altium_tools::write::pcblib`] and reads them back.
 
+mod parts;
+
+use parts::MM;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,50 +12,27 @@ use ecad_model::board::{
     Board, Component, Drill, Graphic, Hole, Model3d, ModelFormat, ModelSource, Pad, PadKind,
     PadShape,
 };
-use ecad_model::geometry::{Point, Point3, Shape, Size, Stroke};
+use ecad_model::geometry::{Point, Point3, Shape, Size};
 use ecad_model::layer::{Layer, LayerSpan, Side};
-
-const MM: i64 = 1_000_000;
 
 fn smd(number: &str, x: i64, shape: PadShape) -> Pad {
     Pad {
-        component: Some(0),
-        number: number.to_owned(),
-        kind: PadKind::Smd,
         position: Point::new(x, 0),
         rotation: 90.0,
         shape,
         size: Size::new(MM, 2 * MM),
-        copper: Some(LayerSpan {
-            from: Layer::TOP_COPPER,
-            to: Layer::TOP_COPPER,
-        }),
-        mask: [true, false],
-        paste: [true, false],
-        mask_margin: Some(50_800),
-        paste_margin: Some(0),
-        ..Pad::default()
+        ..parts::smd(number)
     }
 }
 
 fn line(layer: Layer, a: (i64, i64), b: (i64, i64)) -> Graphic {
-    Graphic {
+    parts::drawing(
         layer,
-        shape: Shape::Line {
+        Shape::Line {
             start: Point::new(a.0, a.1),
             end: Point::new(b.0, b.1),
         },
-        stroke: Stroke {
-            width: 100_000,
-            ..Stroke::default()
-        },
-        filled: false,
-        component: Some(0),
-        net: None,
-        clear: false,
-        keepout: None,
-        id: None,
-    }
+    )
 }
 
 fn footprint() -> Board {

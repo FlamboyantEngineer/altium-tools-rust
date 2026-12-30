@@ -1,7 +1,14 @@
 //! What a written footprint library holds, and that every loss is reported: pads with shapes of
 //! their own, openings without copper, arcs, layers with a role, names and far places.
 
-use std::io::{Cursor, Read as _};
+mod diagnostics;
+mod parts;
+mod streams;
+
+use diagnostics::{messages, reports};
+use parts::{MM, drawing, footprint};
+use streams::{stream, with_stream};
+
 use std::sync::Arc;
 
 use altium_tools::library::{put_footprint, remove_footprint, update_footprint};
@@ -9,43 +16,17 @@ use altium_tools::read_pcblib;
 use altium_tools::write::{LibraryOptions, Written, pcblib};
 use ecad_model::Diagnostic;
 use ecad_model::board::{
-    Board, Component, Drill, Graphic, Model3d, ModelFormat, ModelSource, Pad, PadKind, PadShape,
-    Zone,
+    Board, Drill, Model3d, ModelFormat, ModelSource, Pad, PadKind, PadShape, Zone,
 };
-use ecad_model::geometry::{Contour, Point, Polygon, Shape, Size, Stroke};
+use ecad_model::geometry::{Contour, Point, Polygon, Shape, Size};
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
 const SAVED: &[u8] = include_bytes!("samples/Simple.PcbLib");
-const MM: i64 = 1_000_000;
-
-fn messages(w: &[Diagnostic]) -> Vec<&str> {
-    w.iter().map(|d| &d.message[..]).collect()
-}
-
-/// The reports are exactly those that contain `wanted`, in any order.
-fn reports(w: &[Diagnostic], wanted: &[&str]) {
-    let got = messages(w);
-    assert_eq!(got.len(), wanted.len(), "{got:?}");
-    for text in wanted {
-        assert!(got.iter().any(|m| m.contains(text)), "{text}: {got:?}");
-    }
-}
 
 fn pad(number: &str) -> Pad {
     Pad {
-        component: Some(0),
-        number: number.into(),
-        size: Size::new(MM, MM),
         shape: PadShape::Rect,
-        copper: Some(LayerSpan {
-            from: Layer::TOP_COPPER,
-            to: Layer::TOP_COPPER,
-        }),
-        mask: [true, false],
-        paste: [true, false],
-        mask_margin: Some(50_800),
-        paste_margin: Some(0),
-        ..Pad::default()
+        ..parts::smd(number)
     }
 }
 
@@ -64,17 +45,6 @@ fn through(number: &str) -> Pad {
     }
 }
 
-fn footprint(name: &str, pads: Vec<Pad>) -> Board {
-    Board {
-        components: vec![Component {
-            footprint: name.into(),
-            ..Component::default()
-        }],
-        pads,
-        ..Board::default()
-    }
-}
-
 fn library(boards: &[Board]) -> Written {
     pcblib(boards, &LibraryOptions::default())
 }
@@ -85,36 +55,11 @@ fn read(bytes: &[u8], name: &str) -> Board {
     all.find(|b| b.components[0].footprint == name).unwrap()
 }
 
-fn drawing(layer: Layer, shape: Shape) -> Graphic {
-    Graphic {
-        layer,
-        shape,
-        stroke: Stroke {
-            width: 100_000,
-            ..Stroke::default()
-        },
-        filled: false,
-        component: Some(0),
-        net: None,
-        clear: false,
-        keepout: None,
-        id: None,
-    }
-}
-
 fn line() -> Shape {
     Shape::Line {
         start: Point::ZERO,
         end: Point::new(MM, 0),
     }
-}
-
-fn stream(bytes: &[u8], path: &str) -> Vec<u8> {
-    let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
-    let mut out = Vec::new();
-    let mut stream = file.open_stream(path).unwrap();
-    stream.read_to_end(&mut out).unwrap();
-    out
 }
 
 /// Whether `p` is on the copper of the polygons.
@@ -470,10 +415,7 @@ fn a_courtyard_added_to_a_library_is_one() {
         // Mechanical 15 becomes mechanical 5, and the other way round.
         data[from..from + 8].copy_from_slice(b"16908293");
         assert!(data.windows(text.len()).any(|w| w == text));
-        let mut file = cfb::CompoundFile::open(Cursor::new(held)).unwrap();
-        std::io::Write::write_all(&mut file.create_stream("/Library/Data").unwrap(), &data)
-            .unwrap();
-        file.into_inner().into_inner()
+        with_stream(&held, "/Library/Data", &data)
     };
     let w = put_footprint(Some(&library_data), &new, &LibraryOptions::default(), false).unwrap();
     reports(&w.diagnostics, &[]);
@@ -517,7 +459,7 @@ fn drawings_on_a_layer_with_a_role_are_reported() {
     let w = put_footprint(Some(SAVED), &b, &LibraryOptions::default(), false).unwrap();
     let layer = read(&w.bytes, "NEW").graphics[0].layer;
     assert_eq!(
-        messages(&w.diagnostics).is_empty(),
+        w.diagnostics.is_empty(),
         layer == Layer::Fabrication(Side::Top),
         "{layer:?} {:?}",
         messages(&w.diagnostics)
