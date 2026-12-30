@@ -172,7 +172,7 @@ impl SymbolLibrary {
         let settings = from.file.stream(&path("PinTextData")).and_then(|stream| {
             let numbers = std::cell::RefCell::new(number);
             renumbered(stream, Some, |_, entry| {
-                let changed = blocks(entry).first().and_then(|packed| {
+                let changed = blocks(entry).next().and_then(|packed| {
                     let limit = MAX_SETTINGS;
                     let inflated =
                         miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(packed, limit);
@@ -294,13 +294,13 @@ impl FootprintLibrary {
         let slot = self.slot(&new_name, old, lists, replace)?;
         let (storage, listed) = (slot.storage.clone(), slot.listed.clone());
 
-        let head = blocks(own).first().ok_or_else(bad)?.len() + 4;
+        let head = blocks(own).next().ok_or_else(bad)?.len() + 4;
         let mut data = Vec::new();
         block(&mut data, &pascal(&listed));
         data.extend_from_slice(&own[head..]);
         let table = from.file.stream("Library/Models/Data").unwrap_or_default();
         let mut used: Vec<Model> = Vec::new();
-        for (i, record) in blocks(table).into_iter().enumerate() {
+        for (i, record) in blocks(table).enumerate() {
             if contains(own, &model_id(record)) {
                 let payload = from.file.shared(&format!("Library/Models/{i}"));
                 used.push((record.to_vec(), payload.ok_or_else(bad)?));
@@ -347,7 +347,7 @@ impl FootprintLibrary {
         own: Option<&str>,
         lists: &mut Vec<u8>,
     ) -> usize {
-        let setup = |data: &[u8]| blocks(data).first().map(|b| b.to_vec());
+        let setup = |data: &[u8]| blocks(data).next().map(<[u8]>::to_vec);
         let their_lists = from.file.stream("Library/Data").unwrap_or_default();
         let (Some(theirs), Some(ours)) = (setup(their_lists), setup(lists)) else {
             return 0;

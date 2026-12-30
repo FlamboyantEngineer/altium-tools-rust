@@ -1276,6 +1276,28 @@ fn text_records(rows: &[&str]) -> Vec<u8> {
     out
 }
 
+/// AT-WR-6.1, AT-SYM-1.1. Only a text component record names a symbol.
+#[test]
+fn a_binary_pin_cannot_advertise_a_symbol_by_its_text() {
+    use altium_tools::library::{SymbolLibrary, read_symbol, symbol_names};
+
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    for (storage, name, kind) in [("A", "Bogus", 1), ("B", "Amp", 0), ("C", "AMP", 0)] {
+        let mut data = text_records(&[&format!("|RECORD=1|LIBREFERENCE={name}|PARTCOUNT=2")]);
+        data[3] = kind;
+        file.create_storage(storage).unwrap();
+        file.create_stream(format!("{storage}/Data"))
+            .unwrap()
+            .write_all(&data)
+            .unwrap();
+    }
+    let bytes = file.into_inner().into_inner();
+    assert_eq!(symbol_names(&bytes).unwrap(), ["Amp", "AMP"]);
+    assert_eq!(SymbolLibrary::open(&bytes).unwrap().names(), ["Amp", "AMP"]);
+    assert_eq!(read_symbol(&bytes, "AMP").unwrap().item.lib_id, "AMP");
+    assert_eq!(read_symbol(&bytes, "amp").unwrap().item.lib_id, "Amp");
+}
+
 #[test]
 fn schlib_pin_mapping_applies_to_every_unit_of_the_symbol() {
     let data = text_records(&[

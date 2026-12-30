@@ -272,6 +272,20 @@ fn values_change_in_all_forms_of_the_stack() {
     assert_eq!(a, b);
 }
 
+/// AT-ED-7.2
+#[test]
+fn a_board_row_keeps_the_unit_that_the_reader_recognised() {
+    let key = "V9_STACK_LAYER3_COPTHICK=";
+    let bytes = with_record(|text| {
+        let (head, rest) = text.split_once(key).unwrap();
+        let (_, tail) = rest.split_once('|').unwrap();
+        format!("{head}{key}3.5E-2 MM|{tail}")
+    });
+    let changed = change(&bytes, |stack| stack.layers[TOP].entry.thickness = 70_000);
+    assert!(record(&changed.bytes).contains("|V9_STACK_LAYER3_COPTHICK=0.07MM|"));
+    assert_eq!(changed.stack.layers[TOP].entry.thickness, 70_000);
+}
+
 /// AT-PCB-3.13, AT-PCB-3.14: the document of the Layer Stack Manager adds what the rows do not have.
 #[test]
 fn the_document_gives_materials_finish_and_via_spans() {
@@ -310,6 +324,29 @@ fn a_bad_finish_thickness_leaves_the_rest_of_the_stack_readable() {
     assert_eq!(finish.name, "HASL");
     assert_eq!(finish.thickness, None);
     assert_eq!(stack.plating.hole_wall, Some(18_000));
+}
+
+/// AT-ED-7.2, AT-ED-7.3
+#[test]
+fn edited_stack_lengths_keep_their_units_after_an_exponent() {
+    let text = DOCUMENT
+        .replace("0.018mm", "1.8e-5m")
+        .replace("0.02mm", "2e1 μm")
+        .replace("1.4mil", "3.556E4nm");
+    let changed = change(&with_document(&text), |stack| {
+        stack.layers[TOP].entry.thickness = 70_000;
+        stack.finish[0].as_mut().unwrap().thickness = Some(5_000);
+        stack.plating.hole_wall = Some(25_000);
+    });
+    let text = document(&changed.bytes);
+    assert!(text.contains(r#"ViaPlatingThickness="0.000025m""#));
+    assert!(text.contains(">5μm<"));
+    assert!(text.contains(">70000nm<"));
+    assert_eq!(
+        changed.stack.finish[0].as_ref().unwrap().thickness,
+        Some(5_000)
+    );
+    assert_eq!(changed.stack.plating.hole_wall, Some(25_000));
 }
 
 /// AT-ED-7.3: values, finishes and plating change in the document, in the units that it has.

@@ -282,18 +282,15 @@ fn open_sheet(bytes: &[u8], options: &ReadOptions) -> Result<SheetFile, Error> {
             return Err(Error::Unsupported);
         }
         let mut records = sch_records(&header);
-        if !records.is_empty() {
-            header_text = records.remove(0).str("HEADER").to_owned();
+        if let Some(first) = records.next() {
+            header_text = first.str("HEADER").to_owned();
         }
         if header_kind(&header_text) == Some(HeaderKind::Library) {
             return Err(Error::Unsupported);
         }
+        let mut records = records.collect();
         if let Some(extra) = cf.stream("/Additional") {
-            let mut more = sch_records(&extra);
-            if !more.is_empty() {
-                more.remove(0);
-            }
-            append_additional(&mut records, more);
+            append_additional(&mut records, sch_records(&extra).skip(1).collect());
         }
         let (images, failed) = cf
             .stream("/Storage")
@@ -559,18 +556,13 @@ pub(crate) fn kind_of_container(cf: &Compound<'_>) -> Option<FileKind> {
     let header = cf.stream("/FileHeader");
     if header.as_deref().is_some_and(is_pcb_header) {
         // Footprints are read without the library's own data.
-        let storages = cf.root_storages();
-        let data = |name: &String| cf.has(&format!("/{name}/Data"));
-        return storages
-            .iter()
-            .any(data)
-            .then_some(FileKind::FootprintLibrary);
+        return cf.has_item_data().then_some(FileKind::FootprintLibrary);
     }
-    let first = header.and_then(|h| sch_records(&h).into_iter().next());
+    let first = header.and_then(|h| sch_records(&h).next());
     match first.and_then(|first| header_kind(first.str("HEADER"))) {
         Some(HeaderKind::Sheet) => Some(FileKind::Sheet),
         Some(HeaderKind::Library) => Some(FileKind::SymbolLibrary),
-        None => (!symbol_names(cf).is_empty()).then_some(FileKind::SymbolLibrary),
+        None => symbol_names(cf).next().map(|_| FileKind::SymbolLibrary),
     }
 }
 
@@ -588,18 +580,27 @@ pub(crate) fn kind_of_text(bytes: &[u8]) -> Option<FileKind> {
     }
 }
 
+/// Only a component can name a storage. Binary pins may contain property-like text.
+pub(crate) fn stored_symbol_name(data: &[u8], storage: &str) -> Option<String> {
+    let (kind, body) = crate::props::raw_records(data).next()?;
+    if kind == 1 {
+        return None;
+    }
+    let first = Props::parse(body);
+    if first.int("RECORD") != Some(rec::COMPONENT) {
+        return None;
+    }
+    let name = first.get("LIBREFERENCE").filter(|name| !name.is_empty());
+    Some(name.unwrap_or(storage).to_owned())
+}
+
 /// The symbols of a library with their storages, by the names that [`read_schlib`] gives them.
-pub(crate) fn symbol_names(cf: &Compound<'_>) -> Vec<(String, String)> {
-    let named = |storage: String| {
+pub(crate) fn symbol_names(cf: &Compound<'_>) -> impl Iterator<Item = (String, String)> {
+    cf.root_storages().into_iter().filter_map(move |storage| {
         let data = cf.stream(&format!("/{storage}/Data"))?;
-        let (_, first) = crate::props::raw_records(&data).next()?;
-        let first = Props::parse(first);
-        let name = first.str("LIBREFERENCE");
-        let name = if name.is_empty() { &storage } else { name };
-        let name = name.to_owned();
-        (first.int("RECORD") == Some(rec::COMPONENT)).then_some((storage, name))
-    };
-    cf.root_storages().into_iter().filter_map(named).collect()
+        let name = stored_symbol_name(&data, &storage)?;
+        Some((storage, name))
+    })
 }
 
 /// [`read_schlib`], or only the symbol in the storage `only`.
@@ -611,33 +612,32 @@ pub(crate) fn read_symbols(
     read_library(file_name, cf, only, &ReadOptions::default())
 }
 
+/// Identifies a symbol library without unpacking the images in Storage.
+pub(crate) fn library_header(cf: &Compound<'_>) -> Result<Props, Error> {
+    if !cf.has("/FileHeader") && !cf.has_item_data() {
+        return Err(Error::MissingStream("FileHeader"));
+    }
+    // A damaged header does not stop reading the symbols.
+    let data = cf.stream("/FileHeader").unwrap_or_default();
+    if is_pcb_header(&data) {
+        return Err(Error::Unsupported);
+    }
+    let header = sch_records(&data).next().unwrap_or_default();
+    if header_kind(header.str("HEADER")) == Some(HeaderKind::Sheet) {
+        return Err(Error::Unsupported);
+    }
+    Ok(header)
+}
+
 fn read_library(
     file_name: &str,
     cf: &Compound<'_>,
     only: Option<&str>,
     options: &ReadOptions,
 ) -> Result<Design, Error> {
-    // Another kind of file. A missing or damaged header does not stop reading the symbols.
-    let symbols = || {
-        let mut storages = cf.root_storages().into_iter();
-        storages.any(|name| cf.has(&format!("/{name}/Data")))
-    };
-    if !cf.has("/FileHeader") && !symbols() {
-        return Err(Error::MissingStream("FileHeader"));
-    }
-    if cf.stream("/FileHeader").is_some_and(|h| is_pcb_header(&h)) {
-        return Err(Error::Unsupported);
-    }
+    let header = library_header(cf)?;
     let mut design = Design::new(SourceFormat::Altium, file_name);
     design.diagnostics.extend(cf.damage());
-    // The library header carries the font table, like a sheet record.
-    let header = cf
-        .stream("/FileHeader")
-        .map(|d| sch_records(&d).into_iter().next().unwrap_or_default())
-        .unwrap_or_default();
-    if header_kind(header.str("HEADER")) == Some(HeaderKind::Sheet) {
-        return Err(Error::Unsupported);
-    }
     design.source.version = header_version(header.str("HEADER"));
     let (images, failed) = cf
         .stream("/Storage")
@@ -659,7 +659,7 @@ fn read_library(
         let Some(data) = cf.stream(&format!("/{name}/Data")) else {
             continue;
         };
-        let mut records = sch_records(&data);
+        let mut records: Vec<_> = sch_records(&data).collect();
         if records.first().and_then(|r| r.int("RECORD")) != Some(rec::COMPONENT) {
             continue;
         }
@@ -825,18 +825,16 @@ const MAX_REPEATED_BYTES: usize = 64 << 20;
 
 /// Splits schematic records. The `u32` prefix holds the length in its low 24 bits and the
 /// record kind in its high byte: 0 for text properties, 1 for a binary pin.
-fn sch_records(data: &[u8]) -> Vec<Props> {
-    crate::props::raw_records(data)
-        .map(|(kind, body)| {
-            if kind == 1 {
-                binary_pin(body)
-            } else {
-                let mut p = Props::parse(body);
-                keep_plain_file_name(&mut p, body);
-                p
-            }
-        })
-        .collect()
+fn sch_records(data: &[u8]) -> impl Iterator<Item = Props> {
+    crate::props::raw_records(data).map(|(kind, body)| {
+        if kind == 1 {
+            binary_pin(body)
+        } else {
+            let mut p = Props::parse(body);
+            keep_plain_file_name(&mut p, body);
+            p
+        }
+    })
 }
 
 /// Where [`keep_plain_file_name`] puts an image's file name as the plain key spells it.

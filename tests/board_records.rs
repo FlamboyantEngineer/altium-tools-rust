@@ -186,6 +186,7 @@ fn library_metadata_is_case_insensitive_and_uses_the_same_unicode_as_the_board()
     ));
     let mut params = Vec::new();
     block(&mut params, b"|PATTERN=Legacy|UNICODE__PATTERN=937,49|DESCRIPTION=?|UNICODE__DESCRIPTION=55357,56481,0|");
+    block(&mut params, b"|PATTERN=Other|DESCRIPTION=Later|");
     let mut wide = Vec::new();
     block(
         &mut wide,
@@ -203,6 +204,12 @@ fn library_metadata_is_case_insensitive_and_uses_the_same_unicode_as_the_board()
     let fp = &design.footprints[0];
     let c = &fp.components[0];
     assert_eq!(c.footprint, "Ω1");
+    assert_eq!(
+        altium_tools::library::footprint_names(&bytes).unwrap(),
+        ["Ω1"]
+    );
+    let one = altium_tools::library::read_footprint(&bytes, "Ω1").unwrap();
+    assert_eq!(one.item.components[0], *c);
     assert_eq!(c.properties["description"], "\u{1f4a1}");
     assert_eq!(fp.texts[0].text.text, "\u{1f4a1}Ω");
     assert_eq!(fp.texts[1].text.text, "fallback");

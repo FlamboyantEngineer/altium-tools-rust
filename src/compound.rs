@@ -122,11 +122,6 @@ impl std::fmt::Display for Listed {
     }
 }
 
-/// Owner marks for sectors that belong to the file's own structures, not to a directory entry.
-const DIRECTORY_OWNER: u32 = u32::MAX - 1;
-const MINI_FAT_OWNER: u32 = u32::MAX - 2;
-const NO_OWNER: u32 = u32::MAX;
-
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
 }
@@ -242,7 +237,8 @@ impl<'a> Compound<'a> {
             .collect();
         c.mini_stream = c.mini_sectors(mini_start, mini_size)?;
         c.build_index();
-        c.check_chains(u32_at(data, 0x30), u32_at(data, 0x3C));
+        let tables = fat_ids.into_iter().take(fat_sectors).chain(seen);
+        c.check_chains(u32_at(data, 0x30), u32_at(data, 0x3C), tables)?;
         Ok(c)
     }
 
@@ -269,50 +265,53 @@ impl<'a> Compound<'a> {
     /// reaches a sector already owned by another entry (or by the directory, the mini FAT or
     /// the mini stream) is unreadable: the first owner in directory index order keeps the
     /// sector. This walks table entries only, so its cost is linear in the number of sectors.
-    fn check_chains(&mut self, directory: u32, mini_fat: u32) {
-        let mut owners = vec![NO_OWNER; self.data.len() / self.sector_size];
-        let mut mini_owners = vec![NO_OWNER; self.mini_stream.len() / 64];
-        let regular = |owners: &mut [u32], start, limit, owner| {
+    fn check_chains(
+        &mut self,
+        directory: u32,
+        mini_fat: u32,
+        tables: impl Iterator<Item = u32>,
+    ) -> io::Result<()> {
+        let mut used = vec![false; self.data.len() / self.sector_size];
+        let mut mini_used = vec![false; self.mini_stream.len() / 64];
+        // Each of these FAT and DIFAT sectors passed table_sector. Its table marker alone
+        // cannot stop a stream ending on it, since the last link is never followed.
+        for id in tables {
+            used[id as usize] = true;
+        }
+        let mut regular = |start, limit| {
             let have = |id| self.sector(id).ok().map(<[u8]>::len);
-            walk_owned(
-                owners,
-                &self.fat,
-                start,
-                limit,
-                self.sector_size,
-                owner,
-                have,
-            )
+            walk_owned(&mut used, &self.fat, start, limit, self.sector_size, have)
         };
-        regular(&mut owners, directory, u64::MAX, DIRECTORY_OWNER);
-        regular(&mut owners, mini_fat, u64::MAX, MINI_FAT_OWNER);
-        if let Some(root) = self.entries.first() {
-            regular(&mut owners, root.start, root.size, 0);
+        regular(directory, u64::MAX);
+        regular(mini_fat, u64::MAX);
+        // mini_sectors already stopped at any loop. Its remaining bytes back all small
+        // streams, so an overlap here could expose table bytes as their contents.
+        if let Some(root) = self.entries.first()
+            && regular(root.start, self.mini_stream.len() as u64) != State::Whole
+        {
+            return Err(invalid(
+                "compound file mini stream overlaps the directory or allocation tables",
+            ));
         }
         let mut states = vec![State::Whole; self.entries.len()];
-        let mut reachable: Vec<usize> = self.index.values().copied().collect();
-        reachable.sort_unstable();
-        for i in reachable {
-            let e = &self.entries[i];
-            if e.kind != STREAM {
+        let mut reachable = vec![false; self.entries.len()];
+        for &i in self.index.values() {
+            reachable[i] = true;
+        }
+        for (i, e) in self.entries.iter().enumerate() {
+            if !reachable[i] || e.kind != STREAM {
                 continue;
             }
-            let owner = i as u32;
             states[i] = if e.size < self.mini_cutoff {
-                walk_owned(
-                    &mut mini_owners,
-                    &self.mini_fat,
-                    e.start,
-                    e.size,
-                    64,
-                    owner,
-                    |_| Some(64),
-                )
+                walk_owned(&mut mini_used, &self.mini_fat, e.start, e.size, 64, |_| {
+                    Some(64)
+                })
             } else {
-                regular(&mut owners, e.start, e.size, owner)
+                regular(e.start, e.size)
             };
         }
         self.states = states;
+        Ok(())
     }
 
     fn sector(&self, id: u32) -> io::Result<&'a [u8]> {
@@ -458,6 +457,13 @@ impl<'a> Compound<'a> {
             .collect()
     }
 
+    /// A library can lose its header and still have readable items in its root storages.
+    pub fn has_item_data(&self) -> bool {
+        self.root_storages()
+            .iter()
+            .any(|name| self.has(&format!("/{name}/Data")))
+    }
+
     /// A writer that holds everything in this file: every storage and stream, with the class
     /// ids and times of the storages. `None` when a stream cannot be read in full, a storage's
     /// list of entries is broken or two entries of one storage have the same name, since writing the rest would lose data, and writing
@@ -504,6 +510,12 @@ impl<'a> Compound<'a> {
     /// [`Compound::stream`] answers `None` both for a stream that is absent, which is normal,
     /// and for one that is damaged; this tells them apart.
     pub fn damage(&self) -> Option<Diagnostic> {
+        if self.hidden.is_empty()
+            && self.broken.is_empty()
+            && self.states.iter().all(|state| *state == State::Whole)
+        {
+            return None;
+        }
         let mut parents = vec![0; self.entries.len()];
         for (&parent, children) in &self.children {
             for &child in children {
@@ -604,16 +616,15 @@ impl<'a> Compound<'a> {
     }
 }
 
-/// Stamps the sectors of the chain from `id`, up to `limit` bytes of `sector_len`-byte sectors,
-/// with `owner`, and returns what the chain gives. `have` is how many bytes of a sector the file
+/// Marks the sectors of the chain from `id`, up to `limit` bytes of `sector_len`-byte sectors,
+/// and returns what the chain gives. `have` is how many bytes of a sector the file
 /// holds: the last one may be cut short.
 fn walk_owned(
-    owners: &mut [u32],
+    used: &mut [bool],
     table: &[u32],
     mut id: u32,
     limit: u64,
     sector_len: usize,
-    owner: u32,
     have: impl Fn(u32) -> Option<usize>,
 ) -> State {
     let mut needed = limit;
@@ -622,14 +633,13 @@ fn walk_owned(
         if id > MAX_SECTOR {
             return State::Unreadable;
         }
-        let (Some(slot), Some(have)) = (owners.get_mut(id as usize), have(id)) else {
+        let (Some(slot), Some(have)) = (used.get_mut(id as usize), have(id)) else {
             return State::Unreadable;
         };
         // Its own sector again, or that of another.
-        if *slot != NO_OWNER {
+        if std::mem::replace(slot, true) {
             return State::Unreadable;
         }
-        *slot = owner;
         if have < sector_len && (have as u64) < needed {
             return if needed <= sector_len as u64 {
                 State::Cut
@@ -782,6 +792,26 @@ mod tests {
         }
     }
 
+    /// AT-CF-1.5, AT-CF-1.8. A 4 KiB stream can occupy one sector of a version 4 file.
+    #[test]
+    fn a_stream_cannot_use_the_allocation_table_as_its_last_sector() {
+        use std::io::Write as _;
+        let mut cf =
+            cfb::CompoundFile::create_with_version(cfb::Version::V4, io::Cursor::new(Vec::new()))
+                .unwrap();
+        cf.create_stream("/A")
+            .unwrap()
+            .write_all(&[7; 4096])
+            .unwrap();
+        let mut bytes = cf.into_inner().into_inner();
+        let fat = u32_at(&bytes, 0x4C);
+        repoint(&mut bytes, "A", 4096, fat, 4096);
+        let c = Compound::open(&bytes).unwrap();
+        assert_eq!(c.stream("/A"), None);
+        assert_eq!(c.damage().unwrap().items, ["A"]);
+        assert!(c.to_writer().is_none());
+    }
+
     #[test]
     fn streams_are_found_by_nested_path_without_case() {
         let bytes = std::fs::read("tests/samples/simple.PcbDoc").unwrap();
@@ -873,6 +903,22 @@ mod tests {
         assert_eq!(c.stream("/A").map(|b| b.len()), Some(9 * 512 + 100));
         assert!(c.damage().unwrap().message.contains("cut short"));
         assert!(c.to_writer().is_none());
+    }
+
+    /// AT-CF-1.4, AT-CF-1.5: the sectors behind small streams cannot contain tables.
+    #[test]
+    fn the_mini_stream_cannot_start_on_the_allocation_table() {
+        use std::io::Write as _;
+        let mut cf = new_v3();
+        cf.create_stream("/A").unwrap().write_all(&[7; 64]).unwrap();
+        let mut bytes = cf.into_inner().into_inner();
+        let root = (u32_at(&bytes, 0x30) as usize + 1) * 512;
+        let fat = u32_at(&bytes, 0x4C);
+        bytes[root + 116..root + 120].copy_from_slice(&fat.to_le_bytes());
+        assert_eq!(
+            Compound::open(&bytes).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     /// A mini stream whose chain comes back to its start does not repeat its first sectors.

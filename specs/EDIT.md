@@ -131,12 +131,13 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   stack that the file has: `V9_STACK_LAYER`, `V9_CACHE_LAYER`, `LAYER_V8_`, the chain `LAYER<n>` with the insulation
   between two copper layers as one figure, and the document of the Layer Stack Manager. Values that are the same stay as they are
   written, and so does the rest of the file. The same stack gives the same bytes.
-- **AT-ED-7.2** Lengths keep the unit of the file, mil or mm. Text that is not in Windows-1252 also gets its `%UTF8%` twin.
+- **AT-ED-7.2** Board lengths keep the unit of the file, mil, mm or in. Text that is not in Windows-1252 also gets its `%UTF8%` twin.
   The board's record has lines, each with its own `RECORD=Board`. The carriage return after the last value of a line, such as
   `LAYER5DIELMATERIAL`, stays when that value changes.
 - **AT-ED-7.3** The document also takes the construction, resin content, frequency, glass transition, maker, description
   and process of a layer, the finish of each side and the plating of holes. A material that was a reference to a library
-  becomes plain text. The weight of copper follows its thickness. What the document has besides stays.
+  becomes plain text. The weight of copper follows its thickness. The layer, finish and hole plating thicknesses
+  keep their units from AT-PCB-3.14, including when written with a decimal exponent. What the document has besides stays.
 - **AT-ED-7.4** Copper layers, cores and prepregs can be added. New copper is a signal layer with a free id, so that what is on
   the board stays on its layer. The chain and the numbers in the names of via spans follow. A stack that
   is not the same from both sides is no longer marked as symmetric.

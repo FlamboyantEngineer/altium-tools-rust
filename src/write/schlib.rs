@@ -99,7 +99,8 @@ impl Record {
         let value = property_value(key, &given);
         self.1 += usize::from(value != given);
         let escaped = value.contains('|');
-        if escaped || !value.is_ascii() {
+        let twin = escaped || !value.is_ascii();
+        if twin {
             self.0.extend_from_slice(b"|%UTF8%");
             self.0.extend_from_slice(key.as_bytes());
             self.0.push(b'=');
@@ -113,9 +114,13 @@ impl Record {
         self.0.push(b'|');
         self.0.extend_from_slice(key.as_bytes());
         self.0.push(b'=');
-        // Altium keeps a bar inside a value as a broken bar, which it saves as 0x8E.
-        let bar = |b: u8| if b == b'|' { 0x8E } else { b };
-        self.0.extend(to_windows_1252(&value).into_iter().map(bar));
+        if twin {
+            // Altium keeps a bar inside a value as a broken bar, which it saves as 0x8E.
+            let bar = |b: u8| if b == b'|' { 0x8E } else { b };
+            self.0.extend(to_windows_1252(&value).into_iter().map(bar));
+        } else {
+            self.0.extend_from_slice(value.as_bytes());
+        }
         self
     }
 
@@ -1626,7 +1631,7 @@ fn put_names(
     old: &str,
     new: Option<&str>,
 ) {
-    let names = super::update::blocks(names);
+    let names: Vec<_> = super::update::blocks(names).collect();
     // The list spells names in Windows-1252, up to 255 bytes.
     let old = super::pascal(old);
     let at = if names.len() == count && names.get(place).is_some_and(|n| **n == old[..]) {
@@ -1636,8 +1641,8 @@ fn put_names(
     };
     let mut list = Vec::new();
     let mut count = 0;
+    let new = new.map(super::pascal);
     for (i, name) in names.into_iter().enumerate() {
-        let new = new.map(super::pascal);
         let name = if Some(i) == at {
             new.as_deref()
         } else {

@@ -268,7 +268,8 @@ those in `kicad_tools::library`.
 - **AT-WR-6.1** `symbol_names` and `footprint_names` list the names, `read_symbol` and `read_footprint` read
   one item, as `read_schlib` and `read_pcblib` give it without a file name. The other items are not
   read. The result has the diagnostics of the reader for this item and for the file as a whole, not those of its
-  neighbours.
+  neighbours. Listing names reads the first symbol record or the first footprint `Parameters`
+  record without unpacking images or models. A binary pin record cannot name a symbol.
 - **AT-WR-6.2** `put_symbol` and `put_footprint` add an item as in AT-WR-4, or make a new library when there
   is none.
 - **AT-WR-6.3** Those two, the copies (AT-WR-6.5), `update_symbol` and `update_footprint` (AT-WR-5) return
