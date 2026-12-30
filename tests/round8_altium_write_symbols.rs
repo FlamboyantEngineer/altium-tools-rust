@@ -1,24 +1,15 @@
 //! What a written symbol library holds, and that every loss is reported.
 
+mod diagnostics;
+
+use diagnostics::reports;
+
 use altium_tools::read_schlib;
 use altium_tools::write::{SymbolLibraryOptions, Written, schlib};
-use ecad_model::Diagnostic;
 use ecad_model::geometry::{Color, Fill, Point, Shape, Stroke, Text, TextStyle};
 use ecad_model::schematic::{Field, FieldRole, Pin, SchGraphic, SchSymbol};
 
 const MM: i64 = 1_000_000;
-
-fn messages(w: &[Diagnostic]) -> Vec<&str> {
-    w.iter().map(|d| &d.message[..]).collect()
-}
-
-fn reports(w: &[Diagnostic], wanted: &[&str]) {
-    let got = messages(w);
-    assert_eq!(got.len(), wanted.len(), "{got:?}");
-    for text in wanted {
-        assert!(got.iter().any(|m| m.contains(text)), "{text}: {got:?}");
-    }
-}
 
 fn symbol(name: &str) -> SchSymbol {
     SchSymbol {

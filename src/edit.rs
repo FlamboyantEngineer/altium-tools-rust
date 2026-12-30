@@ -597,7 +597,7 @@ impl Edit<'_> {
             if storage.eq_ignore_ascii_case(guids::STORAGE) {
                 continue;
             }
-            let data = self.get(&storage);
+            let data = self.get(storage);
             if storage.eq_ignore_ascii_case("Dimensions6")
                 || storage.eq_ignore_ascii_case("Coordinates6")
             {
@@ -605,17 +605,17 @@ impl Edit<'_> {
                     continue;
                 }
                 let data = records::renumber_markers(&data, kind, ranges.len(), gone)
-                    .ok_or_else(|| damaged(&storage))?;
-                self.set(&storage, data, 0);
+                    .ok_or_else(|| damaged(storage))?;
+                self.set(storage, data, 0);
                 continue;
             }
             if !records::names_primitives(&data) {
                 continue;
             }
-            let (data, more) = records::renumber(&storage, &data, kind, gone).ok_or_else(|| {
+            let (data, more) = records::renumber(storage, &data, kind, gone).ok_or_else(|| {
                 unsupported(format!("{storage} holds more about an item to delete"))
             })?;
-            self.set(&storage, data, more);
+            self.set(storage, data, more);
         }
         Ok(())
     }

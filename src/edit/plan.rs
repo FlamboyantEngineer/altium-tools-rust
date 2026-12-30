@@ -97,7 +97,7 @@ impl<'a> Planner<'a> {
         if changes.iter().any(removes) {
             for storage in cf.root_storages() {
                 let data = cf.stream(&format!("/{storage}/Data")).unwrap_or_default();
-                owners.extend(records::with_parameters(&storage, &data));
+                owners.extend(records::with_parameters(storage, &data));
             }
         }
         Self {

@@ -447,20 +447,18 @@ impl<'a> Compound<'a> {
     /// Names of the storages directly under the root, in directory order. Each can be read by
     /// its name: a second storage of one name would answer with the streams of the first, once
     /// per entry, so it is left out and [`Compound::damage`] tells.
-    pub fn root_storages(&self) -> Vec<String> {
+    pub fn root_storages(&self) -> impl Iterator<Item = &str> {
         let hidden: HashSet<usize> = self.hidden.iter().copied().collect();
         let root = self.children.get(&0).map_or(&[][..], Vec::as_slice);
         root.iter()
             .copied()
-            .filter(|i| self.entries[*i].kind == STORAGE && !hidden.contains(i))
-            .map(|i| self.entries[i].name.clone())
-            .collect()
+            .filter(move |i| self.entries[*i].kind == STORAGE && !hidden.contains(i))
+            .map(move |i| self.entries[i].name.as_str())
     }
 
     /// A library can lose its header and still have readable items in its root storages.
     pub fn has_item_data(&self) -> bool {
         self.root_storages()
-            .iter()
             .any(|name| self.has(&format!("/{name}/Data")))
     }
 
@@ -739,27 +737,38 @@ mod tests {
         assert_eq!(c.sector(2).unwrap().len(), 512);
     }
 
-    /// Points the directory entry of every stream named `name` whose size is `size` at
-    /// `start` / `new_size`.
+    /// These synthetic files give each entry a unique name. Include the UTF-16 terminator
+    /// so a longer name with the same prefix cannot be selected.
+    #[track_caller]
+    fn entry_offset(bytes: &[u8], name: &str, kind: u8) -> usize {
+        let units: Vec<u8> = name
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let (entries, _) = bytes[512..].as_chunks::<DIR_ENTRY_LEN>();
+        let index = entries
+            .iter()
+            .position(|entry| entry[66] == kind && entry.starts_with(&units))
+            .unwrap();
+        512 + index * DIR_ENTRY_LEN
+    }
+
+    #[track_caller]
+    fn stream_offset(bytes: &[u8], name: &str, size: u32) -> usize {
+        let at = entry_offset(bytes, name, STREAM);
+        assert_eq!(u32_at(bytes, at + 120), size, "{name}");
+        at
+    }
+
     fn repoint(bytes: &mut [u8], name: &str, size: u32, start: u32, new_size: u32) {
-        let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        for at in (512..bytes.len().saturating_sub(DIR_ENTRY_LEN)).step_by(DIR_ENTRY_LEN) {
-            let e = &mut bytes[at..at + DIR_ENTRY_LEN];
-            if e[..units.len()] == units[..] && e[66] == STREAM && u32_at(e, 120) == size {
-                e[116..120].copy_from_slice(&start.to_le_bytes());
-                e[120..124].copy_from_slice(&new_size.to_le_bytes());
-            }
-        }
+        let at = stream_offset(bytes, name, size);
+        bytes[at + 116..at + 120].copy_from_slice(&start.to_le_bytes());
+        bytes[at + 120..at + 124].copy_from_slice(&new_size.to_le_bytes());
     }
 
     fn start_of(bytes: &[u8], name: &str, size: u32) -> u32 {
-        let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        (512..bytes.len() - DIR_ENTRY_LEN)
-            .step_by(DIR_ENTRY_LEN)
-            .map(|at| &bytes[at..at + DIR_ENTRY_LEN])
-            .find(|e| e[..units.len()] == units[..] && e[66] == STREAM && u32_at(e, 120) == size)
-            .map(|e| u32_at(e, 116))
-            .unwrap()
+        u32_at(bytes, stream_offset(bytes, name, size) + 116)
     }
 
     /// AP6-1: two directory entries pointing at one chain would let a small file hand out the
@@ -820,7 +829,25 @@ mod tests {
         assert!(c.stream("/Board6/Data").is_some());
         assert!(c.stream("/Board6").is_none());
         assert!(c.stream("/Nope/Data").is_none());
-        assert!(c.root_storages().iter().any(|n| n == "Board6"));
+        assert!(c.root_storages().any(|n| n == "Board6"));
+    }
+
+    #[test]
+    fn only_the_first_root_storage_of_each_name_is_listed() {
+        let mut file = new_v3();
+        for name in ["/Z", "/A/Nested", "/B"] {
+            file.create_storage_all(name).unwrap();
+        }
+        file.create_stream("/B/Data").unwrap();
+        let mut bytes = file.into_inner().into_inner();
+        assert!(Compound::open(&bytes).unwrap().has_item_data());
+        // The writer cannot create a case-insensitive duplicate.
+        let at = entry_offset(&bytes, "B", STORAGE);
+        bytes[at] = b'a';
+        let file = Compound::open(&bytes).unwrap();
+        assert_eq!(file.root_storages().collect::<Vec<_>>(), ["A", "Z"]);
+        assert!(!file.has_item_data());
+        assert!(file.damage().is_some());
     }
 
     #[test]
@@ -954,15 +981,8 @@ mod tests {
             cf.create_stream(name).unwrap().write_all(b"x").unwrap();
         }
         let good = cf.into_inner().into_inner();
-        let entry = |name: &str| {
-            let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            let dir = (u32_at(&good, 0x30) as usize + 1) * 512;
-            (dir..good.len())
-                .step_by(DIR_ENTRY_LEN)
-                .find(|&at| good[at..].starts_with(&units) && good[at + units.len()] == 0)
-                .unwrap()
-        };
-        let storage = entry("S");
+        let entry = |name| entry_offset(&good, name, STREAM);
+        let storage = entry_offset(&good, "S", STORAGE);
         let own = u32_at(&good, storage + 76);
         for (at, link) in [
             (storage + 76, 0x00FF_FFF0),

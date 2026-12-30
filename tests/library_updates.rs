@@ -2,6 +2,14 @@
 //! damaged input. The container is checked with `cfb`, a reader this crate does not share code
 //! with.
 
+mod diagnostics;
+mod parts;
+mod streams;
+
+use diagnostics::{messages, reports};
+use parts::MM;
+use streams::{stream, with_stream};
+
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read as _, Write as _};
 use std::time::Instant;
@@ -12,18 +20,14 @@ use altium_tools::library::{
 use altium_tools::pcb::read_pcblib;
 use altium_tools::sch::read_schlib;
 use altium_tools::write::{LibraryOptions, SymbolLibraryOptions, Written, pcblib, schlib};
-use ecad_model::Diagnostic;
 use ecad_model::board::{
-    Board, BoardText, Component, Drill, Graphic, Hole, Model3d, ModelFormat, ModelSource, Pad,
-    PadKind, TextRole,
+    Board, BoardText, Drill, Graphic, Hole, Model3d, ModelFormat, ModelSource, PadKind, TextRole,
 };
 use ecad_model::geometry::{
     Contour, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text, TextStyle, VAlign,
 };
 use ecad_model::layer::{Layer, LayerSpan, Side};
 use ecad_model::schematic::{Field, FieldRole, Pin, SchGraphic, SchSymbol};
-
-const MM: i64 = 1_000_000;
 
 fn sample(path: &str) -> Vec<u8> {
     std::fs::read(format!(
@@ -49,22 +53,7 @@ fn symbol(name: &str) -> SchSymbol {
 }
 
 fn footprint(name: &str) -> Board {
-    let mut b = Board::default();
-    b.components.push(Component {
-        footprint: name.into(),
-        ..Component::default()
-    });
-    b.pads.push(Pad {
-        component: Some(0),
-        number: "1".into(),
-        size: Size::new(MM, MM),
-        copper: Some(LayerSpan {
-            from: Layer::TOP_COPPER,
-            to: Layer::TOP_COPPER,
-        }),
-        ..Pad::default()
-    });
-    b
+    parts::footprint(name, vec![parts::copper_pad("1")])
 }
 
 fn symbols(names: &[&str]) -> Written {
@@ -125,13 +114,6 @@ fn read_contents(mut cf: cfb::CompoundFile<Cursor<&[u8]>>) -> Contents {
         }
     }
     (streams, classes)
-}
-
-/// `bytes` with the stream at `path` replaced.
-fn with_stream(bytes: &[u8], path: &str, data: &[u8]) -> Vec<u8> {
-    let mut cf = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).unwrap();
-    cf.create_stream(path).unwrap().write_all(data).unwrap();
-    cf.into_inner().into_inner()
 }
 
 fn block(data: &[u8]) -> Vec<u8> {
@@ -411,7 +393,7 @@ fn removing_the_last_pads_updates_counts_and_ids_even_when_no_pad_moves() {
     let library = sample("Simple.PcbLib");
     let data = "/Four pads/UniqueIDPrimitiveInformation/Data";
     let header = "/Four pads/UniqueIDPrimitiveInformation/Header";
-    let original = &saved_contents(&library).0[data];
+    let original = stream(&library, data);
     for keep in [3u32, 0] {
         let mut part = altium_tools::library::read_footprint(&library, "Four pads")
             .unwrap()
@@ -436,7 +418,7 @@ fn a_partial_or_stale_identity_list_is_not_written_back() {
         .item;
     part.pads.pop();
     let path = "/Four pads/UniqueIDPrimitiveInformation/Data";
-    let rows = &saved_contents(&base).0[path];
+    let rows = stream(&base, path);
     for data in [&rows[..rows.len() - 1], &rows[..rows.len() / 4 * 3]] {
         let broken = with_stream(&base, path, data);
         assert!(matches!(
@@ -638,23 +620,13 @@ fn a_damaged_guid_table_blocks_structural_changes() {
 fn footprint_mask_settings_follow_the_region_after_a_drawing_is_removed() {
     let mut board = footprint("A");
     let silk = Layer::Silkscreen(Side::Top);
-    let line = Graphic {
-        layer: silk,
-        shape: Shape::Line {
+    let line = parts::drawing(
+        silk,
+        Shape::Line {
             start: Point::ZERO,
             end: Point::new(MM, 0),
         },
-        stroke: Stroke {
-            width: MM / 10,
-            ..Stroke::default()
-        },
-        filled: false,
-        clear: false,
-        keepout: None,
-        component: Some(0),
-        net: None,
-        id: None,
-    };
+    );
     board.graphics.push(line.clone());
     board.graphics.push(Graphic {
         layer: Layer::TOP_COPPER,
@@ -1011,11 +983,6 @@ fn a_pin_off_the_sheet_stops_at_its_edge() {
     assert!(x < -8_000 * MM, "{x}");
 }
 
-fn messages(written: &[Diagnostic]) -> Vec<&str> {
-    let messages = written.iter().map(|d| &d.message[..]);
-    messages.collect()
-}
-
 fn field(name: &str, role: FieldRole, text: &str, at: i64) -> Field {
     Field {
         name: name.into(),
@@ -1133,11 +1100,7 @@ fn parameters_are_written_once_under_their_own_names() {
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .into();
     let (read, written) = read_one(s.clone());
-    assert!(
-        messages(&written.diagnostics).is_empty(),
-        "{:?}",
-        messages(&written.diagnostics)
-    );
+    reports(&written.diagnostics, &[]);
     assert_eq!(read.properties, s.properties);
     assert_eq!((&read.designator[..], &read.value[..]), ("*", "RES"));
     let place = |name: &str| {
@@ -1357,7 +1320,7 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
         });
     }
     let written = pcblib(&[b], &LibraryOptions::default());
-    let messages: Vec<_> = written.diagnostics.iter().map(|d| &d.message[..]).collect();
+    let messages = messages(&written.diagnostics);
     let left_out = [
         "3D model scale(s)",
         "board outline(s)",

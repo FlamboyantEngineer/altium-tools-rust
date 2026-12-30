@@ -596,10 +596,10 @@ pub(crate) fn stored_symbol_name(data: &[u8], storage: &str) -> Option<String> {
 
 /// The symbols of a library with their storages, by the names that [`read_schlib`] gives them.
 pub(crate) fn symbol_names(cf: &Compound<'_>) -> impl Iterator<Item = (String, String)> {
-    cf.root_storages().into_iter().filter_map(move |storage| {
+    cf.root_storages().filter_map(move |storage| {
         let data = cf.stream(&format!("/{storage}/Data"))?;
-        let name = stored_symbol_name(&data, &storage)?;
-        Some((storage, name))
+        let name = stored_symbol_name(&data, storage)?;
+        Some((storage.to_owned(), name))
     })
 }
 
@@ -644,8 +644,9 @@ fn read_library(
         .map(|s| storage(&s, options))
         .unwrap_or_default();
     report_unreadable_images(&mut design, failed);
-    let mut storages = cf.root_storages();
-    storages.retain(|name| only.is_none_or(|only| only == name));
+    let storages = cf
+        .root_storages()
+        .filter(|&name| only.is_none_or(|only| only == name));
     // One allowance for the texts of all symbols.
     let params = crate::parameters::Parameters::default();
     let mut with_modes = Vec::new();
@@ -667,7 +668,7 @@ fn read_library(
         let other = |r: &Props| r.int("OWNERPARTDISPLAYMODE").is_some_and(|m| m != mode);
         if records[1..].iter().any(other) {
             let reference = records[0].get("LIBREFERENCE").filter(|r| !r.is_empty());
-            with_modes.push(reference.unwrap_or(&name).to_owned());
+            with_modes.push(reference.unwrap_or(name).to_owned());
         }
         // Side stream entries are by pin ordinal; entries for pins that do not exist are not
         // inflated (AS6-4).
@@ -740,16 +741,11 @@ fn read_library(
             }
         }
         // In a library every record after the component belongs to it.
-        let records: Vec<Props> = records
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut r)| {
-                if i > 0 && !r.has("OWNERINDEX") {
-                    r.set("OWNERINDEX", "0");
-                }
-                r
-            })
-            .collect();
+        for record in &mut records[1..] {
+            if !record.has("OWNERINDEX") {
+                record.set("OWNERINDEX", "0");
+            }
+        }
         let mut reader = SheetReader::new(&records, &images, &mut design.diagnostics);
         reader.read_fonts(&header);
         if let Some(mut sym) = reader.library_symbol(&mut repeats) {
@@ -759,7 +755,7 @@ fn read_library(
                 (sym.unit_count.saturating_sub(1) as usize).saturating_sub(sym.other_units.len());
             params.component(&mut sym);
             if sym.lib_id.is_empty() {
-                sym.lib_id.clone_from(&name);
+                name.clone_into(&mut sym.lib_id);
             }
             if left_out > 0 {
                 parts_left_out += left_out;

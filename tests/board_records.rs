@@ -1,8 +1,9 @@
 //! Binary record regressions for the board reader, built from synthetic documents.
 
+mod pcb_records;
 mod source;
 
-use std::io::{Cursor, Write as _};
+use pcb_records::{block, compound};
 
 use ecad_model::Design;
 use ecad_model::board::{Board, KeepOut, PadShape, ViaProtection};
@@ -11,35 +12,8 @@ use ecad_model::layer::{Layer, Side};
 
 const MIL: i64 = 25_400;
 
-fn block(out: &mut Vec<u8>, payload: &[u8]) {
-    out.extend(u32::try_from(payload.len()).unwrap().to_le_bytes());
-    out.extend(payload);
-}
-
-/// Writes a compound file with one `<storage>/Data` stream per entry.
-fn compound(streams: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-    for &(name, bytes) in streams {
-        let path = if name.contains('/') {
-            name.to_owned()
-        } else {
-            format!("{name}/Data")
-        };
-        let storage = &path[..path.rfind('/').unwrap()];
-        if !cf.exists(storage) {
-            cf.create_storage_all(storage).unwrap();
-        }
-        cf.create_stream(&path).unwrap().write_all(bytes).unwrap();
-    }
-    cf.into_inner().into_inner()
-}
-
 fn read_doc(streams: &[(&str, &[u8])], board_props: &str) -> Design {
-    let mut props = Vec::new();
-    block(&mut props, board_props.as_bytes());
-    let mut all = streams.to_vec();
-    all.push(("Board6", &props));
-    altium_tools::read_pcbdoc("records.PcbDoc", &compound(&all)).unwrap()
+    pcb_records::document("records.PcbDoc", streams, board_props)
 }
 
 fn read_board(streams: &[(&str, &[u8])]) -> Board {
