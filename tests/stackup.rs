@@ -286,6 +286,52 @@ fn a_board_row_keeps_the_unit_that_the_reader_recognised() {
     assert_eq!(changed.stack.layers[TOP].entry.thickness, 70_000);
 }
 
+/// AT-ED-7.1, AT-ED-7.2: a repeated field is edited where the reader gets its value.
+#[test]
+fn repeated_keys_and_decimal_layer_ids_still_identify_the_active_row() {
+    let bytes = with_record(|text| {
+        text.replace(
+            "V9_STACK_LAYER3_LAYERID=16777217|",
+            "V9_STACK_LAYER3_LAYERID=16777217.0|",
+        )
+        .replace(
+            "V9_STACK_LAYER3_COPTHICK=1.4mil|",
+            "V9_STACK_LAYER3_COPTHICK=1.4mil|v9_stack_layer3_copthick=0.04mm| v9_stack_layer3_copthick=0.07mm|",
+        )
+    });
+    assert_eq!(board(&bytes).stack().layers[TOP].entry.thickness, 40_000);
+    let changed = change(&bytes, |stack| stack.layers[TOP].entry.thickness = 70_000);
+    let after = record(&changed.bytes);
+    assert!(after.contains("|V9_STACK_LAYER3_LAYERID=16777217.0|"));
+    assert!(after.contains("|V9_STACK_LAYER3_COPTHICK=1.4mil|V9_STACK_LAYER3_COPTHICK=0.07mm|"));
+    assert!(after.contains("| v9_stack_layer3_copthick=0.07mm|"));
+    assert_eq!(changed.stack.layers[TOP].entry.thickness, 70_000);
+}
+
+/// AT-ED-7.2, AT-ED-7.4: a numbered Unicode name follows its layer and cannot shadow an edit.
+#[test]
+fn unicode_twins_move_with_their_rows_and_retire_on_rename() {
+    let bytes = with_record(|text| format!("{text}|UNICODE__V9_STACK_LAYER4_NAME=937,49|"));
+    assert_eq!(board(&bytes).stack().layers[CORE].entry.name, "Ω1");
+    let added = change(&bytes, four_layers);
+    assert!(record(&added.bytes).contains("|UNICODE__V9_STACK_LAYER8_NAME=937,49|"));
+    let renamed = change(&added.bytes, |stack| {
+        stack.layers[CORE + 4].entry.name = "Ω2".into();
+    });
+    assert_eq!(renamed.stack.layers[CORE + 4].entry.name, "Ω2");
+    assert!(!record(&renamed.bytes).contains("UNICODE__V9_STACK_LAYER8_NAME="));
+}
+
+/// AT-ED-7.5: the next cache row cannot wrap back to zero.
+#[test]
+fn adding_rows_to_an_exhausted_layer_cache_is_refused() {
+    let bytes = with_record(|text| {
+        let text = text.replace("V9_CACHE_LAYER", "OLD_CACHE_LAYER");
+        format!("{text}|V9_CACHE_LAYER{}_LAYERID=16777217|", usize::MAX)
+    });
+    assert!(refused(&bytes, four_layers).contains("layer cache"));
+}
+
 /// AT-PCB-3.13, AT-PCB-3.14: the document of the Layer Stack Manager adds what the rows do not have.
 #[test]
 fn the_document_gives_materials_finish_and_via_spans() {

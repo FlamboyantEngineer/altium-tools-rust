@@ -1298,6 +1298,15 @@ fn a_binary_pin_cannot_advertise_a_symbol_by_its_text() {
     assert_eq!(read_symbol(&bytes, "amp").unwrap().item.lib_id, "Amp");
 }
 
+fn read_symbol_fixture(data: &[u8], extra: &[(&str, &[u8])]) -> Design {
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    file.create_storage("/U").unwrap();
+    for (path, bytes) in std::iter::once(("/U/Data", data)).chain(extra.iter().copied()) {
+        file.create_stream(path).unwrap().write_all(bytes).unwrap();
+    }
+    altium_tools::read_schlib("lib.SchLib", &file.into_inner().into_inner()).unwrap()
+}
+
 #[test]
 fn schlib_pin_mapping_applies_to_every_unit_of_the_symbol() {
     let data = text_records(&[
@@ -1309,14 +1318,7 @@ fn schlib_pin_mapping_applies_to_every_unit_of_the_symbol() {
         "|RECORD=47|OWNERINDEX=4|DESINTF=A|DESIMPCOUNT=1|DESIMP0=1",
         "|RECORD=47|OWNERINDEX=4|DESINTF=B|DESIMPCOUNT=1|DESIMP0=4",
     ]);
-    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-    file.create_storage("/U").unwrap();
-    file.create_stream("/U/Data")
-        .unwrap()
-        .write_all(&data)
-        .unwrap();
-    let bytes = file.into_inner().into_inner();
-    let d = altium_tools::read_schlib("lib.SchLib", &bytes).unwrap();
+    let d = read_symbol_fixture(&data, &[]);
     let sym = &d.symbols[0];
     assert_eq!(sym.pins[0].pad_numbers(), ["1"]);
     assert_eq!(sym.other_units[0].pins[0].pad_numbers(), ["4"]);
@@ -1337,13 +1339,7 @@ fn a_short_binary_pin_still_counts_for_side_streams() {
     let mut frac = [0; 12];
     frac[..4].copy_from_slice(&50_000_i32.to_le_bytes());
     side.extend(pin_side_record(1, &frac));
-    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-    file.create_storage("/U").unwrap();
-    for (path, bytes) in [("/U/Data", data), ("/U/PinFrac", side)] {
-        file.create_stream(path).unwrap().write_all(&bytes).unwrap();
-    }
-    let bytes = file.into_inner().into_inner();
-    let d = altium_tools::read_schlib("lib.SchLib", &bytes).unwrap();
+    let d = read_symbol_fixture(&data, &[("/U/PinFrac", &side)]);
     let pins = &d.symbols[0].pins;
     assert_eq!(pins.len(), 1);
     assert_eq!(pins[0].number, "7");
@@ -1353,15 +1349,20 @@ fn a_short_binary_pin_still_counts_for_side_streams() {
     assert!(notes.any(|d| d.code == "altium.sch.unsupported-record"));
 }
 
-fn wide_pin(ordinal: usize, properties: &str) -> Vec<u8> {
+fn wide_entry(properties: &str, size: usize) -> Vec<u8> {
     let wide: Vec<u8> = properties
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
     let mut entry = u32::try_from(wide.len()).unwrap().to_le_bytes().to_vec();
     entry.extend(wide);
+    entry.resize(size.max(entry.len()), 0);
+    entry
+}
+
+fn wide_pin(ordinal: usize, properties: &str) -> Vec<u8> {
     let mut side = text_records(&["|HEADER=PinWideText|Weight=1"]);
-    side.extend(pin_side_record(ordinal, &entry));
+    side.extend(pin_side_record(ordinal, &wide_entry(properties, 0)));
     side
 }
 
@@ -1413,24 +1414,13 @@ fn schlib_pins_take_long_names_from_the_wide_text_stream() {
         "|RECORD=2|OWNERPARTID=1|LOCATION.X=0|LOCATION.Y=0|PINLENGTH=10|NAME=A|DESIGNATOR=1",
         "|RECORD=2|OWNERPARTID=1|LOCATION.X=0|LOCATION.Y=10|PINLENGTH=10|NAME=cut|DESIGNATOR=2",
     ]);
-    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-    file.create_stream("/FileHeader")
-        .unwrap()
-        .write_all(&text_records(&[
-            "|HEADER=Protel for Windows - Schematic Library Editor Binary File Version 5.0",
-        ]))
-        .unwrap();
-    file.create_storage("/U").unwrap();
-    file.create_stream("/U/Data")
-        .unwrap()
-        .write_all(&data)
-        .unwrap();
-    file.create_stream("/U/PinWideText")
-        .unwrap()
-        .write_all(&side)
-        .unwrap();
-    let bytes = file.into_inner().into_inner();
-    let d = altium_tools::read_schlib("lib.SchLib", &bytes).unwrap();
+    let header = text_records(&[
+        "|HEADER=Protel for Windows - Schematic Library Editor Binary File Version 5.0",
+    ]);
+    let d = read_symbol_fixture(
+        &data,
+        &[("/FileHeader", &header), ("/U/PinWideText", &side)],
+    );
     let names: Vec<&str> = d.symbols[0].pins.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["A", long.as_str()]);
     let pins = &d.symbols[0].pins;
@@ -1441,7 +1431,6 @@ fn schlib_pins_take_long_names_from_the_wide_text_stream() {
 
 #[test]
 fn schematic_library_images_use_exact_paths_then_only_unique_file_names() {
-    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
     let mut storage = text_records(&["|HEADER=Icon storage"]);
     for (path, contents) in [
         (r"C:\A\logo.png", "first"),
@@ -1462,11 +1451,6 @@ fn schematic_library_images_use_exact_paths_then_only_unique_file_names() {
         storage.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
         storage.extend(body);
     }
-    file.create_stream("/Storage")
-        .unwrap()
-        .write_all(&storage)
-        .unwrap();
-    file.create_storage("/U").unwrap();
     let data = text_records(&[
         "|RECORD=1|LIBREFERENCE=U|PARTCOUNT=3",
         "|RECORD=30|FILENAME=c:/B/Logo.png",
@@ -1474,12 +1458,7 @@ fn schematic_library_images_use_exact_paths_then_only_unique_file_names() {
         "|RECORD=30|FILENAME=single.png",
         "|RECORD=30|FILENAME=C:/bad/part.png",
     ]);
-    file.create_stream("/U/Data")
-        .unwrap()
-        .write_all(&data)
-        .unwrap();
-    let bytes = file.into_inner().into_inner();
-    let d = altium_tools::read_schlib("lib.SchLib", &bytes).unwrap();
+    let d = read_symbol_fixture(&data, &[("/Storage", &storage)]);
     let images = &d.symbols[0].images;
     assert_eq!(images.len(), 2);
     assert_eq!(images[0].data, b"second");
@@ -2101,29 +2080,12 @@ fn repeated_channels_are_bounded_per_sheet() {
 fn schlib_side_streams_ignore_entries_without_a_pin() {
     // AS6-4: side stream entries for pin ordinals the symbol does not have are not inflated,
     // and all side streams of a library share one inflate budget.
-    let wide_entry = |text: &str, size: usize| {
-        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let mut entry = u32::try_from(wide.len()).unwrap().to_le_bytes().to_vec();
-        entry.extend(&wide);
-        entry.resize(size.max(entry.len()), 0);
-        entry
-    };
     let library = |side: &[u8]| {
         let data = text_records(&[
             "|RECORD=1|LIBREFERENCE=U",
             "|RECORD=2|LOCATION.X=0|LOCATION.Y=0|PINLENGTH=10|NAME=cut|DESIGNATOR=1",
         ]);
-        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-        file.create_storage("/U").unwrap();
-        file.create_stream("/U/Data")
-            .unwrap()
-            .write_all(&data)
-            .unwrap();
-        file.create_stream("/U/PinWideText")
-            .unwrap()
-            .write_all(side)
-            .unwrap();
-        altium_tools::read_schlib("lib.SchLib", &file.into_inner().into_inner()).unwrap()
+        read_symbol_fixture(&data, &[("/U/PinWideText", side)])
     };
     let limited = |d: &Design| {
         d.diagnostics

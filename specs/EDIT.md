@@ -130,8 +130,10 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **AT-ED-7.1** Names, thicknesses, core or prepreg, materials, permittivity and loss tangent change in every form of the
   stack that the file has: `V9_STACK_LAYER`, `V9_CACHE_LAYER`, `LAYER_V8_`, the chain `LAYER<n>` with the insulation
   between two copper layers as one figure, and the document of the Layer Stack Manager. Values that are the same stay as they are
-  written, and so does the rest of the file. The same stack gives the same bytes.
+  written, and so does the rest of the file. The same stack gives the same bytes. Row numbers,
+  decimal layer ids and repeated properties follow the same rules as the reader (AT-CF-3.1 and AT-CF-4.2).
 - **AT-ED-7.2** Board lengths keep the unit of the file, mil, mm or in. Text that is not in Windows-1252 also gets its `%UTF8%` twin.
+  A `UNICODE__` twin follows its layer when it moves and is removed when its field is changed.
   The board's record has lines, each with its own `RECORD=Board`. The carriage return after the last value of a line, such as
   `LAYER5DIELMATERIAL`, stays when that value changes.
 - **AT-ED-7.3** The document also takes the construction, resin content, frequency, glass transition, maker, description
@@ -143,7 +145,8 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   is not the same from both sides is no longer marked as symmetric.
 - **AT-ED-7.5** Refused, with the reason: copper with items on it or that a drill pair, via span or impedance profile
   uses is removed; other kinds of layers are added or coatings removed; layers change places; layers of a board with several
-  substacks or from before the version 8 rows are added or removed; more than 32 copper layers; new names and materials with `|`, a NUL or a line end; and
+  substacks or from before the version 8 rows are added or removed; adding a cache row beyond the last representable index;
+  more than 32 copper layers; new names and materials with `|`, a NUL or a line end; and
   what `Stackup::check_change` refuses. Nothing is changed then.
 - **AT-ED-7.6** Diagnostics say what is not written since the file has no place for it, that impedance profiles keep their old
   widths, that polygons have to be repoured, and that rules which name a renamed layer keep the old name. They also name what

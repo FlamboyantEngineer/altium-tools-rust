@@ -201,7 +201,7 @@ fn strip_suffix_ignore_case<'v>(v: &'v str, suffix: &str) -> Option<&'v str> {
 }
 
 /// A key read as Latin-1 and upper-cased (ASCII letters only), in one allocation.
-fn upper_latin1(b: &[u8]) -> String {
+pub(crate) fn upper_latin1(b: &[u8]) -> String {
     b.iter().map(|&c| c.to_ascii_uppercase() as char).collect()
 }
 
