@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+use crate::pcb::kind;
 use crate::props::{Props, raw_records, to_windows_1252};
 
 /// Where a primitive's block has its net, its component and its first coordinates.
@@ -39,9 +40,9 @@ impl Kind {
 
     pub(super) fn byte(self) -> u8 {
         match self {
-            Self::Arc => 1,
-            Self::Track => 4,
-            Self::Via => 3,
+            Self::Arc => kind::ARC,
+            Self::Track => kind::TRACK,
+            Self::Via => kind::VIA,
         }
     }
 
@@ -79,9 +80,9 @@ pub(super) fn split(data: &[u8]) -> Option<Vec<Record>> {
         let kind = data[at];
         at += 1;
         let (blocks, main) = match kind {
-            1 | 3 | 4 | 6 | 11 | 12 => (1, 0),
-            2 => (6, 4),
-            5 => (2, 0),
+            kind::ARC | kind::VIA | kind::TRACK | kind::FILL | kind::REGION | kind::BODY => (1, 0),
+            kind::PAD => (6, 4),
+            kind::TEXT => (2, 0),
             _ => return None,
         };
         let mut place = 0..0;

@@ -364,23 +364,33 @@ fn noise(len: usize) -> Vec<u8> {
         .collect()
 }
 
+#[track_caller]
+fn assert_large_model(boards: &mut [Board], name: &str, size: usize) {
+    let expected: Arc<[u8]> = noise(size).into();
+    boards[0].components[0].models[0].source = ModelSource::Embedded {
+        name: name.to_owned(),
+        data: Arc::clone(&expected),
+    };
+    let written = pcblib(boards, &LibraryOptions::default());
+    assert!(written.bytes.len() > size);
+    let design = altium_tools::read_pcblib("x.PcbLib", &written.bytes).unwrap();
+    assert_eq!(design.footprints.len(), boards.len());
+    let ModelSource::Embedded { data, .. } = &design.footprints[0].components[0].models[0].source
+    else {
+        panic!("the first footprint lost its embedded model")
+    };
+    assert_eq!(data.len(), size);
+    assert!(
+        data.as_ref() == expected.as_ref(),
+        "embedded model bytes changed"
+    );
+    cfb::CompoundFile::open(std::io::Cursor::new(written.bytes)).unwrap();
+}
+
 #[test]
 fn files_past_109_fat_sectors_use_difat() {
     // 109 FAT sectors reach 109 * 128 * 512 bytes, about 7.1 MB.
-    let mut b = footprint();
-    b.components[0].models[0].source = ModelSource::Embedded {
-        name: "huge.step".to_owned(),
-        data: Arc::from(noise(8_000_000)),
-    };
-    let written = pcblib(&[b], &LibraryOptions::default());
-    assert!(written.bytes.len() > 8_000_000);
-    let design = altium_tools::read_pcblib("x.PcbLib", &written.bytes).unwrap();
-    let ModelSource::Embedded { data, .. } = &design.footprints[0].components[0].models[0].source
-    else {
-        panic!()
-    };
-    assert_eq!(data.len(), 8_000_000);
-    cfb::CompoundFile::open(std::io::Cursor::new(written.bytes)).unwrap();
+    assert_large_model(&mut [footprint()], "huge.step", 8_000_000);
 }
 
 #[test]
@@ -391,22 +401,7 @@ fn many_and_large_streams_lay_out() {
     for i in 0..60 {
         let mut b = footprint();
         b.components[0].footprint = format!("FP{i}");
-        if i == 0 {
-            let big = noise(300_000);
-            b.components[0].models[0].source = ModelSource::Embedded {
-                name: "big.step".to_owned(),
-                data: Arc::from(big),
-            };
-        }
         boards.push(b);
     }
-    let written = pcblib(&boards, &LibraryOptions::default());
-    let design = altium_tools::read_pcblib("x.PcbLib", &written.bytes).unwrap();
-    assert_eq!(design.footprints.len(), 60);
-    let ModelSource::Embedded { data, .. } = &design.footprints[0].components[0].models[0].source
-    else {
-        panic!()
-    };
-    assert_eq!(data.len(), 300_000);
-    cfb::CompoundFile::open(std::io::Cursor::new(written.bytes)).unwrap();
+    assert_large_model(&mut boards, "big.step", 300_000);
 }

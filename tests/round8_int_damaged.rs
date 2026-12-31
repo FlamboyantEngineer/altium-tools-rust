@@ -79,57 +79,56 @@ fn damaged(good: &[u8]) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn refused<T>(how: &str, what: &str, result: Result<T, LibraryError>) {
-    match result {
-        // `Missing`: the item itself is what the file lost.
-        Err(LibraryError::WrongFile { .. } | LibraryError::Missing(_)) => {}
-        Err(e) => panic!("{what}, {how}: {e:?}"),
-        Ok(_) => panic!("{what}, {how}: written"),
+fn check_library(good: &[u8], edits: impl Fn(&[u8]) -> [Result<(), LibraryError>; 4]) {
+    let names = ["add", "replace", "update", "remove"];
+    for (what, result) in names.into_iter().zip(edits(good)) {
+        assert!(result.is_ok(), "{what}: {result:?}");
+    }
+    for (how, bytes) in damaged(good) {
+        for (what, result) in names.into_iter().zip(edits(&bytes)) {
+            match result {
+                // `Missing` means that the item itself is what the file lost.
+                Err(LibraryError::WrongFile { .. } | LibraryError::Missing(_)) => {}
+                Err(e) => panic!("{what}, {how}: {e:?}"),
+                Ok(()) => panic!("{what}, {how}: written"),
+            }
+        }
     }
 }
 
 #[test]
 fn a_symbol_library_in_a_damaged_container_is_not_changed() {
     let good = sample("simple.SchLib");
-    let symbol = read_schlib("", &good).unwrap().symbols[0].clone();
+    let symbol = &read_schlib("", &good).unwrap().symbols[0];
     let mut new = symbol.clone();
     new.lib_id = "NEW".into();
     let name = symbol.lib_id.as_str();
-    assert!(put_symbol(Some(&good), &new, false).is_ok());
-    assert!(update_symbol(&good, name, &new).is_ok());
-    assert!(remove_symbol(&good, name).is_ok());
-    for (how, bytes) in damaged(&good) {
-        refused(&how, "add", put_symbol(Some(&bytes), &new, false));
-        refused(&how, "replace", put_symbol(Some(&bytes), &symbol, true));
-        refused(&how, "update", update_symbol(&bytes, name, &new));
-        refused(&how, "remove", remove_symbol(&bytes, name));
-    }
+    check_library(&good, |bytes| {
+        [
+            put_symbol(Some(bytes), &new, false).map(drop),
+            put_symbol(Some(bytes), symbol, true).map(drop),
+            update_symbol(bytes, name, &new).map(drop),
+            remove_symbol(bytes, name).map(drop),
+        ]
+    });
 }
 
 #[test]
 fn a_footprint_library_in_a_damaged_container_is_not_changed() {
     let good = sample("Simple.PcbLib");
-    let footprint = read_pcblib("", &good).unwrap().footprints[0].clone();
+    let footprint = &read_pcblib("", &good).unwrap().footprints[0];
     let mut new = footprint.clone();
     new.components[0].footprint = "NEW".into();
     let name = footprint.components[0].footprint.as_str();
-    assert!(put_footprint(Some(&good), &new, &LibraryOptions::default(), false).is_ok());
-    assert!(update_footprint(&good, name, &new).is_ok());
-    assert!(remove_footprint(&good, name).is_ok());
-    for (how, bytes) in damaged(&good) {
-        refused(
-            &how,
-            "add",
-            put_footprint(Some(&bytes), &new, &LibraryOptions::default(), false),
-        );
-        refused(
-            &how,
-            "replace",
-            put_footprint(Some(&bytes), &footprint, &LibraryOptions::default(), true),
-        );
-        refused(&how, "update", update_footprint(&bytes, name, &new));
-        refused(&how, "remove", remove_footprint(&bytes, name));
-    }
+    let options = LibraryOptions::default();
+    check_library(&good, |bytes| {
+        [
+            put_footprint(Some(bytes), &new, &options, false).map(drop),
+            put_footprint(Some(bytes), footprint, &options, true).map(drop),
+            update_footprint(bytes, name, &new).map(drop),
+            remove_footprint(bytes, name).map(drop),
+        ]
+    });
 }
 
 #[cfg(feature = "edit")]

@@ -1,9 +1,10 @@
 //! Reading and changing the stack-up of a board file (AT-PCB-3, AT-ED-7).
 #![cfg(feature = "edit")]
 
+mod fixture;
+mod streams;
+
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read as _, Write as _};
-use std::path::PathBuf;
 
 use altium_tools::edit::{
     BoardBytes, BoardFile, EditError, STACKUP, StackupChanged, change_stackup, read_board,
@@ -68,26 +69,11 @@ fn sample() -> Vec<u8> {
     std::fs::read("tests/samples/simple.PcbDoc").unwrap()
 }
 
-fn streams(bytes: &[u8]) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut cf = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
-    let paths: Vec<_> = cf.walk().filter(cfb::Entry::is_stream).collect();
-    let mut out = BTreeMap::new();
-    for entry in paths {
-        let mut data = Vec::new();
-        // The blank AltiumSharp boards use FREESECT for zero-length streams.
-        // They have no sector to read, but cfb tries to follow the sentinel.
-        if !entry.is_empty() {
-            let mut stream = cf.open_stream(entry.path()).unwrap();
-            stream.read_to_end(&mut data).unwrap();
-        }
-        out.insert(entry.path().to_owned(), data);
-    }
-    out
-}
+const DATA: &str = "/Board6/Data";
 
 /// The text of the board's own record.
 fn record(bytes: &[u8]) -> String {
-    let data = &streams(bytes)[&PathBuf::from("/Board6/Data")];
+    let data = streams::stream(bytes, DATA);
     let end = 4 + u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
     let text = data[4..end].split(|b| *b == 0).next().unwrap();
     text.iter().map(|b| char::from(*b)).collect()
@@ -106,11 +92,7 @@ fn with_record(change: impl Fn(String) -> String) -> Vec<u8> {
         .to_vec();
     data.extend(text);
     data.push(0);
-    let mut cf = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
-    let mut stream = cf.create_stream("/Board6/Data").unwrap();
-    stream.write_all(&data).unwrap();
-    drop(stream);
-    cf.into_inner().into_inner()
+    streams::with_stream(&bytes, DATA, &data)
 }
 
 const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -265,11 +247,13 @@ fn values_change_in_all_forms_of_the_stack() {
         text.split('|').filter(stack).map(str::to_owned).collect()
     };
     assert_eq!(kept(&before), kept(&after));
-    let (mut a, mut b) = (streams(&bytes), streams(&changed.bytes));
-    let key = PathBuf::from("/Board6/Data");
-    a.remove(&key);
-    b.remove(&key);
-    assert_eq!(a, b);
+    let untouched = |bytes: &[u8]| {
+        streams::all(bytes)
+            .into_iter()
+            .filter(|(path, _)| path != DATA)
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(untouched(&bytes), untouched(&changed.bytes));
 }
 
 /// AT-ED-7.2
@@ -446,6 +430,66 @@ fn values_change_in_the_document() {
     assert_eq!(core.kind, Some(DielectricKind::Prepreg));
     assert_eq!(core.properties.resin_percent, Some(45.0));
     assert_eq!(core.properties.manufacturer, None);
+}
+
+/// AT-ED-7.1, AT-ED-7.3. A layer name also lives in the XML, but only the board row supplies it on read.
+#[test]
+fn a_rename_survives_adding_the_first_properties_to_a_layer() {
+    let name = "Fab's & back";
+    for attribute in ["Name='Bottom Layer'", ""] {
+        let text = DOCUMENT.replace(r#"Name="Bottom Layer""#, attribute);
+        let changed = change(&with_document(&text), |stack| {
+            let bottom = &mut stack.layers[CORE + 1].entry;
+            bottom.name = name.into();
+            bottom.properties.process = Some("Foil".into());
+        });
+        let text = document(&changed.bytes);
+        let quote = if attribute.is_empty() { '"' } else { '\'' };
+        assert!(text.contains(&format!("Name={quote}Fab&apos;s &amp; back{quote}")));
+        let bottom = &changed.stack.layers[CORE + 1].entry;
+        assert_eq!(bottom.name, name);
+        assert_eq!(bottom.properties.process.as_deref(), Some("Foil"));
+    }
+}
+
+/// AT-ED-7.3. Only the type attribute describes the kind of insulation.
+#[test]
+fn changing_the_kind_preserves_other_attributes_with_the_same_id() {
+    let core = "136c62ef-1fa6-4897-ae71-7e797b632b92";
+    let other = format!(r#"OriginalType="{core}""#);
+    let text = DOCUMENT.replace(
+        &format!(r#"TypeId="{core}""#),
+        &format!(r#"{other} TypeId="{core}""#),
+    );
+    let changed = change(&with_document(&text), |stack| {
+        stack.layers[CORE].entry.kind = Some(DielectricKind::Prepreg);
+    });
+    let text = document(&changed.bytes);
+    assert!(text.contains(&other));
+    assert!(text.contains(r#"TypeId="1a79611a-039d-4d40-a204-53c26c50f8b5""#));
+}
+
+/// AT-ED-7.3. An extra finish above the first copper is still on top.
+#[test]
+fn editing_the_bottom_finish_leaves_both_top_entries_alone() {
+    let extra = r#"<Layer TypeId="b0827674-798c-4cf8-807c-8e6c2a11c145" Name="Other top" />"#;
+    let text = DOCUMENT
+        .replace("<Layers>", &format!("<Layers>{extra}"))
+        .replace(
+            "</Layers>",
+            &format!("{}</Layers>", extra.replace("Other top", "Bottom")),
+        );
+    let bottom = SurfaceFinish {
+        name: "ENIG".into(),
+        ..SurfaceFinish::default()
+    };
+    let changed = change(&with_document(&text), |stack| {
+        stack.finish[1] = Some(bottom.clone());
+    });
+    let text = document(&changed.bytes);
+    assert!(text.contains(extra));
+    assert!(text.contains(":HASL</Property>"));
+    assert_eq!(changed.stack.finish[1].as_ref(), Some(&bottom));
 }
 
 /// AT-ED-7.4: new copper gets a free signal layer, what is on the board stays, and the way back gives the old stack.
@@ -664,6 +708,23 @@ fn notes_name_what_is_not_written() {
     assert!(notes[0].contains("Design rules"), "{notes:?}");
 }
 
+/// AT-ED-7.6. Inserting layers does not hide warnings about edits on the original layers.
+#[test]
+fn structural_edits_still_report_material_losses_and_renames() {
+    let changed = change(&sample(), |stack| {
+        stack.layers[TOP].entry.name = "Front".into();
+        stack.layers[TOP].entry.substance = "Foil".into();
+        stack.layers[CORE].entry.properties.manufacturer = Some("Smith".into());
+        four_layers(stack);
+    });
+    let notes = messages(&changed).join("\n");
+    assert!(notes.contains("further properties of materials"), "{notes}");
+    assert!(notes.contains("material of copper"), "{notes}");
+    assert!(notes.contains("Design rules"), "{notes}");
+    assert_eq!(changed.stack.layers[TOP].entry.name, "Front");
+    assert_eq!(changed.lost[0].layer, CORE + 4);
+}
+
 /// AT-ED-7.6: what reads back as it was is in the notes too.
 #[test]
 fn notes_name_what_the_file_keeps() {
@@ -688,8 +749,7 @@ fn notes_name_what_the_file_keeps() {
 /// AT-ED-7.7: on disk the old file stays as a backup, and a stack that changed meanwhile is not overwritten.
 #[test]
 fn a_file_changes_with_a_backup() {
-    let dir = std::env::temp_dir().join(format!("altium-stackup-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = fixture::Fixture::new();
     let path = dir.join(NAME);
     std::fs::write(&path, sample()).unwrap();
     let old = board(&sample()).stack();
@@ -710,7 +770,6 @@ fn a_file_changes_with_a_backup() {
     );
     assert!(late.to_string().contains("changed meanwhile"), "{late}");
     assert_eq!(std::fs::read(&path).unwrap(), now);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// AT-ED-7.1, 7.2, 7.4: every board in the folder `ALTIUM_BOARDS`.

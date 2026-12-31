@@ -6,8 +6,6 @@ mod streams;
 use parts::MM;
 use streams::{stream, with_stream};
 
-use std::io::{Cursor, Read as _};
-
 use altium_tools::library::{
     FootprintLibrary, ItemCopy, LibraryError, SymbolLibrary, copy_footprint, copy_symbol,
     put_footprint, put_symbol, read_footprint, read_symbol, remove_footprint, remove_symbol,
@@ -21,22 +19,6 @@ use ecad_model::layer::Layer;
 
 const SYMBOLS: &[u8] = include_bytes!("samples/simple.SchLib");
 const FOOTPRINTS: &[u8] = include_bytes!("samples/Simple.PcbLib");
-
-fn streams(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
-    let mut cf = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
-    let paths: Vec<_> = cf.walk().filter(cfb::Entry::is_stream).collect();
-    let read = |entry: cfb::Entry| {
-        let mut data = Vec::new();
-        cf.open_stream(entry.path())
-            .unwrap()
-            .read_to_end(&mut data)
-            .unwrap();
-        // Windows joins the names with a backslash.
-        let path = entry.path().to_string_lossy().replace('\\', "/");
-        (path, data)
-    };
-    paths.into_iter().map(read).collect()
-}
 
 fn drawn_on(name: &str, layer: Layer) -> Board {
     let mut b = parts::footprint(name, vec![]);
@@ -165,7 +147,7 @@ fn copied_footprints_are_as_they_were() {
     assert_eq!(read(&bytes).len(), from.names().len());
     // All streams of the items but those with their names in them.
     let own = |bytes: &[u8]| -> Vec<_> {
-        let all = streams(bytes).into_iter();
+        let all = streams::all(bytes).into_iter();
         let all = all.filter(|(path, _)| path.matches('/').count() > 1);
         all.filter(|(path, _)| !path.starts_with("/Library/") && !path.ends_with("/Parameters"))
             .filter(|(path, _)| !path.starts_with("/FileVersionInfo"))
@@ -295,7 +277,7 @@ fn many_changes_are_the_same_as_one_at_a_time() {
         library.names(),
         altium_tools::library::symbol_names(&bytes).unwrap()
     );
-    assert_eq!(streams(&library.finish()), streams(&bytes));
+    assert_eq!(streams::all(&library.finish()), streams::all(&bytes));
 
     let mut chip = read_footprint(FOOTPRINTS, "CAPC1608X09L").unwrap().item;
     let options = LibraryOptions::default();
@@ -309,7 +291,7 @@ fn many_changes_are_the_same_as_one_at_a_time() {
     }
     library.remove("new 3/3").unwrap();
     bytes = remove_footprint(&bytes, "New 3/3").unwrap();
-    assert_eq!(streams(&library.finish()), streams(&bytes));
+    assert_eq!(streams::all(&library.finish()), streams::all(&bytes));
 }
 
 /// AT-WR-6.7

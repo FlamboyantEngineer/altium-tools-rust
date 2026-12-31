@@ -42,7 +42,6 @@ mod store;
 mod update;
 
 #[cfg(feature = "edit")]
-#[cfg(feature = "edit")]
 pub(crate) use artwork::{VIA_FINISH_END, finish_via, has_finish, via_record};
 #[cfg(feature = "edit")]
 pub(crate) use edit::Raw;
@@ -70,7 +69,7 @@ use ecad_model::outline;
 use crate::compound_writer::{StorageNames, Writer};
 use crate::pcb::{
     BOTTOM, MID_LAYERS, MULTI, NET_TIE, NET_TIE_WITHOUT_BOM, PAD_JUMPER, PAD_LAYER_ID, TOP,
-    WITHOUT_BOM, inner_layers, library_mid_layers, model_checksum,
+    WITHOUT_BOM, inner_layers, kind, library_mid_layers, model_checksum,
 };
 use crate::props::{Props, to_windows_1252, windows_1252, windows_1252_byte};
 
@@ -366,6 +365,20 @@ fn layer_name(legacy: u8) -> String {
     }
 }
 
+/// Regions and 3D bodies share the same outline properties.
+fn region_properties(layer: u8) -> Vec<(&'static str, String)> {
+    vec![
+        ("V7_LAYER", layer_name(layer)),
+        ("NAME", " ".to_owned()),
+        ("KIND", "0".to_owned()),
+        ("SUBPOLYINDEX", "-1".to_owned()),
+        ("UNIONINDEX", "0".to_owned()),
+        ("ARCRESOLUTION", "0.5mil".to_owned()),
+        ("ISSHAPEBASED", "FALSE".to_owned()),
+        ("CAVITYHEIGHT", "0mil".to_owned()),
+    ]
+}
+
 /// Where a primitive goes, and what it restricts when it is a keep-out.
 #[derive(Clone, Copy)]
 struct On {
@@ -434,17 +447,6 @@ const FLAGS: u8 = 0x0C;
 /// Pad flags: solder mask tented on the top and the bottom.
 const TENT_TOP: u8 = 0x20;
 const TENT_BOTTOM: u8 = 0x40;
-
-mod kind {
-    pub const ARC: u8 = 1;
-    pub const PAD: u8 = 2;
-    pub const VIA: u8 = 3;
-    pub const TRACK: u8 = 4;
-    pub const TEXT: u8 = 5;
-    pub const FILL: u8 = 6;
-    pub const REGION: u8 = 11;
-    pub const BODY: u8 = 12;
-}
 
 /// A pad geometry block saved by Altium; fields the writer sets are overwritten.
 const PAD_GEOMETRY: &str = "010c00ffffffffffffffffffff5c8b030000000000d50b050087340400d50b050087340400d50b0500873404000000000001010100000000008056400100000000000000a08601000400a0860100400d0300400d030000000000409c0000000000000000000101010000000000000000000001000001000000409c000000dfad45bb7f04a04da2a69719e1019a317763603e27e4dd4cabe5ec7caf5cd0a200000000ffffff7fffffff7f000112000000000000000000000001030000000000000000";
@@ -828,16 +830,7 @@ impl<'a> Footprint<'a> {
         r.push(0);
         r.extend_from_slice(&holes.to_le_bytes());
         r.extend_from_slice(&[0; 2]);
-        let mut props = vec![
-            ("V7_LAYER", layer_name(on.layer)),
-            ("NAME", " ".to_owned()),
-            ("KIND", "0".to_owned()),
-            ("SUBPOLYINDEX", "-1".to_owned()),
-            ("UNIONINDEX", "0".to_owned()),
-            ("ARCRESOLUTION", "0.5mil".to_owned()),
-            ("ISSHAPEBASED", "FALSE".to_owned()),
-            ("CAVITYHEIGHT", "0mil".to_owned()),
-        ];
+        let mut props = region_properties(on.layer);
         props.extend(keepout.map(|bits| ("KEEPOUTRESTRICTIONS", bits.to_string())));
         if cutout {
             props.push(("ISBOARDCUTOUT", "TRUE".to_owned()));
@@ -1436,15 +1429,8 @@ impl<'a> Footprint<'a> {
         };
         // Altium keeps the bodies beside the assembly drawing.
         let layer = layer_ids(Layer::Fabrication(Side::Top), self.layers).map_or(69, |(n, _)| n);
-        let mut props = vec![
-            ("V7_LAYER", layer_name(layer)),
-            ("NAME", " ".to_owned()),
-            ("KIND", "0".to_owned()),
-            ("SUBPOLYINDEX", "-1".to_owned()),
-            ("UNIONINDEX", "0".to_owned()),
-            ("ARCRESOLUTION", "0.5mil".to_owned()),
-            ("ISSHAPEBASED", "FALSE".to_owned()),
-            ("CAVITYHEIGHT", "0mil".to_owned()),
+        let mut props = region_properties(layer);
+        props.extend([
             ("STANDOFFHEIGHT", mil(standoff)),
             ("OVERALLHEIGHT", mil(height)),
             ("BODYPROJECTION", "0".to_owned()),
@@ -1458,7 +1444,7 @@ impl<'a> Footprint<'a> {
             ("TEXTURESIZEX", "0mil".to_owned()),
             ("TEXTURESIZEY", "0mil".to_owned()),
             ("TEXTUREROTATION", " 0.00000000000000E+0000".to_owned()),
-        ];
+        ]);
         props.extend(model);
         self.data.push(kind::BODY);
         let mut r = Vec::new();
