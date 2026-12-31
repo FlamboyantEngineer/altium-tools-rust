@@ -1712,16 +1712,19 @@ fn nets_classes_and_pour_order() {
     assert_eq!(zones, [(Some("GND"), 17), (Some("USB_D_P"), 0), (None, 13)]);
 }
 
-#[test]
-fn layer_names_out_of_range_name_no_layer() {
-    // AP20: MID255, PLANE0, PLANE250 and MECHANICAL0 are not layers.
+fn polygon_layers(names: &[&str], net: i64) -> Vec<Layer> {
     let mut polygons = Vec::new();
-    for layer in ["MID255", "PLANE0", "PLANE250", "MECHANICAL0", "MID0", "TOP"] {
-        block(&mut polygons, polygon_record(layer, -1, 0).as_bytes());
+    for layer in names {
+        block(&mut polygons, polygon_record(layer, net, 0).as_bytes());
     }
     let board = read_board(&[("Polygons6", &polygons)]);
-    let layers: Vec<_> = board.zones.iter().map(|z| z.layer).collect();
-    assert_eq!(layers, [Layer::TOP_COPPER]);
+    board.zones.iter().map(|z| z.layer).collect()
+}
+
+#[test]
+fn layer_names_out_of_range_name_no_layer() {
+    let names = ["MID255", "PLANE0", "PLANE250", "MECHANICAL0", "MID0", "TOP"];
+    assert_eq!(polygon_layers(&names, -1), [Layer::TOP_COPPER]);
 }
 
 #[test]
@@ -2759,18 +2762,14 @@ fn artwork_on_the_keep_out_layer_is_a_keep_out() {
 #[test]
 fn polygons_on_mechanical_layers_above_16_use_layer_v7() {
     // AP5-8: `LAYER` saturates at Mechanical 16.
-    let mut polygons = Vec::new();
-    block(
-        &mut polygons,
-        polygon_record("MECHANICAL16|LAYER_V7=MECHANICAL20", 0, 0).as_bytes(),
+    let names = [
+        "MECHANICAL16|LAYER_V7=MECHANICAL20",
+        "MECHANICAL3|LAYER_V7=MECHANICAL3",
+    ];
+    assert_eq!(
+        polygon_layers(&names, 0),
+        [Layer::Mechanical(20), Layer::Mechanical(3)]
     );
-    block(
-        &mut polygons,
-        polygon_record("MECHANICAL3|LAYER_V7=MECHANICAL3", 0, 0).as_bytes(),
-    );
-    let board = read_board(&[("Polygons6", &polygons)]);
-    let layers: Vec<_> = board.zones.iter().map(|z| z.layer).collect();
-    assert_eq!(layers, [Layer::Mechanical(20), Layer::Mechanical(3)]);
 }
 
 #[test]

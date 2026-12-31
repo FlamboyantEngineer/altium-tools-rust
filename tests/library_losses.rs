@@ -311,6 +311,42 @@ fn both(s: &SchSymbol, wanted: &[&str]) -> [(Vec<u8>, SchSymbol); 2] {
 }
 
 #[test]
+fn custom_properties_are_reported_across_units_and_do_not_replace_parameters() {
+    use ecad_model::schematic::CustomProperties;
+
+    let annotate = |s: &mut SchSymbol| {
+        s.custom = Some(Box::new(CustomProperties {
+            own: [("MPN".into(), "from instance".into())].into(),
+            library: [("MPN".into(), "from library".into())].into(),
+        }));
+        s.pins[0].custom = Some(Box::default());
+        s.other_units[0].pins[0].custom = Some(Box::new(CustomProperties {
+            library: [("PinType".into(), "sense".into())].into(),
+            ..CustomProperties::default()
+        }));
+    };
+    let mut s = symbol("P");
+    s.properties.insert("MPN".into(), "kept".into());
+    annotate(&mut s);
+    let warning = ["3 custom properties"];
+    for (bytes, mut read) in both(&s, &warning) {
+        assert_eq!(read.properties["MPN"], "kept");
+        assert_eq!(read.custom, None);
+        assert_eq!(read.other_units[0].pins[0].custom, None);
+        annotate(&mut read);
+        read.pins[0].electrical = PinElectrical::OpenCollector;
+        let edited = update_symbol(&bytes, "P", &read).unwrap();
+        reports(&edited.diagnostics, &warning);
+        let d = &edited.diagnostics[0];
+        assert_eq!(d.code, "altium.lib.custom-property-not-written");
+        assert_eq!(d.count, Some(3));
+        let saved = read_symbol(&edited.bytes, "P");
+        assert_eq!(saved.pins[0].electrical, PinElectrical::OpenCollector);
+        assert_eq!(saved.properties["MPN"], "kept");
+    }
+}
+
+#[test]
 fn pins_keep_their_pads_nets_and_text_sizes() {
     let mut s = symbol("P");
     s.pins[1].pad_numbers = vec!["5".into(), "6".into()];

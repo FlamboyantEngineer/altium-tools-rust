@@ -23,35 +23,29 @@ const MAX_DIAGONAL_CHECKS: usize = 1 << 22;
 
 /// Axis-aligned runs on one row (or column), sorted by start, with the furthest end among all
 /// runs starting at or before each one.
-#[derive(Default)]
-struct Runs {
-    starts: Vec<i64>,
-    furthest: Vec<i64>,
-}
+struct Runs(Vec<(i64, i64)>);
 
 impl Runs {
     fn from(mut runs: Vec<(i64, i64)>) -> Self {
         runs.sort_unstable();
         let mut furthest = i64::MIN;
-        let mut out = Runs::default();
-        for (lo, hi) in runs {
-            furthest = furthest.max(hi);
-            out.starts.push(lo);
-            out.furthest.push(furthest);
+        for (_, hi) in &mut runs {
+            furthest = furthest.max(*hi);
+            *hi = furthest;
         }
-        out
+        Self(runs)
     }
 
     /// The distance along the row from `at` to the nearest run (0 when inside one).
     fn gap(&self, at: i64) -> i64 {
-        let n = self.starts.partition_point(|&lo| lo <= at);
-        let before = n
-            .checked_sub(1)
-            .map_or(i64::MAX, |i| at.saturating_sub(self.furthest[i]).max(0));
-        let after = self
-            .starts
-            .get(n)
-            .map_or(i64::MAX, |&lo| lo.saturating_sub(at));
+        let n = self.0.partition_point(|&(lo, _)| lo <= at);
+        let (left, right) = self.0.split_at(n);
+        let before = left
+            .last()
+            .map_or(i64::MAX, |&(_, hi)| at.saturating_sub(hi).max(0));
+        let after = right
+            .first()
+            .map_or(i64::MAX, |&(lo, _)| lo.saturating_sub(at));
         before.min(after)
     }
 }
@@ -84,10 +78,15 @@ impl PortReach {
             .chain(&sheet.buses)
             .chain(&sheet.harnesses)
         {
-            points.extend(&line.points);
+            // Axis-aligned runs already include their endpoints. Keep isolated points
+            // and diagonal endpoints visible even when the diagonal budget runs out.
+            if let [only] = line.points.as_slice() {
+                points.push(*only);
+            }
             for pair in line.points.windows(2) {
                 let (a, b) = (pair[0], pair[1]);
                 if a == b {
+                    points.push(a);
                     continue;
                 }
                 if a.y == b.y {
@@ -100,6 +99,7 @@ impl PortReach {
                         .or_default()
                         .push((a.y.min(b.y), a.y.max(b.y)));
                 } else {
+                    points.extend([a, b]);
                     diagonals.push((a, b));
                 }
             }
@@ -148,10 +148,11 @@ impl PortReach {
     pub(super) fn touches(&mut self, at: Point) -> bool {
         let near = |e: &Point| e.distance(at) < TOLERANCE as f64;
         let (cx, cy) = cell(at);
-        let point = (cx - 1..=cx + 1)
-            .flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y)))
-            .filter_map(|c| self.cells.get(&c))
-            .any(|list| list.iter().any(near));
+        let point = !self.cells.is_empty()
+            && (cx - 1..=cx + 1)
+                .flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y)))
+                .filter_map(|c| self.cells.get(&c))
+                .any(|list| list.iter().any(near));
         let runs = |lines: &BTreeMap<i64, Runs>, across: i64, along: i64| {
             lines
                 .range(across.saturating_sub(TOLERANCE - 1)..=across.saturating_add(TOLERANCE - 1))
@@ -191,5 +192,40 @@ mod tests {
         assert_eq!(runs.gap(18), 2);
         assert_eq!(runs.gap(-3), 3);
         assert_eq!(runs.gap(35), 5);
+    }
+
+    #[test]
+    fn port_reach_keeps_endpoints_and_measures_the_gap_around_a_corner() {
+        // AS6-10. The same strict radius applies around a run and at isolated vertices.
+        let p = Point::new;
+        let mut sheet = Sheet::default();
+        for points in [
+            vec![p(0, 0), p(10_000, 0), p(10_000, 10_000)],
+            vec![p(20_000, 0)],
+            vec![p(30_000, 0), p(30_000, 0)],
+            vec![p(40_000, 0), p(45_000, 5_000)],
+        ] {
+            sheet.wires.push(ecad_model::schematic::Wire {
+                points,
+                ..Default::default()
+            });
+        }
+        let mut index = PortReach::new(&sheet, 0);
+        index.diagonal_checks = 0;
+        for end in [
+            p(0, 0),
+            p(10_000, 0),
+            p(10_000, 10_000),
+            p(20_000, 0),
+            p(30_000, 0),
+            p(40_000, 0),
+            p(45_000, 5_000),
+        ] {
+            assert!(index.touches(end), "{end:?}");
+        }
+        assert!(index.touches(p(10_600, -799)));
+        assert!(!index.touches(p(10_600, -800)));
+        assert!(index.touches(p(10_999, 5_000)));
+        assert!(!index.touches(p(11_000, 5_000)));
     }
 }

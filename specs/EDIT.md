@@ -62,7 +62,8 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 
 - **AT-ED-3.1** A moved part gets a new `X`, `Y` and `ROTATION`; all other properties stay as written.
 - **AT-ED-3.2** Its arcs, pads, vias, tracks, texts, fills, regions and 3D bodies are moved and turned with it, in both the plain
-  and the shape-based streams. A quarter turn is exact.
+  and the shape-based streams. A quarter turn is exact. Floating-point outlines keep fractions of
+  an internal unit. A fill's two corners receive the same rounded shift of its centre so its size stays fixed.
 - **AT-ED-3.3** A 3D model without a side turns as on that of its part, and one with a single coordinate has the other from its part.
 
 ## AT-ED-4 Rules

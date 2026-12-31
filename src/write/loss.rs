@@ -189,6 +189,10 @@ pub(super) const UNPOPULATED: Loss = Loss {
     what: "\"do not populate\" mark(s)",
     code: "altium.lib.do-not-populate-not-written",
 };
+pub(super) const CUSTOM_PROPERTIES: Loss = Loss {
+    what: "custom properties of symbols and pins",
+    code: "altium.lib.custom-property-not-written",
+};
 pub(super) const IMAGES: Loss = Loss {
     what: "image(s)",
     code: "altium.lib.image-not-written",

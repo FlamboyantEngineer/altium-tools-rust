@@ -486,6 +486,7 @@ impl Component {
     }
 
     fn write(&mut self, s: &SchSymbol, name: &str, fonts: &mut Fonts) {
+        self.skip(loss::CUSTOM_PROPERTIES, custom_properties(s));
         self.skip(loss::UNPOPULATED, usize::from(s.do_not_populate));
         self.skip(loss::IMAGES, s.images.len());
         self.skip(loss::TEXT_BOXES, s.text_boxes.len());
@@ -531,6 +532,7 @@ impl Component {
         let (mut rounded, mut far) = (0, 0);
         let mut ordinal = 0;
         let (mut pin_texts, mut pin_lines) = (Vec::new(), Vec::new());
+        let altium = from_altium(s);
         for (unit, graphics, pins) in units {
             let mut drawings: Vec<Record> = graphics.iter().filter_map(graphic).collect();
             for g in graphics {
@@ -555,20 +557,18 @@ impl Component {
                 self.text(r);
                 index += 1;
             }
+            let visible = std::cell::LazyCell::new(|| {
+                pins.iter()
+                    .filter(|p| !p.hidden)
+                    .map(|p| p.position)
+                    .collect::<HashSet<_>>()
+            });
             for p in pins {
                 // Altium joins pins whose ends meet, but leaves a hidden one unconnected
                 // unless it names a net. A pin under another is written visible, with only
                 // its name and number hidden.
-                let joined = p.hidden
-                    && p.hidden_net.is_none()
-                    && pins.iter().any(|q| !q.hidden && q.position == p.position);
-                let shown = Pin {
-                    hidden: false,
-                    show_name: false,
-                    show_number: false,
-                    ..p.clone()
-                };
-                let written = pin(if joined { &shown } else { p }, unit);
+                let joined = p.hidden && p.hidden_net.is_none() && visible.contains(&p.position);
+                let written = pin(p, unit, joined);
                 let record = &written.bytes;
                 let own = self.records;
                 // The record kind sits in the length's top byte: 1 is a binary pin.
@@ -583,7 +583,7 @@ impl Component {
                 if let Some(net) = &p.hidden_net {
                     self.text(hidden_net(name, own, net));
                 }
-                if let Some(data) = pin_text(p, from_altium(s), fonts) {
+                if let Some(data) = pin_text(p, altium, fonts) {
                     pin_texts.push((ordinal, data));
                 }
                 if let Some(width) = p.decoration_width {
@@ -921,6 +921,15 @@ fn all_pins(s: &SchSymbol) -> impl Iterator<Item = &Pin> {
         .chain(s.other_units.iter().flat_map(|u| &u.pins))
 }
 
+/// Custom properties of the instance and its library source have no equivalent among Altium fields.
+pub(super) fn custom_properties(s: &SchSymbol) -> usize {
+    std::iter::once(s.custom.as_deref())
+        .chain(all_pins(s).map(|p| p.custom.as_deref()))
+        .flatten()
+        .map(|c| c.own.len() + c.library.len())
+        .sum()
+}
+
 /// The pads of every pin.
 pub(super) fn pads_of_pins(s: &SchSymbol) -> impl Iterator<Item = (&str, Vec<&str>)> {
     all_pins(s).map(|p| (p.number.trim(), pads(p)))
@@ -955,6 +964,7 @@ pub(super) fn as_read(p: &Pin, mapped: bool) -> Pin {
         number_size: 0,
         decoration_width: None,
         stack: None,
+        custom: None,
         ..p.clone()
     }
 }
@@ -1321,7 +1331,7 @@ pub(super) struct PinBytes {
     pub spelled: bool,
 }
 
-pub(super) fn pin(p: &Pin, unit: u32) -> PinBytes {
+pub(super) fn pin(p: &Pin, unit: u32, joined: bool) -> PinBytes {
     let outward = (p.direction + 180.0).rem_euclid(360.0);
     let quarter = (outward / 90.0).round() as u8 % 4;
     let on_grid = p.position.x % UNIT == 0 && p.position.y % UNIT == 0 && p.length % UNIT == 0;
@@ -1355,11 +1365,12 @@ pub(super) fn pin(p: &Pin, unit: u32) -> PinBytes {
         PinElectrical::PowerIn | PinElectrical::PowerOut => 7,
         _ => 4,
     };
-    let flags = quarter
-        | if p.hidden { 0x04 } else { 0 }
-        | if p.show_name { 0x08 } else { 0 }
-        | if p.show_number { 0x10 } else { 0 }
-        | 0x20;
+    let mut flags = quarter | 0x20;
+    if !joined {
+        flags |= if p.hidden { 0x04 } else { 0 }
+            | if p.show_name { 0x08 } else { 0 }
+            | if p.show_number { 0x10 } else { 0 };
+    }
     let mut out = Vec::new();
     puti(&mut out, 2);
     out.push(0);
@@ -1373,9 +1384,10 @@ pub(super) fn pin(p: &Pin, unit: u32) -> PinBytes {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.extend_from_slice(&p.color.map_or(0, color).to_le_bytes());
-    for text in [overbar(&p.name), p.number.clone()] {
-        let mut bytes = to_windows_1252(&text);
-        spelled &= super::fits(&text);
+    let name = overbar(&p.name);
+    for text in [name.as_str(), &p.number] {
+        let mut bytes = to_windows_1252(text);
+        spelled &= super::fits(text);
         bytes.truncate(255);
         out.push(bytes.len() as u8);
         out.extend_from_slice(&bytes);

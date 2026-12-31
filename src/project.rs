@@ -12,7 +12,7 @@ use std::path::Path;
 
 use ecad_model::files::{Folder, Loaded, SourceFiles, Tracked};
 use ecad_model::geometry::{Point, Text, TextStyle};
-use ecad_model::schematic::{LabelKind, LabelShape, NetLabel, Schematic, Sheet, SheetSymbol};
+use ecad_model::schematic::{LabelKind, NetLabel, Schematic, Sheet, SheetSymbol};
 use ecad_model::{AlternatePart, Design, Diagnostic, SourceFormat, Variant};
 
 use crate::compound::Listed;
@@ -1494,16 +1494,7 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet, items: &mut usize) -> bool {
                 let mut text = pin.text.clone();
                 text.text = format!("{port}{index}");
                 text.visible = false;
-                hidden_labels.push(NetLabel {
-                    kind: LabelKind::Local,
-                    shape: LabelShape::None,
-                    text,
-                    graphics: Vec::new(),
-                    length: None,
-                    parameters: BTreeMap::new(),
-                    uid: None,
-                    custom: BTreeMap::new(),
-                });
+                hidden_labels.push(NetLabel::new(LabelKind::Local, text));
             }
             expanded.push(channel);
         }

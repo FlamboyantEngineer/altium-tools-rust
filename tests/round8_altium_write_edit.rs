@@ -952,6 +952,21 @@ fn a_wide_pin_number_counts_until_the_pin_is_renumbered() {
 }
 
 #[test]
+fn removing_a_pin_while_adding_a_parameter_updates_the_pin_count() {
+    let library = new_symbols(&[new_symbol("A")]);
+    let mut after = symbol(&library, "A");
+    after.pins.remove(0);
+    after.properties.insert("MPN".into(), "ABC".into());
+    let edited = update_symbol(&library, "A", &after).unwrap();
+    reports(&edited.diagnostics, &[]);
+    let saved = symbol(&edited.bytes, "A");
+    assert_eq!(saved.pins, after.pins);
+    assert_eq!(saved.properties["MPN"], "ABC");
+    let data = stream(&edited.bytes, "/A/Data");
+    assert!(String::from_utf8_lossy(&data).contains("|AllPinCount=1"));
+}
+
+#[test]
 fn removing_a_pin_renumbers_opaque_pin_streams_without_rewriting_the_payload() {
     let library = new_symbols(&[new_symbol("A")]);
     for name in [

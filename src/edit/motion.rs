@@ -44,8 +44,8 @@ impl Motion {
     fn point(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let (dx, dy) = (x - self.from[0], y - self.from[1]);
         [
-            (self.to[0] + dx * self.cos - dy * self.sin).round(),
-            (self.to[1] + dx * self.sin + dy * self.cos).round(),
+            self.to[0] + dx * self.cos - dy * self.sin,
+            self.to[1] + dx * self.sin + dy * self.cos,
         ]
     }
 }
@@ -76,7 +76,7 @@ impl Fields<'_> {
     /// Two integers.
     fn place(&mut self, at: usize, motion: &Motion) -> Option<()> {
         let old = [self.int(at)?, self.int(at + 4)?].map(f64::from);
-        let [x, y] = motion.point(old);
+        let [x, y] = motion.point(old).map(f64::round);
         self.set(at, &whole(x)?.to_le_bytes())?;
         self.set(at + 4, &whole(y)?.to_le_bytes())
     }
@@ -154,10 +154,10 @@ pub(super) fn move_primitives(
 }
 
 fn moved(kind: u8, block: &[u8], arcs: bool, motion: &Motion) -> Option<Vec<u8>> {
-    let mut block = block.to_vec();
     if matches!(kind, 11 | 12) {
-        return area(kind, &block, arcs, motion);
+        return area(kind, block, arcs, motion);
     }
+    let mut block = block.to_vec();
     let mut fields = Fields(&mut block);
     match kind {
         // An arc: center, radius, angles.
@@ -188,9 +188,11 @@ fn moved(kind: u8, block: &[u8], arcs: bool, motion: &Motion) -> Option<Vec<u8>>
             let (a, b) = (corner(&fields, 0)?, corner(&fields, 1)?);
             let middle = [0, 1].map(|i| f64::midpoint(a[i], b[i]));
             let to = motion.point(middle);
+            // Odd dimensions put the centre between grid points. Both corners need the same shift.
+            let shift = [0, 1].map(|i| (to[i] - middle[i]).round());
             for (i, corner) in [a, b].iter().enumerate() {
                 for axis in 0..2 {
-                    let value = whole((to[axis] + corner[axis] - middle[axis]).round())?;
+                    let value = whole(corner[axis] + shift[axis])?;
                     fields.set(PLACE + 8 * i + 4 * axis, &value.to_le_bytes())?;
                 }
             }
@@ -245,7 +247,7 @@ fn body_properties(record: &[u8], motion: &Motion) -> Vec<u8> {
         _ => None,
     };
     if let Some(place) = place {
-        let [x, y] = motion.point(place);
+        let [x, y] = motion.point(place).map(f64::round);
         let nm = |v: f64| (v * 2.54).round() as i64;
         out = set_property(&out, "MODEL.2D.X", &mil(nm(x)));
         out = set_property(&out, "MODEL.2D.Y", &mil(nm(y)));
@@ -279,6 +281,35 @@ fn body_properties(record: &[u8], motion: &Motion) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AT-ED-3.2
+    #[test]
+    fn an_odd_fill_turns_about_its_exact_centre() {
+        let mut fill = [0; PLACE + 24];
+        for (i, v) in [-3_i32, -1, 2, 6].into_iter().enumerate() {
+            Fields(&mut fill)
+                .set(PLACE + i * 4, &v.to_le_bytes())
+                .unwrap();
+        }
+        let motion = Motion::new(Point::ZERO, Point::new(254, 0), 90.0, false);
+        let mut moved = moved(6, &fill, false, &motion).unwrap();
+        let fields = Fields(&mut moved);
+        let corners = [0, 4, 8, 12].map(|i| fields.int(PLACE + i).unwrap());
+        assert_eq!(corners, [95, -4, 100, 3]);
+        assert_eq!(fields.float(PLACE + 16), Some(90.0));
+    }
+
+    #[test]
+    fn turning_an_outline_keeps_fractions_of_an_internal_unit() {
+        let mut outline = 1_i32.to_le_bytes().to_vec();
+        outline.extend(3.25_f64.to_le_bytes());
+        outline.extend(4.5_f64.to_le_bytes());
+        let mut fields = Fields(&mut outline);
+        let motion = Motion::new(Point::ZERO, Point::ZERO, 90.0, false);
+        assert_eq!(fields.floats(0, &motion), Some(20));
+        assert_eq!(fields.float(4), Some(-4.5));
+        assert_eq!(fields.float(12), Some(3.25));
+    }
 
     /// AT-ED-3.3
     #[test]

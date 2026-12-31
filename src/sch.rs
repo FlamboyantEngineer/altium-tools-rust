@@ -1192,10 +1192,8 @@ fn with_key<R>(a: &str, b: &str, f: impl FnOnce(&str) -> R) -> R {
 }
 
 fn len(p: &Props, key: &str) -> Coord {
-    units(
-        p.int(key).unwrap_or(0),
-        with_key(key, "_FRAC", |k| p.int(k)).unwrap_or(0),
-    )
+    let (whole, fraction) = raw_len(p, key);
+    units(whole, fraction)
 }
 
 fn pt(p: &Props, prefix: &str) -> Point {
@@ -1901,16 +1899,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 }
                 rec::NET_LABEL => {
                     let text = self.text(p, p.str("TEXT").to_owned(), pt(p, "LOCATION"));
-                    sheet.labels.push(NetLabel {
-                        kind: LabelKind::Local,
-                        shape: LabelShape::None,
-                        text,
-                        graphics: Vec::new(),
-                        length: None,
-                        parameters: BTreeMap::new(),
-                        uid: None,
-                        custom: BTreeMap::new(),
-                    });
+                    sheet.labels.push(NetLabel::new(LabelKind::Local, text));
                 }
                 rec::POWER_PORT => self.power_port(sheet, p),
                 rec::PORT => ports.push(i),
@@ -2446,14 +2435,11 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 text.style.color = Some(p.color("TEXTCOLOR").unwrap_or(artwork::BLACK));
                 let shape = io_shape(p.int("IOTYPE").unwrap_or(0));
                 s.pins.push(NetLabel {
-                    kind: LabelKind::SheetPin,
                     shape,
                     graphics: artwork::entry_flag(&text, p, shape),
-                    text,
                     length: Some(mil(150.0)),
                     parameters: harness_parameters(p),
-                    uid: None,
-                    custom: BTreeMap::new(),
+                    ..NetLabel::new(LabelKind::SheetPin, text)
                 });
             }
             _ if rec::QUIET.contains(&kind) => {}
@@ -2601,33 +2587,32 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         if let Some(color) = p.color("TEXTCOLOR") {
             label_text.style.color = Some(color);
         }
+        let kind = if style == -1 {
+            LabelKind::Global
+        } else {
+            LabelKind::Power
+        };
         sheet.labels.push(NetLabel {
-            kind: if style == -1 {
-                LabelKind::Global
-            } else {
-                LabelKind::Power
-            },
             shape,
-            text: label_text,
             graphics,
             length: Some(mil(reach)),
-            parameters: BTreeMap::new(),
-            uid: None,
-            custom: BTreeMap::new(),
+            ..NetLabel::new(kind, label_text)
         });
     }
 
     fn port(&mut self, sheet: &mut Sheet, p: &Props, reach: &mut port_reach::PortReach) {
         let style = p.int("STYLE").unwrap_or(0);
         let vertical = (4..=7).contains(&style);
-        let width = len(p, "WIDTH");
-        let low = pt(p, "LOCATION");
+        let (x, y) = (raw_len(p, "LOCATION.X"), raw_len(p, "LOCATION.Y"));
+        let span = raw_len(p, "WIDTH");
+        let width = units(span.0, span.1);
+        let low = Point::new(units(x.0, x.1), units(y.0, y.1));
         // The far end, summed before rounding (AS6-5).
-        let along = |axis: &str| units_sum(&[(raw_len(p, axis), 1), (raw_len(p, "WIDTH"), 1)]);
+        let along = units_sum(&[(if vertical { y } else { x }, 1), (span, 1)]);
         let high = if vertical {
-            Point::new(low.x, along("LOCATION.Y"))
+            Point::new(low.x, along)
         } else {
-            Point::new(along("LOCATION.X"), low.y)
+            Point::new(along, low.y)
         };
         // Altium joins a port end to any point of a wire, bus or harness and to a pin's hot
         // end, a sheet entry or a power port there (A4-2). Ports are read last, so all of
@@ -2658,26 +2643,19 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             hidden.position = high;
             hidden.visible = false;
             NetLabel {
-                kind: LabelKind::Global,
                 shape,
-                graphics: Vec::new(),
-                text: hidden,
                 length: Some(width),
                 parameters: harness_parameters(p),
-                uid: None,
-                custom: BTreeMap::new(),
+                ..NetLabel::new(LabelKind::Global, hidden)
             }
         });
         self.port_labels.push(sheet.labels.len());
         sheet.labels.push(NetLabel {
-            kind: LabelKind::Global,
             shape,
             graphics: artwork::port_flag(&text, p, shape, width),
-            text,
             length: Some(width),
             parameters: harness_parameters(p),
-            uid: None,
-            custom: BTreeMap::new(),
+            ..NetLabel::new(LabelKind::Global, text)
         });
         if let Some(label) = far_end {
             self.port_labels.push(sheet.labels.len());
@@ -2798,14 +2776,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             (directives::parameter_set_flag(p), None)
         };
         NetLabel {
-            kind: LabelKind::Directive,
-            shape: LabelShape::None,
-            text,
             graphics,
             length,
             parameters,
-            uid: None,
-            custom: BTreeMap::new(),
+            ..NetLabel::new(LabelKind::Directive, text)
         }
     }
 
@@ -2833,14 +2807,9 @@ impl<'a, 'd> SheetReader<'a, 'd> {
         let mut text = self.text(p, "No ERC".to_owned(), pt(p, "LOCATION"));
         text.visible = false;
         NetLabel {
-            kind: LabelKind::Directive,
-            shape: LabelShape::None,
-            text,
             graphics: directives::no_erc_mark(p),
-            length: None,
             parameters,
-            uid: None,
-            custom: BTreeMap::new(),
+            ..NetLabel::new(LabelKind::Directive, text)
         }
     }
 
