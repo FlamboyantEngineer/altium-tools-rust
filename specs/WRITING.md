@@ -168,6 +168,9 @@ items of one. Boards are changed in place, see
   came from an Altium file, since elsewhere it means a name outside the body.
 - **AT-WR-3.12** `exclude_from_bom` and `exclude_from_board` are the component kind: 5 (standard, no BOM),
   1 (mechanical) and 2 (graphical) for both.
+- **AT-WR-3.13** New and updated symbols report custom properties of the symbol and pins
+  (`altium.lib.custom-property-not-written`). The count includes both instance and library properties
+  across all units. These do not become parameters. Empty maps give no warning.
 
 ## AT-WR-4 Adding to a library
 
@@ -229,7 +232,8 @@ items of one. Boards are changed in place, see
   settings beside the records follow their pin, also when it gets
   a new number and a new place at once. Removing pins renumbers the surviving entries, including
   descriptions, pair swap IDs, package lengths, propagation delays and vertical margins,
-  without changing their compressed payloads.
+  without changing their compressed payloads. `AllPinCount` follows the number of pins even when
+  other changes leave the total record count unchanged.
 - **AT-WR-5.7** A pad's fields are written by groups (place, size, hole, margins, openings, number), only
   those that changed. A place counts from what the reader gives, so the offset of a pad without a
   hole stays. The inner layer of a pad is one of the library's own stack. A square hole stays square, and flags the reader does not give stay. A changed

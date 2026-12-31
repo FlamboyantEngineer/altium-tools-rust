@@ -679,6 +679,20 @@ enum Placement {
     AllCopper,
 }
 
+fn filled_artwork(
+    layer: Layer,
+    polygon: Polygon,
+    component: Option<ComponentId>,
+    net: Option<NetId>,
+) -> Graphic {
+    Graphic {
+        filled: true,
+        component,
+        net,
+        ..Graphic::new(layer, Shape::Polygon(polygon), Stroke::default())
+    }
+}
+
 /// An entry of the `Models` table. Its stream is read and inflated on first use, so that one footprint of a library
 /// does not cost the models of the others, and every body that uses the model shares the same bytes.
 struct EmbeddedModel<'f> {
@@ -2376,23 +2390,18 @@ impl<'d, 'f> PcbReader<'d, 'f> {
         let Some(placement) = self.place(kind, head.layer, v7) else {
             return;
         };
+        let stroke = Stroke {
+            width,
+            ..Stroke::default()
+        };
         if head.keepout() {
             let Some(keepout) = self.keepout_rule(head, restrictions) else {
                 return;
             };
             self.board.graphics.push(Graphic {
-                clear: false,
                 keepout: Some(keepout),
-                layer: keepout_layer(&placement),
-                shape: shape.clone(),
-                stroke: Stroke {
-                    width,
-                    ..Stroke::default()
-                },
-                filled: false,
                 component: head.component,
-                net: None,
-                id: None,
+                ..Graphic::new(keepout_layer(&placement), shape.clone(), stroke)
             });
             return;
         }
@@ -2434,18 +2443,9 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                 });
             } else {
                 self.board.graphics.push(Graphic {
-                    clear: false,
-                    keepout: None,
-                    layer,
-                    shape: shape.clone(),
-                    stroke: Stroke {
-                        width,
-                        ..Stroke::default()
-                    },
-                    filled: false,
                     component: head.component,
                     net: head.net,
-                    id: None,
+                    ..Graphic::new(layer, shape.clone(), stroke)
                 });
             }
         }
@@ -2862,17 +2862,9 @@ impl<'d, 'f> PcbReader<'d, 'f> {
     /// Adds `face`, which has the place of a pad, as a filled shape on a layer.
     fn pad_artwork(&mut self, pad: &Pad, layer: Layer, face: &PadCopper) {
         for polygon in pad.placed_polygons(face, 0) {
-            self.board.graphics.push(Graphic {
-                clear: false,
-                keepout: None,
-                layer,
-                shape: Shape::Polygon(polygon),
-                stroke: Stroke::default(),
-                filled: true,
-                component: pad.component,
-                net: pad.net,
-                id: None,
-            });
+            self.board
+                .graphics
+                .push(filled_artwork(layer, polygon, pad.component, pad.net));
         }
     }
 
@@ -3165,21 +3157,14 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                 }
             }
         }
+        let stroke = Stroke {
+            width,
+            ..Stroke::default()
+        };
         for (start, end) in lines {
-            self.board.graphics.push(Graphic {
-                clear: false,
-                keepout: None,
-                layer,
-                shape: Shape::Line { start, end },
-                stroke: Stroke {
-                    width,
-                    ..Stroke::default()
-                },
-                filled: false,
-                component: None,
-                net: None,
-                id: None,
-            });
+            self.board
+                .graphics
+                .push(Graphic::new(layer, Shape::Line { start, end }, stroke));
         }
         self.board.texts.push(BoardText {
             layer,
@@ -3280,17 +3265,9 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                 outline: corners(&polygon[0]),
                 holes: polygon[1..].iter().map(|h| corners(h)).collect(),
             };
-            self.board.graphics.push(Graphic {
-                clear: false,
-                keepout: None,
-                layer: item.layer,
-                shape: Shape::Polygon(polygon),
-                stroke: Stroke::default(),
-                filled: true,
-                component: item.component,
-                net: None,
-                id: None,
-            });
+            self.board
+                .graphics
+                .push(filled_artwork(item.layer, polygon, item.component, None));
         }
         true
     }
@@ -3327,17 +3304,12 @@ impl<'d, 'f> PcbReader<'d, 'f> {
         }
         self.openings(kind::FILL, &head, &Shape::Polygon(polygon.clone()), 0, true);
         for layer in self.layers_of(&placement) {
-            self.board.graphics.push(Graphic {
-                clear: false,
-                keepout: None,
+            self.board.graphics.push(filled_artwork(
                 layer,
-                shape: Shape::Polygon(polygon.clone()),
-                stroke: Stroke::default(),
-                filled: true,
-                component: head.component,
-                net: head.net,
-                id: None,
-            });
+                polygon.clone(),
+                head.component,
+                head.net,
+            ));
         }
     }
 
@@ -3390,15 +3362,9 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                     continue;
                 };
                 self.board.graphics.push(Graphic {
-                    clear: false,
-                    keepout: None,
-                    layer: target,
-                    shape,
-                    stroke,
                     filled,
                     component: head.component,
-                    net: None,
-                    id: None,
+                    ..Graphic::new(target, shape, stroke)
                 });
             }
         }
@@ -3478,21 +3444,15 @@ impl<'d, 'f> PcbReader<'d, 'f> {
         let Some(placement) = placement else { return };
         if kind == 2 {
             // A dashed outline: a design aid drawn as an unfilled outline, 0.1 mm wide (AP5-9).
+            let stroke = Stroke {
+                width: 100_000,
+                dash: ecad_model::geometry::Dash::Dash,
+                ..Stroke::default()
+            };
             for layer in self.layers_of(&placement) {
                 self.board.graphics.push(Graphic {
-                    clear: false,
-                    keepout: None,
-                    layer,
-                    shape: Shape::Polygon(poly.clone()),
-                    stroke: Stroke {
-                        width: 100_000,
-                        dash: ecad_model::geometry::Dash::Dash,
-                        ..Stroke::default()
-                    },
-                    filled: false,
                     component: head.component,
-                    net: None,
-                    id: None,
+                    ..Graphic::new(layer, Shape::Polygon(poly.clone()), stroke)
                 });
             }
             return;
@@ -3532,17 +3492,12 @@ impl<'d, 'f> PcbReader<'d, 'f> {
                     id: None,
                 });
             } else {
-                self.board.graphics.push(Graphic {
-                    clear: false,
-                    keepout: None,
+                self.board.graphics.push(filled_artwork(
                     layer,
-                    shape: Shape::Polygon(poly.clone()),
-                    stroke: Stroke::default(),
-                    filled: true,
-                    component: head.component,
-                    net: head.net,
-                    id: None,
-                });
+                    poly.clone(),
+                    head.component,
+                    head.net,
+                ));
             }
         }
     }

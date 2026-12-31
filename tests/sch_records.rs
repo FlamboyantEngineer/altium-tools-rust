@@ -587,15 +587,29 @@ fn project_parameters_answer_sheet_special_strings_and_variants_keep_alternates(
     );
 }
 
+fn two_pin_sheet(first: &str, second: &str, fields: &[&str]) -> Sheet {
+    let first =
+        format!("|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=100|PINLENGTH=10|{first}");
+    let second =
+        format!("|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=110|PINLENGTH=10|{second}");
+    let mut records = vec![
+        PAPER,
+        "|RECORD=1|LIBREFERENCE=U|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1",
+        &first,
+        &second,
+    ];
+    records.extend_from_slice(fields);
+    sheet(&records)
+}
+
 #[test]
 fn a_pin_without_an_electrical_type_is_an_input() {
     use ecad_model::schematic::PinElectrical;
-    let s = sheet(&[
-        PAPER,
-        "|RECORD=1|LIBREFERENCE=U|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1",
-        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=100|PINLENGTH=10|NAME=EN|DESIGNATOR=1",
-        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=110|PINLENGTH=10|NAME=P|DESIGNATOR=2|ELECTRICAL=4",
-    ]);
+    let s = two_pin_sheet(
+        "NAME=EN|DESIGNATOR=1",
+        "NAME=P|DESIGNATOR=2|ELECTRICAL=4",
+        &[],
+    );
     let pins = &s.symbols[0].pins;
     assert_eq!(pins[0].electrical, PinElectrical::Input);
     assert_eq!(pins[1].electrical, PinElectrical::Passive);
@@ -607,15 +621,15 @@ fn a_pin_without_an_electrical_type_is_an_input() {
 #[test]
 fn shown_field_names_and_pin_symbol_line_widths_reach_the_model() {
     use ecad_model::geometry::mm;
-    let s = sheet(&[
-        PAPER,
-        "|RECORD=1|LIBREFERENCE=U|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1",
-        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=100|PINLENGTH=10|NAME=A|DESIGNATOR=1|SYMBOL_OUTEREDGE=1|SYMBOL_LINEWIDTH=1",
-        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=110|PINLENGTH=10|NAME=B|DESIGNATOR=2|SYMBOL_OUTEREDGE=1",
-        "|RECORD=34|OWNERINDEX=1|LOCATION.X=110|LOCATION.Y=110|TEXT=U1|NAME=Designator",
-        "|RECORD=41|OWNERINDEX=1|LOCATION.X=110|LOCATION.Y=90|TEXT=100nF|NAME=Comment|SHOWNAME=T",
-        "|RECORD=41|OWNERINDEX=1|LOCATION.X=110|LOCATION.Y=80|TEXT=X7R|NAME=Dielectric",
-    ]);
+    let s = two_pin_sheet(
+        "NAME=A|DESIGNATOR=1|SYMBOL_OUTEREDGE=1|SYMBOL_LINEWIDTH=1",
+        "NAME=B|DESIGNATOR=2|SYMBOL_OUTEREDGE=1",
+        &[
+            "|RECORD=34|OWNERINDEX=1|LOCATION.X=110|LOCATION.Y=110|TEXT=U1|NAME=Designator",
+            "|RECORD=41|OWNERINDEX=1|LOCATION.X=110|LOCATION.Y=90|TEXT=100nF|NAME=Comment|SHOWNAME=T",
+            "|RECORD=41|OWNERINDEX=1|LOCATION.X=110|LOCATION.Y=80|TEXT=X7R|NAME=Dielectric",
+        ],
+    );
     let c = &s.symbols[0];
     let fields: Vec<(&str, &str, bool)> = c
         .fields
@@ -2035,12 +2049,11 @@ fn pin_ends_meet_wires_on_fractional_grids() {
 fn a_pin_keeps_its_colour() {
     // AS6-9: a pin's `COLOR` (BGR) reaches the model; absent is black like every Altium colour.
     use ecad_model::geometry::Color;
-    let s = sheet(&[
-        PAPER,
-        "|RECORD=1|LIBREFERENCE=U|LOCATION.X=100|LOCATION.Y=100|CURRENTPARTID=1",
-        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=100|PINLENGTH=10|NAME=A|DESIGNATOR=1|COLOR=16711680",
-        "|RECORD=2|OWNERINDEX=1|LOCATION.X=100|LOCATION.Y=110|PINLENGTH=10|NAME=B|DESIGNATOR=2",
-    ]);
+    let s = two_pin_sheet(
+        "NAME=A|DESIGNATOR=1|COLOR=16711680",
+        "NAME=B|DESIGNATOR=2",
+        &[],
+    );
     let pins = &s.symbols[0].pins;
     assert_eq!(pins[0].color, Some(Color::rgb(0, 0, 255)));
     assert_eq!(pins[1].color, Some(Color::rgb(0, 0, 0)));

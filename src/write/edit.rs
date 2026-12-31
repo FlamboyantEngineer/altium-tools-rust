@@ -89,6 +89,9 @@ fn keep_changes<T: PartialEq>(pairs: &mut Vec<Match>, before: &[T], after: &[T])
 }
 
 fn pin_changes(before: &[Pin], after: &[Pin]) -> Vec<Match> {
+    if before == after {
+        return Vec::new();
+    }
     let mut pairs = align(before, after, |p| &p.number, |p| p.position, &moved_pin);
     keep_changes(&mut pairs, before, after);
     pairs
@@ -634,6 +637,17 @@ impl Symbol {
         old: &[Pin],
         new: &[Pin],
     ) -> Result<(), LibraryError> {
+        // A custom property alone cannot require rewriting a pin or its side streams.
+        let mut plain;
+        let new = if new.iter().any(|p| p.custom.is_some()) {
+            plain = new.to_vec();
+            for pin in &mut plain {
+                pin.custom = None;
+            }
+            &plain
+        } else {
+            new
+        };
         let changes = pin_changes(old, new);
         if changes.is_empty() {
             return Ok(());
@@ -675,7 +689,7 @@ impl Symbol {
         let mut added = Vec::new();
         let mut nets = Vec::new();
         for (i, j) in changes {
-            let written = |p: &Pin| schlib::pin(p, unit);
+            let written = |p: &Pin| schlib::pin(p, unit, false);
             match (i, j) {
                 (Some(i), Some(j)) => {
                     let at = places[i].0;
@@ -1519,6 +1533,7 @@ fn changed_symbol(
     };
     let data = format!("{storage}/Data");
     let mut symbol = Symbol::read(streams.stream(&data).ok_or_else(bad)?);
+    symbol.lose(loss::CUSTOM_PROPERTIES, schlib::custom_properties(after));
     let count = symbol.records.len();
 
     let mut old_units = vec![(before.unit.max(1), &before.pins, &before.graphics)];
@@ -1589,7 +1604,7 @@ fn changed_symbol(
         .filter(|r| r.pin.is_some() || r.raw.kind == 1);
     let order: Vec<Option<usize>> = pins.map(|r| r.pin).collect();
     let kept = order.iter().flatten().count();
-    if order.len() != kept || count != symbol.records.len() {
+    if order.len() != symbol.pins {
         symbol.set(0, "AllPinCount", Some(&order.len().to_string()));
     }
     let mut placed = order.iter().enumerate();
