@@ -2,9 +2,10 @@
 #![cfg(feature = "edit")]
 
 mod fixture;
+mod streams;
 
 use std::collections::BTreeSet;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use altium_tools::edit::{
@@ -20,29 +21,17 @@ fn sample() -> Vec<u8> {
     std::fs::read("tests/samples/simple.PcbDoc").unwrap()
 }
 
-/// Every stream of a compound file.
-fn streams(bytes: &[u8]) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
-    let paths: Vec<_> = cf.walk().filter(cfb::Entry::is_stream).collect();
-    let paths: Vec<_> = paths.iter().map(|e| e.path().to_owned()).collect();
-    let read = |path: PathBuf| {
-        let mut data = Vec::new();
-        cf.open_stream(&path)
-            .unwrap()
-            .read_to_end(&mut data)
-            .unwrap();
-        (path, data)
-    };
-    paths.into_iter().map(read).collect()
+fn board_copy(dir: &fixture::Fixture, bytes: &[u8]) -> PathBuf {
+    let path = dir.join("board.PcbDoc");
+    std::fs::write(&path, bytes).unwrap();
+    path
 }
 
 fn changed_streams(a: &[u8], b: &[u8]) -> BTreeSet<String> {
-    let (a, b) = (streams(a), streams(b));
+    let (a, b) = (streams::all(a), streams::all(b));
     assert_eq!(a.len(), b.len());
-    let all = a.iter().zip(&b).inspect(|(a, b)| assert_eq!(a.0, b.0));
-    let all = all.filter(|(a, b)| a.1 != b.1);
-    all.map(|(a, _)| a.0.to_string_lossy().replace('\\', "/"))
-        .collect()
+    let all = a.into_iter().zip(b).inspect(|(a, b)| assert_eq!(a.0, b.0));
+    all.filter(|(a, b)| a.1 != b.1).map(|(a, _)| a.0).collect()
 }
 
 /// Compares what two boards print. Altium's unit is 2.54 nm and its angles of models have three digits, so
@@ -314,8 +303,7 @@ fn what_a_file_cannot_hold_is_an_error() {
 #[test]
 fn a_file_is_changed_as_a_whole() {
     let dir = fixture::Fixture::new();
-    let path = dir.join("board.PcbDoc");
-    std::fs::write(&path, sample()).unwrap();
+    let path = board_copy(&dir, &sample());
     let mut file = BoardFile::new(&path);
     let start = file.read().unwrap();
     let mut changes = reroute(&start);
@@ -381,9 +369,8 @@ fn a_locked_board_keeps_the_previous_backup() {
     use std::os::windows::fs::OpenOptionsExt as _;
 
     let dir = fixture::Fixture::new();
-    let path = dir.join("board.PcbDoc");
     let bytes = sample();
-    fs::write(&path, &bytes).unwrap();
+    let path = board_copy(&dir, &bytes);
     let mut file = BoardFile::new(&path);
     let start = file.read().unwrap();
     let changes = reroute(&start);
@@ -422,16 +409,8 @@ fn edits_in_a_row_keep_the_board_from_before_the_first() {
     use std::fs;
 
     let dir = fixture::Fixture::new();
-    let path = dir.join("board.PcbDoc");
-    fs::write(&path, sample()).unwrap();
-    let via = |x: f64| Change::AddVia {
-        position: Point::from_mm(x, 5.0),
-        diameter: 600_000,
-        drill: 300_000,
-        span: LayerSpan::THROUGH,
-        net: None,
-        finish: None,
-    };
+    let path = board_copy(&dir, &sample());
+    let via = |x| via_at(Point::from_mm(x, 5.0), None);
     // Each edit comes from a target of its own, as from the calls of an agent.
     let edit = |x: f64| {
         let mut file = BoardFile::new(&path);
@@ -469,14 +448,13 @@ fn edits_in_a_row_keep_the_board_from_before_the_first() {
 #[test]
 fn changes_that_the_file_cannot_take_are_named() {
     let dir = fixture::Fixture::new();
-    let path = dir.join("board.PcbDoc");
     // The dielectric of the sample becomes a third copper layer.
     let layers = stream(&sample(), "Board6");
     let at = b"V9_STACK_LAYER4_LAYERID=17039361";
     let at = layers.windows(at.len()).position(|w| w == at).unwrap() + at.len();
     let mut three = layers;
     three[at - 8..at].copy_from_slice(b"16777218");
-    std::fs::write(&path, with_stream(&sample(), "Board6", &three)).unwrap();
+    let path = board_copy(&dir, &with_stream(&sample(), "Board6", &three));
 
     let mut file = BoardFile::new(&path);
     let start = file.read().unwrap();
@@ -546,9 +524,8 @@ fn another_save_is_left_alone() {
     use std::fs;
 
     let dir = fixture::Fixture::new();
-    let path = dir.join("board.PcbDoc");
     let bytes = sample();
-    fs::write(&path, &bytes).unwrap();
+    let path = board_copy(&dir, &bytes);
     let mut file = BoardFile::new(&path);
     let start = file.read().unwrap();
     let staged = dir.join("board.PcbDoc.editing");
@@ -564,27 +541,24 @@ fn another_save_is_left_alone() {
 }
 
 fn stream(bytes: &[u8], name: &str) -> Vec<u8> {
-    let path = PathBuf::from(format!("/{name}/Data"));
-    let found = streams(bytes).into_iter().find(|(p, _)| *p == path);
-    found.unwrap().1
+    streams::stream(bytes, &format!("/{name}/Data"))
 }
 
 fn with_stream(bytes: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
-    let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(bytes.to_vec())).unwrap();
-    let mut stream = cf.create_stream(format!("/{name}/Data")).unwrap();
-    stream.write_all(data).unwrap();
-    drop(stream);
-    cf.flush().unwrap();
-    cf.into_inner().into_inner()
+    streams::with_stream(bytes, &format!("/{name}/Data"), data)
 }
 
 fn some_via() -> Change {
+    via_at(Point::ZERO, None)
+}
+
+fn via_at(position: Point, net: Option<String>) -> Change {
     Change::AddVia {
-        position: Point::ZERO,
+        position,
         diameter: 600_000,
         drill: 300_000,
         span: LayerSpan::THROUGH,
-        net: None,
+        net,
         finish: None,
     }
 }
@@ -746,12 +720,7 @@ fn guid_rows(bytes: &[u8]) -> Vec<[u8; 24]> {
     let data = stream(bytes, "PrimitiveGuids");
     let (rows, tail) = data.as_chunks::<24>();
     assert_eq!(tail, &[] as &[u8]);
-    let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
-    let mut header = Vec::new();
-    cf.open_stream("/PrimitiveGuids/Header")
-        .unwrap()
-        .read_to_end(&mut header)
-        .unwrap();
+    let header = streams::stream(bytes, "/PrimitiveGuids/Header");
     assert_eq!(header, (rows.len() as u32).to_le_bytes());
     rows.to_vec()
 }
@@ -850,9 +819,8 @@ fn malformed_guid_tables_stop_the_edit() {
 #[test]
 fn a_bad_guid_count_leaves_the_original_file_alone() {
     let dir = fixture::Fixture::new();
-    let path = dir.join("board.PcbDoc");
     let input = with_guids(2, &guid_row(0x0F03, 1, 30));
-    std::fs::write(&path, &input).unwrap();
+    let path = board_copy(&dir, &input);
     let mut file = BoardFile::new(&path);
     let start = file.read().unwrap();
     assert!(file.apply("", &start, &reroute(&start)).is_err());
@@ -868,11 +836,7 @@ fn net_record(fields: &str) -> Vec<u8> {
 }
 
 fn via_on(name: &str) -> Change {
-    let mut via = some_via();
-    if let Change::AddVia { net, .. } = &mut via {
-        *net = Some(name.to_owned());
-    }
-    via
+    via_at(Point::ZERO, Some(name.to_owned()))
 }
 
 /// A board whose list of via types has a filled and capped one.
@@ -1193,6 +1157,18 @@ fn blocks(data: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
+#[track_caller]
+fn assert_damaged(bytes: &[u8], name: &str, stack: &ecad_model::stackup::Stackup) {
+    assert!(matches!(
+        change_board("t", bytes, &[some_via()]),
+        Err(EditError::Damaged(what)) if what == name
+    ));
+    assert!(matches!(
+        altium_tools::edit::change_stackup("t", bytes, stack),
+        Err(EditError::Damaged(what)) if what == name
+    ));
+}
+
 /// AT-ED-1.3. Losing a complete final record leaves a valid prefix of the stream.
 #[test]
 fn primitive_counts_detect_a_missing_whole_record() {
@@ -1210,14 +1186,7 @@ fn primitive_counts_detect_a_missing_whole_record() {
         ("ShapeBasedRegions6", &[][..]),
     ] {
         let bad = with_stream(&bytes, name, remaining);
-        assert!(matches!(
-            change_board("t", &bad, &[some_via()]),
-            Err(EditError::Damaged(what)) if what == name
-        ));
-        assert!(matches!(
-            altium_tools::edit::change_stackup("t", &bad, &stack),
-            Err(EditError::Damaged(what)) if what == name
-        ));
+        assert_damaged(&bad, name, &stack);
     }
 }
 
@@ -1245,14 +1214,7 @@ fn copper_edits_require_the_right_record_and_complete_geometry() {
         change_board("t", &shortened(minimum), &[some_via()]).unwrap();
         let wrong_kind = with_stream(&bytes, name, &stream(&bytes, other));
         for bad in [shortened(minimum - 1), wrong_kind] {
-            assert!(matches!(
-                change_board("t", &bad, &[some_via()]),
-                Err(EditError::Damaged(what)) if what == name
-            ));
-            assert!(matches!(
-                altium_tools::edit::change_stackup("t", &bad, &stack),
-                Err(EditError::Damaged(what)) if what == name
-            ));
+            assert_damaged(&bad, name, &stack);
         }
     }
 }
@@ -1302,8 +1264,7 @@ fn a_read_only_board_stays() {
     use std::fs;
 
     let dir = fixture::Fixture::new();
-    let path = dir.join("board.PcbDoc");
-    fs::write(&path, sample()).unwrap();
+    let path = board_copy(&dir, &sample());
     let writable = fs::metadata(&path).unwrap().permissions();
     let mut locked = writable.clone();
     locked.set_readonly(true);
@@ -1324,8 +1285,7 @@ fn a_read_only_board_stays() {
 #[test]
 fn a_folder_with_its_own_versions_gets_no_backups() {
     let dir = fixture::Fixture::new();
-    let path = dir.join("board.PcbDoc");
-    std::fs::write(&path, sample()).unwrap();
+    let path = board_copy(&dir, &sample());
     let mut file = BoardFile::new(&path).keep(Keep::Nothing);
     for _ in 0..2 {
         let start = file.read().unwrap();

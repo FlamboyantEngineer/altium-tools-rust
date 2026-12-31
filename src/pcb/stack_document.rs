@@ -14,6 +14,7 @@ use crate::props::{BOARD_LENGTH_UNITS, snap_nm};
 pub(crate) const KEY: &str = "V9_STACKCUSTOMDATA";
 /// The type of a surface finish.
 pub(crate) const FINISH: &str = "b0827674-798c-4cf8-807c-8e6c2a11c145";
+pub(crate) const COPPER_TYPE: &str = "f4eccd87-2cfb-4f37-be50-4f3a272b4d01";
 
 /// A start tag with its attributes.
 #[derive(Debug, Clone)]
@@ -77,8 +78,11 @@ impl DocumentLayer {
         found.map(|p| p.value.as_str()).filter(|v| !v.is_empty())
     }
 
-    pub(crate) fn is_finish(&self) -> bool {
-        self.tag.get("TypeId") == Some(FINISH)
+    pub(crate) fn is_copper(&self) -> bool {
+        matches!(
+            self.tag.get("TypeId"),
+            Some(COPPER_TYPE | "f59fab94-c5ed-467d-94cd-f60a323c5d5b")
+        )
     }
 }
 
@@ -284,26 +288,18 @@ impl Document {
         self.layers.iter().find(|l| !id.is_empty() && l.id == id)
     }
 
-    /// The finish on top and at the bottom.
-    pub(crate) fn finishes(&self) -> [Option<SurfaceFinish>; 2] {
+    /// The first finish on each side, in top and bottom order.
+    pub(crate) fn finish_layers(&self) -> [Option<&DocumentLayer>; 2] {
         let mut out = [None, None];
-        let first = self.first_copper();
-        for (i, layer) in self.layers.iter().enumerate() {
-            if layer.is_finish() {
-                let side = usize::from(first.is_some_and(|f| i > f));
-                out[side].get_or_insert_with(|| finish(layer));
+        let mut side = 0;
+        for layer in &self.layers {
+            if layer.is_copper() {
+                side = 1;
+            } else if layer.tag.get("TypeId") == Some(FINISH) {
+                out[side].get_or_insert(layer);
             }
         }
         out
-    }
-
-    fn first_copper(&self) -> Option<usize> {
-        const COPPER: [&str; 2] = [
-            "f4eccd87-2cfb-4f37-be50-4f3a272b4d01",
-            "f59fab94-c5ed-467d-94cd-f60a323c5d5b",
-        ];
-        let copper = |l: &DocumentLayer| COPPER.map(Some).contains(&l.tag.get("TypeId"));
-        self.layers.iter().position(copper)
     }
 
     /// The thickness of the copper in plated holes.
@@ -332,7 +328,7 @@ pub(crate) fn referred(value: &str) -> &str {
     }
 }
 
-fn finish(layer: &DocumentLayer) -> SurfaceFinish {
+pub(crate) fn finish(layer: &DocumentLayer) -> SurfaceFinish {
     let text = |name| layer.get(name).map_or("", referred).to_owned();
     SurfaceFinish {
         name: text("Process"),

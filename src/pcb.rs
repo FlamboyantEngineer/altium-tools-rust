@@ -57,7 +57,7 @@ pub(crate) const ARC_GEOMETRY: usize = 45;
 pub(crate) const VIA_GEOMETRY: usize = 29;
 
 /// Primitive record types in binary streams.
-mod kind {
+pub(crate) mod kind {
     pub const ARC: u8 = 1;
     pub const PAD: u8 = 2;
     pub const VIA: u8 = 3;
@@ -1707,7 +1707,9 @@ impl<'d, 'f> PcbReader<'d, 'f> {
         document: &stack_document::Document,
         copper: &[(String, Layer)],
     ) {
-        self.board.finish_layers = document.finishes();
+        self.board.finish_layers = document
+            .finish_layers()
+            .map(|side| side.map(stack_document::finish));
         self.board.plating.hole_wall = document.hole_wall();
         for span in &document.via_spans {
             let end = |name: &str| {

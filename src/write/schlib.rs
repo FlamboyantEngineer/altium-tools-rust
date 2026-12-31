@@ -93,6 +93,17 @@ impl Record {
         Self::default().with("RECORD", kind)
     }
 
+    fn hidden_parameter(self, owner: &str, key: &str, value: &str) -> Self {
+        self.with("IndexInSheet", -1)
+            .with("OwnerPartId", -1)
+            .with("Color", TEXT_COLOR)
+            .with("FontID", 1)
+            .with("IsHidden", "T")
+            .with("Text", value)
+            .with("Name", key)
+            .with("UniqueID", unique_id(&format!("{owner}/{key}")))
+    }
+
     /// Adds a property. Non-ASCII text also gets Altium's UTF-8 form.
     pub(super) fn with(mut self, key: &str, value: impl std::fmt::Display) -> Self {
         let given = value.to_string();
@@ -797,6 +808,7 @@ impl Component {
         let own = self.records;
         let (prefix, kind, sub_kind) = simulation_kind(&m.kind);
         let name = if m.name.is_empty() { sub_kind } else { &m.name };
+        let simulation = format!("{symbol}/simulation");
         self.text(
             Record::new(45)
                 .with("OwnerIndex", list)
@@ -805,7 +817,7 @@ impl Component {
                 .with("ModelName", name)
                 .with("ModelType", "SIM")
                 .with("IsCurrent", "T")
-                .with("UniqueID", unique_id(&format!("{symbol}/simulation"))),
+                .with("UniqueID", unique_id(&simulation)),
         );
         let map = self.records;
         self.text(Record::new(46).with("OwnerIndex", own));
@@ -849,25 +861,17 @@ impl Component {
         for (k, _) in named {
             let _ = write!(netlist, " ?{k}|{k}=@{k}|");
         }
-        let mut all = vec![
+        let fixed = [
             ("Kind", kind),
             ("SubKind", sub_kind),
             ("Spice Prefix", prefix),
             ("Netlist", netlist.as_str()),
         ];
-        all.extend(params);
-        for (key, value) in all {
+        for (key, value) in fixed.into_iter().chain(params) {
             self.text(
                 Record::new(41)
                     .with("OwnerIndex", parameters)
-                    .with("IndexInSheet", -1)
-                    .with("OwnerPartId", -1)
-                    .with("Color", TEXT_COLOR)
-                    .with("FontID", 1)
-                    .with("IsHidden", "T")
-                    .with("Text", value)
-                    .with("Name", key)
-                    .with("UniqueID", unique_id(&format!("{symbol}/simulation/{key}"))),
+                    .hidden_parameter(&simulation, key, value),
             );
         }
     }
@@ -1050,15 +1054,7 @@ fn side_stream(name: &str, entries: &[(usize, Vec<u8>)]) -> Vec<u8> {
 
 /// A new hidden parameter of `symbol`.
 pub(super) fn parameter(symbol: &str, key: &str, value: &str) -> Record {
-    Record::new(41)
-        .with("IndexInSheet", -1)
-        .with("OwnerPartId", -1)
-        .with("Color", TEXT_COLOR)
-        .with("FontID", 1)
-        .with("IsHidden", "T")
-        .with("Text", value)
-        .with("Name", key)
-        .with("UniqueID", unique_id(&format!("{symbol}/{key}")))
+    Record::new(41).hidden_parameter(symbol, key, value)
 }
 
 /// Altium's SPICE prefix, model kind and sub-kind of a model type.

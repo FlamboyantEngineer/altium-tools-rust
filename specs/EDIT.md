@@ -139,7 +139,10 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **AT-ED-7.3** The document also takes the construction, resin content, frequency, glass transition, maker, description
   and process of a layer, the finish of each side and the plating of holes. A material that was a reference to a library
   becomes plain text. The weight of copper follows its thickness. The layer, finish and hole plating thicknesses
-  keep their units from AT-PCB-3.14, including when written with a decimal exponent. What the document has besides stays.
+  keep their units from AT-PCB-3.14, including when written with a decimal exponent. A rename updates the XML name
+  even when the layer has no name attribute or gains its first properties in the same edit. Changing core or prepreg
+  changes only the layer's `TypeId` attribute. The first finish before the first copper layer is the top finish and
+  the first one after it is the bottom finish. What the document has besides stays.
 - **AT-ED-7.4** Copper layers, cores and prepregs can be added. New copper is a signal layer with a free id, so that what is on
   the board stays on its layer. The chain and the numbers in the names of via spans follow. A stack that
   is not the same from both sides is no longer marked as symmetric.
@@ -149,7 +152,8 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   more than 32 copper layers; new names and materials with `|`, a NUL or a line end; and
   what `Stackup::check_change` refuses. Nothing is changed then.
 - **AT-ED-7.6** Diagnostics say what is not written since the file has no place for it, that impedance profiles keep their old
-  widths, that polygons have to be repoured, and that rules which name a renamed layer keep the old name. They also name what
+  widths, that polygons have to be repoured, and that rules which name a renamed layer keep the old name.
+  This applies even when the same edit adds or removes layers. Diagnostics also name what
   still reads back as it was: a dielectric in the document is always core or prepreg, and the plating of holes is not cleared.
   `StackupChanged::stack` is the stack as the file reads now, and `lost` has the figures of materials that are not in it.
 - **AT-ED-7.7** The result is read back and compared before it is given. On disk, AT-ED-5.7 and AT-ED-5.8 hold, and a file

@@ -7,15 +7,15 @@
 use ecad_model::geometry::{Color, Coord};
 use ecad_model::layer::{Layer, StackEntry, StackMaterial};
 use ecad_model::stackup::{
-    DielectricKind, FinishSupport, LayerField, Lost, StackLayer, Stackup, StackupSupport,
-    SurfaceFinish,
+    DielectricKind, FinishSupport, LayerField, Lost, MaterialProperties, StackLayer, Stackup,
+    StackupSupport, SurfaceFinish,
 };
 use ecad_model::{Board, Diagnostic};
 
 use super::{Edit, EditError, damaged, open, read, split_properties, unsupported};
 use crate::pcb::StackPlace;
 use crate::pcb::stack_document::{
-    self, CORE_TYPE, Document, DocumentLayer, FINISH, PREPREG_TYPE, plain_id,
+    self, COPPER_TYPE, CORE_TYPE, Document, DocumentLayer, FINISH, PREPREG_TYPE, plain_id,
 };
 use crate::props::{Props, parse_length, to_windows_1252, upper_latin1, windows_1252};
 use crate::write::{guid, mil};
@@ -418,6 +418,7 @@ fn escape(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 const PERCENT: &str = "Altium.Data.Dimensional.RelativePercentValue, Altium.Data.Dimensional, Version=1.0.0.0, Culture=neutral, PublicKeyToken=51600b9dd346ed18";
@@ -487,7 +488,8 @@ fn property_changes(
         }
     }
     let p = &new.properties;
-    let before = old.map(|o| o.properties.clone()).unwrap_or_default();
+    let empty = MaterialProperties::default();
+    let before = old.map_or(&empty, |o| &o.properties);
     // Two versions of Altium spell this one differently.
     let description = if like.is_some_and(|l| l.get("MaterialDescription").is_some()) {
         "MaterialDescription"
@@ -548,11 +550,20 @@ fn layer_text(
     text: &str,
     layer: &DocumentLayer,
     name: Option<&str>,
+    kind: Option<&str>,
     changes: Properties,
 ) -> String {
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    if let (Some(name), Some(place)) = (name, layer.tag.place("Name")) {
-        edits.push((place, escape(name)));
+    if let Some(name) = name {
+        if let Some(place) = layer.tag.place("Name") {
+            edits.push((place, escape(name)));
+        } else {
+            let at = layer.tag.range.start + "<Layer".len();
+            edits.push((at..at, format!(" Name=\"{}\"", escape(name))));
+        }
+    }
+    if let (Some(kind), Some(place)) = (kind, layer.tag.place("TypeId")) {
+        edits.push((place, kind.to_owned()));
     }
     let mut added = String::new();
     for (key, kind, value) in changes {
@@ -589,11 +600,13 @@ fn layer_text(
                 format!("<Properties>{added}{INDENT}</Properties>"),
             )),
             None if layer.tag.empty => {
-                let tag = &text[layer.tag.range.clone()];
-                let open = tag.trim_end_matches("/>").trim_end();
-                return format!(
-                    "{open}>{INDENT}<Properties>{added}{INDENT}</Properties>\n          </Layer>"
+                // Expand only the terminator so edits to attributes still apply.
+                let end = layer.tag.range.end;
+                let at = text[..end - 2].trim_end().len();
+                let tail = format!(
+                    ">{INDENT}<Properties>{added}{INDENT}</Properties>\n          </Layer>"
                 );
+                edits.push((at..end, tail));
             }
             None => {
                 let at = layer.tag.range.end;
@@ -631,8 +644,6 @@ fn new_layer_text(id: &str, kind: &str, name: &str, properties: Properties) -> S
     out.push_str("</Properties>\n          </Layer>");
     out
 }
-
-const COPPER_TYPE: &str = "f4eccd87-2cfb-4f37-be50-4f3a272b4d01";
 
 fn type_of(e: &StackEntry) -> &'static str {
     match (e.material, e.kind) {
@@ -960,44 +971,25 @@ impl<'a> Change<'a> {
         let text = &document.text;
         let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         let own = |p: &Planned<'_>| document.layer(&p.guid);
-        let finishes: Vec<&DocumentLayer> =
-            document.layers.iter().filter(|l| l.is_finish()).collect();
-        let finish_texts = self.finish_texts(&document, &finishes);
-        let shown = |p: &Planned<'_>| -> Option<String> {
+        let finishes = document.finish_layers();
+        let mut finish_texts = self.finish_texts(&document, finishes);
+        let shown = |p: &Planned<'_>, layer: &DocumentLayer| {
             let entry = &p.layer.entry;
-            let mut out = match own(p) {
-                Some(layer) => {
-                    let name = p
-                        .old
-                        .is_none_or(|o| o.name != entry.name)
-                        .then_some(entry.name.as_str());
-                    layer_text(
-                        text,
-                        layer,
-                        name,
-                        property_changes(p.old, entry, Some(layer)),
-                    )
-                }
-                None if p.old.is_none() => {
-                    let like = document
-                        .layers
-                        .iter()
-                        .find(|l| l.tag.get("TypeId") == Some(COPPER_TYPE));
-                    new_layer_text(
-                        &p.guid,
-                        type_of(entry),
-                        &entry.name,
-                        property_changes(None, entry, like),
-                    )
-                }
-                None => return None,
-            };
-            if p.old.is_some_and(|o| o.kind != entry.kind) && entry.kind.is_some() {
-                for old in [CORE_TYPE, PREPREG_TYPE] {
-                    out = out.replacen(old, type_of(entry), 1);
-                }
-            }
-            Some(out)
+            let name = p
+                .old
+                .is_none_or(|o| o.name != entry.name)
+                .then_some(entry.name.as_str());
+            let kind = (p.old.is_some_and(|o| o.kind != entry.kind)
+                && entry.kind.is_some()
+                && matches!(layer.tag.get("TypeId"), Some(CORE_TYPE | PREPREG_TYPE)))
+            .then(|| type_of(entry));
+            layer_text(
+                text,
+                layer,
+                name,
+                kind,
+                property_changes(p.old, entry, Some(layer)),
+            )
         };
         if self.structure {
             if document.stacks.len() > 1 {
@@ -1010,14 +1002,28 @@ impl<'a> Change<'a> {
             let is_copper = |p: &&Planned<'_>| p.layer.entry.material == StackMaterial::Copper;
             let first = rows.iter().position(is_copper);
             let last = rows.iter().rposition(is_copper);
+            let like = document
+                .layers
+                .iter()
+                .find(|l| l.tag.get("TypeId") == Some(COPPER_TYPE));
             let mut parts = Vec::new();
             for (n, row) in rows.iter().enumerate() {
                 if Some(n) == first {
-                    parts.extend(finish_texts[0].clone());
+                    parts.extend(finish_texts[0].take());
                 }
-                parts.extend(shown(row));
+                if let Some(layer) = own(row) {
+                    parts.push(shown(row, layer));
+                } else if row.old.is_none() {
+                    let entry = &row.layer.entry;
+                    parts.push(new_layer_text(
+                        &row.guid,
+                        type_of(entry),
+                        &entry.name,
+                        property_changes(None, entry, like),
+                    ));
+                }
                 if Some(n) == last {
-                    parts.extend(finish_texts[1].clone());
+                    parts.extend(finish_texts[1].take());
                 }
             }
             if let (Some(from), Some(to)) = (document.layers.first(), document.layers.last()) {
@@ -1026,11 +1032,13 @@ impl<'a> Change<'a> {
             Self::name_spans(&document, planned, &mut edits);
         } else {
             for row in planned.iter().flatten() {
-                if let (Some(layer), Some(new)) = (own(row), shown(row)) {
-                    edits.push((layer.range.clone(), new));
+                if row.old != Some(&row.layer.entry)
+                    && let Some(layer) = own(row)
+                {
+                    edits.push((layer.range.clone(), shown(row, layer)));
                 }
             }
-            Self::place_finishes(&document, &finishes, finish_texts, &mut edits);
+            Self::place_finishes(&document, finishes, finish_texts, &mut edits);
         }
         if let Some(stackup) = &document.stackup {
             self.change_plating(stackup, &mut edits);
@@ -1062,13 +1070,15 @@ impl<'a> Change<'a> {
         }
         self.fields
             .set(stack_document::KEY, "", &Document::pack(&out));
-        let of = |s: &Stackup| -> Vec<(Coord, Option<f64>)> {
-            s.layers
+        let profile = |l: &StackLayer| (l.entry.thickness, l.entry.dielectric_constant);
+        if document.has_profiles()
+            && self
+                .old
+                .layers
                 .iter()
-                .map(|l| (l.entry.thickness, l.entry.dielectric_constant))
-                .collect()
-        };
-        if document.has_profiles() && of(self.old) != of(self.new) {
+                .map(profile)
+                .ne(self.new.layers.iter().map(profile))
+        {
             self.diagnostics.push(Diagnostic::warning(
                 "altium.pcb.profiles-not-calculated",
                 "The impedance profiles still have the track widths for the stack as it was: calculate them again in the \
@@ -1131,19 +1141,20 @@ impl<'a> Change<'a> {
     }
 
     /// The texts of the finish layers as they should be.
-    fn finish_texts(&self, document: &Document, there: &[&DocumentLayer]) -> [Option<String>; 2] {
-        let known = document.finishes();
-        let mut left = there.iter();
-        let layers = [0, 1].map(|side| known[side].as_ref().and_then(|_| left.next().copied()));
+    fn finish_texts(
+        &self,
+        document: &Document,
+        layers: [Option<&DocumentLayer>; 2],
+    ) -> [Option<String>; 2] {
         [0, 1].map(|side| {
             let new = self.new.finish[side].as_ref()?;
-            let old = known[side].as_ref();
-            if old == Some(new) || self.new.finish[side] == self.old.finish[side] {
+            if self.new.finish[side] == self.old.finish[side] {
                 return layers[side].map(|l| document.text[l.range.clone()].to_owned());
             }
-            let changes = finish_changes(old, new, layers[side]);
+            let old = layers[side].map(stack_document::finish);
+            let changes = finish_changes(old.as_ref(), new, layers[side]);
             Some(if let Some(layer) = layers[side] {
-                layer_text(&document.text, layer, None, changes)
+                layer_text(&document.text, layer, None, None, changes)
             } else {
                 let word = ["Top", "Bottom"][side];
                 let id = guid(&format!("{word} finish {}", document.text.len()));
@@ -1154,23 +1165,17 @@ impl<'a> Change<'a> {
 
     fn place_finishes(
         document: &Document,
-        there: &[&DocumentLayer],
+        there: [Option<&DocumentLayer>; 2],
         texts: [Option<String>; 2],
         edits: &mut Vec<(std::ops::Range<usize>, String)>,
     ) {
-        let known = document.finishes();
-        let mut left = there.iter();
-        let copper = |l: &&DocumentLayer| {
-            let kind = l.tag.get("TypeId");
-            kind == Some(COPPER_TYPE) || kind == Some("f59fab94-c5ed-467d-94cd-f60a323c5d5b")
-        };
+        let copper = |l: &&DocumentLayer| l.is_copper();
         let ends = [
             document.layers.iter().find(copper).map(|l| l.range.start),
             document.layers.iter().rfind(copper).map(|l| l.range.end),
         ];
         for (side, text) in texts.into_iter().enumerate() {
-            let layer = known[side].as_ref().and_then(|_| left.next());
-            match (layer, text) {
+            match (there[side], text) {
                 (Some(layer), Some(text)) => edits.push((layer.range.clone(), text)),
                 (Some(layer), None) => {
                     let head = document.text[..layer.range.start].trim_end().len();
@@ -1212,17 +1217,15 @@ impl<'a> Change<'a> {
     }
 
     fn note_what_only_the_document_has(&mut self) {
-        let plain = |s: &Stackup| -> Vec<_> {
-            let layers = s.layers.iter();
-            layers.map(|l| l.entry.properties.clone()).collect()
-        };
-        let materials = |s: &Stackup| -> Vec<_> {
-            let layers = s
-                .layers
-                .iter()
-                .filter(|l| l.entry.material == StackMaterial::Copper);
-            layers.map(|l| l.entry.substance.clone()).collect()
-        };
+        let empty = StackEntry::default();
+        let mut properties = false;
+        let mut copper = false;
+        for layer in &self.new.layers {
+            let old = layer.was.map_or(&empty, |i| &self.old.layers[i].entry);
+            properties |= layer.entry.properties != old.properties;
+            copper |= layer.entry.material == StackMaterial::Copper
+                && layer.entry.substance != old.substance;
+        }
         let mut lost = Vec::new();
         if self.new.finish != self.old.finish {
             lost.push("the surface finish");
@@ -1230,16 +1233,10 @@ impl<'a> Change<'a> {
         if self.new.plating.hole_wall != self.old.plating.hole_wall {
             lost.push("the plating of holes");
         }
-        if !self.structure && plain(self.new) != plain(self.old)
-            || self
-                .new
-                .layers
-                .iter()
-                .any(|l| l.was.is_none() && !l.entry.properties.is_empty())
-        {
+        if properties {
             lost.push("the further properties of materials");
         }
-        if !self.structure && materials(self.new) != materials(self.old) {
+        if copper {
             lost.push("the material of copper");
         }
         if !lost.is_empty() {
@@ -1255,12 +1252,9 @@ impl<'a> Change<'a> {
     /// Notes what no version of the file holds.
     fn note_losses(&mut self) {
         let mut lost = Vec::new();
+        let empty = StackEntry::default();
         for layer in &self.new.layers {
-            let old = layer
-                .was
-                .and_then(|w| self.old.layers.get(w))
-                .map(|l| l.entry.clone());
-            let old = old.unwrap_or_default();
+            let old = layer.was.map_or(&empty, |i| &self.old.layers[i].entry);
             let new = &layer.entry;
             let mut names: Vec<String> = Vec::new();
             let before = old.properties.figures();
@@ -1456,14 +1450,6 @@ fn check_structure(
     }
 }
 
-fn copper_names(stack: &Stackup) -> impl Iterator<Item = &str> {
-    stack
-        .layers
-        .iter()
-        .filter(|l| l.was.is_some() && l.entry.material == StackMaterial::Copper)
-        .map(|l| l.entry.name.as_str())
-}
-
 /// Gives the board of a `.PcbDoc` file the layer stack `new`, which is a changed [`Board::stack`] of the same file.
 ///
 /// Thicknesses, materials and names change in place. Copper layers, cores and prepregs can be added, and removed when nothing
@@ -1540,7 +1526,10 @@ pub fn change_stackup(
     change.change_chain(&planned);
     change.note_losses();
     let mut diagnostics = std::mem::take(&mut change.diagnostics);
-    if !structure && copper_names(&old).ne(copper_names(&new)) {
+    if planned.iter().flatten().any(|p| {
+        p.layer.entry.material == StackMaterial::Copper
+            && p.old.is_some_and(|o| o.name != p.layer.entry.name)
+    }) {
         diagnostics.push(Diagnostic::warning(
             "altium.pcb.rules-keep-layer-name",
             "Design rules that name a renamed layer keep the old name: look at them.",

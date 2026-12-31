@@ -16,25 +16,21 @@ type Path = &'static [(f64, f64)];
 /// Diamond used by the open-collector and open-emitter marks.
 const DIAMOND: Path = &[(0.5, 0.0), (1.0, 0.5), (0.5, 1.0), (0.0, 0.5), (0.5, 0.0)];
 
-/// The strokes of IEEE symbol `code` in its unit box, or `None` when the reader has no shape
-/// for it (the logic-function marks drawn as text in Altium: And, Or, Xor, Invertor, Delay,
-/// the group brackets and Input/Output).
-fn ieee_paths(code: i64) -> Option<(Vec<Path>, bool)> {
-    // (paths, whether the first path is a circle of the unit box instead)
-    let paths: Vec<Path> = match code {
-        // Dot (negation): drawn as a circle below.
-        1 => return Some((Vec::new(), true)),
+/// IEEE symbols made of polylines in a unit box. The negation dot is a circle.
+/// Altium draws logic functions, group brackets and Input/Output as text.
+fn ieee_paths(code: i64) -> Option<&'static [Path]> {
+    let paths: &'static [Path] = match code {
         // Right-to-left signal flow.
-        2 => vec![
+        2 => &[
             &[(1.0, 0.5), (0.0, 0.5)],
             &[(0.4, 0.8), (0.0, 0.5), (0.4, 0.2)],
         ],
         // Clock wedge.
-        3 => vec![&[(0.0, 0.0), (1.0, 0.5), (0.0, 1.0)]],
+        3 => &[&[(0.0, 0.0), (1.0, 0.5), (0.0, 1.0)]],
         // Active-low input.
-        4 => vec![&[(0.0, 0.0), (1.0, 0.0), (1.0, 0.6), (0.0, 0.0)]],
+        4 => &[&[(0.0, 0.0), (1.0, 0.0), (1.0, 0.6), (0.0, 0.0)]],
         // Analog signal in: one period of a wave.
-        5 => vec![&[
+        5 => &[&[
             (0.0, 0.5),
             (0.15, 0.85),
             (0.35, 0.85),
@@ -44,23 +40,23 @@ fn ieee_paths(code: i64) -> Option<(Vec<Path>, bool)> {
             (1.0, 0.5),
         ]],
         // Not a logic connection.
-        6 => vec![&[(0.0, 0.0), (1.0, 1.0)], &[(0.0, 1.0), (1.0, 0.0)]],
+        6 => &[&[(0.0, 0.0), (1.0, 1.0)], &[(0.0, 1.0), (1.0, 0.0)]],
         // Shift right.
-        7 => vec![
+        7 => &[
             &[(0.0, 0.5), (1.0, 0.5)],
             &[(0.6, 0.8), (1.0, 0.5), (0.6, 0.2)],
             &[(0.0, 0.2), (0.0, 0.8)],
         ],
         // Postponed output.
-        8 => vec![&[(0.0, 1.0), (1.0, 1.0), (1.0, 0.4)]],
+        8 => &[&[(0.0, 1.0), (1.0, 1.0), (1.0, 0.4)]],
         // Open collector: diamond on a bar.
-        9 => vec![DIAMOND, &[(0.0, 0.0), (1.0, 0.0)]],
+        9 => &[DIAMOND, &[(0.0, 0.0), (1.0, 0.0)]],
         // High impedance.
-        10 => vec![&[(0.0, 1.0), (1.0, 1.0), (0.5, 0.0), (0.0, 1.0)]],
+        10 => &[&[(0.0, 1.0), (1.0, 1.0), (0.5, 0.0), (0.0, 1.0)]],
         // High current.
-        11 => vec![&[(0.0, 0.0), (1.0, 0.5), (0.0, 1.0), (0.0, 0.0)]],
+        11 => &[&[(0.0, 0.0), (1.0, 0.5), (0.0, 1.0), (0.0, 0.0)]],
         // Pulse.
-        12 => vec![&[
+        12 => &[&[
             (0.0, 0.0),
             (0.33, 0.0),
             (0.33, 1.0),
@@ -69,73 +65,73 @@ fn ieee_paths(code: i64) -> Option<(Vec<Path>, bool)> {
             (1.0, 0.0),
         ]],
         // Schmitt trigger hysteresis.
-        13 => vec![
+        13 => &[
             &[(0.0, 0.0), (0.67, 0.0), (0.67, 1.0), (1.0, 1.0)],
             &[(0.0, 0.0), (0.33, 0.0), (0.33, 1.0), (1.0, 1.0)],
         ],
         // Active-low output.
-        17 => vec![&[(0.0, 0.6), (1.0, 0.0), (0.0, 0.0)]],
+        17 => &[&[(0.0, 0.6), (1.0, 0.0), (0.0, 0.0)]],
         // Pi.
-        18 => vec![
+        18 => &[
             &[(0.0, 1.0), (1.0, 1.0)],
             &[(0.25, 1.0), (0.25, 0.0)],
             &[(0.75, 1.0), (0.75, 0.0)],
         ],
         // Greater than or equal.
-        19 => vec![
+        19 => &[
             &[(0.0, 1.0), (1.0, 0.75), (0.0, 0.5)],
             &[(0.0, 0.25), (1.0, 0.25)],
         ],
         // Less than or equal.
-        20 => vec![
+        20 => &[
             &[(1.0, 1.0), (0.0, 0.75), (1.0, 0.5)],
             &[(0.0, 0.25), (1.0, 0.25)],
         ],
         // Sigma.
-        21 => vec![&[(1.0, 1.0), (0.0, 1.0), (0.5, 0.5), (0.0, 0.0), (1.0, 0.0)]],
+        21 => &[&[(1.0, 1.0), (0.0, 1.0), (0.5, 0.5), (0.0, 0.0), (1.0, 0.0)]],
         // Open collector with pull-up.
-        22 => vec![
+        22 => &[
             DIAMOND,
             &[(0.0, 0.0), (1.0, 0.0)],
             &[(0.0, 0.5), (1.0, 0.5)],
         ],
         // Open emitter: diamond under a bar.
-        23 => vec![DIAMOND, &[(0.0, 1.0), (1.0, 1.0)]],
+        23 => &[DIAMOND, &[(0.0, 1.0), (1.0, 1.0)]],
         // Open emitter with pull-down.
-        24 => vec![
+        24 => &[
             DIAMOND,
             &[(0.0, 1.0), (1.0, 1.0)],
             &[(0.0, 0.5), (1.0, 0.5)],
         ],
         // Digital signal in.
-        25 => vec![
+        25 => &[
             &[(0.33, 0.0), (0.33, 1.0)],
             &[(0.67, 0.0), (0.67, 1.0)],
             &[(0.0, 0.33), (1.0, 0.33)],
             &[(0.0, 0.67), (1.0, 0.67)],
         ],
         // Shift left.
-        30 => vec![
+        30 => &[
             &[(1.0, 0.5), (0.0, 0.5)],
             &[(0.4, 0.8), (0.0, 0.5), (0.4, 0.2)],
             &[(1.0, 0.2), (1.0, 0.8)],
         ],
         // Open output: diamond alone.
-        32 => vec![DIAMOND],
+        32 => &[DIAMOND],
         // Left-to-right signal flow.
-        33 => vec![
+        33 => &[
             &[(0.0, 0.5), (1.0, 0.5)],
             &[(0.6, 0.8), (1.0, 0.5), (0.6, 0.2)],
         ],
         // Bidirectional signal flow.
-        34 => vec![
+        34 => &[
             &[(0.0, 0.5), (1.0, 0.5)],
             &[(0.7, 0.8), (1.0, 0.5), (0.7, 0.2)],
             &[(0.3, 0.8), (0.0, 0.5), (0.3, 0.2)],
         ],
         _ => return None,
     };
-    Some((paths, false))
+    Some(paths)
 }
 
 /// Maps unit-box coordinates to the sheet: scaled by `size`, mirrored, turned by the record's
@@ -178,6 +174,26 @@ impl Frame {
             fill: Fill::None,
         }
     }
+
+    fn symbol(&self, code: i64, stroke: Stroke) -> Option<Vec<SchGraphic>> {
+        // The negation dot is the one symbol without polylines.
+        if code == 1 {
+            return Some(vec![SchGraphic {
+                shape: Shape::Circle {
+                    center: self.map((0.5, 0.5)),
+                    radius: (self.size.abs() / 2.0).round() as Coord,
+                },
+                stroke,
+                fill: Fill::None,
+            }]);
+        }
+        Some(
+            ieee_paths(code)?
+                .iter()
+                .map(|path| self.polyline(path, stroke))
+                .collect(),
+        )
+    }
 }
 
 /// The strokes of an IEEE symbol record (`SYMBOL` = Altium's `TIeeeSymbol` number, size in
@@ -185,30 +201,12 @@ impl Frame {
 /// turns the mark half a turn). `None` for "no symbol" and for marks without a drawn shape.
 pub(super) fn ieee_symbol(p: &Props) -> Option<Vec<SchGraphic>> {
     let code = p.int("SYMBOL").unwrap_or(0);
-    let (paths, circle) = ieee_paths(code)?;
     let size = if p.has("SCALEFACTOR") || p.has("SCALEFACTOR_FRAC") {
         len(p, "SCALEFACTOR") as f64
     } else {
         mil(100.0) as f64
     };
-    let frame = Frame::new(p, size);
-    let stroke = stroke(p);
-    if circle {
-        return Some(vec![SchGraphic {
-            shape: Shape::Circle {
-                center: frame.map((0.5, 0.5)),
-                radius: (size.abs() / 2.0).round() as i64,
-            },
-            stroke,
-            fill: Fill::None,
-        }]);
-    }
-    Some(
-        paths
-            .into_iter()
-            .map(|path| frame.polyline(path, stroke))
-            .collect(),
-    )
+    Frame::new(p, size).symbol(code, stroke(p))
 }
 
 /// The mark of a specific No-ERC directive, by its `SYMBOL` name: a cross (thin, thick or
@@ -314,7 +312,6 @@ pub(super) fn pin_symbol(
     gap: f64,
     stroke: Stroke,
 ) -> Option<Vec<SchGraphic>> {
-    let (paths, circle) = ieee_paths(code)?;
     let size = mil(PIN_SYMBOL_SIZE) as f64;
     let direction = if inside { outward + 180.0 } else { outward };
     let (sin, cos) = direction.to_radians().sin_cos();
@@ -327,20 +324,5 @@ pub(super) fn pin_symbol(
         sin: 0.0,
         cos: 1.0,
     };
-    if circle {
-        return Some(vec![SchGraphic {
-            shape: Shape::Circle {
-                center: frame.map((0.5, 0.5)),
-                radius: (size / 2.0).round() as Coord,
-            },
-            stroke,
-            fill: Fill::None,
-        }]);
-    }
-    Some(
-        paths
-            .into_iter()
-            .map(|path| frame.polyline(path, stroke))
-            .collect(),
-    )
+    frame.symbol(code, stroke)
 }
