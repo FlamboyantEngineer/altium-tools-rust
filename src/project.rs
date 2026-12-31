@@ -1501,6 +1501,8 @@ fn expand_repeated_sheet_symbols(sheet: &mut Sheet, items: &mut usize) -> bool {
                     graphics: Vec::new(),
                     length: None,
                     parameters: BTreeMap::new(),
+                    uid: None,
+                    custom: BTreeMap::new(),
                 });
             }
             expanded.push(channel);
