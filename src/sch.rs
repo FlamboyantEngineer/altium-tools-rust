@@ -1908,6 +1908,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                         graphics: Vec::new(),
                         length: None,
                         parameters: BTreeMap::new(),
+                        uid: None,
+                        custom: BTreeMap::new(),
                     });
                 }
                 rec::POWER_PORT => self.power_port(sheet, p),
@@ -2407,6 +2409,7 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             decoration_width: p.has("SYMBOL_LINEWIDTH").then(|| symbol_line_width(p)),
             stack: None,
             description: p.str("DESCRIPTION").to_owned(),
+            custom: None,
         }
     }
 
@@ -2449,6 +2452,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     text,
                     length: Some(mil(150.0)),
                     parameters: harness_parameters(p),
+                    uid: None,
+                    custom: BTreeMap::new(),
                 });
             }
             _ if rec::QUIET.contains(&kind) => {}
@@ -2607,6 +2612,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             graphics,
             length: Some(mil(reach)),
             parameters: BTreeMap::new(),
+            uid: None,
+            custom: BTreeMap::new(),
         });
     }
 
@@ -2657,6 +2664,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                 text: hidden,
                 length: Some(width),
                 parameters: harness_parameters(p),
+                uid: None,
+                custom: BTreeMap::new(),
             }
         });
         self.port_labels.push(sheet.labels.len());
@@ -2667,6 +2676,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             text,
             length: Some(width),
             parameters: harness_parameters(p),
+            uid: None,
+            custom: BTreeMap::new(),
         });
         if let Some(label) = far_end {
             self.port_labels.push(sheet.labels.len());
@@ -2793,6 +2804,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             graphics,
             length,
             parameters,
+            uid: None,
+            custom: BTreeMap::new(),
         }
     }
 
@@ -2826,6 +2839,8 @@ impl<'a, 'd> SheetReader<'a, 'd> {
             graphics: directives::no_erc_mark(p),
             length: None,
             parameters,
+            uid: None,
+            custom: BTreeMap::new(),
         }
     }
 
