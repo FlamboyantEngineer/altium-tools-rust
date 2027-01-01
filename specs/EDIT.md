@@ -142,7 +142,10 @@ bytes, `change_simulation_in_file` on disk.
 - **8.5** Records name their owner by its place. After a removal the owners of the records behind it are numbered again. All
   other records stay byte for byte.
 - **8.6** What is written was read back by this library only. Altium Designer has not opened it yet.
-- **8.7** `PartModel::of` gives the model that a library symbol would have, such as one of a SPICE file. A node without a pin has an empty place among the pins and no row in the pin map.
+- **8.7** `PartModel::of` gives the model that a library symbol would have, such as one of a SPICE file. A node without a
+  pin has an empty place among the pins and no row in the pin map. When the map exists, the numbered nodes in the
+  netlist template also keep trailing open nodes in place, even when the map has no rows. Only a missing map implies
+  the component's pin order. Changing parameters alone preserves the map.
 
 ## AT-ED-7 Layer stack
 
