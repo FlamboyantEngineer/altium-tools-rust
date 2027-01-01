@@ -104,7 +104,8 @@ fn pcblib_footprints() {
     assert!(strings.texts.iter().all(|t| !t.text.text.is_empty()));
 }
 
-// The reference model hashes predate the finish properties and the custom properties of KiCad 11. Check the finishes
+// The reference model hashes predate the finish properties, the custom properties of KiCad 11 and the elements
+// of a circuit simulation. Check the finishes
 // separately. Of the others only empty ones are left out of the hash, so one that this reader fills changes it.
 fn model_hash(design: &ecad_model::Design) -> u64 {
     let finishes: [ecad_model::stackup::MaterialProperties; 2] = Default::default();
@@ -116,6 +117,8 @@ fn model_hash(design: &ecad_model::Design) -> u64 {
         .split(&empty)
         .flat_map(|part| part.split(", uid: None, custom: {}"))
         .flat_map(|part| part.split(", custom: None"))
+        .flat_map(|part| part.split("exclude_from_simulation: false, "))
+        .flat_map(|part| part.split(", probes: []"))
         .flat_map(str::bytes)
         .fold(0xcbf2_9ce4_8422_2325, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)

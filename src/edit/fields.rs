@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use super::records::split_properties;
 use super::{EditError, damaged, unsupported};
 use crate::Error;
+use crate::compound::Compound;
 use crate::props::Props;
 use crate::sch::{owner_of, rec};
 use crate::write::Raw;
@@ -20,9 +21,9 @@ enum Place {
 }
 
 /// The records of a sheet. What a change is looked up by is found once, since a sheet can have thousands of parts.
-struct Sheet {
-    records: Vec<Raw>,
-    parsed: Vec<Props>,
+pub(super) struct Sheet {
+    pub(super) records: Vec<Raw>,
+    pub(super) parsed: Vec<Props>,
     /// By the place of a component, the places of the records it owns, in order.
     owned: HashMap<usize, Vec<usize>>,
     /// The places of the components, by designator and by unique id.
@@ -33,7 +34,47 @@ struct Sheet {
 }
 
 impl Sheet {
-    fn new(records: Vec<Raw>, parsed: Vec<Props>) -> Self {
+    pub(super) fn read(cf: &Compound<'_>) -> Result<Self, EditError> {
+        let missing = EditError::Read(Error::MissingStream("FileHeader"));
+        let data = cf.stream("/FileHeader").ok_or(missing)?;
+        let rows = split_properties(&data).ok_or_else(|| damaged("FileHeader"))?;
+        let (mut records, mut parsed) = (Vec::new(), Vec::new());
+        for (kind, body) in rows {
+            let properties = if kind == 0 {
+                Props::parse(body)
+            } else {
+                Props::default()
+            };
+            parsed.push(properties);
+            records.push(Raw::new(kind, body.to_vec()));
+        }
+        if records.is_empty() {
+            return Err(damaged("FileHeader"));
+        }
+        Ok(Self::new(records, parsed))
+    }
+
+    /// The bytes of the file with these records. The sheet had `before` of them.
+    pub(super) fn write(&mut self, cf: &Compound<'_>, before: usize) -> Result<Vec<u8>, EditError> {
+        let more = self.records.len() as i64 - before as i64;
+        if let Some(weight) = self.parsed[0].int("WEIGHT").filter(|_| more != 0) {
+            self.set(0, "Weight", &weight.saturating_add(more).to_string());
+        }
+        let mut stream = Vec::with_capacity(self.records.iter().map(|r| r.body.len() + 4).sum());
+        for record in &self.records {
+            let length = u32::try_from(record.body.len()).unwrap_or(u32::MAX);
+            if length > 0x00FF_FFFF {
+                return Err(unsupported("a text is too long"));
+            }
+            stream.extend_from_slice(&(length | record.kind << 24).to_le_bytes());
+            stream.extend_from_slice(&record.body);
+        }
+        let mut writer = cf.to_writer().ok_or_else(|| damaged("the container"))?;
+        writer.set_stream("FileHeader", stream);
+        Ok(writer.finish())
+    }
+
+    pub(super) fn new(records: Vec<Raw>, parsed: Vec<Props>) -> Self {
         let mut sheet = Self {
             records,
             owned: HashMap::new(),
@@ -71,18 +112,18 @@ impl Sheet {
     }
 
     /// The records that a component owns.
-    fn owned(&self, component: usize, kind: i64) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn owned(&self, component: usize, kind: i64) -> impl Iterator<Item = usize> + '_ {
         let owned = self.owned.get(&component).into_iter().flatten().copied();
         owned.filter(move |&i| self.parsed[i].int("RECORD") == Some(kind))
     }
 
-    fn designator(&self, component: usize) -> &str {
+    pub(super) fn designator(&self, component: usize) -> &str {
         let mut found = self.owned(component, rec::DESIGNATOR);
         found.next().map_or("", |i| self.parsed[i].str("TEXT"))
     }
 
     /// The components of a part: one, or one for each of its units on the sheet.
-    fn part(&self, name: &str) -> Result<Vec<usize>, FieldConflict> {
+    pub(super) fn part(&self, name: &str) -> Result<Vec<usize>, FieldConflict> {
         let named = self
             .by_designator
             .get(name)
@@ -149,7 +190,7 @@ impl Sheet {
         }
     }
 
-    fn set(&mut self, at: usize, key: &str, text: &str) {
+    pub(super) fn set(&mut self, at: usize, key: &str, text: &str) {
         self.records[at].set(key, Some(text));
         self.parsed[at] = Props::parse(&self.records[at].body);
     }
@@ -158,12 +199,7 @@ impl Sheet {
         let near = &self.parsed[component];
         let mut record = Raw::new(0, Vec::new());
         let owner = (component - 1).to_string();
-        let mut seed = format!("{}/{}", near.str("UNIQUEID"), change.field);
-        let mut id = crate::write::unique_id(&seed);
-        while self.ids.contains(id.as_str()) {
-            seed.push('+');
-            id = crate::write::unique_id(&seed);
-        }
+        let id = self.new_id(&format!("{}/{}", near.str("UNIQUEID"), change.field));
         // As Altium writes a parameter that was added by hand. The place counts once it is shown.
         for (key, value) in [
             ("RECORD", "41"),
@@ -184,13 +220,42 @@ impl Sheet {
                 record.set(key, Some(value));
             }
         }
-        let place = self.records.len();
-        self.owned.entry(component).or_default().push(place);
-        self.parsed.push(Props::parse(&record.body));
-        self.ids.insert(id);
-        // At the end, since records name their owner by its place in the list.
-        self.records.push(record);
+        self.push(Some(component), record);
     }
+
+    /// A unique id that no record has, always the same for the same `seed` and sheet.
+    pub(super) fn new_id(&self, seed: &str) -> String {
+        let mut seed = seed.to_owned();
+        let mut id = crate::write::unique_id(&seed);
+        while self.ids.contains(id.as_str()) {
+            seed.push('+');
+            id = crate::write::unique_id(&seed);
+        }
+        id
+    }
+
+    /// Adds a record at the end, since records name their owner by its place in the list. Returns its place.
+    pub(super) fn push(&mut self, owner: Option<usize>, record: Raw) -> usize {
+        let place = self.records.len();
+        if let Some(owner) = owner {
+            self.owned.entry(owner).or_default().push(place);
+        }
+        let parsed = Props::parse(&record.body);
+        self.ids.insert(parsed.str("UNIQUEID").to_owned());
+        self.parsed.push(parsed);
+        self.records.push(record);
+        place
+    }
+}
+
+/// Opens the container of a sheet that can be changed.
+pub(super) fn open(bytes: &[u8]) -> Result<Compound<'_>, EditError> {
+    if crate::is_ascii_document(bytes) {
+        return Err(unsupported(
+            "a schematic saved as text cannot be changed: save it as binary",
+        ));
+    }
+    crate::open_compound(bytes).map_err(EditError::Read)
 }
 
 /// Sets fields of the parts in the bytes of a `.SchDoc` file. Every other record stays as it is, byte for byte.
@@ -228,29 +293,8 @@ pub fn change_fields(bytes: &[u8], changes: &[FieldChange]) -> Result<FieldsChan
             bad.field, bad.part
         )));
     }
-    if crate::is_ascii_document(bytes) {
-        return Err(unsupported(
-            "a schematic saved as text cannot be changed: save it as binary",
-        ));
-    }
-    let cf = crate::open_compound(bytes).map_err(EditError::Read)?;
-    let missing = EditError::Read(Error::MissingStream("FileHeader"));
-    let data = cf.stream("/FileHeader").ok_or(missing)?;
-    let rows = split_properties(&data).ok_or_else(|| damaged("FileHeader"))?;
-    let (mut records, mut parsed) = (Vec::new(), Vec::new());
-    for (kind, body) in rows {
-        let properties = if kind == 0 {
-            Props::parse(body)
-        } else {
-            Props::default()
-        };
-        parsed.push(properties);
-        records.push(Raw::new(kind, body.to_vec()));
-    }
-    if records.is_empty() {
-        return Err(damaged("FileHeader"));
-    }
-    let mut sheet = Sheet::new(records, parsed);
+    let cf = open(bytes)?;
+    let mut sheet = Sheet::read(&cf)?;
     let before = sheet.records.len();
 
     let mut out = FieldsChanged::default();
@@ -270,22 +314,7 @@ pub fn change_fields(bytes: &[u8], changes: &[FieldChange]) -> Result<FieldsChan
         return Ok(out);
     }
 
-    let more = sheet.records.len() - before;
-    if let Some(weight) = sheet.parsed[0].int("WEIGHT").filter(|_| more > 0) {
-        sheet.set(0, "Weight", &weight.saturating_add(more as i64).to_string());
-    }
-    let mut stream = Vec::with_capacity(data.len() + 256 * more);
-    for record in &sheet.records {
-        let length = u32::try_from(record.body.len()).unwrap_or(u32::MAX);
-        if length > 0x00FF_FFFF {
-            return Err(unsupported("a text is too long"));
-        }
-        stream.extend_from_slice(&(length | record.kind << 24).to_le_bytes());
-        stream.extend_from_slice(&record.body);
-    }
-    let mut writer = cf.to_writer().ok_or_else(|| damaged("the container"))?;
-    writer.set_stream("FileHeader", stream);
-    out.bytes = writer.finish();
+    out.bytes = sheet.write(&cf, before)?;
     Ok(out)
 }
 

@@ -123,6 +123,27 @@ showed them as planned. Repouring, rule checks and saving there still need verif
   When it was saved between reading and writing, the changes are made
   again on the new one.
 
+## AT-ED-8 Circuit simulation
+
+`read_simulation` lists the simulation models and probes of a `.SchDoc` file. `change_simulation` changes them in its
+bytes, `change_simulation_in_file` on disk.
+
+- **8.1** The model of a part is its implementation (`RECORD=45`) with `ModelType=SIM` that is current, otherwise the first. Its
+  parameters `Kind`, `SubKind`, `Spice Prefix` and `Netlist` are fields of `PartModel`, the others are in `parameters`. The pins
+  are in the order of the nodes of the netlist line, from the pin map.
+- **8.2** `SetModel` changes the records of the model that is there and adds what is missing: the list of models, the model,
+  its pin map and its parameters, hidden and at the end of the file. Parameters that the new model does not have are
+  removed. Without `pins` the pin map stays, and a new model takes the pins in the order of the file. All units of a part get
+  the same model.
+- **8.3** `AddProbe` adds a probe with the parameters of AT-SCH-7.10, and `SetProbe` and `RemoveProbe` name one by its unique id.
+  A probe is not connected to anything but the point that it is on.
+- **8.4** Each change stands for itself. A part or probe that is not there, a pin that the part does not have and a text that a
+  record cannot hold are conflicts.
+- **8.5** Records name their owner by its place. After a removal the owners of the records behind it are numbered again. All
+  other records stay byte for byte.
+- **8.6** What is written was read back by this library only. Altium Designer has not opened it yet.
+- **8.7** `PartModel::of` gives the model that a library symbol would have, such as one of a SPICE file. A node without a pin has an empty place among the pins and no row in the pin map.
+
 ## AT-ED-7 Layer stack
 
 `change_stackup` gives a `.PcbDoc` board another layer stack; `BoardFile::change_stackup` does it on disk. The stack is

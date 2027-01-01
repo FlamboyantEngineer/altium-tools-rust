@@ -20,6 +20,8 @@
 //!
 //! [`change_fields`] sets values and other fields of many parts of a `.SchDoc` file in the same way.
 //!
+//! [`change_simulation`] changes the simulation models of the parts and the probes of a sheet.
+//!
 //! A tool that talks to a running Altium Designer implements the same trait. Planning, merging
 //! and retrying stay as they are, and only the way in changes: with
 //! [`Access::unsaved_changes`](ecad_edit::Access::unsaved_changes) and
@@ -33,6 +35,7 @@ mod memory;
 mod motion;
 mod plan;
 mod records;
+mod simulation;
 mod stack;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -44,11 +47,15 @@ use ecad_model::board::Board;
 use ecad_model::geometry::{Point, Shape, normalize_degrees};
 
 #[cfg(not(target_family = "wasm"))]
-pub use disk::{BoardFile, change_fields_in_file};
+pub use disk::{BoardFile, change_fields_in_file, change_simulation_in_file};
 #[cfg(not(target_family = "wasm"))]
 pub use ecad_edit::file::{Keep, backup_of};
 pub use fields::{FieldChange, FieldConflict, FieldsChanged, change_fields};
 pub use memory::BoardBytes;
+pub use simulation::{
+    PartModel, SheetSimulation, SimulatedPart, SimulationChange, SimulationChanged,
+    SimulationConflict, change_simulation, read_simulation,
+};
 pub use stack::{STACKUP, StackupChanged, change_stackup, stackup_support};
 
 use crate::Error;

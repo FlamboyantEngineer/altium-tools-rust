@@ -113,6 +113,10 @@ Entry points: `read_schdoc`, `read_any`, `read_any_with`. The result is a `Schem
   on as `EX51`, `EY51`.
 - **AT-SCH-7.9** Vertices of a Bézier after its last whole curve, or all when there are two or three, are
   joined by straight lines. One with fewer than two is reported.
+- **AT-SCH-7.10** `RECORD=210` is a probe of the circuit simulation and becomes a `SimProbe`. Its parameter `SimulationProbe`
+  says what it measures: `V`, `I`, `P`, or `VD+` and `VD-` for the sides of a difference. The name is that of its parameter
+  `ProbeName`, otherwise its own. The colour is the one of its curve. Known from published sheets and Altium's
+  documentation; no file with a probe was at hand.
 
 ## Known gaps
 
