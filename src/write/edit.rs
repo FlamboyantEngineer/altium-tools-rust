@@ -11,6 +11,7 @@ use std::ops::Range;
 use ecad_model::Diagnostic;
 use ecad_model::board::{Board, Component as Part, Graphic, Jumper, Pad, PadShape};
 use ecad_model::geometry::{Coord, Point, Shape, normalize_degrees};
+use ecad_model::layer::Side;
 use ecad_model::schematic::{Field, Pin, SchGraphic, SchSymbol};
 
 use super::loss::{self, Loss, Losses};
@@ -1774,6 +1775,25 @@ pub(super) fn primitive_data(name: &[u8], records: &[Primitive]) -> Vec<u8> {
     out
 }
 
+/// The margin for both axes of a pad that has two, which a pad alone cannot hold: the smaller one, unless that
+/// closes an opening that the two leave.
+fn one_paste_margin(pad: &Pad) -> Option<Coord> {
+    let side = [Side::Top, Side::Bottom]
+        .into_iter()
+        .find(|&side| pad.has_paste(side))?;
+    let (x, y) = pad.paste_margins(&pad.surface_geometry(side));
+    if x == y {
+        return None;
+    }
+    let short = pad.size.width.min(pad.size.height);
+    let small = x.min(y);
+    Some(if short + 2 * small > 0 {
+        small
+    } else {
+        x.max(y)
+    })
+}
+
 /// The one record of a pad drawn by one, and what it cannot hold.
 fn pad_record(
     board: &Board,
@@ -1791,6 +1811,11 @@ fn pad_record(
             ..Board::default()
         };
         let mut alone = alone;
+        let mut lost = Losses::default();
+        if let Some(margin) = one_paste_margin(pad) {
+            (alone.pads[0].paste_margin, alone.pads[0].paste_margin_ratio) = (Some(margin), None);
+            lost.add(loss::PASTE_MARGINS, 1);
+        }
         for c in &mut alone.components {
             c.models.clear();
         }
@@ -1802,7 +1827,6 @@ fn pad_record(
             let mut notes = made.diagnostics;
             // A new library has regions for these.
             let openings = records.len();
-            let mut lost = Losses::default();
             lost.add(loss::OPENINGS, openings);
             notes.extend(lost.diagnostics(&name));
             return Ok((own, notes));

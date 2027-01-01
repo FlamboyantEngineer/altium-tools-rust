@@ -43,8 +43,10 @@ items of one. Boards are changed in place, see
   geometry block to 202 bytes, the extension length at byte 172 becomes 26. Shape edits set the
   enable byte at 531 with the per-layer shapes and corner radii. A round through pad with a different
   concentric diameter on the bottom alone uses the top, middle and bottom mode.
-- **AT-WR-2.4** Chamfered, trapezoid and custom pads become a square pad inside the copper, of half the
-  shorter side at most, plus regions of the exact shape on copper, mask and paste. The square is
+- **AT-WR-2.4** Chamfered, trapezoid and custom pads become a pad inside the copper, plus regions of the exact
+  shape on copper, mask and paste. With a hole in the copper it is a round or oval land around the hole, along
+  its slot, with the narrowest ring of the shape less 2 µm, since inner layers have no regions. Else it is a square
+  of half the shorter side at most, which is
   moved where the middle of the shape has no copper, by the hole offset for pads with a hole. Its
   own openings add nothing to the exact ones. The place is looked for on 16 lines in each direction,
   with the 4 widest spans of copper on each (`ANCHOR_LINES`, `ANCHOR_SPANS`). A shape without room
@@ -52,8 +54,9 @@ items of one. Boards are changed in place, see
 - **AT-WR-2.5** Pads without copper become regions on the mask and paste layers they open, larger or
   smaller by the pad's margins.
 - **AT-WR-2.6** A pad without a mask margin gets the rule mode with 4 mil. One without a paste margin
-  gets the rule mode with 0. Different paste margins for width and height become the smaller one,
-  reported.
+  gets the rule mode with 0. Different paste margins for width and height, as a ratio of the size gives
+  them, make the opening a region and the pad's own one closed. A pad that changes in place gets one margin instead,
+  reported: the smaller one, or the larger one where that would close the opening.
 - **AT-WR-2.7** Graphics and tracks are written on all copper layers, where the first inner layer is Mid-Layer 1, silkscreen, paste, mask,
   assembly (mechanical 13 and 14), courtyard (15 and 16) and mechanical 1 to 16. Outlines are tracks
   and arcs, filled shapes regions, Béziers 16 straight pieces. An arc without a sweep is a dot, and

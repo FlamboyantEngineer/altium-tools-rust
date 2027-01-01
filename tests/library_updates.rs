@@ -1280,6 +1280,7 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
         keepout: None,
         id: None,
     });
+    b.pads[0].shape = ecad_model::board::PadShape::Rect;
     b.pads[0].size = Size::new(2 * MM, MM);
     b.pads[0].paste = [true, false];
     b.pads[0].paste_margin_ratio = Some(-0.2);
@@ -1325,7 +1326,6 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
         "3D model scale(s)",
         "board outline(s)",
         "component placement(s)",
-        "different paste margin(s)",
         "hole(s) outside pads",
     ];
     assert_eq!(messages.len(), left_out.len(), "{messages:?}");
@@ -1341,7 +1341,11 @@ fn holes_are_written_and_what_is_left_out_is_reported() {
     assert_eq!(read.zones.len(), 1);
     assert_eq!(read.zones[0].holes.len(), 1);
     assert_eq!(read.zones[0].holes[0].bbox(), square(MM).bbox());
-    assert_eq!(read.pads[0].paste_margin, Some(-400_000));
+    assert_eq!(read.pads[0].paste, [false; 2]);
+    let paste = Layer::SolderPaste(Side::Top);
+    let opening = read.graphics.iter().find(|g| g.layer == paste).unwrap();
+    let size = opening.shape.bbox();
+    assert_eq!((size.width(), size.height()), (1_200_000, 600_000));
     // The designator and the value come from the part.
     let texts: Vec<_> = read.texts.iter().map(|t| t.text.text.as_str()).collect();
     assert_eq!(texts, ["T"]);
