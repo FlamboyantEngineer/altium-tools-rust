@@ -130,7 +130,7 @@ pub(super) const PAD_NARROW: Loss = Loss {
     code: "altium.lib.pad-not-written",
 };
 pub(super) const PASTE_MARGINS: Loss = Loss {
-    what: "different paste margin(s) for width and height (smaller one used)",
+    what: "different paste margin(s) for width and height (one used for both)",
     code: "altium.lib.paste-margin-approximated",
 };
 pub(super) const BODY_PLACED: Loss = Loss {

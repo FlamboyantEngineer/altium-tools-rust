@@ -59,8 +59,8 @@ use std::sync::Arc;
 
 use ecad_model::Diagnostic;
 use ecad_model::board::{
-    Board, BoardText, Component, Graphic, Hole, KeepOut, Model3d, ModelFormat, ModelSource, Pad,
-    PadCopper, PadKind, PadShape, TextRole,
+    Board, BoardText, Component, Drill, Graphic, Hole, KeepOut, Model3d, ModelFormat, ModelSource,
+    Pad, PadCopper, PadKind, PadShape, TextRole,
 };
 use ecad_model::geometry::{
     BBox, Contour, Coord, Dash, PathSegment, Point, Point3, Polygon, Shape, Size, normalize_degrees,
@@ -563,6 +563,56 @@ fn room(c: (f64, f64), rings: &[Vec<Point>]) -> f64 {
     }
 }
 
+/// How wide the copper ring around a drilled hole is where it is narrowest, when the hole lies in one of the copper
+/// `polygons`.
+fn ring(polygons: &[Polygon], drill: &Drill) -> Option<Coord> {
+    let half = (drill.slot_length.unwrap_or(0) - drill.diameter).max(0) / 2;
+    let end = Point::new(half, 0).rotated(Point::ZERO, drill.slot_rotation);
+    let slot = [drill.offset - end, drill.offset + end].map(|p| (p.x as f64, p.y as f64));
+    let widest = polygons.iter().filter_map(|p| {
+        let rings = std::iter::once(&p.outline).chain(&p.holes);
+        let rings: Vec<Vec<Point>> = rings.map(|r| r.flatten(1_000.0)).collect();
+        (room(slot[0], &rings) > 0.0).then(|| {
+            let edges = rings
+                .iter()
+                .flat_map(|r| r.iter().zip(r.iter().cycle().skip(1)));
+            let gaps =
+                edges.map(|(a, b)| segments_apart(slot, [a, b].map(|p| (p.x as f64, p.y as f64))));
+            gaps.fold(f64::INFINITY, f64::min)
+        })
+    });
+    let gap = widest.fold(0.0, f64::max) - drill.diameter as f64 / 2.0 - EDGE_SLACK;
+    (gap >= 1.0 && gap.is_finite()).then_some(gap as Coord)
+}
+
+/// The distance between two line segments.
+fn segments_apart(one: [(f64, f64); 2], other: [(f64, f64); 2]) -> f64 {
+    let to_line = |p: (f64, f64), [a, b]: [(f64, f64); 2]| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length = dx * dx + dy * dy;
+        let t = if length > 0.0 {
+            (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / length).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (a.0 + dx * t - p.0).hypot(a.1 + dy * t - p.1)
+    };
+    let side = |p: (f64, f64), [a, b]: [(f64, f64); 2]| {
+        (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+    };
+    let parts = |[a, b]: [(f64, f64); 2], line| side(a, line) * side(b, line) < 0.0;
+    if parts(one, other) && parts(other, one) {
+        return 0.0;
+    }
+    let ends = [
+        to_line(one[0], other),
+        to_line(one[1], other),
+        to_line(other[0], one),
+        to_line(other[1], one),
+    ];
+    ends.into_iter().fold(f64::INFINITY, f64::min)
+}
+
 /// The middle and side of a square pad inside the copper `polygons`, `side` wide when that
 /// fits: at the shape's origin when there is room, else where there is most of those tried.
 /// `None` when the copper is too narrow for one.
@@ -1050,9 +1100,12 @@ impl<'a> Footprint<'a> {
             size: pad.size,
             offset: Point::ZERO,
         };
-        // Native shapes; others are drawn as regions around a small square pad on the copper.
+        // Native shapes; others are drawn as regions around a pad that lies on the copper: as wide as it allows
+        // around a hole, whose inner layers have nothing else, else a small square.
+        let drill = pad.drill.as_ref().filter(|_| through);
         let min_side = pad.size.width.min(pad.size.height).max(1);
         let mut middle = Point::ZERO;
+        let mut turn = 0.0;
         let (code, alt, pct, size, custom) = match &pad.shape {
             PadShape::Circle => {
                 let side = pad.size.width.max(pad.size.height);
@@ -1070,15 +1123,24 @@ impl<'a> Footprint<'a> {
                 }
             }
             PadShape::Chamfered { .. } | PadShape::Trapezoid { .. } | PadShape::Custom { .. } => {
-                let Some((at, side)) = anchor(&face.polygons(), min_side / 2) else {
-                    self.skip(loss::PAD_NARROW);
-                    return;
-                };
-                middle = at;
-                (2, 2, 0, Size::new(side, side), true)
+                let polygons = face.polygons();
+                if let Some((d, ring)) = drill.and_then(|d| Some((d, ring(&polygons, d)?))) {
+                    middle = d.offset;
+                    // The land lies along the slot.
+                    turn = d.slot_length.map_or(0.0, |_| d.slot_rotation);
+                    let long = d.slot_length.unwrap_or(0).max(d.diameter);
+                    let size = Size::new(long + 2 * ring, d.diameter + 2 * ring);
+                    (1, 1, 0, size, true)
+                } else {
+                    let Some((at, side)) = anchor(&polygons, min_side / 2) else {
+                        self.skip(loss::PAD_NARROW);
+                        return;
+                    };
+                    middle = at;
+                    (2, 2, 0, Size::new(side, side), true)
+                }
             }
         };
-        let drill = pad.drill.as_ref().filter(|_| through);
         // Altium places the pad at its hole; the copper may be offset from it.
         let hole_offset = drill.map_or(middle, |d| d.offset);
         let at = pad.position + hole_offset.rotated(Point::ZERO, pad.rotation);
@@ -1114,24 +1176,22 @@ impl<'a> Footprint<'a> {
         set(45, drill.map_or(0, |d| iu(d.diameter)));
         let (paste_x, paste_y) = pad.paste_margins(&face);
         let has_paste = through || copper.from.side().is_some_and(|side| pad.has_paste(side));
+        // Altium has one margin for both axes. An opening with two is a region instead.
+        let own_paste = custom || paste_x != paste_y;
         // A margin that leaves no opening, the pad's own if it has one.
         let hidden_paste = pad
             .paste_margin
-            .filter(|m| !custom && m.saturating_mul(2).saturating_add(min_side) <= 0)
+            .filter(|m| !own_paste && m.saturating_mul(2).saturating_add(min_side) <= 0)
             .map_or_else(
                 || iu(pad.size.width.max(pad.size.height)).saturating_neg(),
                 iu,
             );
-        let (paste_mode, paste) = if custom || !has_paste {
+        let (paste_mode, paste) = if own_paste || !has_paste {
             (2u8, hidden_paste)
         } else if pad.paste_margin.is_none() && (paste_x, paste_y) == (0, 0) {
             (1, 0)
         } else {
-            // Altium has one margin for both axes. The smaller one never adds paste.
-            if paste_x != paste_y {
-                self.skip(loss::PASTE_MARGINS);
-            }
-            (2, iu(paste_x.min(paste_y)))
+            (2, iu(paste_x))
         };
         // The opening of a pad inside a drawn shape stays inside that shape's.
         let mask_margin = pad.mask_margin.or(custom.then_some(0));
@@ -1139,7 +1199,7 @@ impl<'a> Footprint<'a> {
         set(86, paste);
         set(90, mask);
         g[49..52].fill(code);
-        g[52..60].copy_from_slice(&normalize_degrees(pad.rotation).to_le_bytes());
+        g[52..60].copy_from_slice(&normalize_degrees(pad.rotation + turn).to_le_bytes());
         g[60] = u8::from(pad.kind != PadKind::NonPlated);
         g[62] = u8::from(bottom.is_some());
         g[101] = paste_mode;
@@ -1167,7 +1227,7 @@ impl<'a> Footprint<'a> {
         let slot = drill.and_then(|d| d.slot_length.filter(|&l| l > d.diameter));
         s.push(if slot.is_some() { 2 } else { 0 });
         puti(&mut s, slot.map_or(0, iu));
-        s.extend_from_slice(&drill.map_or(0.0, |d| d.slot_rotation).to_le_bytes());
+        s.extend_from_slice(&drill.map_or(0.0, |d| d.slot_rotation - turn).to_le_bytes());
         for _ in 0..32 {
             puti(&mut s, iu(copper_offset.x));
         }
@@ -1215,7 +1275,7 @@ impl<'a> Footprint<'a> {
             // Altium's own pads have a mask opening where they have copper, and paste on one
             // side when they have no hole.
             let native = lands && !custom;
-            self.openings(pad, side, !native, !native || through);
+            self.openings(pad, side, !native, !native || through || own_paste);
         }
     }
 

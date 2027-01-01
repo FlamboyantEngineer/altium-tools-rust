@@ -648,3 +648,88 @@ fn a_model_without_an_extension_stays_a_step_model() {
     assert_eq!(back.components[0].models[0].format, ModelFormat::Step);
     reports(&library(&[back]).diagnostics, &[]);
 }
+
+/// AT-WR-2.6: a ratio of a long, narrow pad leaves the opening that KiCad makes.
+#[test]
+fn a_relative_paste_margin_keeps_the_opening_of_a_narrow_pad() {
+    let mut narrow = pad("1");
+    narrow.size = Size::new(1_475_000, 300_000);
+    narrow.paste_margin_ratio = Some(-0.125);
+    let w = library(&[footprint("A", vec![narrow.clone()])]);
+    reports(&w.diagnostics, &[]);
+    let a = read(&w.bytes, "A");
+    assert_eq!(a.pads[0].paste, [false; 2]);
+    let paste = boxes(&a, Layer::SolderPaste(Side::Top));
+    assert_eq!(paste.len(), 1);
+    assert!(
+        (paste[0].0 - 1_106_250).abs() < 6 && (paste[0].1 - 225_000).abs() < 6,
+        "{paste:?}"
+    );
+
+    // A pad that changes in place has no region, and keeps an opening too.
+    let plain = Pad {
+        paste_margin_ratio: None,
+        ..narrow
+    };
+    let old = library(&[footprint("A", vec![plain])]);
+    let mut after = read(&old.bytes, "A");
+    after.pads[0].paste_margin_ratio = Some(-0.125);
+    let changed = update_footprint(&old.bytes, "A", &after).unwrap();
+    reports(&changed.diagnostics, &["1 different paste margin(s)"]);
+    let own = &read(&changed.bytes, "A").pads[0];
+    assert_eq!(own.paste, [true, false]);
+    assert!((own.paste_margin.unwrap() + 37_500).abs() < 6);
+}
+
+/// AT-WR-2.4: inner layers have only the pad itself, which has to keep its ring.
+#[test]
+fn a_drilled_pad_of_its_own_shape_keeps_the_ring_around_its_hole() {
+    let mut cut = through("1");
+    cut.size = Size::new(1_700_000, 1_700_000);
+    cut.shape = PadShape::Chamfered {
+        chamfer: 300_000,
+        corners: [true, false, false, false],
+        corner_radius: 0,
+    };
+    let hole = cut.drill.as_mut().unwrap();
+    hole.diameter = MM;
+    let mut slot = cut.clone();
+    slot.size = Size::new(3 * MM, 3 * MM);
+    slot.rotation = 30.0;
+    let hole = slot.drill.as_mut().unwrap();
+    (hole.slot_length, hole.slot_rotation) = (Some(2 * MM), 45.0);
+    hole.offset = Point::new(100_000, 0);
+    let w = library(&[
+        footprint("A", vec![cut]),
+        footprint("B", vec![slot.clone()]),
+    ]);
+    reports(&w.diagnostics, &[]);
+    let land = &read(&w.bytes, "A").pads[0];
+    assert_eq!(land.shape, PadShape::Circle);
+    assert!(
+        (1_690_000..=1_700_000).contains(&land.size.width),
+        "{:?}",
+        land.size
+    );
+
+    let land = &read(&w.bytes, "B").pads[0];
+    let hole = land.drill.as_ref().unwrap();
+    assert!(
+        land.size.width > 2 * MM && land.size.height > MM,
+        "{:?}",
+        land.size
+    );
+    // The hole stays where it was and as it was turned.
+    assert!((land.rotation + hole.slot_rotation - 75.0).abs() < 1e-6);
+    let place = slot.position + hole_offset(&slot);
+    let now = land.position + hole_offset(land);
+    assert!(
+        (now.x - place.x).abs() < 6 && (now.y - place.y).abs() < 6,
+        "{now:?}"
+    );
+}
+
+fn hole_offset(pad: &Pad) -> Point {
+    let drill = pad.drill.as_ref().unwrap();
+    drill.offset.rotated(Point::ZERO, pad.rotation)
+}

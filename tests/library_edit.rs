@@ -320,3 +320,13 @@ fn the_model_is_replaced_and_leaves_with_its_footprint() {
         .bytes;
     assert_eq!(footprint(&same, name).pads.len(), 2);
 }
+
+/// Altium has one description. Which spelling of the key brings it is no loss.
+#[test]
+fn a_new_description_of_a_symbol_is_written_without_a_warning() {
+    let mut after = symbol(SYMBOLS, "Position");
+    after.properties.insert("Description".into(), "New".into());
+    let done = update_symbol(SYMBOLS, "Position", &after).unwrap();
+    assert_eq!(done.item.description(), "New");
+    assert!(done.diagnostics.is_empty(), "{:?}", done.diagnostics);
+}
