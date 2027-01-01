@@ -69,6 +69,11 @@ fn set(model: PartModel) -> SimulationChange {
     }
 }
 
+fn found(bytes: &[u8]) -> Option<PartModel> {
+    let all = read_simulation(bytes).unwrap().parts;
+    all.into_iter().find(|p| p.id == RESISTOR).map(|p| p.model)
+}
+
 /// AT-ED-8.1, AT-ED-8.2
 #[test]
 fn a_model_is_set_changed_and_removed() {
@@ -77,10 +82,6 @@ fn a_model_is_set_changed_and_removed() {
     let added = run(&before, &[set(sine())]);
     let now = read_simulation(&added).unwrap();
     assert_eq!(now.parts.len(), old.parts.len() + 1);
-    let found = |bytes: &[u8]| {
-        let all = read_simulation(bytes).unwrap().parts;
-        all.into_iter().find(|p| p.id == RESISTOR).map(|p| p.model)
-    };
     assert_eq!(found(&added), Some(sine()));
     // Another kind has other parameters, and the pins stay when none are given.
     let value = PartModel {
@@ -138,9 +139,25 @@ fn a_model_of_a_file_is_set_with_an_open_node() {
         )
     );
     let bytes = run(&sample(), &[set(model.clone())]);
-    let all = read_simulation(&bytes).unwrap().parts;
-    let found = all.into_iter().find(|p| p.id == RESISTOR).unwrap();
-    assert_eq!(found.model, model);
+    assert_eq!(found(&bytes), Some(model));
+}
+
+/// AT-ED-8.2, AT-ED-8.7
+#[test]
+fn trailing_and_fully_open_nodes_stay_open_when_parameters_change() {
+    let mut bytes = run(&sample(), &[set(sine())]);
+    for first in ["2", ""] {
+        let mut model = sine();
+        model.pins = vec![first.into(), String::new()];
+        bytes = run(&bytes, &[set(model.clone())]);
+        assert_eq!(found(&bytes), Some(model.clone()));
+
+        model.parameters[1].1 = "10".into();
+        let mut change = model.clone();
+        change.pins.clear();
+        bytes = run(&bytes, &[set(change)]);
+        assert_eq!(found(&bytes), Some(model));
+    }
 }
 
 /// AT-ED-8.3, AT-SCH-7.10

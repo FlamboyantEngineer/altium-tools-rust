@@ -258,7 +258,11 @@ fn read_model(sheet: &Sheet, component: usize, at: usize) -> PartModel {
             None => model.parameters.push((name.to_owned(), text)),
         }
     }
-    let mut rows = pin_rows(sheet, at).1;
+    let (map, mut rows) = pin_rows(sheet, at);
+    if map.is_none() {
+        model.pins = pins(sheet, component);
+        return model;
+    }
     rows.sort_by_key(|(_, _, node)| *node);
     // A node that goes to no pin has no row.
     for (_, pin, node) in rows {
@@ -268,8 +272,17 @@ fn read_model(sheet: &Sheet, component: usize, at: usize) -> PartModel {
         }
         model.pins.push(pin);
     }
-    if model.pins.is_empty() {
-        model.pins = pins(sheet, component);
+    // A trailing open node has no later row to give its place. Even when
+    // every node is open, the netlist template still names them as %1, %2, ...
+    let last = model
+        .netlist
+        .split_ascii_whitespace()
+        .filter_map(|word| word.strip_prefix('%')?.parse::<usize>().ok())
+        .filter(|&n| n <= MOST_NODES)
+        .max()
+        .unwrap_or_default();
+    if model.pins.len() < last {
+        model.pins.resize(last, String::new());
     }
     model
 }
@@ -557,14 +570,17 @@ fn set_model(
         sheet.set(at, "ModelDatafileEntity0", &model.file);
         sheet.set(at, "ModelDatafileKind0", "SIM");
     }
-    let (map, rows) = pin_rows(sheet, at);
-    let map = map.unwrap_or_else(|| sheet.push(Some(at), owned_record(rec::MAP_DEFINER_LIST, at)));
-    let pins = if model.pins.is_empty() {
-        known
-    } else {
-        &model.pins
-    };
-    if rows.is_empty() {
+    // An existing, empty map deliberately connects nothing. Changing
+    // parameters without supplying a pin map must preserve it too.
+    if found.is_none() || !model.pins.is_empty() {
+        let map = sheet.owned(at, rec::MAP_DEFINER_LIST).next();
+        let map =
+            map.unwrap_or_else(|| sheet.push(Some(at), owned_record(rec::MAP_DEFINER_LIST, at)));
+        let pins = if model.pins.is_empty() {
+            known
+        } else {
+            &model.pins
+        };
         let connected = pins.iter().enumerate().filter(|(_, p)| !p.is_empty());
         for (node, pin) in connected {
             let mut row = owned_record(rec::MAP_DEFINER, map);
