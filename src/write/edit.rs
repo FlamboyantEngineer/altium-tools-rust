@@ -1394,7 +1394,17 @@ impl Symbol {
             let keys = before.properties.keys().chain(after.properties.keys());
             for key in keys.collect::<BTreeSet<_>>() {
                 let of = |s: &SchSymbol| s.properties.get(key).cloned();
-                let (b, a, g) = (of(before), of(after), of(got));
+                let (b, a) = (of(before), of(after));
+                // Altium has one description, which the reader gives in lower case.
+                let g = if key.eq_ignore_ascii_case("description") {
+                    let mut all = got.properties.iter();
+                    let same = |(k, v): &(&String, &String)| {
+                        k.eq_ignore_ascii_case(key) && Some(*v) == a.as_ref()
+                    };
+                    all.find(same).map(|(_, v)| v.clone()).or_else(|| of(got))
+                } else {
+                    of(got)
+                };
                 // The reader's own copies, and what the component's record holds, where empty
                 // is not there.
                 let copy = ["datasheet", "description"].contains(&key.as_str());
