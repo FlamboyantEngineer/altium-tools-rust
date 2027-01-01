@@ -14,7 +14,7 @@ use ecad_model::geometry::{
 use ecad_model::schematic::{
     BoxMargins, Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, PageFrame, Pin,
     PinDecoration, PinElectrical, SchArea, SchAreaKind, SchGraphic, SchHyperlink, SchImage,
-    SchSymbol, SchTextBox, Schematic, Sheet, SheetSymbol, UnitBody, Wire,
+    SchSymbol, SchTextBox, Schematic, Sheet, SheetSymbol, SimProbe, SimProbeKind, UnitBody, Wire,
 };
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
@@ -72,6 +72,7 @@ pub(crate) mod rec {
     pub const MAP_DEFINER: i64 = 47;
     pub const IMPL_PARAMS: i64 = 48;
     pub const NOTE: i64 = 209;
+    pub const PROBE: i64 = 210;
     pub const COMPILE_MASK: i64 = 211;
     pub const HARNESS_CONNECTOR: i64 = 215;
     pub const HARNESS_ENTRY: i64 = 216;
@@ -452,6 +453,35 @@ impl PlacedParts {
 
 pub(crate) fn owner_of(record: &Props) -> Option<usize> {
     usize::try_from(record.int("OWNERINDEX")?).ok()
+}
+
+/// A simulation probe, with the parameters that it owns.
+pub(crate) fn probe(p: &Props, owned: &[&Props]) -> SimProbe {
+    let parameter = |name: &str| {
+        let mut own = owned
+            .iter()
+            .filter(|o| o.int("RECORD") == Some(rec::PARAMETER));
+        own.find(|o| o.str("NAME").eq_ignore_ascii_case(name))
+            .map_or("", |o| o.str("TEXT"))
+            .trim()
+    };
+    let kind = match parameter("SimulationProbe").to_ascii_uppercase().as_str() {
+        "I" => SimProbeKind::Current,
+        "P" => SimProbeKind::Power,
+        "VD+" => SimProbeKind::DifferencePlus,
+        "VD-" => SimProbeKind::DifferenceMinus,
+        _ => SimProbeKind::Voltage,
+    };
+    let name = Some(parameter("ProbeName")).filter(|n| !n.is_empty());
+    SimProbe {
+        kind,
+        position: pt(p, "LOCATION"),
+        name: name.unwrap_or(p.str("NAME")).to_owned(),
+        value: parameter("ProbeValueDisplay").to_owned(),
+        color: Some(p.color("COLOR").unwrap_or(ABSENT_COLOR)),
+        inactive: false,
+        uid: p.get("UNIQUEID").map(str::to_owned),
+    }
 }
 
 /// Whether `p` lies within a micrometre of the segment from `a` to `b`.
@@ -1922,6 +1952,10 @@ impl<'a, 'd> SheetReader<'a, 'd> {
                     sheet.labels.push(label);
                 }
                 rec::COMPILE_MASK | rec::BLANKET => sheet.areas.push(self.area(i, kind, p)),
+                rec::PROBE => {
+                    let own: Vec<_> = self.children[i].iter().map(|&c| &records[c]).collect();
+                    sheet.probes.push(probe(p, &own));
+                }
                 rec::HYPERLINK => sheet.hyperlinks.push(SchHyperlink {
                     text: self.text(p, artwork::multiline(p.str("TEXT")), pt(p, "LOCATION")),
                     url: p.str("URL").to_owned(),

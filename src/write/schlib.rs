@@ -138,8 +138,7 @@ impl Record {
     /// Adds a coordinate in schematic units, with the fraction Altium keeps beside it. Zero is
     /// left out, as Altium does.
     fn length(self, key: &str, nm: Coord) -> Self {
-        let hundred_thousandths = (nm as f64 * 100_000.0 / UNIT as f64).round() as i64;
-        let (whole, rest) = (hundred_thousandths / 100_000, hundred_thousandths % 100_000);
+        let (whole, rest) = units_of(nm);
         let mut out = self;
         if whole != 0 {
             out = out.with(key, whole);
@@ -171,6 +170,12 @@ impl Record {
         }
         self
     }
+}
+
+/// A length in schematic units, and what is left of it in hundred thousandths of one.
+pub(crate) fn units_of(nm: Coord) -> (i64, i64) {
+    let hundred_thousandths = (nm as f64 * 100_000.0 / UNIT as f64).round() as i64;
+    (hundred_thousandths / 100_000, hundred_thousandths % 100_000)
 }
 
 /// A font of a library.

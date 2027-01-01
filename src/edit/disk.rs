@@ -7,7 +7,10 @@ use ecad_edit::file::{Keep, ReplaceError, backup_of, replace};
 use ecad_edit::{Access, Applied, ApplyError, Change, Snapshot, Target};
 use ecad_model::stackup::Stackup;
 
-use super::{BoardBytes, EditError, FieldChange, FieldsChanged, StackupChanged, change_fields};
+use super::{
+    BoardBytes, EditError, FieldChange, FieldsChanged, SimulationChange, SimulationChanged,
+    StackupChanged, change_fields, change_simulation,
+};
 
 /// Altium Designer puts no file beside one that it has open.
 fn no_lock(_: &Path) -> Option<PathBuf> {
@@ -125,16 +128,49 @@ pub fn change_fields_in_file(
     changes: &[FieldChange],
     keep: Keep,
 ) -> Result<FieldsChanged, EditError> {
+    in_file(path, keep, |bytes| {
+        let result = change_fields(bytes, changes)?;
+        let written = (!result.changed.is_empty()).then(|| result.bytes.clone());
+        Ok((result, written))
+    })
+    .map(|(mut result, backup)| {
+        result.backup = backup;
+        result
+    })
+}
+
+/// [`change_simulation`] on a `.SchDoc` file, as [`change_fields_in_file`]. Returns the path of the backup too.
+///
+/// # Errors
+/// As [`change_fields_in_file`].
+pub fn change_simulation_in_file(
+    path: &Path,
+    changes: &[SimulationChange],
+    keep: Keep,
+) -> Result<(SimulationChanged, Option<PathBuf>), EditError> {
+    in_file(path, keep, |bytes| {
+        let result = change_simulation(bytes, changes)?;
+        let written = (!result.changed.is_empty()).then(|| result.bytes.clone());
+        Ok((result, written))
+    })
+}
+
+/// Changes a file by its bytes, and again when somebody saved it meanwhile. Returns the path of the backup too.
+fn in_file<T>(
+    path: &Path,
+    keep: Keep,
+    change: impl Fn(&[u8]) -> Result<(T, Option<Vec<u8>>), EditError>,
+) -> Result<(T, Option<PathBuf>), EditError> {
     for _ in 0..TRIES {
         let bytes = read_file(path)?;
-        let mut result = change_fields(&bytes, changes)?;
-        if !result.changed.is_empty() {
-            result.backup = match replace(path, &bytes, &result.bytes, keep, no_lock) {
-                Err(ReplaceError::Changed(_)) => continue,
-                done => done?,
-            };
+        let (result, written) = change(&bytes)?;
+        let Some(written) = written else {
+            return Ok((result, None));
+        };
+        match replace(path, &bytes, &written, keep, no_lock) {
+            Err(ReplaceError::Changed(_)) => {}
+            done => return Ok((result, done?)),
         }
-        return Ok(result);
     }
     Err(EditError::Changed(path.to_owned()))
 }

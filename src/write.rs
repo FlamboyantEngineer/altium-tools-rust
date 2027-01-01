@@ -46,6 +46,8 @@ pub(crate) use artwork::{VIA_FINISH_END, finish_via, has_finish, via_record};
 #[cfg(feature = "edit")]
 pub(crate) use edit::Raw;
 use loss::{Loss, Losses};
+#[cfg(feature = "edit")]
+pub(crate) use schlib::units_of;
 pub use schlib::{SymbolLibraryOptions, schlib};
 pub use store::{FootprintLibrary, SymbolLibrary};
 pub(crate) use store::{expect_footprints, expect_symbols, footprint_in, symbol_in};
