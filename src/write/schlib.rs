@@ -839,33 +839,7 @@ impl Component {
         }
         let parameters = self.records;
         self.text(Record::new(48).with("OwnerIndex", own));
-        let mut netlist = "@DESIGNATOR".to_owned();
-        for i in 1..=m.nodes.len() {
-            let _ = write!(netlist, " %{i}");
-        }
-        // A plain element's first parameter is its value; it has no model to name.
-        let mut params: Vec<(&str, &str)> = m
-            .params
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        if m.name.is_empty() {
-            if let Some(first) = params.first_mut() {
-                first.0 = "Value";
-                netlist.push_str(" @VALUE");
-            }
-        } else {
-            netlist.push_str(" @MODEL");
-        }
-        let named = &params[usize::from(m.name.is_empty() && !params.is_empty())..];
-        // `?P|…|` stands for its text when P is set. Altium keeps the bars as broken bars, since
-        // a bar ends a field.
-        if prefix == "X" && !named.is_empty() {
-            netlist.push_str(" #|PARAMS:|");
-        }
-        for (k, _) in named {
-            let _ = write!(netlist, " ?{k}|{k}=@{k}|");
-        }
+        let (netlist, params) = netlist_line(m);
         let fixed = [
             ("Kind", kind),
             ("SubKind", sub_kind),
@@ -1072,8 +1046,41 @@ pub(super) fn parameter(symbol: &str, key: &str, value: &str) -> Record {
     Record::new(41).hidden_parameter(symbol, key, value)
 }
 
+/// The template of the netlist line of a model, and the parameters that it takes.
+pub(crate) fn netlist_line(m: &SimModel) -> (String, Vec<(&str, &str)>) {
+    let (prefix, ..) = simulation_kind(&m.kind);
+    let mut netlist = "@DESIGNATOR".to_owned();
+    for i in 1..=m.nodes.len() {
+        let _ = write!(netlist, " %{i}");
+    }
+    // A plain element's first parameter is its value; it has no model to name.
+    let mut params: Vec<(&str, &str)> = m
+        .params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    if m.name.is_empty() {
+        if let Some(first) = params.first_mut() {
+            first.0 = "Value";
+            netlist.push_str(" @VALUE");
+        }
+    } else {
+        netlist.push_str(" @MODEL");
+    }
+    let named = &params[usize::from(m.name.is_empty() && !params.is_empty())..];
+    // `?P|…|` stands for its text when P is set. Altium keeps the bars as broken bars, since
+    // a bar ends a field.
+    if prefix == "X" && !named.is_empty() {
+        netlist.push_str(" #|PARAMS:|");
+    }
+    for (k, _) in named {
+        let _ = write!(netlist, " ?{k}|{k}=@{k}|");
+    }
+    (netlist, params)
+}
+
 /// Altium's SPICE prefix, model kind and sub-kind of a model type.
-fn simulation_kind(kind: &str) -> (&'static str, &'static str, &'static str) {
+pub(crate) fn simulation_kind(kind: &str) -> (&'static str, &'static str, &'static str) {
     match kind.to_ascii_uppercase().as_str() {
         "D" => ("D", "General", "Diode"),
         "R" | "RES" => ("R", "General", "Resistor"),

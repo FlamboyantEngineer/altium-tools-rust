@@ -2,13 +2,13 @@
 
 use std::collections::BTreeSet;
 
-use ecad_model::schematic::{SimProbe, SimProbeKind};
+use ecad_model::schematic::{SimModel, SimProbe, SimProbeKind};
 
 use super::fields::{Sheet, open};
 use super::{EditError, FieldConflict, unsupported};
 use crate::props::Props;
 use crate::sch::{probe, rec};
-use crate::write::{Raw, units_of};
+use crate::write::{Raw, netlist_line, simulation_kind, units_of};
 
 /// The simulation model of a part on a sheet.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -30,8 +30,35 @@ pub struct PartModel {
     /// The parameters of the model in order, without those above.
     pub parameters: Vec<(String, String)>,
     /// The pin of each node of the netlist line, `%1` first, by its designator. Empty keeps the pins of a model that is
-    /// changed, and connects the pins by their order in a new one.
+    /// changed, and connects the pins by their order in a new one. An empty pin leaves its node open.
     pub pins: Vec<String>,
+}
+
+impl PartModel {
+    /// The model as a library symbol with `model` would have it, with the file it is from. A node without a pin stays open.
+    pub fn of(model: &SimModel) -> Self {
+        let (prefix, kind, sub_kind) = simulation_kind(&model.kind);
+        let (netlist, parameters) = netlist_line(model);
+        let owned = |(k, v): (&str, &str)| (k.to_owned(), v.to_owned());
+        Self {
+            name: if model.name.is_empty() {
+                sub_kind.to_owned()
+            } else {
+                model.name.clone()
+            },
+            kind: kind.to_owned(),
+            sub_kind: sub_kind.to_owned(),
+            prefix: prefix.to_owned(),
+            netlist,
+            file: model.file.clone(),
+            parameters: parameters.into_iter().map(owned).collect(),
+            pins: model
+                .nodes
+                .iter()
+                .map(|n| n.pin.clone().unwrap_or_default())
+                .collect(),
+        }
+    }
 }
 
 /// A part with its simulation model.
@@ -194,6 +221,9 @@ fn parameters_of(sheet: &Sheet, model: usize) -> (Option<usize>, Vec<usize>) {
     (list, own.unwrap_or_default())
 }
 
+/// The most nodes of a model that are told apart.
+const MOST_NODES: usize = 10_000;
+
 /// The rows of a model's pin map: their records, pins and nodes.
 fn pin_rows(sheet: &Sheet, model: usize) -> (Option<usize>, Vec<(usize, String, usize)>) {
     let map = sheet.owned(model, rec::MAP_DEFINER_LIST).next();
@@ -230,7 +260,14 @@ fn read_model(sheet: &Sheet, component: usize, at: usize) -> PartModel {
     }
     let mut rows = pin_rows(sheet, at).1;
     rows.sort_by_key(|(_, _, node)| *node);
-    model.pins = rows.into_iter().map(|(_, pin, _)| pin).collect();
+    // A node that goes to no pin has no row.
+    for (_, pin, node) in rows {
+        let open = node.saturating_sub(1).min(MOST_NODES);
+        if model.pins.len() < open {
+            model.pins.resize(open, String::new());
+        }
+        model.pins.push(pin);
+    }
     if model.pins.is_empty() {
         model.pins = pins(sheet, component);
     }
@@ -295,7 +332,11 @@ fn one(sheet: &mut Sheet, change: &SimulationChange) -> Result<Option<String>, F
             check(model)?;
             let units = sheet.part(part).map_err(SimulationConflict::Part)?;
             let known: Vec<String> = units.iter().flat_map(|u| pins(sheet, *u)).collect();
-            if let Some(pin) = model.pins.iter().find(|p| !known.contains(p)) {
+            if let Some(pin) = model
+                .pins
+                .iter()
+                .find(|p| !p.is_empty() && !known.contains(p))
+            {
                 return Err(SimulationConflict::NoPin(pin.clone()).into());
             }
             // The places move when records are removed, so the parts are looked up by what stays.
@@ -524,7 +565,8 @@ fn set_model(
         &model.pins
     };
     if rows.is_empty() {
-        for (node, pin) in pins.iter().enumerate() {
+        let connected = pins.iter().enumerate().filter(|(_, p)| !p.is_empty());
+        for (node, pin) in connected {
             let mut row = owned_record(rec::MAP_DEFINER, map);
             row.set("DesIntf", Some(pin));
             row.set("DesImpCount", Some("1"));

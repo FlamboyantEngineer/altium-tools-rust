@@ -6,7 +6,7 @@ use altium_tools::edit::{
 };
 use altium_tools::read_schdoc;
 use ecad_model::geometry::{Color, Point, mil};
-use ecad_model::schematic::{Sheet, SimProbe, SimProbeKind};
+use ecad_model::schematic::{Sheet, SimModel, SimNode, SimProbe, SimProbeKind};
 
 const RESISTOR: &str = "QGWUWWUG";
 
@@ -108,6 +108,39 @@ fn a_model_is_set_changed_and_removed() {
     );
     assert_eq!(read_simulation(&removed).unwrap(), old);
     assert_eq!(sheet(&removed), sheet(&before));
+}
+
+/// AT-ED-8.7
+#[test]
+fn a_model_of_a_file_is_set_with_an_open_node() {
+    let node = |name: &str, pin: Option<&str>| SimNode {
+        name: name.into(),
+        pin: pin.map(str::to_owned),
+    };
+    let model = SimModel {
+        name: "TLV431".into(),
+        kind: "SUBCKT".into(),
+        file: "tlv431.lib".into(),
+        nodes: vec![node("A", Some("2")), node("NC", None), node("K", Some("1"))],
+        params: vec![("IQ".into(), "80u".into())],
+        ..SimModel::default()
+    };
+    let model = PartModel::of(&model);
+    assert_eq!(
+        model.netlist,
+        "@DESIGNATOR %1 %2 %3 @MODEL #|PARAMS:| ?IQ|IQ=@IQ|"
+    );
+    assert_eq!(
+        (model.sub_kind.as_str(), &model.pins),
+        (
+            "Spice Subcircuit",
+            &vec!["2".to_owned(), String::new(), "1".to_owned()]
+        )
+    );
+    let bytes = run(&sample(), &[set(model.clone())]);
+    let all = read_simulation(&bytes).unwrap().parts;
+    let found = all.into_iter().find(|p| p.id == RESISTOR).unwrap();
+    assert_eq!(found.model, model);
 }
 
 /// AT-ED-8.3, AT-SCH-7.10
