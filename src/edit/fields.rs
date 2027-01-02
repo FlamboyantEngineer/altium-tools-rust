@@ -28,9 +28,11 @@ pub(super) struct Sheet {
     owned: HashMap<usize, Vec<usize>>,
     /// The places of the components, by designator and by unique id.
     by_designator: HashMap<String, Vec<usize>>,
-    by_id: HashMap<String, Vec<usize>>,
+    pub(super) by_id: HashMap<String, Vec<usize>>,
     /// The unique ids of all records.
     ids: HashSet<String>,
+    /// Original places stay valid until all changes have been made.
+    removed: BTreeSet<usize>,
 }
 
 impl Sheet {
@@ -38,16 +40,10 @@ impl Sheet {
         let missing = EditError::Read(Error::MissingStream("FileHeader"));
         let data = cf.stream("/FileHeader").ok_or(missing)?;
         let rows = split_properties(&data).ok_or_else(|| damaged("FileHeader"))?;
-        let (mut records, mut parsed) = (Vec::new(), Vec::new());
-        for (kind, body) in rows {
-            let properties = if kind == 0 {
-                Props::parse(body)
-            } else {
-                Props::default()
-            };
-            parsed.push(properties);
-            records.push(Raw::new(kind, body.to_vec()));
-        }
+        let (records, parsed): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .map(|(kind, body)| Raw::parsed(kind, body.to_vec()))
+            .unzip();
         if records.is_empty() {
             return Err(damaged("FileHeader"));
         }
@@ -55,34 +51,66 @@ impl Sheet {
     }
 
     /// The bytes of the file with these records. The sheet had `before` of them.
-    pub(super) fn write(&mut self, cf: &Compound<'_>, before: usize) -> Result<Vec<u8>, EditError> {
-        let more = self.records.len() as i64 - before as i64;
+    pub(super) fn write(mut self, cf: &Compound<'_>, before: usize) -> Result<Vec<u8>, EditError> {
+        let more = (self.records.len() - self.removed.len()) as i64 - before as i64;
         if let Some(weight) = self.parsed[0].int("WEIGHT").filter(|_| more != 0) {
             self.set(0, "Weight", &weight.saturating_add(more).to_string());
         }
+        let removed: Vec<_> = self.removed.into_iter().collect();
         let mut stream = Vec::with_capacity(self.records.iter().map(|r| r.body.len() + 4).sum());
-        for record in &self.records {
-            let length = u32::try_from(record.body.len()).unwrap_or(u32::MAX);
-            if length > 0x00FF_FFFF {
-                return Err(unsupported("a text is too long"));
+        for (i, (mut record, props)) in self.records.into_iter().zip(self.parsed).enumerate() {
+            if removed.binary_search(&i).is_ok() {
+                continue;
             }
-            stream.extend_from_slice(&(length | record.kind << 24).to_le_bytes());
-            stream.extend_from_slice(&record.body);
+            if i > 0 && !removed.is_empty() {
+                renumber(&mut record, &props, &removed)?;
+            }
+            append(&mut stream, &record)?;
         }
         let mut writer = cf.to_writer().ok_or_else(|| damaged("the container"))?;
         writer.set_stream("FileHeader", stream);
+        if !removed.is_empty()
+            && let Some(extra) = cf.stream("/Additional")
+        {
+            let rows = split_properties(&extra).ok_or_else(|| damaged("Additional"))?;
+            let mut out = Vec::with_capacity(extra.len());
+            for (i, (kind, body)) in rows.into_iter().enumerate() {
+                let (mut record, props) = Raw::parsed(kind, body.to_vec());
+                if i > 0 && !props.bool("OWNERINDEXADDITIONALLIST") {
+                    renumber(&mut record, &props, &removed)?;
+                }
+                append(&mut out, &record)?;
+            }
+            if out != extra {
+                writer.set_stream("Additional", out);
+            }
+        }
         Ok(writer.finish())
     }
 
-    pub(super) fn new(records: Vec<Raw>, parsed: Vec<Props>) -> Self {
+    /// Hide the whole subtree from subsequent changes. Its former ids stay
+    /// reserved so a later reference cannot accidentally pick up a new probe.
+    pub(super) fn remove(&mut self, mut pending: Vec<usize>) {
+        while let Some(i) = pending.pop() {
+            if i != 0 && self.removed.insert(i) {
+                self.parsed[i] = Props::default();
+                if let Some(children) = self.owned.remove(&i) {
+                    pending.extend(children);
+                }
+            }
+        }
+    }
+
+    fn new(records: Vec<Raw>, parsed: Vec<Props>) -> Self {
         let mut sheet = Self {
             records,
             owned: HashMap::new(),
+            removed: BTreeSet::new(),
             by_designator: HashMap::new(),
             by_id: HashMap::new(),
             ids: parsed
                 .iter()
-                .map(|p| p.str("UNIQUEID").to_owned())
+                .filter_map(|p| p.get("UNIQUEID").map(str::to_owned))
                 .collect(),
             parsed,
         };
@@ -122,23 +150,37 @@ impl Sheet {
         found.next().map_or("", |i| self.parsed[i].str("TEXT"))
     }
 
+    // An omitted unit is unit 1, as when reading the sheet.
+    fn same_part(&self, found: &[usize]) -> bool {
+        let mut records = found.iter().map(|&i| &self.parsed[i]);
+        let mut names = records.clone().map(|p| p.str("LIBREFERENCE"));
+        let first = names.next();
+        let mut units = BTreeSet::new();
+        names.all(|name| Some(name) == first)
+            && records.all(|p| units.insert(p.int("CURRENTPARTID").unwrap_or(1)))
+    }
+
+    /// Distinct units of one annotated part. A shared placeholder like R? cannot identify them.
+    pub(super) fn units(&self, component: usize) -> Option<&[usize]> {
+        let name = self.designator(component);
+        let group = self.by_designator.get(name)?;
+        (group.len() > 1 && !name.ends_with('?') && self.same_part(group)).then_some(group)
+    }
+
     /// The components of a part: one, or one for each of its units on the sheet.
     pub(super) fn part(&self, name: &str) -> Result<Vec<usize>, FieldConflict> {
-        let named = self
-            .by_designator
-            .get(name)
-            .or_else(|| self.by_id.get(name));
-        let found = named.ok_or(FieldConflict::NoPart)?;
-        // An omitted unit is unit 1, as when reading the sheet.
-        let same_part = || {
-            let mut records = found.iter().map(|&i| &self.parsed[i]);
-            let mut names = records.clone().map(|p| p.str("LIBREFERENCE"));
-            let first = names.next();
-            let mut units = BTreeSet::new();
-            names.all(|name| Some(name) == first)
-                && records.all(|p| units.insert(p.int("CURRENTPARTID").unwrap_or(1)))
+        let found = if let Some(group) = self.by_designator.get(name) {
+            group
+        } else {
+            let group = self.by_id.get(name).ok_or(FieldConflict::NoPart)?;
+            if let [component] = group[..]
+                && let Some(units) = self.units(component)
+            {
+                return Ok(units.to_vec());
+            }
+            group
         };
-        if found.len() > 1 && !same_part() {
+        if found.len() > 1 && !self.same_part(found) {
             let ids = found
                 .iter()
                 .map(|i| self.parsed[*i].str("UNIQUEID").to_owned());
@@ -147,7 +189,7 @@ impl Sheet {
         Ok(found.clone())
     }
 
-    fn parameter(&self, component: usize, name: &str) -> Option<usize> {
+    pub(super) fn parameter(&self, component: usize, name: &str) -> Option<usize> {
         let named = |i: &usize| self.parsed[*i].str("NAME").eq_ignore_ascii_case(name);
         self.owned(component, rec::PARAMETER).find(named)
     }
@@ -195,32 +237,42 @@ impl Sheet {
         self.parsed[at] = Props::parse(&self.records[at].body);
     }
 
-    fn add(&mut self, component: usize, change: &FieldChange) {
-        let near = &self.parsed[component];
-        let mut record = Raw::new(0, Vec::new());
-        let owner = (component - 1).to_string();
-        let id = self.new_id(&format!("{}/{}", near.str("UNIQUEID"), change.field));
-        // As Altium writes a parameter that was added by hand. The place counts once it is shown.
+    pub(super) fn add_parameter(
+        &mut self,
+        owner: usize,
+        seed: Option<&str>,
+        name: &str,
+        text: &str,
+        hidden: bool,
+    ) {
+        let near = &self.parsed[owner];
+        let seed = seed.unwrap_or_else(|| near.str("UNIQUEID"));
+        let id = self.new_id(&format!("{seed}/{name}"));
+        let mut record = owned_record(rec::PARAMETER, owner);
+        let location = |key: &str| {
+            if near.int("RECORD") == Some(rec::COMPONENT) {
+                near.str(key)
+            } else {
+                ""
+            }
+        };
         for (key, value) in [
-            ("RECORD", "41"),
-            ("OwnerIndex", owner.as_str()),
             ("IndexInSheet", "-1"),
             ("OwnerPartId", "-1"),
-            ("Location.X", near.str("LOCATION.X")),
-            ("Location.Y", near.str("LOCATION.Y")),
+            ("Location.X", location("LOCATION.X")),
+            ("Location.Y", location("LOCATION.Y")),
             ("Color", "8388608"),
             ("FontID", "1"),
-            ("IsHidden", "T"),
-            ("Text", change.text.as_str()),
-            ("Name", change.field.as_str()),
+            ("IsHidden", if hidden { "T" } else { "" }),
+            ("Text", text),
+            ("Name", name),
             ("UniqueID", id.as_str()),
         ] {
-            // Altium leaves out what is zero.
             if !value.is_empty() {
                 record.set(key, Some(value));
             }
         }
-        self.push(Some(component), record);
+        self.push(Some(owner), record);
     }
 
     /// A unique id that no record has, always the same for the same `seed` and sheet.
@@ -241,11 +293,49 @@ impl Sheet {
             self.owned.entry(owner).or_default().push(place);
         }
         let parsed = Props::parse(&record.body);
-        self.ids.insert(parsed.str("UNIQUEID").to_owned());
+        if let Some(id) = parsed.get("UNIQUEID") {
+            self.ids.insert(id.to_owned());
+        }
         self.parsed.push(parsed);
         self.records.push(record);
         place
     }
+}
+
+/// A record of `kind` that belongs to the record at `owner`.
+pub(super) fn owned_record(kind: i64, owner: usize) -> Raw {
+    let mut record = Raw::new(0, Vec::new());
+    record.set("RECORD", Some(&kind.to_string()));
+    record.set("OwnerIndex", Some(&(owner - 1).to_string()));
+    record
+}
+
+/// `OwnerIndex` counts from the record after the header. Only the main
+/// stream has removals, so a surviving child of a removed owner in
+/// Additional would be orphaned.
+fn renumber(record: &mut Raw, props: &Props, removed: &[usize]) -> Result<(), EditError> {
+    if let Some(owner) = owner_of(props).and_then(|o| o.checked_add(1)) {
+        match removed.binary_search(&owner) {
+            Ok(_) => {
+                return Err(unsupported(
+                    "an additional record belongs to the removed item",
+                ));
+            }
+            Err(0) => {}
+            Err(n) => record.set("OwnerIndex", Some(&(owner - 1 - n).to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn append(stream: &mut Vec<u8>, record: &Raw) -> Result<(), EditError> {
+    let length = u32::try_from(record.body.len()).unwrap_or(u32::MAX);
+    if length > 0x00FF_FFFF {
+        return Err(unsupported("a text is too long"));
+    }
+    stream.extend_from_slice(&(length | record.kind << 24).to_le_bytes());
+    stream.extend_from_slice(&record.body);
+    Ok(())
 }
 
 /// Opens the container of a sheet that can be changed.
@@ -345,7 +435,7 @@ fn one(sheet: &mut Sheet, change: &FieldChange) -> Result<Done, FieldConflict> {
         match place {
             Place::At(i, key) => sheet.set(i, key, &change.text),
             Place::New => {
-                sheet.add(unit, change);
+                sheet.add_parameter(unit, None, &change.field, &change.text, true);
                 done = Done::Added;
             }
         }

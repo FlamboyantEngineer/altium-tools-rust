@@ -1,11 +1,11 @@
 //! Simulation models of the parts on a sheet, and its probes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_model::schematic::{SimModel, SimProbe, SimProbeKind};
 
-use super::fields::{Sheet, open};
-use super::{EditError, FieldConflict, unsupported};
+use super::fields::{Sheet, open, owned_record};
+use super::{EditError, FieldConflict};
 use crate::props::Props;
 use crate::sch::{probe, rec};
 use crate::write::{Raw, netlist_line, simulation_kind, units_of};
@@ -81,6 +81,23 @@ pub struct SheetSimulation {
     pub parts: Vec<SimulatedPart>,
     /// The probes.
     pub probes: Vec<SimProbe>,
+    by_unit: BTreeMap<String, usize>,
+}
+
+impl SheetSimulation {
+    /// Look up a model on the sheet as read, using any of the part's unit IDs.
+    /// For a symbol without an ID, only a unique, annotated designator is usable.
+    pub fn part_for(&self, id: &str, designator: &str) -> Option<&SimulatedPart> {
+        if !id.is_empty() {
+            return self.parts.get(*self.by_unit.get(id)?);
+        }
+        if designator.is_empty() || designator.ends_with('?') {
+            return None;
+        }
+        let mut matching = self.parts.iter().filter(|p| p.part == designator);
+        let part = matching.next()?;
+        matching.next().is_none().then_some(part)
+    }
 }
 
 /// A change of what a sheet has for a circuit simulation.
@@ -174,19 +191,25 @@ pub fn read_simulation(bytes: &[u8]) -> Result<SheetSimulation, EditError> {
     let mut seen = BTreeSet::new();
     for (i, p) in sheet.parsed.iter().enumerate().skip(1) {
         match p.int("RECORD") {
-            Some(rec::COMPONENT) => {
+            Some(rec::COMPONENT) if !seen.contains(&i) => {
                 let Some(at) = model_of(&sheet, i) else {
                     continue;
                 };
-                let part = sheet.designator(i).to_owned();
-                let is_open = part.is_empty() || part.ends_with('?');
-                if is_open || seen.insert((part.clone(), p.str("LIBREFERENCE").to_owned())) {
-                    out.parts.push(SimulatedPart {
-                        part,
-                        id: p.str("UNIQUEID").to_owned(),
-                        model: read_model(&sheet, i, at),
-                    });
+                let units = sheet.units(i).unwrap_or(std::slice::from_ref(&i));
+                for &unit in units {
+                    if units.len() > 1 {
+                        seen.insert(unit);
+                    }
+                    let id = sheet.parsed[unit].str("UNIQUEID");
+                    if sheet.by_id.get(id).is_some_and(|all| all.len() == 1) {
+                        out.by_unit.insert(id.to_owned(), out.parts.len());
+                    }
                 }
+                out.parts.push(SimulatedPart {
+                    part: sheet.designator(i).to_owned(),
+                    id: p.str("UNIQUEID").to_owned(),
+                    model: read_model(&sheet, i, at),
+                });
             }
             Some(rec::PROBE) => {
                 let own = sheet.owned(i, rec::PARAMETER);
@@ -209,34 +232,11 @@ fn model_of(sheet: &Sheet, component: usize) -> Option<usize> {
             .trim()
             .eq_ignore_ascii_case("SIM")
     });
-    let models: Vec<usize> = models.collect();
-    let current = models.iter().find(|&&m| sheet.parsed[m].bool("ISCURRENT"));
-    current.or_else(|| models.first()).copied()
-}
-
-/// The records of a model's parameters, and the record that owns them.
-fn parameters_of(sheet: &Sheet, model: usize) -> (Option<usize>, Vec<usize>) {
-    let list = sheet.owned(model, rec::IMPL_PARAMS).next();
-    let own = list.map(|l| sheet.owned(l, rec::PARAMETER).collect());
-    (list, own.unwrap_or_default())
+    models.min_by_key(|&m| !sheet.parsed[m].bool("ISCURRENT"))
 }
 
 /// The most nodes of a model that are told apart.
 const MOST_NODES: usize = 10_000;
-
-/// The rows of a model's pin map: their records, pins and nodes.
-fn pin_rows(sheet: &Sheet, model: usize) -> (Option<usize>, Vec<(usize, String, usize)>) {
-    let map = sheet.owned(model, rec::MAP_DEFINER_LIST).next();
-    let rows = map
-        .into_iter()
-        .flat_map(|m| sheet.owned(m, rec::MAP_DEFINER));
-    let rows = rows.map(|row| {
-        let p = &sheet.parsed[row];
-        let node = p.int("DESIMP0").and_then(|n| usize::try_from(n).ok());
-        (row, p.str("DESINTF").trim().to_owned(), node.unwrap_or(0))
-    });
-    (map, rows.collect())
-}
 
 fn read_model(sheet: &Sheet, component: usize, at: usize) -> PartModel {
     let p = &sheet.parsed[at];
@@ -245,32 +245,43 @@ fn read_model(sheet: &Sheet, component: usize, at: usize) -> PartModel {
         file: p.str("MODELDATAFILEENTITY0").to_owned(),
         ..PartModel::default()
     };
-    for i in parameters_of(sheet, at).1 {
+    let parameters = sheet.owned(at, rec::IMPL_PARAMS).next();
+    for i in parameters
+        .into_iter()
+        .flat_map(|list| sheet.owned(list, rec::PARAMETER))
+    {
         let p = &sheet.parsed[i];
-        // Altium stores a bar inside of a value as a broken bar.
-        let (name, text) = (p.str("NAME"), p.str("TEXT").replace('¦', "|"));
+        let (name, text) = (p.str("NAME"), p.str("TEXT").to_owned());
         let fixed = FIXED.iter().position(|f| f.eq_ignore_ascii_case(name));
         match fixed {
             Some(0) => model.kind = text,
             Some(1) => model.sub_kind = text,
             Some(2) => model.prefix = text,
-            Some(_) => model.netlist = text,
+            // Netlist templates also occur with bare broken bars as delimiters.
+            Some(_) => model.netlist = text.replace('¦', "|"),
             None => model.parameters.push((name.to_owned(), text)),
         }
     }
-    let (map, mut rows) = pin_rows(sheet, at);
-    if map.is_none() {
+    let Some(map) = sheet.owned(at, rec::MAP_DEFINER_LIST).next() else {
         model.pins = pins(sheet, component);
         return model;
-    }
-    rows.sort_by_key(|(_, _, node)| *node);
+    };
+    let mut rows: Vec<_> = sheet
+        .owned(map, rec::MAP_DEFINER)
+        .map(|row| {
+            let p = &sheet.parsed[row];
+            let node = p.int("DESIMP0").and_then(|n| usize::try_from(n).ok());
+            (node.unwrap_or(0), p.str("DESINTF").trim())
+        })
+        .collect();
+    rows.sort_by_key(|(node, _)| *node);
     // A node that goes to no pin has no row.
-    for (_, pin, node) in rows {
+    for (node, pin) in rows {
         let open = node.saturating_sub(1).min(MOST_NODES);
         if model.pins.len() < open {
             model.pins.resize(open, String::new());
         }
-        model.pins.push(pin);
+        model.pins.push(pin.to_owned());
     }
     // A trailing open node has no later row to give its place. Even when
     // every node is open, the netlist template still names them as %1, %2, ...
@@ -315,8 +326,7 @@ pub fn change_simulation(
                 out.changed.push(i);
                 out.added.extend(id);
             }
-            Err(Failure::Conflict(why)) => out.conflicts.push((i, why)),
-            Err(Failure::File(why)) => return Err(why),
+            Err(why) => out.conflicts.push((i, why)),
         }
     }
     out.bytes = if out.changed.is_empty() {
@@ -327,19 +337,8 @@ pub fn change_simulation(
     Ok(out)
 }
 
-enum Failure {
-    Conflict(SimulationConflict),
-    File(EditError),
-}
-
-impl From<SimulationConflict> for Failure {
-    fn from(why: SimulationConflict) -> Self {
-        Self::Conflict(why)
-    }
-}
-
 /// Makes a change. Returns the id of a new probe.
-fn one(sheet: &mut Sheet, change: &SimulationChange) -> Result<Option<String>, Failure> {
+fn one(sheet: &mut Sheet, change: &SimulationChange) -> Result<Option<String>, SimulationConflict> {
     match change {
         SimulationChange::SetModel { part, model } => {
             check(model)?;
@@ -350,22 +349,20 @@ fn one(sheet: &mut Sheet, change: &SimulationChange) -> Result<Option<String>, F
                 .iter()
                 .find(|p| !p.is_empty() && !known.contains(p))
             {
-                return Err(SimulationConflict::NoPin(pin.clone()).into());
+                return Err(SimulationConflict::NoPin(pin.clone()));
             }
-            // The places move when records are removed, so the parts are looked up by what stays.
-            for unit in 0..units.len() {
-                set_model(sheet, part, unit, model, &known)?;
+            for component in units {
+                set_model(sheet, component, model, &known);
             }
             Ok(None)
         }
         SimulationChange::RemoveModel { part } => {
             let units = sheet.part(part).map_err(SimulationConflict::Part)?;
-            let models: BTreeSet<usize> =
-                units.iter().filter_map(|u| model_of(sheet, *u)).collect();
+            let models: Vec<_> = units.iter().filter_map(|u| model_of(sheet, *u)).collect();
             if models.is_empty() {
-                return Err(SimulationConflict::NoModel.into());
+                return Err(SimulationConflict::NoModel);
             }
-            remove(sheet, models)?;
+            sheet.remove(models);
             Ok(None)
         }
         SimulationChange::AddProbe(probe) => {
@@ -381,7 +378,7 @@ fn one(sheet: &mut Sheet, change: &SimulationChange) -> Result<Option<String>, F
         }
         SimulationChange::RemoveProbe(id) => {
             let at = find_probe(sheet, id)?;
-            remove(sheet, [at].into())?;
+            sheet.remove(vec![at]);
             Ok(None)
         }
     }
@@ -411,103 +408,7 @@ fn check_texts<'t>(texts: impl IntoIterator<Item = &'t str>) -> Result<(), Simul
     bad.map_or(Ok(()), |t| Err(SimulationConflict::Text(t.to_owned())))
 }
 
-/// Takes records out, with all that they own, and numbers the owners of the others again.
-fn remove(sheet: &mut Sheet, mut gone: BTreeSet<usize>) -> Result<(), Failure> {
-    // An owner comes before what it owns, and a broken file can have it the other way round.
-    loop {
-        let more: Vec<usize> = (0..sheet.parsed.len())
-            .filter(|i| !gone.contains(i))
-            .filter(|&i| {
-                crate::sch::owner_of(&sheet.parsed[i])
-                    .and_then(|o| o.checked_add(1))
-                    .is_some_and(|o| gone.contains(&o))
-            })
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        gone.extend(more);
-    }
-    let gone: Vec<usize> = gone.into_iter().collect();
-    let (mut records, mut parsed) = (Vec::new(), Vec::new());
-    let old = std::mem::take(&mut sheet.records);
-    for (i, (mut record, props)) in old
-        .into_iter()
-        .zip(std::mem::take(&mut sheet.parsed))
-        .enumerate()
-    {
-        if gone.binary_search(&i).is_ok() {
-            continue;
-        }
-        let owner = crate::sch::owner_of(&props);
-        let before = owner.map_or(0, |o| gone.partition_point(|&g| g <= o));
-        let (Some(owner), 1..) = (owner, before) else {
-            records.push(record);
-            parsed.push(props);
-            continue;
-        };
-        if record.kind != 0 {
-            return Err(Failure::File(unsupported(
-                "the sheet has records that cannot be numbered again",
-            )));
-        }
-        record.set("OwnerIndex", Some(&(owner - before).to_string()));
-        parsed.push(Props::parse(&record.body));
-        records.push(record);
-    }
-    *sheet = Sheet::new(records, parsed);
-    Ok(())
-}
-
-/// A record of `kind` that belongs to the record at `owner`.
-fn owned_record(kind: i64, owner: usize) -> Raw {
-    let mut record = Raw::new(0, Vec::new());
-    record.set("RECORD", Some(&kind.to_string()));
-    record.set("OwnerIndex", Some(&(owner - 1).to_string()));
-    record
-}
-
-fn add_parameter(
-    sheet: &mut Sheet,
-    owner: usize,
-    seed: &str,
-    name: &str,
-    text: &str,
-    hidden: bool,
-) {
-    let mut record = owned_record(rec::PARAMETER, owner);
-    let id = sheet.new_id(&format!("{seed}/{name}"));
-    for (key, value) in [
-        ("IndexInSheet", "-1"),
-        ("OwnerPartId", "-1"),
-        ("Color", "8388608"),
-        ("FontID", "1"),
-        ("IsHidden", if hidden { "T" } else { "" }),
-        ("Text", text),
-        ("Name", name),
-        ("UniqueID", id.as_str()),
-    ] {
-        if !value.is_empty() {
-            record.set(key, Some(value));
-        }
-    }
-    sheet.push(Some(owner), record);
-}
-
-fn set_model(
-    sheet: &mut Sheet,
-    part: &str,
-    unit: usize,
-    model: &PartModel,
-    known: &[String],
-) -> Result<(), Failure> {
-    let component = |sheet: &Sheet| {
-        let units = sheet.part(part).map_err(SimulationConflict::Part)?;
-        units
-            .get(unit)
-            .copied()
-            .ok_or(SimulationConflict::Part(FieldConflict::NoPart))
-    };
+fn set_model(sheet: &mut Sheet, component: usize, model: &PartModel, known: &[String]) {
     let wanted = [
         (FIXED[0], &model.kind),
         (FIXED[1], &model.sub_kind),
@@ -518,22 +419,6 @@ fn set_model(
         .into_iter()
         .chain(model.parameters.iter().map(|(n, v)| (n.as_str(), v)))
         .collect();
-    // What the new model does not have goes first, since that moves the places of the rest.
-    if let Some(at) = model_of(sheet, component(sheet)?) {
-        let is_wanted = |i: &usize| {
-            let name = sheet.parsed[*i].str("NAME");
-            wanted.iter().any(|(w, _)| w.eq_ignore_ascii_case(name))
-        };
-        let mut gone: BTreeSet<usize> = parameters_of(sheet, at).1.into_iter().collect();
-        gone.retain(|i| !is_wanted(i));
-        if !model.pins.is_empty() {
-            gone.extend(pin_rows(sheet, at).1.into_iter().map(|(row, ..)| row));
-        }
-        if !gone.is_empty() {
-            remove(sheet, gone)?;
-        }
-    }
-    let component = component(sheet)?;
     let seed = format!("{}/simulation", sheet.parsed[component].str("UNIQUEID"));
     let found = model_of(sheet, component);
     let at = found.unwrap_or_else(|| {
@@ -555,27 +440,22 @@ fn set_model(
         }
         sheet.push(Some(list), record)
     });
-    sheet.set(at, "ModelName", &model.name);
-    if model.file.is_empty() {
-        for key in [
-            "DatafileCount",
-            "ModelDatafileEntity0",
-            "ModelDatafileKind0",
-        ] {
-            sheet.records[at].set(key, None);
-        }
-        sheet.parsed[at] = Props::parse(&sheet.records[at].body);
-    } else {
-        sheet.set(at, "DatafileCount", "1");
-        sheet.set(at, "ModelDatafileEntity0", &model.file);
-        sheet.set(at, "ModelDatafileKind0", "SIM");
-    }
+    let record = &mut sheet.records[at];
+    record.set("ModelName", Some(&model.name));
+    let file = (!model.file.is_empty()).then_some(model.file.as_str());
+    record.set("DatafileCount", file.map(|_| "1"));
+    record.set("ModelDatafileEntity0", file);
+    record.set("ModelDatafileKind0", file.map(|_| "SIM"));
+    sheet.parsed[at] = Props::parse(&record.body);
+
     // An existing, empty map deliberately connects nothing. Changing
     // parameters without supplying a pin map must preserve it too.
     if found.is_none() || !model.pins.is_empty() {
         let map = sheet.owned(at, rec::MAP_DEFINER_LIST).next();
         let map =
             map.unwrap_or_else(|| sheet.push(Some(at), owned_record(rec::MAP_DEFINER_LIST, at)));
+        let old = sheet.owned(map, rec::MAP_DEFINER).collect();
+        sheet.remove(old);
         let pins = if model.pins.is_empty() {
             known
         } else {
@@ -590,20 +470,26 @@ fn set_model(
             sheet.push(Some(map), row);
         }
     }
-    let (list, own) = parameters_of(sheet, at);
+    let list = sheet.owned(at, rec::IMPL_PARAMS).next();
     let list = list.unwrap_or_else(|| sheet.push(Some(at), owned_record(rec::IMPL_PARAMS, at)));
+    let obsolete = sheet
+        .owned(list, rec::PARAMETER)
+        .filter(|&i| {
+            let name = sheet.parsed[i].str("NAME");
+            !wanted.iter().any(|(w, _)| w.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    sheet.remove(obsolete);
     for (name, text) in wanted {
-        let same = |i: &&usize| sheet.parsed[**i].str("NAME").eq_ignore_ascii_case(name);
-        match own.iter().find(same) {
-            Some(&i) => {
-                if sheet.parsed[i].str("TEXT").replace('¦', "|") != *text {
+        match sheet.parameter(list, name) {
+            Some(i) => {
+                if sheet.parsed[i].str("TEXT") != text {
                     sheet.set(i, "Text", text);
                 }
             }
-            None => add_parameter(sheet, list, &seed, name, text, true),
+            None => sheet.add_parameter(list, Some(&seed), name, text, true),
         }
     }
-    Ok(())
 }
 
 fn find_probe(sheet: &Sheet, id: &str) -> Result<usize, SimulationConflict> {
@@ -660,7 +546,6 @@ fn write_probe(sheet: &mut Sheet, at: usize, new: &SimProbe) {
         SimProbeKind::DifferenceMinus => "VD-",
     };
     let custom = if new.name.is_empty() { "False" } else { "True" };
-    let id = sheet.parsed[at].str("UNIQUEID").to_owned();
     for (name, text, hidden) in [
         (MEASURES, measures, false),
         ("ProbeVoltage", "True", true),
@@ -668,13 +553,11 @@ fn write_probe(sheet: &mut Sheet, at: usize, new: &SimProbe) {
         (CUSTOM_NAME, custom, true),
         ("ProbeValueDisplay", "", false),
     ] {
-        let same = |i: &usize| sheet.parsed[*i].str("NAME").eq_ignore_ascii_case(name);
-        let found = sheet.owned(at, rec::PARAMETER).find(same);
-        match found {
+        match sheet.parameter(at, name) {
             // What Altium itself shows there is not for this function to change.
             Some(_) if name == "ProbeVoltage" || name == "ProbeValueDisplay" => {}
             Some(i) => sheet.set(i, "Text", text),
-            None => add_parameter(sheet, at, &id, name, text, hidden),
+            None => sheet.add_parameter(at, None, name, text, hidden),
         }
     }
 }

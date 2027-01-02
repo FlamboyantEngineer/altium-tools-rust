@@ -10,22 +10,8 @@ use ecad_model::Design;
 use ecad_model::geometry::{Point, mil};
 use ecad_model::schematic::{LabelKind, SchAreaKind, Sheet};
 
-/// A binary schematic with these `FileHeader` and `Additional` records (after their headers).
-fn schdoc(main: &[&str], extra: &[&str]) -> Vec<u8> {
-    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-    for (name, rows) in [("FileHeader", main), ("Additional", extra)] {
-        let mut stream = file.create_stream(name).unwrap();
-        let header = "|HEADER=Protel for Windows - Schematic Capture Binary File Version 5.0";
-        for record in std::iter::once(header).chain(rows.iter().copied()) {
-            stream
-                .write_all(&u32::try_from(record.len() + 1).unwrap().to_le_bytes())
-                .unwrap();
-            stream.write_all(record.as_bytes()).unwrap();
-            stream.write_all(&[0]).unwrap();
-        }
-    }
-    file.into_inner().into_inner()
-}
+mod schdoc;
+use schdoc::schdoc;
 
 fn design(main: &[&str]) -> Design {
     altium_tools::read_schdoc("test.SchDoc", &schdoc(main, &[])).unwrap()

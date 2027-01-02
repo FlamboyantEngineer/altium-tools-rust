@@ -9,6 +9,7 @@
 //! Images, text boxes and polygon holes are not written, and symbols are written where they are;
 //! each is reported.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -77,14 +78,19 @@ pub(super) struct Record(pub(super) Vec<u8>, pub(super) usize);
 
 /// Schematic text and descriptions can store a literal pipe. Names in library
 /// indexes and binary pin strings have different encoding rules.
-pub(super) fn property_value(key: &str, value: &str) -> String {
-    if key.eq_ignore_ascii_case("Text")
+pub(super) fn property_value<'a>(key: &str, value: &'a str) -> Cow<'a, str> {
+    if !value
+        .bytes()
+        .any(|b| matches!(b, b'|' | b'\0' | b'\r' | b'\n'))
+    {
+        Cow::Borrowed(value)
+    } else if key.eq_ignore_ascii_case("Text")
         || key.eq_ignore_ascii_case(COMPONENT_DESCRIPTION)
         || key.starts_with("CompDescr")
     {
-        value.replace(['\0', '\r', '\n'], " ")
+        Cow::Owned(value.replace(['\0', '\r', '\n'], " "))
     } else {
-        clean(value)
+        Cow::Owned(clean(value))
     }
 }
 
@@ -108,7 +114,7 @@ impl Record {
     pub(super) fn with(mut self, key: &str, value: impl std::fmt::Display) -> Self {
         let given = value.to_string();
         let value = property_value(key, &given);
-        self.1 += usize::from(value != given);
+        self.1 += usize::from(value != given.as_str());
         let escaped = value.contains('|');
         let twin = escaped || !value.is_ascii();
         if twin {
@@ -1468,7 +1474,7 @@ pub(super) fn schlib_file(
         }
     }
     let id = if options.unique_id.is_empty() {
-        unique_id(&taken.given.join("/"))
+        unique_id(&cf.root_names().collect::<Vec<_>>().join("/"))
     } else {
         options.unique_id.clone()
     };

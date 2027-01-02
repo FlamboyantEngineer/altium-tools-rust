@@ -202,6 +202,9 @@ fn strip_suffix_ignore_case<'v>(v: &'v str, suffix: &str) -> Option<&'v str> {
 
 /// A key read as Latin-1 and upper-cased (ASCII letters only), in one allocation.
 pub(crate) fn upper_latin1(b: &[u8]) -> String {
+    if b.is_ascii() {
+        return String::from_utf8_lossy(b).to_ascii_uppercase();
+    }
     b.iter().map(|&c| c.to_ascii_uppercase() as char).collect()
 }
 
@@ -213,6 +216,9 @@ const HIGH: [char; 32] = [
 
 /// Decodes Windows-1252, Altium's default text encoding.
 pub fn windows_1252(b: &[u8]) -> String {
+    if b.is_ascii() {
+        return String::from_utf8_lossy(b).into_owned();
+    }
     b.iter()
         .map(|&c| {
             if (0x80..0xA0).contains(&c) {
@@ -236,6 +242,9 @@ pub fn windows_1252_byte(c: char) -> Option<u8> {
 
 /// `text` in Windows-1252, with `?` for what it does not hold.
 pub fn to_windows_1252(text: &str) -> Vec<u8> {
+    if text.is_ascii() {
+        return text.as_bytes().to_vec();
+    }
     text.chars()
         .map(|c| windows_1252_byte(c).unwrap_or(b'?'))
         .collect()

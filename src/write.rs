@@ -1558,7 +1558,7 @@ const SEPARATORS_IN_NAME: &str =
 
 /// Whether Windows-1252 can spell `text`.
 fn spelled(text: &str) -> bool {
-    text.chars().all(|c| windows_1252_byte(c).is_some())
+    text.is_ascii() || text.chars().all(|c| windows_1252_byte(c).is_some())
 }
 
 /// Whether Altium's lists can hold `name`: Windows-1252, and at most 255 bytes of it.
@@ -1741,28 +1741,38 @@ pub(crate) fn footprint_name(board: &Board, index: usize) -> String {
 
 /// The names of a new library's items, in order, with a `~1` suffix for one that is the same as
 /// an earlier one, since the library knows items by name. Each change is reported.
-fn unique_names(wanted: Vec<String>, what: &str, diagnostics: &mut Vec<Diagnostic>) -> Vec<String> {
-    // Every name asked for, with the suffix to try when it is asked for again.
-    let mut used: HashMap<String, usize> = wanted.iter().map(|n| (n.clone(), 0)).collect();
-    let mut out = Vec::with_capacity(wanted.len());
-    for wanted in wanted {
-        let mut n = used.get(&wanted).copied().unwrap_or(0);
-        let mut name = wanted.clone();
-        while n > 0 && used.contains_key(&name) {
-            name = format!("{wanted}~{n}");
-            n += 1;
-        }
-        used.insert(name.clone(), 1);
-        used.insert(wanted.clone(), n.max(1));
-        if name != wanted {
-            diagnostics.push(Diagnostic::warning(
-                "altium.lib.name-changed",
-                format!("{wanted}: another {what} of this name is written as {name}"),
-            ));
-        }
-        out.push(name);
+fn unique_names(
+    mut wanted: Vec<String>,
+    what: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<String> {
+    let mut next: HashMap<&str, usize> = wanted.iter().map(|n| (n.as_str(), 0)).collect();
+    if next.len() == wanted.len() {
+        return wanted;
     }
-    out
+    // A generated name belongs to exactly one base (before its final ~).
+    // Skip original names and never try the same suffix twice for that base.
+    let mut changes = Vec::new();
+    for (index, original) in wanted.iter().enumerate() {
+        let mut n = next[original.as_str()];
+        while n > 0 {
+            let name = format!("{original}~{n}");
+            n += 1;
+            if !next.contains_key(name.as_str()) {
+                diagnostics.push(Diagnostic::warning(
+                    "altium.lib.name-changed",
+                    format!("{original}: another {what} of this name is written as {name}"),
+                ));
+                changes.push((index, name));
+                break;
+            }
+        }
+        next.insert(original, n.max(1));
+    }
+    for (index, name) in changes {
+        wanted[index] = name;
+    }
+    wanted
 }
 
 /// Where the footprint `name` goes and what the library's lists call it. A name they cannot
@@ -1771,11 +1781,15 @@ fn unique_names(wanted: Vec<String>, what: &str, diagnostics: &mut Vec<Diagnosti
 fn place(name: &str, names: &mut StorageNames, listed: impl Fn(&str) -> bool) -> (String, String) {
     // Greek mu and the micro sign share byte B5. Check the spelling that the
     // list actually stores, while Parameters keeps the full Unicode name.
-    let bytes: Vec<u8> = name
-        .chars()
-        .map(|c| windows_1252_byte(c).unwrap_or(b'_'))
-        .collect();
-    let plain = windows_1252(&bytes);
+    let plain = if name.is_ascii() {
+        name.to_owned()
+    } else {
+        let bytes: Vec<u8> = name
+            .chars()
+            .map(|c| windows_1252_byte(c).unwrap_or(b'_'))
+            .collect();
+        windows_1252(&bytes)
+    };
     if fits(name) && !listed(&plain) {
         return (names.give(&plain), plain);
     }
@@ -1802,9 +1816,11 @@ fn is_field(text: &str, part: &Component) -> bool {
 
 /// The report of a library's name for an item that is not the one asked for.
 fn name_changed(name: &str, changes: &[String]) -> Option<Diagnostic> {
+    if changes.is_empty() {
+        return None;
+    }
     let text = format!("{name}: {}", changes.join("; "));
-    let note = Diagnostic::warning("altium.lib.name-changed", text).about(name);
-    (!changes.is_empty()).then_some(note)
+    Some(Diagnostic::warning("altium.lib.name-changed", text).about(name))
 }
 
 /// How far `p` is from the line between `a` and `b`.
