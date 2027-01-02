@@ -160,33 +160,34 @@ impl Sheet {
             && records.all(|p| units.insert(p.int("CURRENTPARTID").unwrap_or(1)))
     }
 
-    /// Distinct units of one annotated part. A shared placeholder like R? cannot identify them.
-    pub(super) fn units(&self, component: usize) -> Option<&[usize]> {
-        let name = self.designator(component);
+    /// All units of one annotated part, including a single-unit part.
+    pub(super) fn annotated_part(&self, name: &str) -> Option<&[usize]> {
         let group = self.by_designator.get(name)?;
-        (group.len() > 1 && !name.ends_with('?') && self.same_part(group)).then_some(group)
+        (!name.ends_with('?') && (group.len() == 1 || self.same_part(group))).then_some(group)
     }
 
     /// The components of a part: one, or one for each of its units on the sheet.
     pub(super) fn part(&self, name: &str) -> Result<Vec<usize>, FieldConflict> {
         let found = if let Some(group) = self.by_designator.get(name) {
+            // A single placeholder can be edited, but it never groups units.
+            if group.len() == 1 || self.annotated_part(name).is_some() {
+                return Ok(group.clone());
+            }
             group
         } else {
             let group = self.by_id.get(name).ok_or(FieldConflict::NoPart)?;
-            if let [component] = group[..]
-                && let Some(units) = self.units(component)
-            {
+            if let [component] = group[..] {
+                let units = self
+                    .annotated_part(self.designator(component))
+                    .unwrap_or(group);
                 return Ok(units.to_vec());
             }
             group
         };
-        if found.len() > 1 && !self.same_part(found) {
-            let ids = found
-                .iter()
-                .map(|i| self.parsed[*i].str("UNIQUEID").to_owned());
-            return Err(FieldConflict::SeveralParts(ids.collect()));
-        }
-        Ok(found.clone())
+        let ids = found
+            .iter()
+            .map(|i| self.parsed[*i].str("UNIQUEID").to_owned());
+        Err(FieldConflict::SeveralParts(ids.collect()))
     }
 
     pub(super) fn parameter(&self, component: usize, name: &str) -> Option<usize> {

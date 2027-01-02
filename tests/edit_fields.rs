@@ -219,6 +219,32 @@ fn only_distinct_unit_numbers_allow_one_designator() {
     }
 }
 
+/// AT-ED-6.2
+#[test]
+fn repeated_ids_and_placeholders_do_not_identify_units_of_one_part() {
+    for (target, [first, second], ids) in [
+        ("A", ["U1", "U2"], ["A", "A"]),
+        ("U?", ["U?", "U?"], ["A", "B"]),
+    ] {
+        let bytes = schdoc(
+            &[
+                "|RECORD=1|LibReference=OpAmp|UniqueID=A",
+                &format!("|RECORD=34|OwnerIndex=0|Text={first}"),
+                &format!(
+                    "|RECORD=1|LibReference=OpAmp|UniqueID={}|CurrentPartId=2",
+                    ids[1]
+                ),
+                &format!("|RECORD=34|OwnerIndex=2|Text={second}"),
+            ],
+            &[],
+        );
+        let result = change_fields(&bytes, &[change(target, "Note", None, "both")]).unwrap();
+        let conflict = FieldConflict::SeveralParts(ids.map(str::to_owned).to_vec());
+        assert_eq!(result.conflicts, [(0, conflict)]);
+        assert_eq!(result.bytes, bytes);
+    }
+}
+
 /// AT-ED-6.3: many changes of one sheet are each made on their own part, also one that a change before it added to.
 #[test]
 fn a_whole_sheet_changes_at_once() {

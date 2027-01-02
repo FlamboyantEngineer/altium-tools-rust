@@ -82,21 +82,19 @@ pub struct SheetSimulation {
     /// The probes.
     pub probes: Vec<SimProbe>,
     by_unit: BTreeMap<String, usize>,
+    by_designator: BTreeMap<String, usize>,
 }
 
 impl SheetSimulation {
     /// Look up a model on the sheet as read, using any of the part's unit IDs.
     /// For a symbol without an ID, only a unique, annotated designator is usable.
     pub fn part_for(&self, id: &str, designator: &str) -> Option<&SimulatedPart> {
-        if !id.is_empty() {
-            return self.parts.get(*self.by_unit.get(id)?);
-        }
-        if designator.is_empty() || designator.ends_with('?') {
-            return None;
-        }
-        let mut matching = self.parts.iter().filter(|p| p.part == designator);
-        let part = matching.next()?;
-        matching.next().is_none().then_some(part)
+        let index = if id.is_empty() {
+            self.by_designator.get(designator)
+        } else {
+            self.by_unit.get(id)
+        };
+        self.parts.get(*index?)
     }
 }
 
@@ -157,13 +155,7 @@ pub enum SimulationConflict {
 impl std::fmt::Display for SimulationConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Part(FieldConflict::NoPart) => f.write_str("the sheet has no such part"),
-            Self::Part(FieldConflict::SeveralParts(ids)) => write!(
-                f,
-                "several parts have that designator: name one by its id, {}",
-                ids.join(" or ")
-            ),
-            Self::Part(why) => write!(f, "the part cannot be changed: {why:?}"),
+            Self::Part(why) => why.fmt(f),
             Self::NoModel => f.write_str("the part has no simulation model"),
             Self::NoProbe => f.write_str("the sheet has no such probe"),
             Self::NoPin(pin) => write!(f, "the part has no pin {pin}"),
@@ -195,7 +187,13 @@ pub fn read_simulation(bytes: &[u8]) -> Result<SheetSimulation, EditError> {
                 let Some(at) = model_of(&sheet, i) else {
                     continue;
                 };
-                let units = sheet.units(i).unwrap_or(std::slice::from_ref(&i));
+                let part = sheet.designator(i);
+                let units = if let Some(units) = sheet.annotated_part(part) {
+                    out.by_designator.insert(part.to_owned(), out.parts.len());
+                    units
+                } else {
+                    std::slice::from_ref(&i)
+                };
                 for &unit in units {
                     if units.len() > 1 {
                         seen.insert(unit);
@@ -206,7 +204,7 @@ pub fn read_simulation(bytes: &[u8]) -> Result<SheetSimulation, EditError> {
                     }
                 }
                 out.parts.push(SimulatedPart {
-                    part: sheet.designator(i).to_owned(),
+                    part: part.to_owned(),
                     id: p.str("UNIQUEID").to_owned(),
                     model: read_model(&sheet, i, at),
                 });

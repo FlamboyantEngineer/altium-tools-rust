@@ -285,6 +285,30 @@ fn a_model_set_by_unit_id_uses_the_pins_of_the_whole_part() {
 
 /// AT-ED-8.1
 #[test]
+fn a_part_without_a_model_still_counts_for_designator_lookup() {
+    for other in ["R1", "R2"] {
+        let bytes = schdoc(
+            &[
+                "|RECORD=1|LIBREFERENCE=R|UNIQUEID=A",
+                "|RECORD=34|OWNERINDEX=0|TEXT=R1",
+                "|RECORD=44|OWNERINDEX=0",
+                "|RECORD=45|OWNERINDEX=2|MODELTYPE=SIM|MODELNAME=Resistor",
+                "|RECORD=1|LIBREFERENCE=R",
+                &format!("|RECORD=34|OWNERINDEX=4|TEXT={other}"),
+            ],
+            &[],
+        );
+        let read = read_simulation(&bytes).unwrap();
+        assert_eq!(read.parts.len(), 1);
+        let model = &read.parts[0];
+        assert_eq!(read.part_for("A", "R1"), Some(model));
+        assert_eq!(read.part_for("", "R1"), (other != "R1").then_some(model));
+        assert_eq!(read.part_for("", other), None);
+    }
+}
+
+/// AT-ED-8.1
+#[test]
 fn two_parts_sharing_a_designator_keep_separate_models() {
     let bytes = schdoc(
         &[
