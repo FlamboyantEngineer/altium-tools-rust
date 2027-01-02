@@ -7,7 +7,7 @@
 //! balanced binary tree in the format's name order, coloured so that it is a valid red-black
 //! tree (only the deepest, incomplete level is red).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const SECTOR: usize = 512;
@@ -82,25 +82,24 @@ pub(crate) fn same_name(a: &str, b: &str) -> bool {
 
 /// Hands out storage names that differ from each other and from the format's own entries.
 pub(crate) struct StorageNames {
-    /// Each name in use, with the suffix to try next when it is asked for again.
-    used: HashMap<NameKey, usize>,
-    /// The names handed out, in order.
-    pub given: Vec<String>,
+    used: HashSet<NameKey>,
+    /// Distinct names can lose their last two units to the same suffix.
+    next: HashMap<NameKey, usize>,
 }
 
 impl StorageNames {
     /// Starts with the names in `reserved` in use.
     pub(crate) fn new<'a>(reserved: impl IntoIterator<Item = &'a str>) -> Self {
         Self {
-            used: reserved.into_iter().map(|n| (name_key(n), 1)).collect(),
-            given: Vec::new(),
+            used: reserved.into_iter().map(name_key).collect(),
+            next: HashMap::new(),
         }
     }
 
     /// A storage name for the item `name`: without the characters compound files reserve, cut
     /// to the format's length, and with a `~1` suffix when that is taken.
     pub(crate) fn give(&mut self, name: &str) -> String {
-        let base: String = name
+        let base: String = cut_name(name, MAX_NAME)
             .chars()
             .map(|c| match c {
                 '/' | '\\' | ':' | '!' => '_',
@@ -108,25 +107,20 @@ impl StorageNames {
                 c => c,
             })
             .collect();
-        let mut candidate = cut_name(&base, MAX_NAME);
-        let mut key = name_key(&candidate);
-        if let Some(&next) = self.used.get(&key) {
-            let first = key;
-            let mut n = next;
-            loop {
-                let suffix = format!("~{n}");
-                candidate = cut_name(&base, MAX_NAME - suffix.len()) + &suffix;
-                n += 1;
-                key = name_key(&candidate);
-                if !self.used.contains_key(&key) {
-                    break;
-                }
-            }
-            self.used.insert(first, n);
+        if self.used.insert(name_key(&base)) {
+            return base;
         }
-        self.used.insert(key, 1);
-        self.given.push(candidate.clone());
-        candidate
+        // After ~1 fits, every later suffix keeps the same prefix or a shorter one.
+        let prefix = name_key(cut_name(&base, MAX_NAME - 2));
+        let next = self.next.entry(prefix).or_insert(1);
+        loop {
+            let suffix = format!("~{next}");
+            *next += 1;
+            let candidate = format!("{}{suffix}", cut_name(&base, MAX_NAME - suffix.len()));
+            if self.used.insert(name_key(&candidate)) {
+                return candidate;
+            }
+        }
     }
 }
 
@@ -167,12 +161,12 @@ impl Writer {
     ) -> Option<usize> {
         let name = cut_name(name, MAX_NAME);
         let id = self.nodes.len();
-        match self.index.entry((parent, name_key(&name))) {
+        match self.index.entry((parent, name_key(name))) {
             std::collections::hash_map::Entry::Occupied(_) => return None,
             std::collections::hash_map::Entry::Vacant(slot) => slot.insert(id),
         };
         self.nodes.push(Node {
-            name,
+            name: name.to_owned(),
             kind: if data.is_some() { STREAM } else { STORAGE },
             meta,
             children: Vec::new(),
@@ -335,7 +329,7 @@ impl Writer {
 
     /// Lays out the file.
     pub(crate) fn finish(self) -> Vec<u8> {
-        let nodes = self.nodes;
+        let mut nodes = self.nodes;
         // Directory ids in depth-first order, the root first.
         let mut order = Vec::with_capacity(nodes.len());
         let mut stack = vec![0usize];
@@ -353,12 +347,18 @@ impl Writer {
         let mut right = vec![NO_ENTRY; nodes.len()];
         let mut child = vec![NO_ENTRY; nodes.len()];
         let mut color = vec![BLACK; nodes.len()];
-        for (n, node) in nodes.iter().enumerate() {
+        // Directory ids are fixed. Sort the child lists in place using the keys
+        // already computed when adding the entries.
+        let mut keys = vec![None; nodes.len()];
+        for ((_, key), &id) in &self.index {
+            keys[id] = Some(key);
+        }
+        for (n, node) in nodes.iter_mut().enumerate() {
             if node.children.is_empty() {
                 continue;
             }
-            let mut sorted = node.children.clone();
-            sorted.sort_by_cached_key(|&c| name_key(&nodes[c].name));
+            let sorted = &mut node.children;
+            sorted.sort_unstable_by_key(|&c| keys[c]);
             let depth = usize::BITS - sorted.len().leading_zeros();
             let full = sorted.len() + 1 == 1 << depth;
             let mut tree = Tree {
@@ -367,7 +367,7 @@ impl Writer {
                 color: &mut color,
                 red_depth: if full { u32::MAX } else { depth - 1 },
             };
-            let root = tree.build(&sorted, 0);
+            let root = tree.build(sorted, 0);
             child[n] = root.map_or(NO_ENTRY, |r| id_of[r]);
         }
 
@@ -548,18 +548,22 @@ impl Writer {
 }
 
 /// A name cut to `most` UTF-16 code units.
-fn cut_name(name: &str, most: usize) -> String {
+fn cut_name(name: &str, most: usize) -> &str {
     // UTF-8 uses at least one byte per UTF-16 unit.
     if name.len() <= most {
-        return name.to_owned();
+        return name;
+    }
+    if name.as_bytes()[..most].is_ascii() {
+        return &name[..most];
     }
     let mut units = 0;
-    name.chars()
-        .take_while(|c| {
-            units += c.len_utf16();
-            units <= most
-        })
-        .collect()
+    for (index, c) in name.char_indices() {
+        units += c.len_utf16();
+        if units > most {
+            return &name[..index];
+        }
+    }
+    name
 }
 
 struct Tree<'a> {

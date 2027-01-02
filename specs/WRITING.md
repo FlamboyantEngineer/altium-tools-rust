@@ -56,7 +56,8 @@ items of one. Boards are changed in place, see
 - **AT-WR-2.6** A pad without a mask margin gets the rule mode with 4 mil. One without a paste margin
   gets the rule mode with 0. Different paste margins for width and height, as a ratio of the size gives
   them, make the opening a region and the pad's own one closed. A pad that changes in place gets one margin instead,
-  reported: the smaller one, or the larger one where that would close the opening.
+  reported. The smaller one applies unless it would close an opening left by the two margins. An opening
+  already closed on either axis stays closed.
 - **AT-WR-2.7** Graphics and tracks are written on all copper layers, where the first inner layer is Mid-Layer 1, silkscreen, paste, mask,
   assembly (mechanical 13 and 14), courtyard (15 and 16) and mechanical 1 to 16. Outlines are tracks
   and arcs, filled shapes regions, Béziers 16 straight pieces. An arc without a sweep is a dot, and

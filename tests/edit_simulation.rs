@@ -1,8 +1,11 @@
 //! Simulation models and probes of a sheet (AT-ED-8, AT-SCH-7.10).
 #![cfg(feature = "edit")]
 
+mod schdoc;
+use schdoc::schdoc;
+
 use altium_tools::edit::{
-    PartModel, SimulationChange, SimulationConflict, change_simulation, read_simulation,
+    EditError, PartModel, SimulationChange, SimulationConflict, change_simulation, read_simulation,
 };
 use altium_tools::read_schdoc;
 use ecad_model::geometry::{Color, Point, mil};
@@ -32,6 +35,7 @@ fn sine() -> PartModel {
         parameters: vec![
             ("Offset".into(), "0".into()),
             ("Amplitude".into(), "5 µ".into()),
+            ("Note".into(), "A¦B|C".into()),
         ],
         pins: vec!["2".into(), "1".into()],
         ..PartModel::default()
@@ -241,4 +245,105 @@ fn what_does_not_fit_is_a_conflict() {
         whys[4..],
         [SimulationConflict::NoModel, SimulationConflict::NoProbe]
     );
+}
+
+/// AT-ED-8.1, AT-ED-8.2
+#[test]
+fn a_model_set_by_unit_id_uses_the_pins_of_the_whole_part() {
+    let bytes = schdoc(
+        &[
+            "|RECORD=1|LIBREFERENCE=OpAmp|UNIQUEID=A",
+            "|RECORD=34|OWNERINDEX=0|TEXT=U1",
+            "|RECORD=2|OWNERINDEX=0|DESIGNATOR=1",
+            "|RECORD=1|LIBREFERENCE=OpAmp|UNIQUEID=B|CURRENTPARTID=2",
+            "|RECORD=34|OWNERINDEX=3|TEXT=U1",
+            "|RECORD=2|OWNERINDEX=3|DESIGNATOR=2",
+        ],
+        &[],
+    );
+    let added = run(
+        &bytes,
+        &[SimulationChange::SetModel {
+            part: "B".into(),
+            model: sine(),
+        }],
+    );
+    let read = read_simulation(&added).unwrap();
+    assert_eq!(read.parts.len(), 1);
+    assert_eq!(read.parts[0].id, "A");
+    assert_eq!(read.parts[0].model, sine());
+    for id in ["A", "B", ""] {
+        assert_eq!(read.part_for(id, "U1"), read.parts.first());
+    }
+    assert_eq!(read.part_for("stale", "U1"), None);
+    let removed = run(
+        &added,
+        &[SimulationChange::RemoveModel { part: "A".into() }],
+    );
+    assert_eq!(read_simulation(&removed).unwrap().parts, Vec::new());
+}
+
+/// AT-ED-8.1
+#[test]
+fn two_parts_sharing_a_designator_keep_separate_models() {
+    let bytes = schdoc(
+        &[
+            "|RECORD=1|LIBREFERENCE=R|UNIQUEID=A",
+            "|RECORD=34|OWNERINDEX=0|TEXT=R1",
+            "|RECORD=1|LIBREFERENCE=R|UNIQUEID=B",
+            "|RECORD=34|OWNERINDEX=2|TEXT=R1",
+        ],
+        &[],
+    );
+    let additions = ["A", "B"].map(|part| SimulationChange::SetModel {
+        part: part.into(),
+        model: PartModel {
+            name: part.into(),
+            ..PartModel::default()
+        },
+    });
+    let added = run(&bytes, &additions);
+    let read = read_simulation(&added).unwrap();
+    assert_eq!(read.parts.len(), 2);
+    assert_eq!(read.part_for("", "R1"), None);
+    for (m, id) in read.parts.iter().zip(["A", "B"]) {
+        assert_eq!(read.part_for(id, "R1"), Some(m));
+        assert_eq!(m.id, id);
+        assert_eq!(m.model.name, id);
+    }
+}
+
+/// AT-ED-8.5
+#[test]
+fn removals_shift_only_the_main_owners_in_the_additional_stream() {
+    let main = [
+        "|RECORD=210|UNIQUEID=P",
+        "|RECORD=41|OWNERINDEX=0|NAME=ProbeName|TEXT=Signal",
+        "|RECORD=1|LIBREFERENCE=R",
+    ];
+    let extra = [
+        "|RECORD=1|LIBREFERENCE=C",
+        "|RECORD=41|OWNERINDEX=2|NAME=Test|TEXT=main",
+        "|RECORD=41|OWNERINDEX=0|OWNERINDEXADDITIONALLIST=T|NAME=Test|TEXT=local",
+    ];
+    let changes = [SimulationChange::RemoveProbe("P".into())];
+    let after = sheet(&run(&schdoc(&main, &extra), &changes));
+    assert_eq!(after.symbols[0].properties["Test"], "main");
+    assert_eq!(after.symbols[1].properties["Test"], "local");
+
+    let attached = ["|RECORD=41|OWNERINDEX=0|NAME=Test|TEXT=probe"];
+    let result = change_simulation(&schdoc(&main, &attached), &changes);
+    assert!(matches!(result, Err(EditError::Unsupported(_))));
+}
+
+/// AT-ED-8.3, AT-ED-8.4
+#[test]
+fn a_removed_probe_id_cannot_select_its_replacement() {
+    let add = SimulationChange::AddProbe(probe(SimProbeKind::Voltage, "V"));
+    let first = change_simulation(&sample(), std::slice::from_ref(&add)).unwrap();
+    let remove = SimulationChange::RemoveProbe(first.added[0].clone());
+    let result = change_simulation(&first.bytes, &[remove.clone(), add, remove]).unwrap();
+    assert_eq!(result.conflicts, [(2, SimulationConflict::NoProbe)]);
+    assert_ne!(first.added, result.added);
+    assert_eq!(read_simulation(&result.bytes).unwrap().probes.len(), 1);
 }

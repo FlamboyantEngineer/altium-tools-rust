@@ -750,16 +750,17 @@ fn notes_name_what_the_file_keeps() {
 #[test]
 fn a_file_changes_with_a_backup() {
     let dir = fixture::Fixture::new();
-    let path = dir.join(NAME);
-    std::fs::write(&path, sample()).unwrap();
-    let old = board(&sample()).stack();
+    let path = dir.join("board.PcbDoc");
+    let original = sample();
+    std::fs::write(&path, &original).unwrap();
+    let old = board(&original).stack();
     let mut new = old.clone();
     new.layers[CORE].entry.thickness = 1_000_000;
     let mut file = BoardFile::new(&path);
     file.change_stackup(&old, &new).unwrap();
     assert_eq!(
-        std::fs::read(dir.join("simple.PcbDoc.bak")).unwrap(),
-        sample()
+        std::fs::read(dir.join("board.PcbDoc.bak")).unwrap(),
+        original
     );
     let now = std::fs::read(&path).unwrap();
     assert_eq!(board(&now).stack().layers[CORE].entry.thickness, 1_000_000);

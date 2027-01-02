@@ -2,6 +2,9 @@
 #![cfg(feature = "edit")]
 
 mod fixture;
+mod schdoc;
+
+use schdoc::schdoc;
 
 use altium_tools::edit::{
     EditError, FieldChange, FieldConflict, Keep, change_fields, change_fields_in_file,
@@ -185,13 +188,20 @@ fn the_first_component_does_not_own_the_sheet_parameters() {
 fn only_distinct_unit_numbers_allow_one_designator() {
     let changes = [change("R1", "Note", None, "both")];
     for number in ["1", "01", "2"] {
-        let mut data = first_component();
-        let second = format!("|RECORD=1|LibReference=R|UniqueID=SECOND|CurrentPartId={number}");
-        put_record(&mut data, &second);
-        put_record(&mut data, "|RECORD=34|OwnerIndex=2|Text=R1");
-        let bytes = binary_sheet(&data);
+        let bytes = schdoc(
+            &[
+                "|RECORD=1|LibReference=R|UniqueID=FIRST",
+                "|RECORD=34|OwnerIndex=0|Text=R1",
+                &format!("|RECORD=1|LibReference=R|UniqueID=SECOND|CurrentPartId={number}"),
+                "|RECORD=34|OwnerIndex=2|Text=R1",
+            ],
+            &[],
+        );
         let result = change_fields(&bytes, &changes).unwrap();
+        let by_id = change_fields(&bytes, &[change("SECOND", "Note", None, "both")]).unwrap();
+        assert_eq!(by_id.added, [0]);
         if number == "2" {
+            assert_eq!(result.bytes, by_id.bytes);
             assert_eq!(result.added, [0]);
             let after = sheet(&result.bytes);
             assert_eq!(after.symbols.len(), 2);
@@ -199,6 +209,9 @@ fn only_distinct_unit_numbers_allow_one_designator() {
                 assert_eq!(symbol.properties["Note"], "both");
             }
         } else {
+            let after = sheet(&by_id.bytes);
+            assert!(!after.symbols[0].properties.contains_key("Note"));
+            assert_eq!(after.symbols[1].properties["Note"], "both");
             let ids = vec!["FIRST".to_owned(), "SECOND".to_owned()];
             assert_eq!(result.conflicts, [(0, FieldConflict::SeveralParts(ids))]);
             assert_eq!(result.bytes, bytes);

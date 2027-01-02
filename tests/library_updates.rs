@@ -209,6 +209,24 @@ fn items_named_like_the_formats_own_entries_survive() {
 }
 
 #[test]
+fn distinct_storage_names_share_suffixes_after_truncation() {
+    let prefix = "A".repeat(29);
+    // Each pair fills a different 31-unit name before asking for the same ~1.
+    let names: Vec<_> = (0..11)
+        .flat_map(|i| [format!("{prefix}{i:02}a"), format!("{prefix}{i:02}b")])
+        .collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let library = symbols(&names).bytes;
+    assert_eq!(symbol_names(&library), names);
+    let (streams, _) = contents(&library);
+    for n in 1..=11 {
+        let suffix = format!("~{n}");
+        let stem = &prefix[..31 - suffix.len()];
+        assert!(streams.contains_key(&format!("/{stem}{suffix}/Data")));
+    }
+}
+
+#[test]
 fn storage_names_count_utf_16_units() {
     // 20 characters, 40 code units: the storage name and its section key are cut alike.
     let name = "\u{1D11E}".repeat(20);

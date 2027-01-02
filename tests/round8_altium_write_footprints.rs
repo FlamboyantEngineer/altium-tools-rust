@@ -679,6 +679,14 @@ fn a_relative_paste_margin_keeps_the_opening_of_a_narrow_pad() {
     let own = &read(&changed.bytes, "A").pads[0];
     assert_eq!(own.paste, [true, false]);
     assert!((own.paste_margin.unwrap() + 37_500).abs() < 6);
+
+    // A positive ratio plus a fixed reduction can already close the short side.
+    after.pads[0].paste_margin_ratio = Some(0.125);
+    after.pads[0].paste_margin = Some(-200_000);
+    assert_eq!(after.pads[0].paste_polygons(Side::Top), Vec::new());
+    let closed = update_footprint(&old.bytes, "A", &after).unwrap();
+    reports(&closed.diagnostics, &["1 different paste margin(s)"]);
+    assert_eq!(read(&closed.bytes, "A").pads[0].paste, [false; 2]);
 }
 
 /// AT-WR-2.4: inner layers have only the pad itself, which has to keep its ring.

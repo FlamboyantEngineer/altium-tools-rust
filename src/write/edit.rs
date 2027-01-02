@@ -187,6 +187,10 @@ pub(crate) struct Raw {
 
 impl Raw {
     pub(crate) fn new(kind: u32, body: Vec<u8>) -> Self {
+        Self::parsed(kind, body).0
+    }
+
+    pub(crate) fn parsed(kind: u32, body: Vec<u8>) -> (Self, Props) {
         let mut out = Self {
             kind,
             body,
@@ -195,7 +199,7 @@ impl Raw {
         };
         let p = out.props();
         (out.record, out.owner) = (p.int("RECORD"), p.int("OWNERINDEX"));
-        out
+        (out, p)
     }
 
     pub(super) fn props(&self) -> Props {
@@ -1785,12 +1789,13 @@ fn one_paste_margin(pad: &Pad) -> Option<Coord> {
     if x == y {
         return None;
     }
-    let short = pad.size.width.min(pad.size.height);
+    let (w, h) = (pad.size.width, pad.size.height);
+    let open = |length: Coord, margin: Coord| length.saturating_add(margin.saturating_mul(2)) > 0;
     let small = x.min(y);
-    Some(if short + 2 * small > 0 {
-        small
-    } else {
+    Some(if !open(w.min(h), small) && open(w, x) && open(h, y) {
         x.max(y)
+    } else {
+        small
     })
 }
 
