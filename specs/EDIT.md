@@ -113,7 +113,8 @@ showed them as planned. Repouring, rule checks and saving there still need verif
 - **6.2** A part is named by its designator or its unique id. The units of one part are changed together. Field names count
   in any case. `Description` is that of the part when it has no such parameter. Unit numbers must be
   distinct as numbers. A missing `CurrentPartId` means unit 1. Naming one unit by id also selects the other
-  units of the same annotated part. An id alone never groups parts under a placeholder such as `U?`.
+  units of the same annotated part. A repeated id cannot select a part. A placeholder such as `U?`
+  selects a single matching component but never groups multiple components.
 - **6.3** Each change stands for itself. With `was`, a field that has another text by now stays and is a conflict; a field that
   has the new text already is none. A field that does not exist counts as empty.
 - **6.4** A comment such as `=Value` changes the parameter it refers to, unless `was` is that reference.
@@ -133,7 +134,8 @@ bytes, `change_simulation_in_file` on disk.
   parameters `Kind`, `SubKind`, `Spice Prefix` and `Netlist` are fields of `PartModel`, the others are in `parameters`. The pins
   are in the order of the nodes of the netlist line, from the pin map. Parts sharing a designator are listed separately
   unless they are distinct units of one annotated part (6.2). `SheetSimulation::part_for` accepts
-  any such unit's ID. Without an ID, it accepts only a unique annotated designator.
+  any such unit's unique ID. Without an ID, it accepts only a designator that identifies one annotated
+  part across the whole sheet, including components without models.
   A literal broken bar in a parameter value stays
   distinct from an escaped pipe. Netlist templates also accept bare broken bars as delimiters.
 - **8.2** `SetModel` changes the records of the model that is there and adds what is missing: the list of models, the model,
